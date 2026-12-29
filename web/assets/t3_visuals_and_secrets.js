@@ -3,12 +3,11 @@
 
   // 1. Delegated interaction handlers for sandboxed visual source toggles and clickable thread chips
   document.addEventListener("click", (ev) => {
-    const toggleBtn = ev.target && ev.target.closest ? ev.target.closest(".fw-visual-toggle-btn") : null;
+    const toggleBtn = ev.target?.closest?.(".fw-visual-toggle-btn");
     if (toggleBtn) {
       const card = toggleBtn.closest(".fw-visual-card");
-      if (!card) return;
-      const iframe = card.querySelector(".fw-visual-iframe");
-      const source = card.querySelector(".fw-visual-source");
+      const iframe = card?.querySelector(".fw-visual-iframe");
+      const source = card?.querySelector(".fw-visual-source");
       if (!iframe || !source) return;
       const showingSource = !source.hidden;
       source.hidden = showingSource;
@@ -17,29 +16,46 @@
       toggleBtn.textContent = showingSource ? "View source" : "Show preview";
       return;
     }
-
-    const threadChip = ev.target && ev.target.closest ? ev.target.closest(".fw-md-thread-chip[data-fw-thread-id]") : null;
+    const threadChip = ev.target?.closest?.(".fw-md-thread-chip[data-fw-thread-id]");
     if (threadChip) {
       const tid = String(threadChip.getAttribute("data-fw-thread-id") || "").trim();
-      if (!tid) return;
-      if (typeof window.__fwIsValidThreadLinkId === "function" && !window.__fwIsValidThreadLinkId(tid)) return;
+      if (!tid || (typeof window.__fwIsValidThreadLinkId === "function" && !window.__fwIsValidThreadLinkId(tid))) return;
       ev.preventDefault();
-      if (typeof window.__fwLoadChatThread === "function") {
-        window.__fwLoadChatThread(tid);
-      }
+      if (typeof window.__fwLoadChatThread === "function") window.__fwLoadChatThread(tid);
     }
   });
 
-  // 2. Secure request_secret modal + piggybacked pending secrets poller
+  // 2. Secure request_secret modal + coalesced pending secrets poller
   const MIN_POLL_GAP_MS = 1800;
   const IDLE_POLL_GAP_MS = 60000;
-  let pollInFlight = false;
-  let forcedPollWaiting = false;
-  let lastPollAtMs = 0;
-  let activeRequest = null;
-  let opener = null;
-  let submitting = false;
-  let modalRefs = null;
+  const OWNER_TIMEOUT_MS = 25000;
+  let pollInFlight = false, inFlightPoll = null, forcedPollWaiting = false;
+  let lastPollAtMs = 0, pollEpoch = 0, activeRequest = null, opener = null, submitting = false, modalRefs = null;
+  const pendingById = new Map();
+
+  function ownerFetchInit(method, body) {
+    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error" };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      init.signal = AbortSignal.timeout(OWNER_TIMEOUT_MS);
+    }
+    if (method === "POST") {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = body;
+    }
+    return init;
+  }
+
+  function mapSecretError(status, code, fallback) {
+    if (status === 401 || code === "owner_session_required" || code === "owner_session_ended")
+      return "Owner sign-in required. Sign in with your browser session.";
+    if (status === 403 && code === "owner_enrollment_required")
+      return "Confirm ownership on this computer to answer T3 requests.";
+    if (status === 403 && code === "untrusted_connection")
+      return "Direct loopback or HTTPS connection required for owner actions.";
+    if (status === 503 && code === "replies_stopped")
+      return "Replies paused by Emergency Stop. Clear ESTOP to resume.";
+    return fallback;
+  }
 
   function ensureSecretModal() {
     if (modalRefs) return modalRefs;
@@ -86,12 +102,20 @@
     revealBtn.type = "button";
     revealBtn.className = "fw-secret-btn";
     revealBtn.textContent = "Show";
-    revealBtn.setAttribute("aria-label", "Toggle visibility");
-    revealBtn.addEventListener("click", () => {
-      const nextVisible = input.type === "password";
-      input.type = nextVisible ? "text" : "password";
-      revealBtn.textContent = nextVisible ? "Hide" : "Show";
-    });
+    revealBtn.setAttribute("aria-label", "Hold to reveal");
+    revealBtn.setAttribute("aria-pressed", "false");
+
+    const hideSecret = () => { input.type = "password"; revealBtn.textContent = "Show"; revealBtn.setAttribute("aria-pressed", "false"); };
+    const showSecret = () => { if (!activeRequest) return; input.type = "text"; revealBtn.textContent = "Hide"; revealBtn.setAttribute("aria-pressed", "true"); };
+    const wipeInput = () => { input.value = ""; hideSecret(); };
+
+    for (const evt of ["pointerdown", "mousedown"]) revealBtn.addEventListener(evt, showSecret);
+    for (const evt of ["pointerup", "pointerleave", "pointercancel", "mouseup", "blur"]) revealBtn.addEventListener(evt, hideSecret);
+    revealBtn.addEventListener("keydown", (ev) => { if (ev.key === " " || ev.key === "Enter") showSecret(); });
+    revealBtn.addEventListener("keyup", (ev) => { if (ev.key === " " || ev.key === "Enter") hideSecret(); });
+    input.addEventListener("blur", (ev) => { if (activeRequest && (!ev.relatedTarget || !modal.contains(ev.relatedTarget))) wipeInput(); });
+    window.addEventListener("blur", () => { if (activeRequest) wipeInput(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden && activeRequest) wipeInput(); });
     inputRow.append(input, revealBtn);
 
     const note = document.createElement("p");
@@ -119,16 +143,12 @@
     document.body.appendChild(backdrop);
 
     function setSubmitting(busy) {
-      if (busy && (document.activeElement === cancelBtn || document.activeElement === submitBtn)) {
-        input.focus();
-      }
+      if (busy && (document.activeElement === cancelBtn || document.activeElement === submitBtn)) input.focus();
       submitting = submitBtn.disabled = cancelBtn.disabled = busy;
     }
 
     function clearAndClose() {
-      input.value = "";
-      input.type = "password";
-      revealBtn.textContent = "Show";
+      wipeInput();
       errEl.textContent = "";
       setSubmitting(false);
       activeRequest = null;
@@ -140,22 +160,24 @@
     async function handleCancel() {
       if (!activeRequest || submitting) return;
       const reqId = activeRequest.request_id;
+      wipeInput();
       setSubmitting(true);
-      input.value = "";
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
-        const response = await fetch(V1_ROUTES.postSecretsIdCancel.replace("{id}", encodeURIComponent(reqId)), {
-          method: "POST",
-          credentials: "same-origin",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: "{}"
-        });
-        const receipt = await response.json();
+        const response = await fetch(
+          V1_ROUTES.postSecretsIdCancel.replace("{id}", encodeURIComponent(reqId)),
+          ownerFetchInit("POST", "{}"),
+        );
+        const receipt = await response.json().catch(() => null);
         const code = receipt?.error?.code;
         const closed = (response.status === 404 && code === "secret_request_not_found") ||
           (response.status === 409 && code === "secret_request_not_pending");
-        if (!closed && (!response.ok || receipt?.ok !== true)) throw Error();
+        if (!closed && (!response.ok || receipt?.ok !== true)) {
+          errEl.textContent = mapSecretError(response.status, code, "Cancellation unconfirmed. Retry Cancel.");
+          setSubmitting(false);
+          return;
+        }
+        pendingById.delete(reqId);
         clearAndClose();
       } catch (_) {
         errEl.textContent = "Cancellation unconfirmed. Retry Cancel.";
@@ -169,11 +191,7 @@
       if (!activeRequest || (ev.key !== "Tab" && ev.key !== "Escape") || window.__fwLayerOccluded?.(backdrop)) return;
       ev.stopImmediatePropagation();
       if (ev.defaultPrevented || ev.isComposing) return;
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        handleCancel();
-        return;
-      }
+      if (ev.key === "Escape") { ev.preventDefault(); handleCancel(); return; }
       const controls = [input, revealBtn, cancelBtn, submitBtn].filter(el => !el.disabled);
       const index = controls.indexOf(document.activeElement);
       if (index < 0 || index === (ev.shiftKey ? 0 : controls.length - 1)) {
@@ -186,32 +204,32 @@
       ev.preventDefault();
       if (!activeRequest || submitting) return;
       const secretVal = input.value;
-      if (!secretVal) {
-        errEl.textContent = "Please enter a value or click Cancel.";
-        input.focus();
-        return;
-      }
+      if (!secretVal) { errEl.textContent = "Please enter a value or click Cancel."; input.focus(); return; }
       const reqId = activeRequest.request_id;
+      wipeInput();
       setSubmitting(true);
       errEl.textContent = "";
-      input.value = "";
-      input.type = "password";
-      revealBtn.textContent = "Show";
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
-        const resp = await fetch(V1_ROUTES.postSecretsIdSubmit.replace("{id}", encodeURIComponent(reqId)), {
-          method: "POST",
-          credentials: "same-origin",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ value: secretVal })
-        });
+        const resp = await fetch(
+          V1_ROUTES.postSecretsIdSubmit.replace("{id}", encodeURIComponent(reqId)),
+          ownerFetchInit("POST", JSON.stringify({ value: secretVal })),
+        );
+        const receipt = await resp.json().catch(() => null);
+        const code = receipt?.error?.code;
+        if (resp && ((resp.status === 404 && code === "secret_request_not_found") ||
+          (resp.status === 409 && code === "secret_request_not_pending"))) {
+          pendingById.delete(reqId);
+          clearAndClose();
+          return;
+        }
         if (!resp || !resp.ok) {
-          errEl.textContent = "Could not deliver secret (HTTP " + (resp ? resp.status : "error") + ").";
+          errEl.textContent = mapSecretError(resp ? resp.status : 0, code, "Could not deliver secret (HTTP " + (resp ? resp.status : "error") + ").");
           setSubmitting(false);
           input.focus();
           return;
         }
+        pendingById.delete(reqId);
         clearAndClose();
       } catch (_) {
         errEl.textContent = "Network error submitting secret.";
@@ -235,33 +253,30 @@
     refs.input.value = "";
     refs.input.type = "password";
     refs.revealBtn.textContent = "Show";
+    refs.revealBtn.setAttribute("aria-pressed", "false");
     refs.errEl.textContent = "";
     refs.backdrop.classList.add("is-open");
     refs.input.focus();
   }
 
   async function readPendingSecrets() {
+    const myEpoch = ++pollEpoch;
     const requestAtStart = activeRequest;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
-      const resp = await fetch(V1_ROUTES.getSecretsPending, {
-        cache: "no-store",
-        credentials: "same-origin"
-      }).catch(() => null);
-      if (!resp || !resp.ok) return;
-      const data = await resp.json().catch(() => null);
-      // A successful POST may have closed this prompt while the GET was in flight.
-      if (activeRequest !== requestAtStart) return;
-      if (data?.ok === false || !Array.isArray(data?.pending) || data.pending.some(p => !p?.request_id)) return;
-      const pending = data.pending;
-      if (activeRequest) {
-        const stillThere = pending.some((p) => p && p.request_id === activeRequest.request_id);
-        if (!stillThere && !submitting && modalRefs) {
-          modalRefs.clearAndClose();
-        }
+      const resp = await fetch(V1_ROUTES.getSecretsPending, ownerFetchInit("GET")).catch(() => null);
+      if (myEpoch !== pollEpoch) return;
+      if (!resp || !resp.ok) {
+        if (resp && (resp.status === 401 || resp.status === 403 || resp.status === 503)) pendingById.clear();
+        return;
       }
-      if (!activeRequest && pending.length > 0 && pending[0] && pending[0].request_id) {
-        showSecretPrompt(pending[0]);
+      const data = await resp.json().catch(() => null);
+      if (myEpoch !== pollEpoch || activeRequest !== requestAtStart) return;
+      if (data?.ok === false || !Array.isArray(data?.pending) || data.pending.some(p => !p?.request_id)) return;
+      pendingById.clear();
+      for (const item of data.pending) pendingById.set(item.request_id, item);
+      if (activeRequest && !pendingById.has(activeRequest.request_id) && !submitting && modalRefs) {
+        modalRefs.clearAndClose();
       }
     } catch (_) {}
   }
@@ -270,20 +285,39 @@
   // for a read in flight or a hidden page instead of being dropped.
   async function pollPendingSecrets({ force = false } = {}) {
     if (window.fwDemoActive?.() || window.FW_DEMO) return;
-    if (document.hidden || pollInFlight) {
-      forcedPollWaiting ||= force;
-      return;
-    }
-    // The event stream forces a read when open requests change; this is the fallback.
+    if (document.hidden) { forcedPollWaiting ||= force; return; }
+    if (pollInFlight) { forcedPollWaiting ||= force; return inFlightPoll; }
     const gap = window.fwBusy?.() === false ? IDLE_POLL_GAP_MS : MIN_POLL_GAP_MS;
     if (!force && Date.now() - lastPollAtMs < gap) return;
     pollInFlight = true;
-    do {
-      forcedPollWaiting = false;
-      lastPollAtMs = Date.now();
-      await readPendingSecrets();
-    } while (forcedPollWaiting && !document.hidden);
-    pollInFlight = false;
+    inFlightPoll = (async () => {
+      try {
+        do {
+          forcedPollWaiting = false;
+          lastPollAtMs = Date.now();
+          await readPendingSecrets();
+        } while (forcedPollWaiting && !document.hidden);
+      } finally {
+        pollInFlight = false;
+        inFlightPoll = null;
+      }
+    })();
+    return inFlightPoll;
+  }
+
+  async function openSecretModal(requestId) {
+    if (typeof requestId !== "string" || !requestId.trim()) return false;
+    const id = requestId.trim();
+    if (activeRequest) {
+      if (activeRequest.request_id === id && modalRefs) { modalRefs.input.focus(); return true; }
+      return false;
+    }
+    if (!pendingById.has(id)) await pollPendingSecrets({ force: true });
+    if (activeRequest || submitting) return false;
+    const req = pendingById.get(id);
+    if (!req) return false;
+    showSecretPrompt(req);
+    return true;
   }
 
   document.addEventListener("visibilitychange", () => {
@@ -291,4 +325,5 @@
   });
 
   window.__fwPollPendingSecrets = pollPendingSecrets;
+  window.__fwOpenSecretModal = openSecretModal;
 })();

@@ -3,6 +3,7 @@
 
 // Matches MAX_APPROVAL_DECIDE_BODY_BYTES in the daemon.
 const MAX_DECISION_BYTES = 4096;
+const T3_ID_PREFIX = "t3r-";
 
 async function request(url, body) {
   const init = { cache: "no-store", signal: AbortSignal.timeout(20000) };
@@ -61,6 +62,26 @@ function renderRow(list, item, submit, draft) {
 
 const refKey = item => JSON.stringify([item.id, item.revision]);
 
+async function fetchT3Section(V1_ROUTES, t3Mod) {
+  try {
+    const resp = await t3Mod.ownerFetch(V1_ROUTES.getApprovals, { method: "GET" });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data && data.ok === true) {
+      return data.t3 !== undefined ? t3Mod.parseApprovalSection(data.t3) : null;
+    }
+    const code = data?.error?.code;
+    if (resp.status === 403 && code === "owner_enrollment_required") {
+      return { status: "needs_enrollment", truncated: false, items: [] };
+    }
+    if (resp.status >= 500) {
+      return { status: "unavailable", truncated: false, items: [] };
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function bindInbox(panel, refresh, status, list, count) {
   // Newest references from the event stream, and the ones the last read covered.
   let latest = null, covered = null;
@@ -68,20 +89,54 @@ function bindInbox(panel, refresh, status, list, count) {
   let busy = false;
   let current = false;
   let answers = new Map();
+  let t3Mod = null;
+  let t3Controller = null;
+  let t3Container = null;
+  let t3Section = null;
+  let inlineMounted = false;
   // One attempt ID per distinct decision, kept until the daemon confirms it, so
   // retrying an unconfirmed send is recognized as the same attempt.
   const attempts = new Map();
+
   function lock(value) {
     busy = value;
     refresh.disabled = value;
-    for (const button of list.querySelectorAll("button")) button.disabled = value || !current;
-    for (const field of list.querySelectorAll("textarea")) field.disabled = value;
+    for (const row of list.children) {
+      if (row === t3Container) continue;
+      for (const button of row.querySelectorAll("button")) button.disabled = value || !current;
+      for (const field of row.querySelectorAll("textarea")) field.disabled = value;
+    }
   }
 
-  function showCount(total, truncated) {
+  function showCount(nativeTotal, nativeTruncated, t3 = t3Section) {
     if (!count) return;
-    count.textContent = total + (truncated ? "+" : "");
+    const t3Unknown = Boolean(t3 && t3.status !== "ok");
+    const t3Count = t3?.status === "ok" ? t3.items.length : 0;
+    const t3Truncated = Boolean(t3?.status === "ok" && t3.truncated);
+    const total = nativeTotal + t3Count;
+    if (t3Unknown) {
+      count.textContent = total > 0 ? total + "+?" : "?";
+      count.hidden = false;
+      return;
+    }
+    count.textContent = total + (nativeTruncated || t3Truncated ? "+" : "");
     count.hidden = !total;
+  }
+
+  async function ensureT3() {
+    if (t3Mod) return t3Mod;
+    t3Mod = await import("./t3_approval_cards.js");
+    t3Controller = t3Mod.createT3ApprovalController({ onRefresh: () => update() });
+    if (!inlineMounted && globalThis.document) {
+      inlineMounted = true;
+      t3Mod.mountInlineApprovalBar(t3Controller);
+    }
+    return t3Mod;
+  }
+
+  function syncT3Dom() {
+    if (!t3Controller || !t3Container) return;
+    t3Controller.renderInto(t3Container);
   }
 
   // Reload the open panel when the stream reports other requests than it shows.
@@ -106,8 +161,11 @@ function bindInbox(panel, refresh, status, list, count) {
     status.textContent = item ? "Submitting…" : "Loading…";
     let message = "";
     try {
-      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const [{ V1_ROUTES }, mod] = await Promise.all([import("./generated/v1-routes.js"), ensureT3()]);
       if (item) {
+        if (String(item.id || "").startsWith(T3_ID_PREFIX)) {
+          throw new Error("T3 requests must not use native approval routes");
+        }
         const id = encodeURIComponent(item.id);
         try {
           if (action === "Cancel") {
@@ -136,7 +194,10 @@ function bindInbox(panel, refresh, status, list, count) {
         }
       }
       covered = latest;
-      const data = await request(V1_ROUTES.getRuntimeRequests);
+      const [data, nextT3] = await Promise.all([
+        request(V1_ROUTES.getRuntimeRequests),
+        fetchT3Section(V1_ROUTES, mod),
+      ]);
       const pending = data.requests.filter(entry => entry.state === "waiting_for_input");
       // Keep only the current pending requests' fields. A refresh can reorder or replace them.
       const next = new Map();
@@ -146,12 +207,30 @@ function bindInbox(panel, refresh, status, list, count) {
         if (answer) next.set(key, answer);
         return row;
       });
+      t3Section = nextT3;
+      if (t3Section !== null) {
+        t3Container = document.createElement("div");
+        t3Container.className = "fw-t3-approvals-section";
+        t3Controller.setSection(t3Section);
+        t3Controller.renderInto(t3Container);
+        if (!t3Controller._boundSub) {
+          t3Controller._boundSub = t3Controller.subscribe(syncT3Dom);
+        }
+        rows.push(t3Container);
+      } else {
+        t3Container = null;
+        t3Controller.setSection(null);
+      }
       list.replaceChildren(...rows);
       answers = next;
       shown = new Set(pending.map(refKey));
-      showCount(pending.length, false);
+      showCount(pending.length, false, t3Section);
       current = true;
-      status.textContent = message + (pending.length ? pending.length + " pending" : "No pending requests.");
+      const t3Count = t3Section?.status === "ok" ? t3Section.items.length : 0;
+      const total = pending.length + t3Count;
+      const t3Unknown = Boolean(t3Section && t3Section.status !== "ok");
+      status.textContent = message + (total ? total + " pending"
+        : (t3Unknown ? mod.sectionBanner(t3Section) : "No pending requests."));
     } catch {
       // Keep drafts editable, but require a fresh list before any further action.
       current = false;
@@ -169,9 +248,10 @@ function bindInbox(panel, refresh, status, list, count) {
     sync(approvals) {
       if (approvals.status !== "ok") return;
       latest = approvals;
-      showCount(approvals.items.length, approvals.truncated);
+      showCount(approvals.items.length, approvals.truncated, t3Section);
       return reconcile();
-    }
+    },
+    getT3Controller: () => t3Controller,
   };
 }
 
