@@ -48,6 +48,7 @@ pub(super) fn respond_preflighted(
     resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
     verified_peer: Option<&crate::peer_identity::VerifiedPeerRequest>,
+    event_bus: Option<&crate::sse::EventBus>,
 ) -> Response {
     // The startup snapshot predates Settings edits. Overlay only the public API
     // profiles here so an explicit billing choice is never added to Auto routing.
@@ -249,6 +250,10 @@ pub(super) fn respond_preflighted(
                     .map(crate::model_drift::ModelDriftStore::new)
             })
     };
+    if let Resource::ModelDrift(route) = res {
+        let drift = drift_store();
+        return crate::model_drift::routes::respond(route, head, drift.as_ref(), now);
+    }
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
         return crate::model_catalog_routes::respond(
             res == Resource::ModelRefresh,
@@ -421,7 +426,7 @@ pub(super) fn respond_preflighted(
         rag_policy, auto_policy, web_host, feature_requests, feature_request_dispatcher,
         design_docs, workspace_roots, live_services, tailscale_probe, standalone_cutover_paths,
         token, t3_quota, token_economics, colab_budget_paths, coach_lessons_path,
-        schedules, custom_providers, provider_eval, repo_updater, environment,
+        schedules, custom_providers, repo_updater, environment,
         now, host_memory, resource_telemetry, workload_balancer, verified_peer,
         demo,
     )

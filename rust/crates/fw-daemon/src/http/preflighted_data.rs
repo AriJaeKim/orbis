@@ -30,7 +30,6 @@ pub(super) fn respond(
     coach_lessons_path: Option<&std::path::Path>,
     schedules: Option<&ScheduleAccess>,
     custom_providers: Option<&CustomProviderStore>,
-    provider_eval: Option<&ProviderEvalStore>,
     repo_updater: Option<&Arc<RepoUpdater>>,
     environment: RuntimeEnvironment,
     now: DateTime<Utc>,
@@ -104,10 +103,6 @@ pub(super) fn respond(
     };
     if let Some(route) = train_route {
         return crate::merge_train::routes::respond(route, head, sessions, worktrees, map_worktree_error);
-    }
-    if let Resource::ModelDrift(route) = res {
-        let drift = provider_eval.map(ProviderEvalStore::drift);
-        return crate::model_drift::routes::respond(route, head, drift, now);
     }
     if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease) {
         return crate::backlog::respond(head, feature_requests);

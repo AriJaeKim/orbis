@@ -573,6 +573,8 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
             }
             Some(ProviderDiscovery {
                 models: vec![crate::model_catalog_routes::DiscoveredModel {
+                    sundowned: false,
+                    superseded_by: None,
                     id: "claude-opus-5-6".into(),
                     label: "Claude Opus 5.6".into(),
                     supported_effort_levels: vec![

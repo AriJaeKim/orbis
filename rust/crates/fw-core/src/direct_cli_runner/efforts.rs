@@ -6,7 +6,31 @@
 //! `ultracode`) without relaxing model or effort character validation.
 
 use super::{CARBON_EFFORTS, EFFORTS, MAX_MODEL_BYTES, invalid, is_carbon, is_helium};
+use super::{CARBON_DEFAULT, carbon_parts};
 use std::io;
+
+pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
+    let (base, suffix) = carbon_parts(model);
+    if base.eq_ignore_ascii_case("gemini-helium") {
+        let candidate = effort.or(suffix);
+        return Some(match candidate {
+            Some(e) if e.eq_ignore_ascii_case("low") => "low",
+            Some(e) if e.eq_ignore_ascii_case("medium") => "medium",
+            Some(e) if e.eq_ignore_ascii_case("xhigh") || e.eq_ignore_ascii_case("max") => "xhigh",
+            _ => "high",
+        });
+    }
+    if base.eq_ignore_ascii_case("gemini-4-carbon") {
+        let candidate = effort.or(suffix);
+        Some(
+            candidate
+                .and_then(|e| CARBON_EFFORTS.iter().copied().find(|c| e.eq_ignore_ascii_case(c)))
+                .unwrap_or(CARBON_DEFAULT),
+        )
+    } else {
+        effort
+    }
+}
 
 /// Maximum length of a valid effort slug token.
 pub const MAX_EFFORT_SLUG_BYTES: usize = 32;

@@ -177,9 +177,12 @@ fn build_model(
         }
     }
     let advertised = item.pointer("/capabilities/optionDescriptors").is_some();
-    let label = if id == "gemini-helium" {
-        if !advertised && supported_effort_levels.is_empty() {
-            supported_effort_levels = ["low", "medium", "high", "xhigh"]
+    let raw_observed_efforts = Some(supported_effort_levels.clone());
+    let label = if fw_core::direct_cli_runner::is_helium(id) {
+        if advertised || !supported_effort_levels.is_empty() {
+            supported_effort_levels.retain(|v| fw_core::direct_cli_runner::HELIUM_EFFORTS.contains(&v.as_str()));
+        } else {
+            supported_effort_levels = fw_core::direct_cli_runner::HELIUM_EFFORTS
                 .map(str::to_owned)
                 .to_vec();
         }

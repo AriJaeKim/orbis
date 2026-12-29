@@ -9,9 +9,18 @@
 //! with a valid future reset timestamp are preserved.
 #![forbid(unsafe_code)]
 
-use crate::storage::{invalid, read, verify_dir_no_reparse};
+use crate::storage::{read, verify_dir_no_reparse};
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
-use fw_core::secrets;
+pub use fw_core::t3_instances::{
+    DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID, DEFAULT_CODEX_PROVIDER_INSTANCE_ID,
+    DEFAULT_GEMINI_PROVIDER_INSTANCE_ID, T3_PROVIDER_INSTANCE_IDS_KEY,
+};
+use fw_core::t3_instances::{
+    default_provider_instance_ids, parse_provider_instance_ids, resolve_codex_api_instance_id,
+    resolve_provider_instance_id,
+};
+#[cfg(test)]
+use fw_core::t3_instances::MAX_PROVIDER_INSTANCE_ID_LEN;
 use fw_http_proto::{READY_DEFAULT_MAX_AGE_S, READY_FUTURE_TOLERANCE_S};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, io, path::Path};
@@ -88,24 +97,7 @@ impl T3QuotaConfig {
 
     // A subscription instance must never opt a prompt into API billing.
     pub(crate) fn codex_api_instance_id(&self) -> Option<&str> {
-        let id = self.provider_instance_id(fw_core::providers::CODEX_API);
-        let reserved = [
-            "auto",
-            "codex",
-            "claude",
-            "gemini",
-            "antigravity",
-            "bonsai",
-            "ollama",
-        ];
-        if reserved.iter().any(|name| name.eq_ignore_ascii_case(id))
-            || PROVIDERS
-                .iter()
-                .any(|p| self.provider_instance_id(p).eq_ignore_ascii_case(id))
-        {
-            return None;
-        }
-        Some(id)
+        resolve_codex_api_instance_id(&self.provider_instance_ids)
     }
 
     pub(crate) fn codex_api_id<'a>(&self, id: &'a str) -> Option<&'a str> {

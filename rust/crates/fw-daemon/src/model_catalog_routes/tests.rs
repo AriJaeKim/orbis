@@ -26,6 +26,7 @@ fn carbon_catalog_and_registry_limit_thought_level() {
     let model = &discovery.models[0];
     assert_eq!(model.label, "Gemini 4 Carbon");
     assert!(model.supported_effort_levels.is_empty());
+    assert_eq!(model.raw_observed_efforts, Some(vec!["xhigh".to_owned()]));
     let mut row = json!(model);
     crate::model_registry::apply_model_options(&model.id, &mut row);
     assert_eq!(row["default_effort"], "high");

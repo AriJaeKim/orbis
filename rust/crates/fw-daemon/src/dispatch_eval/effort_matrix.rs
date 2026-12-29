@@ -317,6 +317,8 @@ fn fixture_catalog(p: P) -> Option<ProviderDiscovery> {
         .map(|&(_, id)| crate::model_catalog_routes::DiscoveredModel {
             id: id.into(),
             label: id.into(),
+            option_keys: Vec::new(),
+            raw_observed_efforts: None,
             sundowned: false,
             superseded_by: None,
             tier: None,

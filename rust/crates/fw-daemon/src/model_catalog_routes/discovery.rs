@@ -52,7 +52,7 @@ impl ModelCatalogProbe for LocalProbe {
             _ => provider,
         };
         // Instance IDs are configuration values, never paths or alternate streams.
-        if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
+        if !fw_core::t3_instances::is_valid_t3_cache_instance_id(cache_id) {
             return None;
         }
         let record_path = self.t3_home.join("caches").join(format!("{cache_id}.json"));
@@ -64,7 +64,7 @@ impl ModelCatalogProbe for LocalProbe {
             None
         } else {
             let record = read_json(&record_path)?;
-            if record.get("instanceId").is_some_and(|id| id != cache_id) {
+            if !fw_core::t3_instances::t3_cache_record_matches_instance(&record, cache_id) {
                 return None;
             }
             Some(project_t3(&record)?)
@@ -103,6 +103,18 @@ pub(crate) fn discover(
     models: Option<&crate::model_registry::ModelRegistry>,
     now: DateTime<Utc>,
 ) -> Response {
+    discover_with_drift(probe, refresh, body, models, None, None, now)
+}
+
+pub(crate) fn discover_with_drift(
+    probe: &impl ModelCatalogProbe,
+    refresh: bool,
+    body: &[u8],
+    models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
+    now: DateTime<Utc>,
+) -> Response {
     let ids = probe.providers();
     let mut selected = None;
     if refresh && !body.is_empty() {
@@ -121,6 +133,7 @@ pub(crate) fn discover(
         }
     }
     let mut discovered = Vec::new();
+    let mut drift_observations = Vec::new();
     let mut invalid_provider = false;
     let providers: Vec<Value> = ids
         .iter()
@@ -133,6 +146,19 @@ pub(crate) fn discover(
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
+                    if drift.is_some() {
+                        drift_observations.extend(allowed_models.iter().map(|m| {
+                            crate::model_drift::CatalogObservation {
+                                provider: provider.clone(),
+                                model_id: m.id.clone(),
+                                observed_efforts: m
+                                    .raw_observed_efforts
+                                    .clone()
+                                    .unwrap_or_else(|| m.supported_effort_levels.clone()),
+                                observed_options: m.option_keys.clone(),
+                            }
+                        }));
+                    }
                     reconcile(&mut allowed_models);
                     if models.is_some() && !allowed_models.is_empty() {
                         if !crate::model_registry::valid_id(provider) {
@@ -180,6 +206,13 @@ pub(crate) fn discover(
     if failed || invalid_provider {
         return error(503, "model_registry_unavailable");
     }
+    // Fail-safe: catalog drift detection, SSE emission, and webhook triggers
+    // never fail the catalog response.
+    if let Some(drift_store) = drift
+        && !drift_observations.is_empty()
+    {
+        let _ = drift_store.observe_catalog_models(&drift_observations, now, events);
+    }
     // Refresh can spend at most one registry probe. Cached GETs never invoke
     // a runner. Probe failures leave evidence pending and the catalog usable.
     if refresh && let Some(store) = models {
@@ -194,12 +227,15 @@ pub(crate) fn discover(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn respond(
     refresh: bool,
     body: &[u8],
     t3_quota: &T3QuotaConfig,
     registry: &Value,
     models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
     now: DateTime<Utc>,
 ) -> Response {
     let Some(mut probe) = LocalProbe::from_env() else {
@@ -207,5 +243,5 @@ pub(crate) fn respond(
     };
     probe.t3_quota = t3_quota.clone();
     probe.runtimes = runtime_urls(registry);
-    discover(&probe, refresh, body, models, now)
+    discover_with_drift(&probe, refresh, body, models, drift, events, now)
 }

@@ -1,7 +1,7 @@
 "use strict";
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
+const {bundle} = require("./support/web_page.cjs");
 const vm = require("node:vm");
 const {openPanel} = require("./operator_panel_fixture.cjs");
 
@@ -315,7 +315,7 @@ test("main drift failure settles independently and never leaves a stale 0 catalo
 });
 
 test("window.fwPrivateFetch allows model drift and catalog routes and blocks unknown model paths", async () => {
-  const html = fs.readFileSync("web/index.html", "utf8");
+  const html = bundle("dashboard.js");
   const start = html.indexOf("window.fwPrivateFetch =");
   const end = html.indexOf("window.sendProjectPrompt =", start);
   assert.ok(start > 0 && end > start);

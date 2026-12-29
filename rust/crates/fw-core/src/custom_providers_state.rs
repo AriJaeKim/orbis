@@ -231,7 +231,7 @@ pub fn parse_validated_url(raw: &str) -> Result<ValidatedUrl, &'static str> {
         None => None,
         Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
             let parsed = p.parse::<u16>().map_err(|_| "invalid_base_url")?;
-            if parsed == 0 {
+            if p.starts_with('0') {
                 return Err("invalid_base_url");
             }
             Some(parsed)
@@ -428,14 +428,42 @@ pub trait SecretLookup: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnvSecretLookup;
 
-impl SecretLookup for EnvSecretLookup {
-    fn lookup(&self, env_name: &str) -> Option<String> {
-        if validate_api_key_env_syntax(env_name).is_err() {
+/// Dedicated environment variable prefixes allowed for custom-provider API keys.
+///
+/// Enforcing an explicit namespace prevents custom providers from probing or
+/// forwarding ambient daemon/system/provider credentials (e.g. `GITHUB_TOKEN`,
+/// `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`).
+pub const CUSTOM_API_KEY_ENV_PREFIXES: [&str; 2] =
+    ["ORBIS_CUSTOM_PROVIDER_KEY_", "FW_CUSTOM_KEY_"];
+
+/// Return `true` when `env_name` carries a dedicated custom-provider key prefix
+/// followed by a non-empty alphanumeric suffix.
+#[must_use]
+pub fn has_custom_api_key_env_prefix(env_name: &str) -> bool {
+    CUSTOM_API_KEY_ENV_PREFIXES.iter().any(|prefix| {
+        env_name
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().any(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
+impl EnvSecretLookup {
+    pub fn lookup_with(
+        &self,
+        env_name: &str,
+        getter: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if validate_api_key_env_syntax(env_name).is_err() || !has_custom_api_key_env_prefix(env_name) {
             return None;
         }
-        std::env::var(env_name)
-            .ok()
+        getter(env_name)
             .filter(|v| !v.trim().is_empty() && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
+    }
+}
+
+impl SecretLookup for EnvSecretLookup {
+    fn lookup(&self, env_name: &str) -> Option<String> {
+        self.lookup_with(env_name, |name| std::env::var(name).ok())
     }
 }
 
@@ -571,7 +599,9 @@ impl CustomProviderRecord {
     pub fn to_view(&self, secrets: &dyn SecretLookup) -> CustomProviderView {
         let (api_key_present, api_key_status) = match self.api_key_env.as_deref() {
             None => (false, ApiKeyStatus::None),
-            Some(env_name) => match secrets.lookup(env_name) {
+            Some(env_name) => match validate_api_key_env_syntax(env_name).ok()
+                .filter(|_| has_custom_api_key_env_prefix(env_name))
+                .and_then(|_| secrets.lookup(env_name)) {
                 Some(_) => (true, ApiKeyStatus::Redacted),
                 None => (false, ApiKeyStatus::Missing),
             },
