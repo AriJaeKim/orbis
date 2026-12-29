@@ -158,7 +158,7 @@ mod schedule_admission_tests {
     #[test]
     fn pacing_exemption_cannot_revive_an_unusable_provider() {
         for case in [
-            "hold", "reserve", "cap", "stale", "unknown", "disabled", "auth", "missing", "critical",
+            "hold", "saved_cap", "reserve", "cap", "stale", "unknown", "disabled", "auth", "missing", "critical",
         ] {
             let exec = Arc::new(StubPromptExecutor::new("ok"));
             let (mut status, mut providers) = cloud_snapshot_for_test()().unwrap();
@@ -166,6 +166,7 @@ mod schedule_admission_tests {
             providers["claude"]["enabled"] = json!(false);
             providers["antigravity"] = json!({ "enabled": false });
             match case {
+                "saved_cap" => status["provider_worker_caps"]["codex"] = json!([5.0, 5.0]),
                 "reserve" => status["meters"]["codex"]["five_hour"]["pct"] = json!(90),
                 "cap" => status["meters"]["codex"]["weekly"]["pct"] = json!(100),
                 _ => status["provider_pacing_modes"]["openai"] = json!("hold"),
@@ -179,8 +180,8 @@ mod schedule_admission_tests {
                 "critical" => status["ram_used_pct"] = json!(99),
                 _ => {}
             }
-            // The orchestrator exemption skips pacing holds only.
-            let allowed = case == "hold";
+            // Orchestrators bypass holds and saved caps, but still need usable quota.
+            let allowed = matches!(case, "hold" | "saved_cap");
             let pin = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
                 "codex",

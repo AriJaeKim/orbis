@@ -258,8 +258,9 @@ impl<'a> Selector<'a> {
         let provider_burn = self.status["provider_burn_modes"][name] == true
             || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider);
         let bps = |pct: f64| (pct.clamp(0.0, 100.0) * 100.0).round() as u32;
-        let pre_reset = meter.is_some_and(|(reading, now)| {
-            pre_reset_burn_active(self.status, provider, reading, now) == Some(true)
+        let auto_burn = meter.is_some_and(|(reading, now)| {
+            usage::catch_up_burn_active(self.status, self.status, self.providers, None, name, now)
+                || pre_reset_burn_active(self.status, provider, reading, now) == Some(true)
         });
         let (session, week) = match meter.map(|(reading, _)| reading) {
             Some(MeterReading::Known {
@@ -346,7 +347,7 @@ impl<'a> Selector<'a> {
                     ),
                     capability_fit: Reverse(bps(capability * 100.0)),
                     ml_secondary: ml_default.is_some_and(|preferred| preferred != canonical),
-                    burn: Reverse(self.burn(id, pre_reset, provider_burn)),
+                    burn: Reverse(self.burn(id, auto_burn, provider_burn)),
                     headroom,
                     effort_support,
                 };
@@ -360,7 +361,7 @@ impl<'a> Selector<'a> {
             .min_by_key(RankedChoice::key)
     }
 
-    fn burn(&self, id: &str, pre_reset: bool, inherited: bool) -> u8 {
+    fn burn(&self, id: &str, auto_burn: bool, inherited: bool) -> u8 {
         let modes = &self.status["model_burn_modes"];
         let explicit = modes
             .get(id)
@@ -376,7 +377,7 @@ impl<'a> Selector<'a> {
         if explicit == Some(true) {
             2
         } else {
-            u8::from(pre_reset || explicit.unwrap_or(inherited))
+            u8::from(auto_burn || explicit.unwrap_or(inherited))
         }
     }
 }

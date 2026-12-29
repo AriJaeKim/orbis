@@ -126,6 +126,7 @@ impl PromptExecutorScheduleDispatcher {
                         Some(effort.as_str()),
                         &policy,
                         context,
+                        is_orchestrator,
                         now,
                     ).is_ok()
             });

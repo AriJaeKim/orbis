@@ -196,6 +196,7 @@ pub(in crate::web_host_routes) fn schedule_policy(
 
 /// A scheduled target is already chosen. A different model's eligibility says
 /// nothing about this pin, even when it uses the same quota meter.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_cloud_pin(
     snap: &Snapshot<'_>,
     kind: ProviderKind,
@@ -203,6 +204,7 @@ pub(super) fn check_cloud_pin(
     effort: Option<&str>,
     policy: &AutoRoutePolicy,
     context: ComputeContext,
+    is_orchestrator: bool,
     now: DateTime<Utc>,
 ) -> Result<(), &'static str> {
     if context.blind_review {
@@ -224,7 +226,8 @@ pub(super) fn check_cloud_pin(
         return Err("scheduled_model_unavailable");
     }
     let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
-    dispatch_eval::check_cloud_quota(snap.providers, kind, &reading)
+    let worker_status = (!is_orchestrator).then_some(snap.status);
+    dispatch_eval::check_cloud_quota(snap.providers, kind, &reading, worker_status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,6 +283,7 @@ pub(crate) fn admit_pin(
             effort,
             policy,
             context,
+            is_orchestrator,
             now,
         )?;
     } else {

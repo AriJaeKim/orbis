@@ -735,7 +735,7 @@ pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: 
         .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
         .is_some_and(|kind| {
             is_demo_object(status)
-                || check_cloud_quota(providers, kind, &read_cloud_meter(status, kind, now)).is_err()
+                || check_cloud_quota(providers, kind, &read_cloud_meter(status, kind, now), Some(status)).is_err()
         })
 }
 
@@ -985,6 +985,7 @@ pub(crate) fn check_cloud_quota(
     providers: &Value,
     provider: ProviderKind,
     reading: &MeterReading,
+    worker_status: Option<&Value>,
 ) -> Result<(), &'static str> {
     let (session, weekly, limit_reached) = match reading {
         MeterReading::Unusable(why) => return Err(why),
@@ -992,7 +993,11 @@ pub(crate) fn check_cloud_quota(
             (session, weekly.ok_or("unknown_telemetry")?, *limit_reached)
         }
     };
-    let (hard_session, hard_week) = worker_caps(providers, provider);
+    // Orchestrators bypass saved pacing limits, but never the registry or global cap.
+    let saved = worker_status.map_or((WORKER_CAP_PCT, WORKER_CAP_PCT), |status| {
+        usage::saved_worker_caps(status, None, provider)
+    });
+    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
     if limit_reached || session.is_some_and(|w| w.pct >= hard_session) || weekly.pct >= hard_week {
         return Err("hard_cap");
     }
@@ -1113,7 +1118,8 @@ pub(crate) fn evaluate_for_tier(
                 session_pct = session.map(|w| w.pct);
                 weekly_pct = weekly.map(|w| w.pct);
             }
-            if let Err(why) = check_cloud_quota(providers, provider, &reading) {
+            let worker_status = (!selection.is_orchestrator).then_some(status);
+            if let Err(why) = check_cloud_quota(providers, provider, &reading, worker_status) {
                 if why == "hard_cap" {
                     within_quota = false;
                 } else {

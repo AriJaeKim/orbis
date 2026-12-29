@@ -524,7 +524,7 @@ mod tests {
         let auto = |used| {
             crate::web_host_routes::select_cloud_candidate(
                 &raw(used), &json!({}), crate::dispatch_eval::RiskLevel::Medium, None, Some(&t), true, now,
-            ).unwrap().0
+            ).unwrap().provider.as_str()
         };
         assert_eq!(refill(&t, 47.0).as_deref(), Some("claude"));
         assert_eq!(auto(50.0), "codex");
