@@ -4,7 +4,7 @@ import { useCallback, useId, useRef, useState, type KeyboardEvent } from "react"
 import { CollapsibleCard } from "../../CollapsibleCard";
 import type { OnboardingReceipt, OnboardingState } from "../../generated/v1-contract";
 import "../fleetMeshSharing.css";
-import { noticeKey, noticeText, roleLabel, sends, STATE_TEXT } from "./onboardingText";
+import { noticeKey, noticeText, roleLabel, sends, setupIsActive, STATE_TEXT } from "./onboardingText";
 import "./peerOnboarding.css";
 import { peerOnboardingClient, type PeerOnboardingClient } from "./peerOnboardingClient";
 import { PeerReadinessList } from "./PeerReadinessList";
@@ -19,6 +19,7 @@ export const PEER_SETUP_CARD_ID = "peer-onboarding";
 const TITLE = "Set up this computer";
 
 function Receipt({ receipt }: { receipt: OnboardingReceipt }) {
+  if (!setupIsActive(receipt)) return null;
   return (
     <div className="banner" role="status">
       <strong tabIndex={-1} ref={focusOnMount}>

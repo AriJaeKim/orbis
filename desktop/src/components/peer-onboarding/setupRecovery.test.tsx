@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 // Revoking, resuming and first-run cases where a wrong screen could claim or reopen access.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OnboardingDesired } from "../../generated/v1-contract";
 import { OnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
+import { draftFrom } from "./setupDraft";
+import { usePeerOnboarding } from "./usePeerOnboarding";
 import { ReviewStep } from "./ReviewStep";
 import { FirstRunSetupCard, PeerSetupSettingsCard } from "./SetUpComputerCard";
 import { discovery, fakeClient, plan, receipt } from "./testFixtures";
@@ -34,6 +36,67 @@ async function expectRevokeReviewedAgain(planned: ReturnType<typeof planner>) {
 }
 
 afterEach(cleanup);
+
+describe("review and apply recovery", () => {
+  it.each([
+    new OnboardingError("settings_unavailable", { status: 503, stage: "capabilities" }),
+    new OnboardingError("unreachable"),
+  ])("keeps an unfinished attempt after a second refusal (%s)", async (first) => {
+    const apply = vi.fn(async (_request: unknown) => receipt())
+      .mockRejectedValueOnce(first)
+      .mockRejectedValueOnce(new OnboardingError("local_session_required", { status: 403 }));
+    render(card(activeClient({ apply })));
+    await clickSoon("Stop incoming work");
+    await clickSoon("Apply to desk-1");
+    await clickSoon("Finish setup");
+    await screen.findByText(/Open Orbis on the computer/);
+    expect(screen.queryByText(/Nothing was changed/)).toBeNull();
+    click("Finish setup");
+    await screen.findByText(/Setup applied/);
+    expect(apply.mock.calls[2][0]).toBe(apply.mock.calls[0][0]);
+  });
+
+  it.each([
+    receipt({ state: "denied", drift: [{ code: "onboarding_incomplete" }] }),
+    receipt({ state: "denied" }),
+    receipt({ state: "active", drift: [{ code: "onboarding_incomplete" }] }),
+  ])("keeps the revoke on an incomplete receipt %#", async (done) => {
+    const apply = vi.fn(async () => done);
+    const planned = planner();
+    render(card(activeClient({ apply, plan: planned })));
+    await clickSoon("Stop incoming work");
+    await clickSoon("Apply to desk-1");
+    await screen.findByRole("button", { name: "Review changes again" });
+    expect(screen.queryByText(/Setup applied/)).toBeNull();
+    click("Back");
+    await expectRevokeReviewedAgain(planned);
+  });
+
+  it("freezes controls while the review is pending", async () => {
+    let finish!: (value: ReturnType<typeof plan>) => void;
+    const pending = new Promise<ReturnType<typeof plan>>((resolve) => { finish = resolve; });
+    render(card(fakeClient({ plan: () => pending })));
+    await clickSoon("Set up this computer");
+    click("Next");
+    click("Review changes");
+    expect(screen.getByRole("checkbox", { name: "app" }).matches(":disabled")).toBe(true);
+    await act(async () => { finish(plan()); });
+    await screen.findByRole("heading", REVIEW);
+  });
+
+  it("discards a pending review if the draft changes independently", async () => {
+    let finish!: (value: ReturnType<typeof plan>) => void;
+    const pending = new Promise<ReturnType<typeof plan>>((resolve) => { finish = resolve; });
+    const client = fakeClient({ plan: () => pending });
+    const { result } = renderHook(() => usePeerOnboarding(client, false));
+    act(() => { void result.current.review(REVOKED); });
+    act(() => result.current.setDraft(draftFrom(ACTIVE)));
+    await act(async () => { finish(plan({ desired: REVOKED })); });
+    expect(result.current.busy).toBeNull();
+    expect(result.current.plan).toBeNull();
+    expect(client.apply).not.toHaveBeenCalled();
+  });
+});
 
 describe("who can send work", () => {
   const show = (incoming: OnboardingDesired["incoming"], audience: string[]) => render(
@@ -198,6 +261,23 @@ describe("a setup replaced by a newer one", () => {
     click("Apply to desk-1");
     await screen.findByText(/A newer setup replaced this one/);
     await waitFor(() => expect(checkedRole()).toBe("peer_only"));
+  });
+
+  it("keeps send only without restoring hidden permissions after replacement", async () => {
+    const saved = discovery({ ...ACTIVE, incoming: { ...INCOMING, portable: true, schedules: true } });
+    render(card(activeClient({ discover: async () => saved, apply: async () => replaced() })));
+    await clickSoon("Review changes");
+    fireEvent.click(screen.getByRole("radio", { name: /^Send only/ }));
+    click("Next");
+    click("Review changes");
+    await clickSoon("Apply to desk-1");
+    await screen.findByText(/A newer setup replaced this one/);
+    expect(checkedRole()).toBe("send_only");
+    fireEvent.click(screen.getByRole("radio", { name: /^Receive read-only work/ }));
+    click("Next");
+    const incoming = screen.getByRole("region", { name: "Incoming read-only work" });
+    expect(incoming.querySelectorAll("input:checked")).toHaveLength(0);
+    expect(incoming.querySelectorAll("input")).toHaveLength(5);
   });
 
   it("keeps a revoke", async () => {

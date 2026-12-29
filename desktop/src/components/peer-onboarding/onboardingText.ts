@@ -1,5 +1,5 @@
 // Plain words for the codes the daemon returns. An unknown code is shown as it is, never hidden.
-import type { OnboardingNotice, OnboardingRole, OnboardingState } from "../../generated/v1-contract";
+import type { OnboardingNotice, OnboardingReceipt, OnboardingRole, OnboardingState } from "../../generated/v1-contract";
 import { UNREACHABLE, UNSUPPORTED, type OnboardingError } from "./peerOnboardingClient";
 
 export const ROLES: readonly { id: OnboardingRole; label: string; detail: string }[] = [
@@ -164,6 +164,10 @@ const REPLAN_CODES = new Set([
 ]);
 const NO_ANSWER = new Set([UNREACHABLE, "malformed_response", "response_too_large", "schema_mismatch"]);
 
+export function setupIsActive(receipt: OnboardingReceipt): boolean {
+  return receipt.state === "active" && !receipt.drift.some(({ code }) => code === "onboarding_incomplete");
+}
+
 export interface ApplyFailure {
   message: string;
   blockers: string[];
@@ -176,11 +180,11 @@ export interface ApplyFailure {
 const HTTP_CONFLICT = 409;
 const HTTP_UNPROCESSABLE = 422;
 
-export function applyFailure(error: OnboardingError): ApplyFailure {
+export function applyFailure(error: OnboardingError, unfinished = false): ApplyFailure {
   const unknown = error.status === undefined && NO_ANSWER.has(error.code);
   const partial = PARTIAL_STAGES.has(error.stage ?? "");
   const replan = REPLAN_CODES.has(error.code) || error.status === HTTP_CONFLICT || error.status === HTTP_UNPROCESSABLE;
-  const outcome = unknown
+  const outcome = unknown || (unfinished && !partial)
     ? "The setup may or may not be finished. Try again to find out. This is safe to repeat."
     : partial
       ? "The setup stopped partway. This computer gets no work from others until you finish it."
@@ -189,7 +193,7 @@ export function applyFailure(error: OnboardingError): ApplyFailure {
   return {
     message: `${codeText(error.code)}. ${outcome}${next}`,
     blockers: error.blockers.map(codeText),
-    unfinished: unknown || partial,
+    unfinished: unfinished || unknown || partial,
     replan,
   };
 }

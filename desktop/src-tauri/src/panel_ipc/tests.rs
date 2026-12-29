@@ -75,7 +75,7 @@ include!("tests/onboarding.rs");
 #[test]
 fn onboarding_refusals_only_forward_identifier_subjects() {
     let subjects = [
-        "peer-12", "policy:Desk_1.v2", &"a".repeat(64), "/home/private", r"C:\secret",
+        "peer-12", "policy:Desk_1.v2", &"a".repeat(64), "/var/tmp/secret.key", r"C:\secret",
         "private details", "user@example.org", "", "..", &"a".repeat(65),
     ];
     let blockers: Vec<_> = subjects.iter()
@@ -84,6 +84,22 @@ fn onboarding_refusals_only_forward_identifier_subjects() {
     let mut expected = blockers;
     expected[3..].fill(json!({"code":"blocked"}));
     assert_eq!(reply["onboarding_refusal"]["body"]["blockers"], json!(expected));
+}
+
+#[test]
+fn onboarding_model_subjects_require_one_bounded_identifier_pair() {
+    let code = "model_not_advertised";
+    let subjects = [
+        "provider/model-v1.2", &format!("p/{}", "m".repeat(62)),
+        "/model", "provider/", "../model", "provider/..", "a/b/c", "a//b",
+        r"dir\file/model", "provider/a b", "provider/a..b", "C:/file", &format!("p/{}", "m".repeat(63)),
+    ];
+    let mut blockers: Vec<_> = subjects.iter()
+        .map(|subject| json!({"code":code,"subject":subject})).collect();
+    let body = json!({"blockers":blockers}).to_string();
+    let reply = setup_reply("422 Unprocessable Entity", &body).unwrap();
+    blockers[2..].fill(json!({"code":code}));
+    assert_eq!(reply["onboarding_refusal"]["body"]["blockers"], json!(blockers));
 }
 
 #[test]

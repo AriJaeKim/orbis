@@ -118,7 +118,13 @@ fn blocker(value: &Value) -> Option<Value> {
     }
     let code = code(&value["code"])?;
     let subject = value["subject"].as_str().filter(|id| {
-        id.len() <= 64 && id.split(':').all(super::valid_identifier)
+        id.len() <= 64 && match id.split_once('/') {
+            Some((provider, model)) => code == "model_not_advertised"
+                && !id.contains("..")
+                && super::valid_identifier(provider)
+                && super::valid_identifier(model),
+            None => id.split(':').all(super::valid_identifier),
+        }
     });
     Some(match subject {
         Some(id) => json!({"code": code, "subject": id}),

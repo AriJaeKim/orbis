@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt, PeerReadinessView,
 } from "../../generated/v1-contract";
-import { applyFailure, codeText, type ApplyFailure } from "./onboardingText";
+import { applyFailure, codeText, setupIsActive, type ApplyFailure } from "./onboardingText";
 import { toOnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
 import type { SetupDraft } from "./setupDraft";
 
@@ -30,9 +30,17 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
   const [receipt, setReceipt] = useState<OnboardingReceipt | null>(null);
   const [superseded, setSuperseded] = useState(false);
   // Kept beside the plan, so collapsing the card cannot drop a revoke and fall back to the saved access.
-  const [draft, setDraft] = useState<SetupDraft | null>(null);
+  const [draft, updateDraft] = useState<SetupDraft | null>(null);
   // Repeating the same request is what lets the daemon resume it, so a retry must not get a new ID.
-  const attempt = useRef<OnboardingApply | null>(null);
+  const attempt = useRef<{ request: OnboardingApply; unfinished: boolean } | null>(null);
+  const draftVersion = useRef(0);
+  const setDraft = useCallback((next: SetupDraft | null) => {
+    draftVersion.current += 1;
+    updateDraft(next);
+    setPlan(null);
+    setFailure(null);
+    attempt.current = null;
+  }, []);
   // Each read or plan replaces the one before it. Unmounting invalidates all of them.
   const latest = useRef(0);
   const applying = useRef(false);
@@ -81,6 +89,7 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
   const review = useCallback(async (desired: OnboardingDesired): Promise<boolean> => {
     const turn = ++latest.current;
     attempt.current = null;
+    const version = draftVersion.current;
     setBusy("plan");
     setPlan(null);
     setFailure(null);
@@ -89,11 +98,11 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     setError(null);
     try {
       const next = await client.plan(desired);
-      if (turn !== latest.current) return false;
+      if (turn !== latest.current || version !== draftVersion.current) return false;
       setPlan(next);
       return true;
     } catch (cause) {
-      if (turn === latest.current) setError(errorText(cause));
+      if (turn === latest.current && version === draftVersion.current) setError(errorText(cause));
       return false;
     } finally {
       if (turn === latest.current) setBusy(null);
@@ -105,10 +114,11 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     if (!plan || applying.current) return "failed";
     applying.current = true;
     const turn = ++latest.current;
-    const request = attempt.current ?? {
+    const request = attempt.current?.request ?? {
       client_request_id: newRequestId(), desired: plan.desired, plan_hash: plan.plan_hash,
     };
-    attempt.current = request;
+    const unfinished = attempt.current?.unfinished ?? false;
+    attempt.current = { request, unfinished };
     setBusy("apply");
     setFailure(null);
     try {
@@ -116,6 +126,15 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
       if (turn !== latest.current) return "failed";
       const replaced = done.drift.some((notice) => notice.code === SUPERSEDED);
       attempt.current = null;
+      if (!replaced && !setupIsActive(done)) {
+        setFailure({
+          message: "Setup is not finished. Review the changes again.",
+          blockers: done.drift.filter(({ code }) => code !== "onboarding_incomplete").map(({ code }) => codeText(code)),
+          unfinished: true, replan: true,
+        });
+        void load();
+        return "failed";
+      }
       setReceipt(replaced ? null : done);
       setSuperseded(replaced);
       if (replaced) setDiscovery(null);
@@ -124,8 +143,8 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
       return replaced ? "superseded" : "applied";
     } catch (cause) {
       if (turn !== latest.current) return "failed";
-      const next = applyFailure(toOnboardingError(cause));
-      if (next.replan) attempt.current = null;
+      const next = applyFailure(toOnboardingError(cause), unfinished);
+      attempt.current = next.replan ? null : { request, unfinished: next.unfinished };
       setFailure(next);
       setBusy(null);
       return "failed";

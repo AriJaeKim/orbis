@@ -61,7 +61,9 @@ export function SetupWizard({ setup, draft, onDraft, onClose, onApplied }: Setup
     if (outcome === "applied") onApplied();
     if (outcome !== "superseded") return;
     // Old choices must not reopen access over the newer setup. A choice to receive nothing is safe to keep.
-    if (receives(draft.role)) onDraft(null);
+    onDraft(receives(draft.role) ? null : {
+      ...draft, senders: [], providers: [], incomingRoots: [], portable: false, schedules: false,
+    });
     setGiven({ hash: "", keys: NONE });
     setStep("role");
   };
@@ -71,10 +73,12 @@ export function SetupWizard({ setup, draft, onDraft, onClose, onApplied }: Setup
     <div className="po-stack" role="group" aria-label={`Set up ${discovery.host}`}>
       {plan
         ? <ReviewStep plan={plan} consents={consents} busy={working} failure={failure} onConsent={consent} />
-        : step === "role"
+        : <fieldset disabled={busy === "plan"} style={{ display: "contents" }}>
+          {step === "role"
           ? <RoleHealthStep discovery={discovery} readiness={setup.readiness} sync={setup.sync} draft={draft} onChange={change} />
           : <AccessStep discovery={discovery} draft={draft} busy={working} nowMs={Date.now()} onChange={change}
               onRecheck={() => void setup.load()} onRefreshModels={(provider, model) => void setup.refreshModels(provider, model)} />}
+        </fieldset>}
       {problems.length > 0 && (
         <div className="banner warn" role="alert">
           <ul className="po-list">{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul>
