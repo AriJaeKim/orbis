@@ -401,3 +401,48 @@ test("pending native secrets render with Enter secret and Cancel buttons calling
   assert.deepEqual(opened, ["sec-7"]);
   assert.deepEqual(cancelled, ["sec-7"]);
 });
+
+test("inbox T3 container is attached before setSection so inline edits sync immediately and across unchanged polls", async t => {
+  const t3Payload = { status: "ok", truncated: false, items: [t3Card] };
+  const { refresh, list, bound } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [] }),
+    () => Response.json({ ok: true, pending: [], t3: t3Payload }),
+  );
+  // Simulate real DOM isConnected: newly created nodes start detached until replaceChildren attaches them to a connected list.
+  const origCreate = document.createElement;
+  document.createElement = (tag) => {
+    const node = origCreate(tag);
+    node.isConnected = false;
+    return node;
+  };
+  list.isConnected = true;
+  const origReplace = list.replaceChildren.bind(list);
+  list.replaceChildren = (...children) => {
+    for (const prev of list.children) prev.isConnected = false;
+    for (const next of children) next.isConnected = true;
+    origReplace(...children);
+  };
+
+  await refresh.click();
+  const ctrl = bound.getT3Controller();
+  assert.ok(ctrl);
+  const inboxSection = list.children.find(c => c.className === "fw-t3-approvals-section");
+  assert.equal(inboxSection?.isConnected, true);
+
+  const inlineBox = document.createElement("div");
+  inlineBox.isConnected = true;
+  ctrl.renderInto(inlineBox, { threadId: t3Card.thread_id, targetDoc: document, surface: "inline" });
+
+  const inlineFb = inlineBox.querySelectorAll("textarea")[0];
+  const inboxFb = inboxSection.querySelectorAll("textarea")[0];
+  assert.ok(inlineFb && inboxFb);
+
+  inlineFb.value = "inline draft before poll";
+  inlineFb.input();
+  assert.equal(inboxFb.value, "inline draft before poll");
+
+  // Unchanged poll must preserve the synced inbox value.
+  ctrl.setSection(t3Payload);
+  assert.equal(inboxSection.querySelectorAll("textarea")[0].value, "inline draft before poll");
+});

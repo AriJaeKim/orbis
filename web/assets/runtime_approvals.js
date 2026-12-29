@@ -293,17 +293,15 @@ function bindInbox(panel, refresh, status, list, count, { t3Import = () => impor
       if (t3Section !== null) {
         t3Container = document.createElement("div");
         t3Container.className = "fw-t3-approvals-section";
-        if (t3Controller) {
-          t3Controller.setSection(t3Section);
-        } else {
+        if (!t3Controller) {
           append(t3Container, "div", T3_UNAVAILABLE_BANNER, "setting-desc");
         }
         rows.push(t3Container);
       } else {
         t3Container = null;
-        t3Controller?.setSection(null);
       }
       list.replaceChildren(...rows);
+      t3Controller?.setSection(t3Section);
       answers = next;
       shown = new Set(pending.map(refKey));
       showCount(pending.length, false, t3Section);

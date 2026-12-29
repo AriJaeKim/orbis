@@ -487,6 +487,20 @@ test("disconnected containers are pruned during render and draft sync", () => {
   liveFb.value = "after-detach";
   liveFb.dispatch("input");
   assert.equal(detachedFb.value, "synced");
+
+  // A container rendered while initially detached stays registered once attached, then prunes on later detach
+  const lateBox = doc.createElement("div");
+  lateBox.isConnected = false;
+  ctrl.renderInto(lateBox, { targetDoc: doc, surface: "inline" });
+  lateBox.isConnected = true;
+  const lateFb = lateBox.querySelectorAll("textarea")[0];
+  liveFb.value = "late-attached";
+  liveFb.dispatch("input");
+  assert.equal(lateFb.value, "late-attached");
+  lateBox.isConnected = false;
+  liveFb.value = "late-detached";
+  liveFb.dispatch("input");
+  assert.equal(lateFb.value, "late-attached");
 });
 
 test("radio names are namespaced per surface and drafts sync between inbox and inline bar", () => {

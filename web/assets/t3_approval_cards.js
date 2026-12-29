@@ -158,7 +158,7 @@ function el(doc, tag, text = "", className = "") {
 
 export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc = globalThis.document, window: win = globalThis.window } = {}) {
   let section = null, pollTimer = null, pollFnRef = null, pollDelay = VISIBLE_POLL_MS, visHandler = null, draftEpoch = 0;
-  const states = new Map(), inFlight = new Set(), listeners = new Set(), containers = new Set(), containerSigs = new WeakMap();
+  const states = new Map(), inFlight = new Set(), listeners = new Set(), containers = new Set(), containerSigs = new WeakMap(), seenConnected = new WeakSet();
   const getFetch = () => fetchImpl || globalThis.fetch;
   const notify = () => { for (const fn of listeners) fn(section); };
   const getState = (key) => {
@@ -166,7 +166,12 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
     return states.get(key);
   };
   const clearAllDrafts = () => { draftEpoch++; for (const st of states.values()) { st.feedback = ""; st.answers = {}; } };
-  const pruneContainers = () => { for (const box of containers) { if (box.isConnected === false) containers.delete(box); } };
+  const pruneContainers = () => {
+    for (const box of containers) {
+      if (box.isConnected === true) seenConnected.add(box);
+      else if (box.isConnected === false && seenConnected.has(box)) containers.delete(box);
+    }
+  };
 
   function syncDraftControls(syncKey, source, applyFn) {
     pruneContainers();
@@ -414,7 +419,8 @@ export function createT3ApprovalController({ fetchImpl, onRefresh, document: doc
   function renderInto(container, { threadId = null, targetDoc = doc, surface = threadId ? "inline" : "inbox" } = {}) {
     if (!container) return;
     pruneContainers();
-    if (container.isConnected !== false) containers.add(container);
+    if (container.isConnected === true) seenConnected.add(container);
+    if (container.isConnected !== false || !seenConnected.has(container)) containers.add(container);
     const want = threadId ? normalizeThreadId(threadId) : "";
     const banner = section && !threadId ? sectionBanner(section) : "";
     const cards = section?.status === "ok" ? section.items.filter((c) => !want || normalizeThreadId(c.thread_id) === want) : [];
