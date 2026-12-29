@@ -168,6 +168,8 @@ pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;
 mod t3_provider;
+#[cfg(test)]
+mod test_owner;
 pub mod t3_quota;
 mod tailnet_dispatch;
 pub mod tailscale;

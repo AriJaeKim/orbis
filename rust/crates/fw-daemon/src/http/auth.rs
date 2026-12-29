@@ -15,10 +15,14 @@ use super::{
     AUTH_INIT as INIT, AUTH_PAIRING as PAIRING, AUTH_LOGIN as LOGIN, AUTH_LOGOUT as LOGOUT,
     AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
+mod init;
+pub(super) use init::Local;
+
 pub(super) const MAX_BODY: u64 = 8 * 1024;
-pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, open \
-    http://127.0.0.1:39180/#login (Settings > General > Login & Remote Access) and choose Enable Login. \
-    Terminal option: fleet-watch auth init";
+pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, run \
+    fleet-watch auth init, then sign in here. To use the browser instead, open \
+    http://127.0.0.1:39180/#login (Settings > General > Login & Remote Access). \
+    Enable Login there needs a code from fleet-watch auth confirm-init.";
 pub(super) use fw_auth::browser::{Browser,credential};
 pub(super) fn scoped(
     token: &BearerToken,
@@ -153,7 +157,7 @@ pub(super) fn respond(
     root: Option<&Path>,
     source: &str,
     now: u64,
-    tls: bool,
+    local: &Local<'_>,
     environment: RuntimeEnvironment,
     token: Option<&BearerToken>,
 ) -> Response {
@@ -164,8 +168,10 @@ pub(super) fn respond(
     if let Err(e) = preflight(&head) {
         return e;
     }
-    head.secure_cookie |= tls;
+    head.secure_cookie |= local.transport.tls;
+    // Setup checks the origin itself, after it has refused remote callers.
     if head.method == "POST"
+        && head.path != INIT
         && (head.origin.is_some() || credential(head.cookie, environment.session_cookie()).is_some())
         && let Err(response) = check_origin(&head)
     {
@@ -207,102 +213,22 @@ pub(super) fn respond(
             body,
         };
     }
-    handle(&head, &raw[..head.body_start], root, source, now, head.secure_cookie, environment, token)
-        .unwrap_or_else(|_| error(503, "auth_unavailable"))
+    let result = if head.path == INIT {
+        let caller = init::Caller { root, source, now, environment, token, local };
+        init::respond(&head, &raw[..head.body_start], &caller)
+    } else {
+        handle(&head, root, source, now, head.secure_cookie, environment)
+    };
+    result.unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
-#[allow(clippy::too_many_arguments)]
-fn handle_init(
-    head: &Head<'_>,
-    head_bytes: &[u8],
-    root: Option<&Path>,
-    source: &str,
-    now: u64,
-    secure: bool,
-    environment: RuntimeEnvironment,
-    token: Option<&BearerToken>,
-) -> io::Result<Response> {
-    if !is_loopback_source(source)
-        || !super::is_strict_loopback_host(head.host)
-        || has_forwarded_or_tailscale_header(head_bytes)
-    {
-        return Ok(error(403, "loopback_only"));
-    }
-    let authorized = token.is_some_and(|t| {
-        let env_token;
-        let effective = if t.environment == environment {
-            t
-        } else {
-            env_token = BearerToken { environment, ..t.clone() };
-            &env_token
-        };
-        if head.authorization.is_some() {
-            effective.authorizes(head.authorization)
-        } else {
-            effective.authorizes_cookie(head.cookie)
-        }
-    });
-    if !authorized {
-        return Ok(error(401, "unauthorized"));
-    }
-    let Some(root) = root else {
-        return Ok(error(503, "auth_unavailable"));
-    };
-    if auth_store::enabled(root)? {
-        return Ok(error(409, "auth_already_enabled"));
-    }
-    let Ok(c) = serde_json::from_slice::<AuthInitRequest>(head.body) else {
-        return Ok(error(400, "invalid_init"));
-    };
-    if c.username.trim().is_empty() || c.username.len() > auth_store::MAX_USERNAME_BYTES {
-        return Ok(error(400, "invalid_username"));
-    }
-    if c.password.is_empty() || c.password.len() > auth_store::MAX_PASSWORD_BYTES {
-        return Ok(error(400, "invalid_password"));
-    }
-    let recovery_codes = match auth_store::init(root, &c.username, &c.password) {
-        Ok(codes) => codes,
-        Err(e)
-            if e.kind() == io::ErrorKind::InvalidInput
-                && e.to_string().contains("already enabled") =>
-        {
-            return Ok(error(409, "auth_already_enabled"));
-        }
-        Err(e) => return Err(e),
-    };
-    let mut r = json_response(
-        200,
-        &json!(AuthInitResponse {
-            enabled: true,
-            recovery_codes,
-        }),
-    );
-    let cookie_name = environment.session_cookie();
-    if (head.origin.is_some() || credential(head.cookie, cookie_name).is_some())
-        && let AuthResult::Granted(id) =
-            auth_store::login(root, environment, source, now, &c.username, &c.password, false)?
-    {
-        cookie(&mut r, cookie_name, &id, secure, None);
-    }
-    Ok(r)
-}
-#[allow(clippy::too_many_arguments)]
 fn handle(
     head: &Head<'_>,
-    head_bytes: &[u8],
     root: Option<&Path>,
     source: &str,
     now: u64,
     secure: bool,
     environment: RuntimeEnvironment,
-    token: Option<&BearerToken>,
 ) -> io::Result<Response> {
-    #[allow(clippy::single_match)]
-    match head.path {
-        INIT => {
-            return handle_init(head, head_bytes, root, source, now, secure, environment, token);
-        }
-        _ => {}
-    }
     let Some(root) = root.filter(|p| !matches!(auth_store::enabled(p), Ok(false))) else {
         return Ok(if head.path == STATUS {
             json_response(

@@ -77,8 +77,10 @@ impl LoopbackServer {
                     }
                 };
                 let seconds = Utc::now().timestamp().max(0) as u64;
+                let transport = transport::VerifiedTransport::socket(peer, self.listener.local_addr().ok(), secure);
+                let local = auth::Local { transport: &transport, gate: Some(&self.owner_gate) };
                 let response = auth::respond(
-                    &raw, root, &source, seconds, secure, self.environment, self.token.as_ref(),
+                    &raw, root, &source, seconds, &local, self.environment, self.token.as_ref(),
                 );
                 write_response(&mut stream, response);
             }

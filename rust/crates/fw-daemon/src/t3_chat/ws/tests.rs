@@ -11,8 +11,9 @@ use crate::{
     storage::tests::TempDir,
 };
 use chrono::Utc;
-use fw_auth::browser::Browser;
-use fw_contract::capabilities::TokenScope;
+use crate::test_owner;
+use fw_auth::{auth_store::owner::OwnerSession, browser::Browser};
+use fw_contract::{capabilities::TokenScope, environment::RuntimeEnvironment};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,7 +26,7 @@ use std::{
 };
 
 const BEARER: &str = "0123456789abcdef0123456789abcdef";
-const LOGIN: &str = "fedcba9876543210fedcba9876543210";
+const NOW: u64 = 1_000;
 const THREAD: &str = "mcp:launch:1";
 const REQUEST: &str = "runtime-request:codex%3A1";
 const RECEIPT: &str = r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":42}}}"#;
@@ -44,15 +45,30 @@ fn decode(value: &Value) -> Result<Respond, Failure> {
     Respond::decode(value.to_string().as_bytes())
 }
 
+/// One confirmed owner for this file. `proof` matches the `id` cookie value.
+struct Owner {
+    id: String,
+    proof: OwnerSession,
+}
+fn owner() -> &'static Owner {
+    static OWNER: std::sync::OnceLock<Owner> = std::sync::OnceLock::new();
+    OWNER.get_or_init(|| {
+        let root = crate::storage::tests::temp_root("ws-owner");
+        let id = test_owner::enrolled(&root, RuntimeEnvironment::Production, NOW);
+        let proof = test_owner::proof(&root, RuntimeEnvironment::Production, &id, NOW).unwrap();
+        Owner { id, proof }
+    })
+}
+
 fn verify(headers: &str, browser: Browser) -> Option<HumanSession> {
     let mut token = BearerToken::new(BEARER).unwrap();
     token.browser = browser;
     let raw = format!("POST /v1/runtime-requests HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
-    HumanSession::verify(&parse_head(raw.as_bytes()).unwrap(), Some(&token))
+    HumanSession::verify(&parse_head(raw.as_bytes()).unwrap(), Some(&token), &owner().proof)
 }
 
 fn login() -> Browser {
-    Browser::Session(Sha256::digest(LOGIN).into())
+    Browser::Session(Sha256::digest(&owner().id).into())
 }
 
 fn cookie(value: &str) -> String {
@@ -60,7 +76,7 @@ fn cookie(value: &str) -> String {
 }
 
 fn human() -> HumanSession {
-    verify(&cookie(LOGIN), login()).unwrap()
+    verify(&cookie(&owner().id), login()).unwrap()
 }
 
 #[test]
@@ -72,7 +88,7 @@ fn only_a_signed_in_browser_session_counts_as_a_person() {
         .unwrap();
     let primary = format!("Authorization: Bearer {BEARER}\r\n");
     let scoped = format!("Authorization: Bearer {}\r\n", *scoped);
-    let own = cookie(LOGIN);
+    let own = cookie(&owner().id);
     for (name, headers, browser) in [
         ("API bearer", primary.clone(), Browser::Legacy),
         ("API bearer beside a login cookie", format!("{own}{primary}"), login()),
@@ -81,18 +97,18 @@ fn only_a_signed_in_browser_session_counts_as_a_person() {
         ("API bearer sent as a cookie", cookie(BEARER), login()),
         ("legacy UI cookie", cookie(&token.legacy_browser_cookie()), Browser::Legacy),
         ("delegated run", format!("{own}X-FW-Run-Id: worker\r\n"), login()),
-        ("peer", format!("{own}Authorization: Peer {LOGIN}\r\n"), Browser::Peer([0; 32], None)),
-        ("paired device", own.clone(), Browser::Paired(Sha256::digest(LOGIN).into())),
+        ("peer", format!("{own}Authorization: Peer {}\r\n", owner().id), Browser::Peer([0; 32], None)),
+        ("paired device", own.clone(), Browser::Paired(Sha256::digest(&owner().id).into())),
         ("signed-out browser", own.clone(), Browser::Denied),
         ("remote browser without login", own.clone(), Browser::RemoteLoginDisabled),
-        ("another session", cookie(&LOGIN.replace('f', "a")), login()),
-        ("two session cookies", format!("Cookie: {0}={LOGIN}; {0}={LOGIN}\r\n", token.session_cookie()), login()),
+        ("another session", cookie(&"a".repeat(64)), login()),
+        ("two session cookies", format!("Cookie: {0}={1}; {0}={1}\r\n", token.session_cookie(), owner().id), login()),
         ("no credential", String::new(), login()),
     ] {
         assert!(verify(&headers, browser).is_none(), "{name}");
     }
     let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\n{own}\r\n");
-    assert!(HumanSession::verify(&parse_head(raw.as_bytes()).unwrap(), None).is_none());
+    assert!(HumanSession::verify(&parse_head(raw.as_bytes()).unwrap(), None, &owner().proof).is_none());
 }
 
 #[test]

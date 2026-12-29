@@ -1,11 +1,18 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type {
-  ApprovalsResponse, DecisionInput, DecisionResponse, RuntimeRequestCancel, RuntimeRequestConsume,
-  RuntimeRequestInput, RuntimeRequestResponse, RuntimeRequestsResponse
+  ApprovalCheckInput, ApprovalReceipt, ApprovalRespondInput, ApprovalSecretCancel,
+  ApprovalSecretReceipt, ApprovalSecretSubmit, ApprovalSecretsResponse, ApprovalsResponse,
+  DecisionInput, DecisionResponse, RuntimeRequestCancel, RuntimeRequestConsume, RuntimeRequestInput,
+  RuntimeRequestResponse, RuntimeRequestsResponse
 } from "./v1-approvals";
 export type {
-  ApprovalDecision, ApprovalsResponse, DecisionInput, DecisionResponse, PendingApproval,
+  ApprovalAnswer, ApprovalAvailability, ApprovalBody, ApprovalCard, ApprovalCardState,
+  ApprovalCheckInput, ApprovalChoice, ApprovalDecision, ApprovalDelivery, ApprovalExternalDelivery,
+  ApprovalInputMode, ApprovalOption, ApprovalOutcome, ApprovalQuestion, ApprovalReceipt,
+  ApprovalReply, ApprovalRespondInput, ApprovalSecretCancel, ApprovalSecretMetadata,
+  ApprovalSecretReceipt, ApprovalSecretStatus, ApprovalSecretSubmit, ApprovalSecretsResponse,
+  ApprovalSection, ApprovalsResponse, DecisionInput, DecisionResponse, PendingApproval,
   RuntimeRequestCancel, RuntimeRequestConsume, RuntimeRequestInput, RuntimeRequestKind,
   RuntimeRequestResponse, RuntimeRequestsResponse
 } from "./v1-approvals";
@@ -302,7 +309,9 @@ export type TogglesResponse = {
 };
 
 export type V1Requests = {
+  postApprovalsIdCheck: ApprovalCheckInput;
   postApprovalsIdDecide: DecisionInput;
+  postApprovalsIdRespond: ApprovalRespondInput;
   postAuthInit: AuthInitRequest;
   postAuthLogin: LoginRequest;
   postBacklog: BacklogRequest;
@@ -347,6 +356,8 @@ export type V1Requests = {
   patchSchedulesIncidentsId: UpdateScheduleIncident;
   putSchedulesIdNotepad: SetScheduleNote;
   postSchedulesIdRun: RunScheduleRequest;
+  postSecretsIdCancel: ApprovalSecretCancel;
+  postSecretsIdSubmit: ApprovalSecretSubmit;
   postThreads: ThreadCreateRequest;
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
@@ -368,7 +379,9 @@ export type V1Responses = {
   getAnalyticsExport: FleetScorecardResponse | string;
   getAnalyticsFleetScorecard: FleetScorecardResponse;
   getApprovals: ApprovalsResponse;
+  postApprovalsIdCheck: ApprovalReceipt;
   postApprovalsIdDecide: DecisionResponse;
+  postApprovalsIdRespond: ApprovalReceipt;
   postAuthInit: AuthInitResponse;
   postAuthLogin: SessionResponse;
   postAuthLogout: SessionResponse;
@@ -448,6 +461,9 @@ export type V1Responses = {
   getSchedulesIdNotepad: ScheduleNotepadResponse;
   putSchedulesIdNotepad: ScheduleNotepadResponse;
   postSchedulesIdRun: ScheduleQueued;
+  getSecretsPending: ApprovalSecretsResponse;
+  postSecretsIdCancel: ApprovalSecretReceipt;
+  postSecretsIdSubmit: ApprovalSecretReceipt;
   getSlotRefillPools: ProjectPoolsResponse;
   getStatus: StatusResponse;
   getThreadOutput: ThreadOutputResponse;

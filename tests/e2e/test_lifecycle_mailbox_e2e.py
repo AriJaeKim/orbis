@@ -5,37 +5,57 @@ Skips cleanly when fw-daemon binary is absent unless FW_E2E_REQUIRE_BINARY is se
 """
 import http.client
 import json
+import os
+import subprocess
 from urllib.parse import quote
 
 if __package__:
-    from .harness import LiveDaemonCase
+    from .harness import LiveDaemonCase, child_env
 else:
-    from harness import LiveDaemonCase
+    from harness import LiveDaemonCase, child_env
 
 
 class LifecycleAndMailboxE2E(LiveDaemonCase):
     def patch(self, path, body, *, expected=200):
         return self.request("PATCH", path, json.dumps(body), expected=expected)
 
+    def _provision_login(self, password):
+        """Turn on Login through the terminal command. Browser setup needs an OS confirmation."""
+        name = "fleet-watch.exe" if os.name == "nt" else "fleet-watch"
+        cli = self.binary.with_name(name)
+        if not cli.is_file():
+            message = f"Missing {name}. Run cargo build --manifest-path rust/Cargo.toml --bin fleet-watch --locked"
+            if "FW_E2E_REQUIRE_BINARY" in os.environ:
+                raise FileNotFoundError(message)
+            self.skipTest(message)
+        done = subprocess.run(
+            [str(cli), "auth", "init", "--state-dir", str(self.state)],
+            input=f"{password}\n".encode(), capture_output=True, cwd=self.home,
+            env=child_env(str(self.home)), timeout=60, check=False,
+        )
+        self.assertEqual(done.returncode, 0, "fleet-watch auth init")
+        self.assertIn(b"not confirmed by the operating system", done.stderr)
+
     def _session_cookie(self):
+        password = "e2e-password-123"
+        self._provision_login(password)
         origin = f"http://127.0.0.1:{self.port}"
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         try:
             conn.request(
                 "POST",
-                "/v1/auth/init",
-                json.dumps({"username": "owner", "password": "e2e-password-123"}),
+                "/v1/auth/login",
+                json.dumps({"username": "owner", "password": password}),
                 {
                     "Content-Type": "application/json",
-                    "Authorization": f"Bearer {self.token}",
                     "Origin": origin,
                 },
             )
             response = conn.getresponse()
             response.read()
-            self.assertEqual(response.status, 200, "POST /v1/auth/init")
+            self.assertEqual(response.status, 200, "POST /v1/auth/login")
             set_cookie = response.getheader("Set-Cookie")
-            self.assertTrue(set_cookie, "Expected Set-Cookie from /v1/auth/init")
+            self.assertTrue(set_cookie, "Expected Set-Cookie from /v1/auth/login")
             return set_cookie.split(";", 1)[0]
         finally:
             conn.close()

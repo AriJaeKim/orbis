@@ -22,6 +22,10 @@ COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo
 
 
 LOGOUT = "/v1/auth/logout"
+APPROVALS = "/v1/approvals/{id}"
+# A bearer must never be documented for these.
+OWNER_ONLY = {"/v1/peers/pairing-code", APPROVALS + "/respond", APPROVALS + "/check",
+              "/v1/secrets/pending", "/v1/secrets/{id}/submit", "/v1/secrets/{id}/cancel"}
 SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
 
 
@@ -81,6 +85,21 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(request["properties"]["apply"]["default"])
         self.assertIn("errors", self.schemas["RepairReport"]["required"])
 
+    def test_owner_replies_are_typed_and_closed(self):
+        for name in ("ApprovalRespondInput", "ApprovalCheckInput", "ApprovalSecretSubmit",
+                     "ApprovalSecretCancel", "ApprovalCard", "ApprovalReceipt"):
+            self.assertIs(self.schemas[name]["additionalProperties"], False, name)
+        for name, kinds in (("ApprovalReply", ["approval", "question"]),
+                            ("ApprovalAnswer", ["single", "multiple", "text"]),
+                            ("ApprovalBody", ["approval", "question", "secret"])):
+            variants = self.schemas[name]["oneOf"]
+            self.assertEqual([v["properties"]["kind"]["const"] for v in variants], kinds)
+            self.assertTrue(all(v["additionalProperties"] is False for v in variants), name)
+        self.assertEqual(self.schemas["ApprovalChoice"]["enum"], ["accept", "decline", "cancel"])
+        self.assertIs(self.schemas["AuthInitRequest"]["properties"]["confirmation_code"]["writeOnly"], True)
+        self.assertIs(self.schemas["ApprovalSecretSubmit"]["properties"]["value"]["writeOnly"], True)
+        self.assertNotIn("t3", self.schemas["ApprovalsResponse"]["required"])
+
     def test_operation_metadata(self):
         for path, operations in self.paths.items():
             for verb, operation in operations.items():
@@ -94,9 +113,11 @@ class ContractTests(unittest.TestCase):
                         self.assertEqual(self.schemes["peerSession"]["name"], "Authorization")
                         self.assertEqual(self.schemes["peerSignature"]["name"], "x-orbis-peer-signature")
                         self.assertEqual(verb, "post")
-                    if path == "/v1/peers/pairing-code":
+                    if path == "/v1/auth/init":
+                        security = [{"localBootstrapCookie": []}]
+                    if path in OWNER_ONLY:
                         security = [{name: []} for name in SESSION_SCHEMES]
-                    if path in SESSION_OR_BEARER or path in MEDIA or verb in THREAD_READ.get(path, {}):
+                    if path in SESSION_OR_BEARER or path in MEDIA or path == "/v1/approvals" or verb in THREAD_READ.get(path, {}):
                         security.extend({name: []} for name in SESSION_SCHEMES)
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
@@ -281,9 +302,11 @@ class ContractTests(unittest.TestCase):
     def test_core_payload_references(self):
         # A regeneration must not silently drop a request, response or nested definition.
         reads = ("health", "ready", "status", "auth/status", "schedules", "loops/catalog",
-                 "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals")
+                 "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals",
+                 "secrets/pending")
         writes = ("auth/login", "schedules", "loops/toggle", "backlog", "delegates",
-                  "toggles", "approvals/{id}/decide")
+                  "toggles", "approvals/{id}/decide", "approvals/{id}/respond", "approvals/{id}/check",
+                  "secrets/{id}/submit", "secrets/{id}/cancel", "auth/init")
         methods = [("get", path) for path in reads] + [("post", path) for path in writes]
         for verb, path in [*methods, ("patch", "toggles"), ("post", "auth/logout")]:
             with self.subTest(verb=verb, path=path):

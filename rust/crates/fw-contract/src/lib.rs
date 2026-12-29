@@ -65,6 +65,8 @@ const GET: &str = "GET";
 const POST: &str = "POST";
 pub const AUTH_STATUS: &str = "/v1/auth/status";
 pub const AUTH_INIT: &str = "/v1/auth/init";
+pub const APPROVAL_RESPOND: &str = "/v1/approvals/{id}/respond";
+pub const APPROVAL_CHECK: &str = "/v1/approvals/{id}/check";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
 pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DISCONNECT, PAIRING_SESSIONS};
@@ -188,6 +190,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/contents", Ui, "Read RAG index metadata and files", true),
     route("GET", "/v1/approvals", Ui, "List pending approvals", true),
     route("POST", "/v1/approvals/{id}/decide", Operator, "Decide a pending approval", true),
+    route("POST", APPROVAL_RESPOND, Ui, "Answer one T3 request as the signed-in owner", true),
+    route("POST", APPROVAL_CHECK, Ui, "Check what happened to one earlier T3 reply without sending it again", true),
     route("GET", "/v1/runtime-requests", Ui, "List runtime requests waiting for input", true),
     route("POST", "/v1/runtime-requests", Operator, "Create a durable runtime request", true),
     route("POST", "/v1/runtime-requests/{id}/cancel", Operator, "Cancel a runtime request", true),

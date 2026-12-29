@@ -72,6 +72,8 @@ AUDITED_ROUTES = {
     "/v1/prs/{id}/ci-rerun": {"POST"},
     "/v1/approvals": {"GET"},
     "/v1/approvals/{id}/decide": {"POST"},
+    "/v1/approvals/{id}/respond": {"POST"},
+    "/v1/approvals/{id}/check": {"POST"},
     "/v1/backlog/bookmarks": {"GET", "PUT"},
     "/v1/rag/telemetry": {"GET"},
     "/v1/team/roster": {"GET"},

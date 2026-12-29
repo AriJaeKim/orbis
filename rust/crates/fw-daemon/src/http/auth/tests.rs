@@ -7,6 +7,16 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 const EXPECTED_TTL_SECS: u64 = 30 * DAY_SECS;
 const REMEMBER: &str = r#"{"username":"owner","password":"test","stay_logged_in":true}"#;
 
+/// Routes other than setup use only whether the socket has TLS.
+fn respond(
+    raw: &[u8], root: Option<&Path>, source: &str, now: u64, tls: bool,
+    environment: RuntimeEnvironment, token: Option<&BearerToken>,
+) -> Response {
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 50_000));
+    let transport = crate::http::transport::VerifiedTransport::socket(peer, None, tls);
+    super::respond(raw, root, source, now, &Local { transport: &transport, gate: None }, environment, token)
+}
+
 fn post(root: &Path, path: &str, body: &str, pair: &str, tls: bool, now: u64) -> Response {
     let scheme = if tls { "https" } else { "http" };
     let request = format!(
@@ -363,158 +373,4 @@ fn logout_revokes_one_persistent_session_and_reset_revokes_the_rest() {
     let reset = post(&root, RESET, &body, "", true, now);
     assert!(set_cookie(&reset).ends_with("; Secure; Max-Age=0"));
     assert!(!active(&root, &second, now));
-}
-
-#[test]
-fn auth_init_is_loopback_only_requires_auth_and_fails_closed_when_enabled() {
-    let root = crate::storage::tests::temp_root("auth-init");
-    let token = BearerToken::new(&"a".repeat(64)).unwrap();
-    let initial_pw = ["initial", "password", "123"].join("-");
-    let body = json!({"username": "owner", "password": &initial_pw}).to_string();
-    let send = |host: &str, source: &str, extra_headers: &str, payload: &str| {
-        let raw = format!(
-            "POST {INIT} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-            payload.len()
-        );
-        respond(
-            raw.as_bytes(),
-            Some(&root),
-            source,
-            START,
-            false,
-            Production,
-            Some(&token),
-        )
-    };
-    let bearer_hdr = format!("Authorization: Bearer {}\r\n", token.raw_token());
-    let cookie_hdr = format!(
-        "Origin: http://127.0.0.1:39180\r\nCookie: {}={}\r\n",
-        token.session_cookie(),
-        token.legacy_browser_cookie()
-    );
-
-    // Non-loopback or synthetic unverified source is rejected.
-    assert_eq!(
-        send("127.0.0.1:39180", "100.64.0.2", &bearer_hdr, &body).status,
-        403
-    );
-    assert_eq!(
-        send("127.0.0.1:39180", "loopback", &bearer_hdr, &body).status,
-        403
-    );
-    assert_eq!(
-        send("127.0.0.1:39180", "unverified", &bearer_hdr, &body).status,
-        403
-    );
-    // Non-loopback Host (Tailscale MagicDNS / CGNAT) is rejected.
-    assert_eq!(
-        send("box.tail1234.ts.net:8444", "127.0.0.1", &bearer_hdr, &body).status,
-        403
-    );
-    assert_eq!(
-        send("100.64.0.1:39180", "127.0.0.1", &bearer_hdr, &body).status,
-        403
-    );
-    // Forwarded / Tailscale / CDN proxy headers are rejected even on loopback.
-    for proxy_hdr in [
-        "X-Forwarded-For: 100.64.0.9\r\n",
-        "X-Forwarded-Proto: https\r\n",
-        "Forwarded: for=100.64.0.9\r\n",
-        "Tailscale-User-Login: user@example.com\r\n",
-        "X-Real-IP: 100.64.0.9\r\n",
-        "X-Client-IP: 100.64.0.9\r\n",
-        "True-Client-IP: 100.64.0.9\r\n",
-        "CF-Connecting-IP: 100.64.0.9\r\n",
-        "X-Original-Forwarded-For: 100.64.0.9\r\n",
-    ] {
-        let hdrs = format!("{bearer_hdr}{proxy_hdr}");
-        assert_eq!(
-            send("127.0.0.1:39180", "127.0.0.1", &hdrs, &body).status,
-            403,
-            "{proxy_hdr}"
-        );
-    }
-    // Unauthenticated loopback request is rejected; invalid Authorization never falls back to cookie.
-    assert_eq!(send("127.0.0.1:39180", "127.0.0.1", "", &body).status, 401);
-    let bad_bearer_with_cookie = format!("Authorization: Bearer wrong\r\n{cookie_hdr}");
-    assert_eq!(
-        send(
-            "127.0.0.1:39180",
-            "127.0.0.1",
-            &bad_bearer_with_cookie,
-            &body
-        )
-        .status,
-        401
-    );
-    assert!(!auth_store::enabled(&root).unwrap());
-
-    // Valid loopback request with legacy fw_session cookie initializes auth once.
-    let ok = send("127.0.0.1:39180", "::1", &cookie_hdr, &body);
-    assert_eq!(ok.status, 200);
-    assert_eq!(ok.header("Cache-Control"), Some("no-store"));
-    assert!(ok.header("Set-Cookie").is_some());
-    let parsed: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
-    assert_eq!(parsed["enabled"], true);
-    assert_eq!(parsed["recovery_codes"].as_array().unwrap().len(), 10);
-    assert!(auth_store::enabled(&root).unwrap());
-
-    // Subsequent init fails closed with 409 Conflict and never overwrites.
-    let second_pw = ["hijacked", "password"].join("-");
-    let second_body = json!({"username": "attacker", "password": second_pw}).to_string();
-    let second = send("127.0.0.1:39180", "127.0.0.1", &bearer_hdr, &second_body);
-    assert_eq!(second.status, 409);
-    assert_eq!(post(&root, LOGIN, &body, "", false, START).status, 200);
-}
-
-/// Records a known gap, not a wanted behavior. Before a route uses `HumanSession`,
-/// `/v1/auth/init` must require a local human confirmation that an API token cannot satisfy.
-/// That change must make every `init` below fail and invert this test.
-#[test]
-fn auth_init_lets_an_api_token_reach_a_t3_chat_human_session() {
-    use crate::t3_chat::ws::human::HumanSession;
-
-    let token = BearerToken::new(&"a".repeat(64)).unwrap();
-    let password = ["agent", "picked", "123"].join("-");
-    let init = json!({"username": "agent", "password": &password}).to_string();
-    let login = json!({"username": "agent", "password": &password, "stay_logged_in": false}).to_string();
-    let bearer = format!("Authorization: Bearer {}\r\n", token.raw_token());
-    let legacy = format!("Cookie: {}={}\r\n", token.session_cookie(), token.legacy_browser_cookie());
-    let origin = "Origin: http://127.0.0.1:39180\r\n";
-
-    for (name, credential, sends_origin) in [
-        ("API token with an Origin", &bearer, true),
-        ("API token without an Origin", &bearer, false),
-        ("legacy cookie", &legacy, true),
-    ] {
-        let root = crate::storage::tests::temp_root("auth-init-human");
-        let post = |path: &str, headers: &str, body: &str| {
-            let raw = format!(
-                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n{headers}\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            respond(raw.as_bytes(), Some(&root), "127.0.0.1", START, false, Production, Some(&token))
-        };
-        // The same scoping and check a route would apply.
-        let is_human = |headers: &str| {
-            let raw = format!("POST /v1/runtime-requests HTTP/1.1\r\nHost: 127.0.0.1:39180\r\n{headers}\r\n");
-            let head = parse(raw.as_bytes()).unwrap();
-            let scoped = scoped(&token, Some(&root), &head, raw.as_bytes(), "127.0.0.1", START);
-            HumanSession::verify(&head, scoped.as_ref().or(Some(&token))).is_some()
-        };
-
-        assert!(!is_human(credential), "{name}: login off");
-        let sent = if sends_origin { format!("{origin}{credential}") } else { credential.clone() };
-        let enabled = post(INIT, &sent, &init);
-        assert_eq!(enabled.status, 200, "{name}");
-        assert_eq!(enabled.header("Set-Cookie").is_some(), sends_origin, "{name}");
-        // Without a cookie from init, the caller logs in with the password it just picked.
-        let granted = if sends_origin { enabled } else { post(LOGIN, "", &login) };
-        let session = set_cookie(&granted).split(';').next().unwrap();
-
-        assert!(!is_human(credential), "{name}: the credential itself is still refused");
-        assert!(is_human(&format!("Cookie: {session}\r\n")), "{name}: the minted session is accepted");
-    }
 }

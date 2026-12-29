@@ -31,7 +31,7 @@ pub(super) fn route_full(
             root,
             if head.path == AUTH_INIT { "unverified" } else { &source },
             seconds,
-            false,
+            &auth::Local { transport: &transport::VerifiedTransport::unverified(), gate: None },
             environment,
             token,
         );

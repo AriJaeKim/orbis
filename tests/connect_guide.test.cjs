@@ -174,7 +174,9 @@ test("first run opens the existing local form and preserves recovery codes throu
   assert.deepEqual(settings, ["general", "fwLoginSetup"]);
   assert.equal($("#fwConnectPanel").hidden, true);
   assert.equal($("#fwAuthInitCard").hidden, false);
-  assert.equal(w.document.activeElement, $("#fwAuthInitUsername"));
+  assert.equal(w.document.activeElement, $("#fwAuthInitCode"));
+  assert.match($("#fwAuthInitHostStep").textContent, /fleet-watch auth confirm-init/);
+  $("#fwAuthInitCode").value = " abcd-1234 ef-56 ";
   $("#fwAuthInitPassword").value = "example-input";
   $("#fwAuthInitConfirm").value = "example-input";
   $("#fwAuthInitForm").requestSubmit();
@@ -182,6 +184,13 @@ test("first run opens the existing local form and preserves recovery codes throu
   await w.fwRemoteAccess.refresh();
   await tick();
   assert.equal(calls.filter(c => c.url.pathname === "/v1/auth/init" && c.init.method === "POST").length, 1);
+  const { init } = calls.find(c => c.url.pathname === "/v1/auth/init" && c.init.method === "POST");
+  assert.deepEqual(JSON.parse(init.body), {
+    username: "owner", password: "example-input", confirmation_code: "abcd1234ef56",
+  });
+  assert.equal(init.credentials, "same-origin");
+  assert.deepEqual(Object.keys(init.headers), ["Content-Type"]);
+  assert.equal($("#fwAuthInitCode").value, "");
   assert.equal($("#fwAuthInitPassword").value, "");
   assert.equal($("#fwAuthInitCard").hidden, false);
   assert.equal($("#fwAuthInitForm").style.display, "none");
@@ -191,6 +200,20 @@ test("first run opens the existing local form and preserves recovery codes throu
   $("#fwAuthInitRecoveryBox button:last-child").click();
   assert.equal($("#fwAuthInitRecoveryCodes").textContent, "");
   assert.equal(settings.at(-1), "tour");
+});
+
+test("setup without a host confirmation code sends nothing and keeps no secret", async t => {
+  const { $, calls } = await open(t, LOCAL, { auth: { enabled: false } });
+  $("#fwConnectBtn").click();
+  $("#fwAuthInitPassword").value = "example-input";
+  $("#fwAuthInitConfirm").value = "example-input";
+  $("#fwAuthInitForm").noValidate = true;
+  $("#fwAuthInitForm").requestSubmit();
+  await tick();
+  assert.ok(calls.every(c => c.url.pathname !== "/v1/auth/init"));
+  assert.match($("#fwAuthInitStatus").textContent, /confirmation code/);
+  assert.equal($("#fwAuthInitPassword").value, "");
+  assert.equal($("#fwAuthInitConfirm").value, "");
 });
 
 test("localhost users can stay local and the deep link can reopen setup after onboarding", async t => {

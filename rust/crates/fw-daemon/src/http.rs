@@ -76,6 +76,7 @@ mod status_cache;
 mod stream_io;
 mod t3_attachments;
 mod trace_history_routes;
+mod transport;
 mod verify_routes;
 mod web_delivery;
 mod workspace_routes;
@@ -371,6 +372,7 @@ pub struct LoopbackServer {
     repo_updater: Option<Arc<RepoUpdater>>,
     dispatch_ledger: Option<DispatchLedgerStore>,
     secrets_prompt: Arc<SecretPromptStore>,
+    owner_gate: Arc<crate::auth_store::owner::LocalOwnerGate>,
     /// Built on the first event stream, after every builder method has run.
     open_requests: std::sync::OnceLock<Arc<crate::sse::OpenRequestHub>>,
     preview_sessions: PreviewSessionStore,
