@@ -1,6 +1,6 @@
 // Plain words for the codes the daemon returns. An unknown code is shown as it is, never hidden.
 import type { OnboardingNotice, OnboardingRole, OnboardingState } from "../../generated/v1-contract";
-import { NATIVE_WINDOW, UNREACHABLE, type OnboardingError } from "./peerOnboardingClient";
+import { UNREACHABLE, UNSUPPORTED, type OnboardingError } from "./peerOnboardingClient";
 
 export const ROLES: readonly { id: OnboardingRole; label: string; detail: string }[] = [
   { id: "local_only", label: "Local only", detail: "Work stays on this computer. Nothing is sent or received." },
@@ -96,7 +96,10 @@ const TEXT: Record<string, string> = {
   unknown_parent_thread: "The thread was not found",
   // Request problems
   [UNREACHABLE]: "Orbis on this computer did not answer",
-  [NATIVE_WINDOW]: "Setup is unavailable in this desktop window. Open the Orbis web dashboard on this computer",
+  [UNSUPPORTED]: "The Orbis service on this computer is an older version without this feature. Update Orbis, then try again",
+  absent: "Orbis is not running on this computer",
+  http_disabled: "The local Orbis connection is turned off",
+  invalid_input: "This request was not valid and was not sent",
   unauthorized: "This session is signed out. Reload the dashboard",
   local_session_required: "Open Orbis on the computer you are setting up. Setup cannot be changed from another computer",
   onboarding_blocked: "Something blocks this setup",
@@ -159,7 +162,7 @@ const REPLAN_CODES = new Set([
   "onboarding_plan_changed", "onboarding_changed_during_apply", "onboarding_key_conflict", "project_changed",
   "onboarding_blocked", "invalid_plan_hash",
 ]);
-const NO_ANSWER = new Set([UNREACHABLE, "malformed_response"]);
+const NO_ANSWER = new Set([UNREACHABLE, "malformed_response", "response_too_large", "schema_mismatch"]);
 
 export interface ApplyFailure {
   message: string;

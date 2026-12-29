@@ -24,6 +24,21 @@ const MAX_DATA_HEADER_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_BASE64_BYTES: usize = MAX_UPLOAD_BYTES.div_ceil(3) * 4;
 
+/// The status and body of any complete reply, for callers that must read a refusal themselves.
+pub(crate) fn exchange_reply(
+    api: &LocalApi,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    deadline: Duration,
+) -> Result<(u16, Vec<u8>), DaemonClientError> {
+    let reply =
+        exchange_with_stage_deadline(api, method, path, body, deadline, super::MAX_RESPONSE_BYTES)
+            .map_err(|e| e.reason)?;
+    let (status, _, bytes) = parse_reply(&reply)?;
+    Ok((status, bytes.to_vec()))
+}
+
 fn invalid() -> DaemonClientError {
     DaemonClientError::new(DaemonErrorCode::InvalidInput)
 }

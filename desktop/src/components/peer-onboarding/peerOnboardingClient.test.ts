@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { applyFailure } from "./onboardingText";
-import { NATIVE_WINDOW, OnboardingError, refusal, toOnboardingError } from "./peerOnboardingClient";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyFailure, codeText } from "./onboardingText";
+import { OnboardingError, peerOnboardingClient, refusal, toOnboardingError, UNSUPPORTED } from "./peerOnboardingClient";
 import { desiredFrom, draftFrom, draftProblems, requiredConsents, revokeDesired, toggleItem, toggleRunner } from "./setupDraft";
-import { discovery, plan, REPO } from "./testFixtures";
+import { discovery, plan, readiness, receipt, REPO } from "./testFixtures";
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: tauri.invoke }));
 
 describe("errors", () => {
   it("keeps the stage and blockers of a refusal", () => {
@@ -11,8 +14,14 @@ describe("errors", () => {
     expect(refusal(500, null).code).toBe("http_500");
   });
 
-  it("names the native window only when that window refused the route", () => {
-    expect(toOnboardingError({ code: "invalid_input" }, true).code).toBe(NATIVE_WINDOW);
+  it("tells an older daemon apart from a missing model", () => {
+    expect(refusal(404, { error: { code: "not_found" } }).code).toBe(UNSUPPORTED);
+    expect(refusal(404, null).code).toBe(UNSUPPORTED);
+    expect(refusal(404, { error: { code: "model_not_found" } }).code).toBe("model_not_found");
+    expect(codeText(UNSUPPORTED)).toContain("Update Orbis");
+  });
+
+  it("reads a failure from the window's bridge", () => {
     expect(toOnboardingError({ code: "invalid_input" }).code).toBe("invalid_input");
     expect(toOnboardingError(new TypeError("x")).code).toBe("unreachable");
   });
@@ -20,6 +29,60 @@ describe("errors", () => {
   it("never claims that nothing changed when no answer arrived", () => {
     expect(applyFailure(new OnboardingError("unreachable"))).toMatchObject({ unfinished: true, replan: false });
     expect(applyFailure(new OnboardingError("unreachable")).message).not.toContain("Nothing was changed");
+  });
+});
+
+describe("desktop window", () => {
+  const fetchSpy = vi.fn();
+  beforeEach(() => {
+    tauri.invoke.mockReset();
+    fetchSpy.mockReset();
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends every setup request through the bridge", async () => {
+    const desired = plan().desired;
+    const apply = { client_request_id: "setup-1", desired, plan_hash: "hash-1" };
+    const verify = {
+      dry_run: true, target_node: "studio", repo: REPO, parent_thread_id: "t1", provider: "claude", model: "model-a",
+      task_kind: "research", permission_mode: "read_only",
+    };
+    const calls: [() => Promise<unknown>, unknown, object][] = [
+      [() => peerOnboardingClient.discover(), discovery(), { method: "GET", route: "/v1/onboarding/discover" }],
+      [() => peerOnboardingClient.readiness(), readiness(), { method: "GET", route: "/v1/peers?view=readiness" }],
+      [() => peerOnboardingClient.plan(desired), plan(), { method: "POST", route: "/v1/onboarding/plan", body: desired }],
+      [() => peerOnboardingClient.apply(apply), receipt(), { method: "POST", route: "/v1/onboarding/apply", body: apply }],
+      [() => peerOnboardingClient.verify(verify), { eligible: true }, { method: "POST", route: "/v1/onboarding/verify", body: verify }],
+      [() => peerOnboardingClient.probe("claude", "model-a"), {},
+        { method: "POST", route: "/v1/models/probe", body: { provider_id: "claude", model_id: "model-a" } }],
+    ];
+    for (const [call, reply, request] of calls) {
+      tauri.invoke.mockResolvedValueOnce(reply);
+      expect(await call()).toEqual(reply);
+      expect(tauri.invoke).toHaveBeenLastCalledWith("daemon_panel_request", { request });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stage of an apply that stopped partway", async () => {
+    tauri.invoke.mockResolvedValueOnce({
+      onboarding_refusal: { status: 503, body: { error: { code: "settings_unavailable" }, stage: "projects", blockers: ["project_changed"] } },
+    });
+    const error = await peerOnboardingClient.apply({ client_request_id: "a", desired: plan().desired, plan_hash: "h" }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: "settings_unavailable", status: 503, stage: "projects", blockers: ["project_changed"] });
+    expect(applyFailure(error as OnboardingError)).toMatchObject({ unfinished: true });
+  });
+
+  it("asks for an update when the daemon has no setup routes", async () => {
+    tauri.invoke.mockResolvedValueOnce({ onboarding_refusal: { status: 404, body: { error: { code: "not_found" } } } });
+    await expect(peerOnboardingClient.discover()).rejects.toMatchObject({ code: UNSUPPORTED, status: 404 });
+  });
+
+  it("does not claim that nothing changed when the answer could not be read", () => {
+    for (const code of ["unreachable", "malformed_response", "response_too_large", "schema_mismatch"]) {
+      expect(applyFailure(toOnboardingError({ code })).unfinished).toBe(true);
+    }
   });
 });
 

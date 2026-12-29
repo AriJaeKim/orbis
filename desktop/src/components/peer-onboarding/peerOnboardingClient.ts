@@ -17,8 +17,10 @@ const TIMEOUT_MS = 30_000;
 
 /** Sent when no answer arrived. An apply may still have finished, so its outcome is unknown. */
 export const UNREACHABLE = "unreachable";
-/** The native window only forwards an allowlist of routes, and these are not on it yet. */
-export const NATIVE_WINDOW = "native_window";
+/** The daemon is older than this app and has no such route. */
+export const UNSUPPORTED = "setup_unsupported";
+const HTTP_NOT_FOUND = 404;
+const NO_ROUTE = new Set(["not_found", `http_${HTTP_NOT_FOUND}`]);
 
 export interface OnboardingErrorDetail {
   status?: number;
@@ -55,30 +57,36 @@ function blockerCodes(value: unknown): string[] {
 export function refusal(status: number, body: unknown): OnboardingError {
   const reply = isObj(body) ? body : {};
   const error = isObj(reply.error) ? reply.error : {};
-  return new OnboardingError(text(error.code) ?? text(reply.error) ?? `http_${status}`, {
+  const code = text(error.code) ?? text(reply.error) ?? `http_${status}`;
+  // Other 404 codes name something the daemon looked for, such as a model.
+  return new OnboardingError(status === HTTP_NOT_FOUND && NO_ROUTE.has(code) ? UNSUPPORTED : code, {
     status,
     stage: text(reply.stage) ?? text(error.stage),
     blockers: blockerCodes(reply.blockers ?? error.blockers),
   });
 }
 
-export function toOnboardingError(error: unknown, native = false): OnboardingError {
+export function toOnboardingError(error: unknown): OnboardingError {
   if (error instanceof OnboardingError) return error;
   const code = isObj(error) ? text(error.daemon_code) ?? text(error.code) : undefined;
-  if (native && code === "invalid_input") return new OnboardingError(NATIVE_WINDOW);
   const status = isObj(error) && typeof error.http_status === "number" ? error.http_status : undefined;
   return new OnboardingError(code ?? UNREACHABLE, { status });
+}
+
+/** The window's bridge returns a refusal as a value, so its stage and blockers survive. */
+async function nativeRequest<T>(method: "GET" | "POST", route: string, body: unknown): Promise<T> {
+  const request = body === undefined ? { method, route } : { method, route, body };
+  const reply = await invoke<unknown>("daemon_panel_request", { request });
+  const refused = isObj(reply) ? reply.onboarding_refusal : undefined;
+  if (isObj(refused)) throw refusal(Number(refused.status), refused.body);
+  return reply as T;
 }
 
 /** One request function per call, because the generated client closes over the body. */
 function send<T>(body?: unknown, stamped = true) {
   return async (method: "GET" | "POST", path: string): Promise<T> => {
-    const native = !shouldUseBrowserDaemonTransport(isLiveTauri());
     try {
-      if (native) {
-        const request = body === undefined ? { method, route: path } : { method, route: path, body };
-        return await invoke<T>("daemon_panel_request", { request });
-      }
+      if (!shouldUseBrowserDaemonTransport(isLiveTauri())) return await nativeRequest<T>(method, path, body);
       const reply = await browserDaemonFetchJson({
         method, path, body, timeoutMs: TIMEOUT_MS, requireSchemaVersion: stamped,
         onResponse: (response, parsed) => {
@@ -88,7 +96,7 @@ function send<T>(body?: unknown, stamped = true) {
       });
       return reply as T;
     } catch (error) {
-      throw toOnboardingError(error, native);
+      throw toOnboardingError(error);
     }
   };
 }
