@@ -270,18 +270,12 @@ fn place_admitted_delegate(
     }
     task.inspect_recorded_prompt(&input.prompt, if include_history { balance.recorded.history } else { &[] });
     let ml = task.has_ml_context();
-    let toggle_state = if ml || input.provider == "auto" {
-        toggles.map(ToggleStore::load).transpose().map_err(|_| error(503, "auto_routing_unavailable"))?
-    } else {
-        None
-    };
-    let ml_isolation = if let Some(state) = &toggle_state {
-        state.safety_guardrails.claude_ml_context_isolation
-    } else if ml || input.provider == "auto" {
-        svc.ml_isolation_enabled()
-    } else {
-        true
-    };
+    let toggle_state = delegate_guards::placement_settings(
+        toggles, svc, ml || input.provider == "auto",
+    )?;
+    let pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, &toggle_state);
+    let snap = &Snapshot { status: &pacing_status, providers: snap.providers };
+    let ml_isolation = toggle_state.safety_guardrails.claude_ml_context_isolation;
     if ml_isolation && task.excludes_claude_target(&input.provider, input.model.as_deref()) { return Err(error(409, "claude_ml_context_excluded")); }
     let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
@@ -412,13 +406,10 @@ fn place_admitted_delegate(
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
     } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
         route_policy.claude_ml_context_isolation = ml_isolation;
-        let rules = if let Some(state) = &toggle_state {
-            prefer = state.prefer_local_colab_mesh_delegates;
-            state.auto_routing_rules.clone()
-        } else {
-            crate::auto_task_routing::default_rules()
-        };
-        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &route_policy);
+        prefer = toggle_state.prefer_local_colab_mesh_delegates;
+        let rule = crate::auto_task_routing::resolve_task(
+            &toggle_state.auto_routing_rules, &input.prompt, &route_policy,
+        );
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
         let probe_peers = input.text_only != Some(true) && balance.authenticated && batch.is_none()
@@ -427,7 +418,7 @@ fn place_admitted_delegate(
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
             balancer.allows_implicit_local(name, svc, balance.telemetry, ram_pct).unwrap_or(false)
         });
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), toggle_state.as_ref(), false, now)
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)
             .and_then(|route| route.first_available(&mut attempted, |name, model| {
                 let key = peers::provider_key(name);
                 if input.required_capabilities.iter().any(|cap| cap.strip_prefix("provider:")
@@ -702,10 +693,9 @@ fn place_admitted_delegate(
         &mut input, isolation.as_ref(), runner_provider, &model, &packet_prompt,
     )?;
     if build && mode != PermissionMode::ReadOnly && input.text_only != Some(true)
-        && let Some(store) = toggles
+        && toggles.is_some()
     {
-        let settings = store.load().map_err(|_| error(503, "auto_routing_unavailable"))?;
-        crate::oss_reuse::append(&mut input.prompt, &settings);
+        crate::oss_reuse::append(&mut input.prompt, &toggle_state);
     }
     if let Some(paths) = input.touched_paths.as_deref().filter(|paths| !paths.is_empty()) {
         input.prompt.push_str("\nFile ownership (only these paths): ");

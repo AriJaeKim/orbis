@@ -55,6 +55,32 @@ impl LaunchGateDenial {
     }
 }
 
+/// Explicit workers need the same saved caps as automatic candidates.
+/// Without an injected store, read the session's own persisted settings.
+pub(super) fn placement_settings(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    requires_routing: bool,
+) -> Result<crate::toggles::ToggleState, Response> {
+    let session_store;
+    let store = match store {
+        Some(store) => store,
+        None => {
+            let threads = svc.thread_store();
+            let threads = threads.lock().map_err(|_| error(503, "threads_unavailable"))?;
+            session_store = crate::toggles::ToggleStore::new(threads.state_dir());
+            &session_store
+        }
+    };
+    store.load().map_err(|_| {
+        if requires_routing {
+            error(503, "auto_routing_unavailable")
+        } else {
+            error(503, "engine_settings_unavailable")
+        }
+    })
+}
+
 // Hold through the service's reservation so concurrent placements cannot take the last slot twice.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reserve(

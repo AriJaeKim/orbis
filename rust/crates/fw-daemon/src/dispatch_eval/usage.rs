@@ -31,24 +31,29 @@ enum CatchUpState {
 struct WeeklyGap {
     gap_pts: f64,
     reset_at_epoch_s: f64,
+    observed_at_s: f64,
 }
 
-/// State per provider, with the reset time of the weekly window it was observed in.
+/// Keep the last accepted meter observation per provider across requests and retries.
 #[derive(Default)]
-struct CatchUpLatch(BTreeMap<&'static str, (CatchUpState, f64)>);
+struct CatchUpLatch(BTreeMap<&'static str, (CatchUpState, WeeklyGap)>);
 
 impl CatchUpLatch {
     fn observe(&mut self, key: &'static str, observed: Option<WeeklyGap>) -> bool {
-        let Some(WeeklyGap { gap_pts, reset_at_epoch_s }) = observed else {
+        let Some(gap) = observed else {
             self.0.remove(key);
             return false;
         };
-        let (state, window_reset_s) =
-            self.0.entry(key).or_insert((CatchUpState::Fresh, reset_at_epoch_s));
-        if (reset_at_epoch_s - *window_reset_s).abs() > WEEKLY_RESET_JITTER_S {
+        let (state, latest) = self.0.entry(key).or_insert((CatchUpState::Fresh, gap));
+        // A delayed fallback can replay a snapshot from before the last transition.
+        if gap.observed_at_s < latest.observed_at_s {
+            return matches!(state, CatchUpState::Active);
+        }
+        if (gap.reset_at_epoch_s - latest.reset_at_epoch_s).abs() > WEEKLY_RESET_JITTER_S {
             *state = CatchUpState::Fresh;
         }
-        *window_reset_s = reset_at_epoch_s;
+        *latest = gap;
+        let gap_pts = gap.gap_pts;
         let active = match state {
             CatchUpState::Settled => gap_pts <= CATCH_UP_REENTRY_GAP_PTS,
             CatchUpState::Fresh | CatchUpState::Active => gap_pts < CATCH_UP_EXIT_GAP_PTS,
@@ -105,6 +110,15 @@ pub(crate) fn overlay_saved_pacing(status: &mut Value, config: &Value, t: &Toggl
     }
 }
 
+/// Build the request-local view shared by routing, launch admission and fallback.
+/// The burn-window overlay also projects the saved worker caps.
+pub(crate) fn routing_status(status: &Value, settings: &ToggleState) -> Value {
+    let mut status = status.clone();
+    overlay_pre_reset_burn_windows(&mut status, settings);
+    crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(settings));
+    status
+}
+
 /// Saved 5h and weekly worker caps. Invalid settings give zero caps, which admit nothing.
 pub(super) fn saved_worker_caps(
     status: &Value,
@@ -132,7 +146,11 @@ fn weekly_gap(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> Opt
     let window = window_telemetry(weekly?, WEEKLY_WINDOW_MINS, observed_at, now_s);
     let reset_at_epoch_s = window.reset_at?;
     let (_, gap_pts, _) = glide_path(provider.as_str().into(), Some(window), now_s)?;
-    gap_pts.is_finite().then_some(WeeklyGap { gap_pts, reset_at_epoch_s })
+    gap_pts.is_finite().then_some(WeeklyGap {
+        gap_pts,
+        reset_at_epoch_s,
+        observed_at_s: observed_at,
+    })
 }
 
 /// True when Catch Up gives this provider priority for this request.

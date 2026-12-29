@@ -16,7 +16,13 @@ pub(crate) fn snapshot(now: DateTime<Utc>, used: f64) -> Value {
     status
 }
 
-fn active(s: &Value, t: Option<&ToggleState>, now: DateTime<Utc>) -> bool {
+pub(crate) fn raw_snapshot(now: DateTime<Utc>, used: f64) -> Value {
+    let mut s = snapshot(now, used);
+    s.as_object_mut().unwrap().remove("provider_pacing_modes");
+    s
+}
+
+pub(crate) fn active(s: &Value, t: Option<&ToggleState>, now: DateTime<Utc>) -> bool {
     catch_up_burn_active(s, s, &Value::Null, t, "claude", now)
 }
 
@@ -195,6 +201,16 @@ fn request_filters_and_fallback_do_not_reset_a_settled_contender() {
     crate::web_host_routes::disable_provider_in_map(&mut operator, "claude");
     assert!(!catch_up_burn_active(&settled, &settled, &operator, None, "claude", now));
     assert!(active(&settled, None, now));
+}
+
+#[test]
+fn an_older_meter_cannot_settle_a_newer_active_latch() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let earlier = now - chrono::Duration::seconds(30);
+    assert!(active(&snapshot(now, 47.0), None, now));
+    // Even a fresh evaluation can see an older meter.
+    assert!(active(&snapshot(earlier, 50.0), None, now));
+    assert!(active(&snapshot(now, 49.0), None, now));
 }
 
 #[test]

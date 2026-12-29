@@ -166,12 +166,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let mut pacing_status;
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
-        pacing_status = snap.status.clone();
         if let Some(state) = &toggle_state {
-            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
-            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
-        } else if let Some(status) = pacing_status.as_object_mut() {
-            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+            pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, state);
+        } else {
+            pacing_status = snap.status.clone();
+            if let Some(status) = pacing_status.as_object_mut() {
+                status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+            }
         }
         pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
         &pacing_snapshot
@@ -330,7 +331,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
         if !native_pin && !req.attachments.iter().any(is_image_attachment) {
             saved_task = match configured_task_route_with_rule(
-                config, policy, &req.prompt, &req.touched_paths, snap, now,
+                config, toggle_state.as_ref(), policy, &req.prompt, &req.touched_paths, snap, now,
             ) {
                 Ok(configured) => configured,
                 Err(code) => return error(503, code),

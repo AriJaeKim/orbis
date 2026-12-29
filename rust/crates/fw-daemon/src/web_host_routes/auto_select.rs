@@ -321,6 +321,7 @@ pub(crate) fn evaluate_worker(
 
 pub(crate) fn configured_task_route_with_rule(
     config: Option<&WebHostConfig>,
+    toggles: Option<&ToggleState>,
     policy: &AutoRoutePolicy,
     prompt: &str,
     touched_paths: &[String],
@@ -339,11 +340,12 @@ pub(crate) fn configured_task_route_with_rule(
     {
         return Err("auto_policy_unavailable");
     }
-    let toggles = store
-        .map(|store| store.load().map_err(|_| "auto_routing_unavailable"))
-        .transpose()?;
+    // Use the same settings revision as the pacing overlay and any fallback.
+    if store.is_some() && toggles.is_none() {
+        return Err("auto_routing_unavailable");
+    }
     let default_rules;
-    let rules = match &toggles {
+    let rules = match toggles {
         Some(state) => &state.auto_routing_rules,
         None => {
             default_rules = crate::auto_task_routing::default_rules();
@@ -359,7 +361,7 @@ pub(crate) fn configured_task_route_with_rule(
         snap,
         &rule,
         Some(policy),
-        toggles.as_ref(),
+        toggles,
         orchestrator,
         now,
     )
