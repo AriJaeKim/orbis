@@ -43,7 +43,8 @@ Actions:
   traces               GET  /v1/traces (--id THREAD_ID filters)
   trace                GET  /v1/traces/<id> (--id TRACE_ID)
   traces-delete        DELETE /v1/traces?thread_id=<id> (--id THREAD_ID)
-  traces-clear         DELETE /v1/traces (every stored trace)
+  traces-clear         DELETE /v1/traces (every stored trace unless --id THREAD_ID is given)
+                       Both delete commands refuse IDs that can share a stored trace key.
   traces-policy        GET  /v1/traces/policy
   traces-policy-set    PUT  /v1/traces/policy (--body JSON)
   peer-identity        GET  /v1/peers/identity (public keys, mode, recent refusals)
@@ -101,6 +102,38 @@ fn valid_segment(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
 }
 
+/// The daemon redacts thread IDs on both write and purge. Once IDs share a
+/// stored key, no scoped DELETE can distinguish them. Check only valid segments.
+fn ambiguous_trace_id(id: &str) -> bool {
+    use fw_core::secrets;
+
+    // Missing thread IDs are stored as "unknown". Redacted IDs also share a key.
+    if id == "unknown" || secrets::looks_like_raw_secret(id, false) {
+        return true;
+    }
+    // A colon is the only key/value separator allowed in a segment.
+    if id.match_indices(':').any(|(at, _)| {
+        let value = &id[at + 1..];
+        if value.starts_with(':') || matches!(value, "" | "null" | "None" | "nil") {
+            return false;
+        }
+        let key = id[..at].rsplit(['.', ':']).next().unwrap_or_default();
+        secrets::is_forbidden_secret_field(key)
+    }) {
+        return true;
+    }
+
+    // Match diff_redaction::looks_like_pem_base64_line for the CLI alphabet.
+    // A leading minus is a diff marker. Hexadecimal IDs are preserved verbatim.
+    let bytes = id.strip_prefix('-').unwrap_or(id).as_bytes();
+    bytes.len() >= 40
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+        && !bytes.iter().all(u8::is_ascii_hexdigit)
+        && bytes.iter().any(u8::is_ascii_uppercase)
+        && bytes.iter().any(u8::is_ascii_lowercase)
+        && (bytes.len() >= 48 || bytes.iter().any(u8::is_ascii_digit))
+}
+
 pub(crate) fn run(args: &[String]) -> CliOutput {
     let json_hint = has_json_flag(args);
     let action = match args.first().map(String::as_str) {
@@ -142,6 +175,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     if action.starts_with("analytics-") && (id.is_some() || body_raw.is_some()) {
         return invalid_args("analytics reads take neither --id nor --body", as_json);
     }
+    if matches!(action, "traces-clear" | "traces-delete") && body_raw.is_some() {
+        return invalid_args("unsupported --body for trace deletion. Filter with --id THREAD_ID", as_json);
+    }
     let body = match body_raw {
         Some(raw) => {
             if raw.len() > MAX_BODY {
@@ -175,12 +211,11 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
                 );
             }
         },
-        "traces" if id.is_some_and(|s| !valid_segment(s)) => {
-            return invalid_args("traces requires a valid --id", as_json)
+        "traces" | "traces-clear" if id.is_some_and(|s| !valid_segment(s)) => {
+            return invalid_args(&format!("{action} requires a valid --id"), as_json)
         }
-        "traces" => id,
+        "traces" | "traces-clear" => id,
         "cutover-readiness"
-        | "traces-clear"
         | "traces-policy"
         | "traces-policy-set"
         | "safe-console-check"
@@ -199,6 +234,11 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         _ => return invalid_args(&format!("unknown ops action '{action}'"), as_json),
     };
 
+    if matches!(action, "traces-clear" | "traces-delete")
+        && validated_id.is_some_and(ambiguous_trace_id)
+    {
+        return invalid_args("cannot safely delete traces for an ambiguous --id", as_json);
+    }
     let dir = skill_dir.map(PathBuf::from).unwrap_or_else(default_skill_dir);
     let timeout = if action.starts_with("merge-train-") { MERGE_TRAIN_TIMEOUT } else { REQUEST_TIMEOUT };
 
@@ -258,12 +298,14 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             let detail_route = format!("/v1/traces/{trace_id}");
             daemon_request("GET", detail_route, port, &token, "", timeout)
         }
-        "traces-delete" => {
-            let tid = validated_id.unwrap_or_default();
+        "traces-clear" if id.is_none() => daemon_request("DELETE", "/v1/traces", port, &token, "", timeout),
+        "traces-delete" | "traces-clear" => {
+            let Some(tid) = validated_id else {
+                return invalid_args("expected a thread ID for trace deletion", as_json);
+            };
             let delete_route = format!("/v1/traces?thread_id={tid}");
             daemon_request("DELETE", delete_route, port, &token, "", timeout)
         }
-        "traces-clear" => daemon_request("DELETE", "/v1/traces", port, &token, "", timeout),
         "traces-policy" => daemon_request("GET", "/v1/traces/policy", port, &token, "", timeout),
         "traces-policy-set" => daemon_request("PUT", "/v1/traces/policy", port, &token, &body, timeout),
         _ => unreachable!("validated above"),
@@ -278,6 +320,28 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_deletion_distinguishes_opaque_ids_from_safe_long_ids() {
+        for id in [
+            "Ax7".repeat(13),
+            "AaZz".repeat(11),
+            "aB19".repeat(16),
+            "az12".repeat(16),
+            "t3:Thread-17".repeat(5),
+            "key::thread".into(),
+        ] {
+            assert!(!ambiguous_trace_id(&id), "{id}");
+        }
+        for id in [
+            "Az".repeat(24),
+            format!("-{}", "Ax7z".repeat(10)),
+            "unknown".into(),
+            "thread.token:value".into(),
+        ] {
+            assert!(ambiguous_trace_id(&id), "{id}");
+        }
+    }
 
     #[test]
     fn ops_help_and_validation() {
