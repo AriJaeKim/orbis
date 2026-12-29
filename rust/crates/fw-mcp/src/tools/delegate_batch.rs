@@ -87,10 +87,10 @@ fn safe_id(text: &str) -> bool {
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Group id for a call that did not name one. Unique per process and nanosecond.
-fn generated_group_id() -> String {
+/// Id for a call that did not name one. Unique per process and nanosecond.
+pub(super) fn generated_id(prefix: &str) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("batch-{nanos:x}-{:x}", std::process::id())
+    format!("{prefix}-{nanos:x}-{:x}", std::process::id())
 }
 
 /// One validated item: its caller label and the single-delegate arguments it expands to.
@@ -227,7 +227,7 @@ pub fn handle_call_in(
     daemon_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
     let group_id = match args.get("batch_group_id") {
-        None => generated_group_id(),
+        None => generated_id("batch"),
         Some(Value::String(text)) if safe_id(text) => text.clone(),
         Some(_) => return Err(BadArguments("invalid batch_group_id".to_owned())),
     };
@@ -289,7 +289,7 @@ mod tests {
     impl TempDir {
         fn new(label: &str) -> Self {
             let dir = std::env::temp_dir()
-                .join(format!("fw-mcp-batch-{label}-{}", generated_group_id()));
+                .join(format!("fw-mcp-batch-{label}-{}", generated_id("batch")));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }

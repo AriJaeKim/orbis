@@ -13,7 +13,7 @@ mod results {
 
     const MAX_OUTPUT_BYTES: usize = 8192;
 
-    #[derive(Deserialize, Serialize)]
+    #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct SharedProject {
         pub id: String,
@@ -288,6 +288,7 @@ fn resolve(url: &str) -> Option<PeerEndpoint> {
 }
 
 mod leases;
+mod readiness;
 mod persistence;
 
 impl PeerCache {

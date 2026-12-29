@@ -473,3 +473,35 @@ fn refresh_reaps_on_success_failure_and_timeout() {
     assert!(!run("--invalid-test-option", REFRESH_PROBE_TIMEOUT));
     assert!(!run("--list", Duration::ZERO));
 }
+
+#[test]
+fn codex_catalog_survives_a_missing_t3_record_only() {
+    let tmp = crate::storage::tests::TempDir::new("codex-only-catalog");
+    let (caches, codex) = (tmp.path().join("t3/caches"), tmp.path().join("codex"));
+    fs::create_dir_all(&caches).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    let probe = LocalProbe::new(tmp.path().join("t3"), codex.clone());
+    // Neither source exists. No default model may be invented.
+    assert!(probe.discover("codex", false).is_none());
+    fs::write(
+        codex.join("models_cache.json"),
+        json!({"fetched_at":"2026-12-07T11:00:00Z","models":[
+            {"slug":"gpt-6.1-terra","visibility":"list"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let found = probe.discover("codex", false).unwrap();
+    assert_eq!(found.models[0].id, "gpt-6.1-terra");
+    // The fallback is Codex only.
+    assert!(probe.discover("claudeAgent", false).is_none());
+    // A record that exists and is not ready or belongs elsewhere still refuses.
+    for record in [
+        json!({"enabled":false,"installed":true,"status":"ready","checkedAt":"2026-12-07T10:00:00Z","models":[{"slug":"x"}]}),
+        json!({"instanceId":"other","enabled":true,"installed":true,"status":"ready","checkedAt":"2026-12-07T10:00:00Z","models":[{"slug":"x"}]}),
+    ] {
+        fs::write(caches.join("codex.json"), record.to_string()).unwrap();
+        assert!(probe.discover("codex", false).is_none());
+    }
+    fs::write(caches.join("codex.json"), "{").unwrap();
+    assert!(probe.discover("codex", false).is_none());
+}

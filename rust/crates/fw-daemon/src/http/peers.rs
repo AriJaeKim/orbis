@@ -2,12 +2,17 @@
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
 pub(super) mod backlog_claim;
+pub(super) mod preflight;
+#[cfg(test)]
+mod tests;
 mod thread_proxy;
 #[path = "peer_reconciliation.rs"]
 pub(crate) mod reconciliation;
 use crate::live_routes::LiveServices;
-use crate::model_catalog_routes::{LocalProbe, ModelCatalogProbe};
+use crate::model_catalog_routes::ModelCatalogProbe;
+use crate::onboarding::policy::Access;
 use crate::resource_telemetry::ResourceTelemetry;
+use crate::workspace_routes::WorkspaceRoots;
 use crate::workload_balancer::{
     PlacementScope, WorkloadBalancer,
     linked::{Agent, MAX_AGENTS, Report, SharedProject, WorkerResult, owned, remote_parent},
@@ -37,7 +42,7 @@ fn result_id(query: &str) -> Option<&str> {
 
 pub(super) fn local_transfer(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
-        ("GET", Some(q)) => matches!(q.split(['=', '&']).next(), Some("compact" | "summary" | "fields")),
+        ("GET", Some(q)) => matches!(q.split(['=', '&']).next(), Some("compact" | "summary" | "fields" | "view")),
         ("POST", Some("scope=thread_proxy" | "scope=t3_mirror" | "scope=t3_resume"
             | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget")) => true,
         _ => false,
@@ -68,51 +73,23 @@ fn transfer_error(code: &'static str) -> Response {
     error(status, code)
 }
 
-#[test]
-fn transfer_runtime_ceiling_is_forbidden() {
-    assert_eq!(transfer_error(crate::estop::BLOCKED).status, 503);
-    let response = transfer_error("t3_runtime_restricted");
-    assert_eq!(response.status, 403);
-    assert!(String::from_utf8_lossy(&response.body).contains("t3_runtime_restricted"));
-    assert_eq!(transfer_error("t3_resume_fenced").status, 409);
-}
-
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
-        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | preflight::QUERY | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
             | "scope=backlog_claim" | "scope=thread_inspect" | "scope=thread_send" | "scope=reconcile")) => true,
         ("GET", Some(query)) => result_id(query).is_some() || crate::config_sync::ref_prefix(query).is_some(),
         _ => false,
     }
 }
 
-fn shared_projects(
-    store: Option<&ToggleStore>,
-    ids: &[String],
-) -> Result<Vec<SharedProject>, Response> {
+/// Shared rows with the owner's own tags, for claims and copied metadata. They start no work.
+fn shared_projects(store: Option<&ToggleStore>, ids: &[String]) -> Result<Vec<SharedProject>, Response> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let dir = store
-        .ok_or_else(|| error(503, "projects_unavailable"))?
-        .state_dir();
-    let rows = projects::read_projects(&dir.join("projects.json"))?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            if row["archived"] == true || !ids.iter().any(|v| v == id) {
-                return None;
-            }
-            let p = SharedProject {
-                id: id.into(),
-                name: row["name"].as_str()?.into(),
-                repo_tag: row["repoTag"].as_str().unwrap_or_default().into(),
-            };
-            p.valid().then_some(p)
-        })
-        .collect())
+    let dir = store.ok_or_else(|| error(503, "projects_unavailable"))?.state_dir();
+    preflight::shared_projects(dir, ids, &Access::Legacy, None)
 }
 
 #[derive(Deserialize)]
@@ -249,11 +226,12 @@ fn report(
     b: &WorkloadBalancer,
     svc: &SessionService,
     telemetry: Option<&ResourceTelemetry>,
+    access: &Access,
 ) -> Result<Response, Response> {
     let mut snapshot = b.snapshot(None, Some(svc), telemetry, PlacementScope::Local, &[])?;
     snapshot.local.capabilities.retain(|c| {
         c.strip_prefix("provider:").is_none_or(|provider| {
-            crate::web_host_routes::schedule_runner::admission::available(
+            access.provider(provider_key(provider)) && crate::web_host_routes::schedule_runner::admission::available(
                 snap.status,
                 snap.providers,
                 provider,
@@ -262,7 +240,7 @@ fn report(
         })
     });
     let mut models = std::collections::BTreeMap::new();
-    let probe = LocalProbe::from_env();
+    let probe = crate::onboarding::facts::probe(Some(b.state_dir()));
     for capability in &snapshot.local.capabilities {
         let Some(provider) = capability.strip_prefix("provider:") else {
             continue;
@@ -282,7 +260,8 @@ fn report(
                     .models
                     .into_iter()
                     .map(|m| m.id)
-                    .filter(|id| !crate::model_catalog_routes::is_denied_model(id))
+                    .filter(|id| !crate::model_catalog_routes::is_denied_model(id)
+                        && access.model(provider_key(provider), id))
                     .take(MAX_AGENTS)
                     .collect(),
             );
@@ -320,53 +299,12 @@ fn receive(
     policy: Option<&AutoPolicyStore>,
     live: Option<&LiveServices>,
     telemetry: Option<&ResourceTelemetry>,
+    access: &Access,
+    roots: Option<&WorkspaceRoots>,
     now: DateTime<Utc>,
 ) -> Result<Response, Response> {
-    let mut input: CreateDelegateBody = parse_json_body(head.body)?;
-    let handoff = head.query == Some("scope=handoff");
-    if handoff != input.remote_project_id.is_some() || head.fw_run_id.is_some() {
-        return Err(error(403, "peer_task_not_permitted"));
-    }
-    if handoff
-        && !shared_projects(toggles, project_ids)?
-            .iter()
-            .any(|p| Some(&p.id) == input.remote_project_id.as_ref())
-    {
-        return Err(error(403, "peer_project_not_shared"));
-    }
-    input.provider = provider_key(&input.provider).into();
-    // Never attach peer work to an arbitrary existing local project or worktree.
-    if input.target_node.as_deref() != Some("local")
-        || input.worktree.is_some()
-        || input.repo_path.is_some()
-        || input.base_branch.is_some()
-        || !matches!(input.isolation.as_deref(), None | Some("none"))
-        || input.parent_run_id.is_some()
-        || input.batch_group_id.is_some()
-        || !portable_request(&input)
-        || input.task_kind.is_none_or(|k| k.requires_worktree(false))
-        || !matches!(input.provider.as_str(), "codex" | "claude" | "agy")
-        || !crate::web_host_routes::schedule_runner::admission::available(
-            snap.status,
-            snap.providers,
-            &input.provider,
-            false,
-        )
-        || !b
-            .local_capabilities()?
-            .contains(&format!("provider:{}", input.provider))
-    {
-        return Err(error(403, "peer_task_not_permitted"));
-    }
-    let id = input
-        .id
-        .clone()
-        .ok_or_else(|| error(400, "missing_delegate_id"))?;
-    validate_id(&id).map_err(|_| error(400, "invalid_delegate_id"))?;
-    validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
-    delegate_schema::refuse_peer(&input)?;
-    peer_export::filter(&mut input)?;
-    svc.check_estop().map_err(map_service_error)?;
+    let mut input = preflight::admit(head, project_ids, b, svc, snap, access, roots)?;
+    let id = input.id.clone().ok_or_else(|| error(400, "missing_delegate_id"))?;
     let claim = if let Some(key) = input.client_request_id.as_deref() {
         use sha2::{Digest, Sha256};
         let dir = svc.thread_store().lock().map_err(|_| error(503, "store_unavailable"))?
@@ -532,11 +470,18 @@ pub(super) fn respond(
     policy: Option<&AutoPolicyStore>,
     live: Option<&LiveServices>,
     verified: Option<&crate::peer_identity::VerifiedPeerRequest>,
+    roots: Option<&WorkspaceRoots>,
     now: DateTime<Utc>,
 ) -> Response {
     let Some(b) = balancer else {
         return error(503, "balance_unavailable");
     };
+    if head.method == "GET" && head.query.is_some_and(|q| q.starts_with("view")) {
+        return match head.query {
+            Some("view=readiness") => json_response(200, &json!(b.readiness())),
+            _ => error(400, "invalid_query"),
+        };
+    }
     // The dashboard polls this. Answer from memory, before any settings read.
     if head.method == "GET" && (head.query.is_none() || local_transfer(head)) {
         let snapshot = || live.and_then(|l| crate::t3_handoff::view(l, b.linked()));
@@ -561,6 +506,11 @@ pub(super) fn respond(
         let [name] = names.as_slice() else { return error(403, "unlinked_peer") };
         if let Err(response) = peer_verify::check_sender(toggles, verified, name, head) {
             return response;
+        }
+        // A message starts work in a local thread, outside any onboarding grant.
+        if head.query == Some("scope=thread_send")
+            && !matches!(Access::check(b.state_dir(), &names, verified), Access::Legacy) {
+            return error(403, "peer_task_not_permitted");
         }
         let Some(svc) = sessions else { return error(503, "sessions_unavailable") };
         return thread_proxy::receive(head, svc, live).unwrap_or_else(|e| e);
@@ -603,6 +553,7 @@ pub(super) fn respond(
                 ),
             }
         };
+        let access = || peer_names().map(|names| Access::check(b.state_dir(), &names, verified));
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
             ("GET", Some(query)) if query == "scope=config_sync" || crate::config_sync::ref_prefix(query).is_some() => {
@@ -645,6 +596,9 @@ pub(super) fn respond(
             ("POST", None) => change(head.body, b),
             ("GET", Some("scope=lease")) | ("POST", Some("scope=lease_handoff")) => {
                 let name = linked_peer("unlinked_peer")?;
+                if head.method == "POST" {
+                    access()?.job(true).map_err(|code| error(403, code))?;
+                }
                 let lease = (head.method == "POST").then(||
                     parse_json_body_with_limit(head.body, crate::failover_leases::MAX_BYTES)).transpose()?;
                 let view = b.peer_lease(&name, lease, now.timestamp()).ok_or_else(|| error(409, "lease_fenced"))?;
@@ -674,7 +628,7 @@ pub(super) fn respond(
                 if sharing.shared_project_ids.is_empty() {
                     return Err(error(403, "peer_projects_disabled"));
                 }
-                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
+                let projects = preflight::shared_projects(b.state_dir(), &sharing.shared_project_ids, &access()?, roots)?;
                 Ok(json_response(
                     200,
                     &json!({"schema_version":SCHEMA_VERSION,"projects":projects}),
@@ -715,14 +669,15 @@ pub(super) fn respond(
             ("GET", Some("scope=local")) => {
                 let peer = owner()?;
                 bind_linked_if_present()?;
-                report(
-                    peer,
-                    shared_projects(toggles, &sharing.shared_project_ids)?,
-                    snap,
-                    b,
-                    sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
-                    telemetry,
-                )
+                let access = access()?;
+                let projects = preflight::shared_projects(b.state_dir(), &sharing.shared_project_ids, &access, roots)?;
+                report(peer, projects, snap, b, service()?, telemetry, &access)
+            }
+            ("POST", Some(preflight::QUERY)) => {
+                owner()?;
+                bind_linked_if_present()?;
+                preflight::respond(head, &sharing.shared_project_ids, b, service()?, snap,
+                    toggles, live, telemetry, &access()?, roots, now)
             }
             ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => {
                 let peer = owner()?;
@@ -732,12 +687,14 @@ pub(super) fn respond(
                     peer,
                     &sharing.shared_project_ids,
                     b,
-                    sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
+                    service()?,
                     snap,
                     toggles,
                     policy,
                     live,
                     telemetry,
+                    &access()?,
+                    roots,
                     now,
                 )
             }
@@ -745,56 +702,4 @@ pub(super) fn respond(
         }
     };
     handle().unwrap_or_else(|e| e)
-}
-
-#[test]
-fn inbound_peers_require_known_machine_and_apply_service_overrides() {
-    let ip = "100.64.1.2".parse().unwrap();
-    let node: crate::live_routes::FleetPeer = serde_json::from_value(json!({
-        "host":"worker", "hostname":"worker", "dns_name":"worker.example.ts.net",
-        "os":"linux", "online":true, "tailscale_ips":["100.64.1.2"], "is_self":false
-    })).unwrap();
-    let nodes = [node];
-    let mut sharing = crate::toggles::FleetSharingConfig::default();
-    assert!(!machine_allowed(&sharing, ip, &[], &[], false));
-    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
-    sharing.schedules = false;
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[], true));
-    sharing.peers.entry("worker.example.ts.net".into()).or_default().schedules = Some(true);
-    assert!(machine_allowed(&sharing, ip, &nodes, &[], true));
-    sharing.peers.entry("worker.example.ts.net".into()).or_default().services = Some(false);
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
-    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()], false));
-    sharing.services = false;
-    sharing.peers.clear();
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
-    sharing.peers.entry("worker".into()).or_default().services = Some(true);
-    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
-}
-
-#[test]
-fn peer_identity_get_peers_view_is_public_only_and_handles_absent_and_present() {
-    let mut suffix = [0u8; 8];
-    getrandom::fill(&mut suffix).expect("random suffix");
-    let dir = std::env::temp_dir().join(format!("orbis-http-peers-id-{}", hex::encode(suffix)));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-
-    // Absent key returns None cleanly (serialized as null) without creating a key file.
-    let absent = crate::peer_identity::keys::HostKeyStore::load_public_view_cached(&dir);
-    assert!(absent.is_none());
-    assert!(!dir.join("peer_identity").join("host_key.json").exists());
-
-    // After creating a host key, the cached public view updates immediately and never leaks seeds.
-    let created = crate::peer_identity::keys::HostKeyStore::load_or_create(&dir, "host-a", 1_760_000_000)
-        .expect("create host key");
-    let present = crate::peer_identity::keys::HostKeyStore::load_public_view_cached(&dir)
-        .expect("cached view present");
-    assert_eq!(present.peer_id, "host-a");
-    assert_eq!(present.active_key_id, created.key_id());
-    let payload = json!({"schema_version": SCHEMA_VERSION, "peer_identity": present}).to_string();
-    assert!(payload.contains(&present.public_key_hex));
-    assert!(!payload.contains("seed"));
-    assert!(!payload.contains("private"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

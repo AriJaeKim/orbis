@@ -123,6 +123,8 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             }
             super::daemon_client::validate(&json!({"inputSchema":{"required":[],"properties":props}}), &task)?;
             task.extend(super::delegate_lineage::parse(args)?);
+            let (target, handoff) = super::delegate_target::parse(args)?;
+            task.extend(target);
             let parent_thread_id = match args.get("parent_thread_id") {
                 None => DEFAULT_PARENT_THREAD_ID.to_owned(),
                 Some(_) => required_id(args, "parent_thread_id")?,
@@ -160,7 +162,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 },
             };
             let permission_mode = match args.get("permission_mode") {
-                None => None,
+                None => handoff.then(|| PermissionMode::ReadOnly.as_str().to_owned()),
                 Some(Value::String(mode)) if PermissionMode::ALL.iter().any(|allowed| allowed.as_str() == mode) => {
                     Some(mode.clone())
                 }
@@ -187,7 +189,8 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
                 }
             };
             let client_request_id = match args.get("client_request_id") {
-                None => None,
+                // The daemon records every handoff, so it needs a key even for a single try.
+                None => handoff.then(|| super::delegate_batch::generated_id("handoff")),
                 Some(_) => Some(required_id(args, "client_request_id")?),
             };
             Ok(DelegateRequest::Create {

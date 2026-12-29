@@ -104,7 +104,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::LoopsCatalog | Resource::LoopsToggle | Resource::AutoPolicy | Resource::AutoClassify
         | Resource::AdHocThread(_) | Resource::CustomScripts
         | Resource::CustomScriptsConfig | Resource::CustomScript(_) | Resource::ProviderCapabilities
-        | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::ExportConfigsMd
+        | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::Onboarding(_) | Resource::ExportConfigsMd
         | Resource::ExportInfo | Resource::DiagnosticsExport | Resource::UpdaterStatus
         | Resource::UpdaterRemove | Resource::UpdaterRestore | Resource::DispatchLedger
         | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_)

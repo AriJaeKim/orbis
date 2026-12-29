@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
 pub mod merge_train;
+pub mod onboarding;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
@@ -122,6 +123,10 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/peers/identity/rotate", Ui, "Rotate a pinned key with a bounded overlap", true),
     route("POST", "/v1/peers/identity/revoke", Ui, "Revoke a pinned computer or one of its keys", true),
     route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
+    route("GET", onboarding::ONBOARDING_DISCOVER, Ui, "Read what this computer can run and share", true),
+    route("POST", onboarding::ONBOARDING_PLAN, Ui, "Review a computer setup without changing it", true),
+    route("POST", onboarding::ONBOARDING_APPLY, Ui, "Apply a reviewed computer setup", true),
+    route("POST", onboarding::ONBOARDING_VERIFY, Ui, "Check a linked computer can accept a handoff without starting work", true),
     route("POST", "/v1/peers", Ui, "Manage peer links, roles and config sync, and submit scoped work", true),
     route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
     route("GET", "/v1/slot-refill/pools", Ui, "Read live worker budgets for each project", true),

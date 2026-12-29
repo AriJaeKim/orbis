@@ -101,6 +101,7 @@ pub mod model_drift;
 pub mod model_registry;
 pub mod modular_choices;
 pub mod native_harness;
+mod onboarding;
 mod oss_harvest;
 pub mod oss_reuse;
 mod pace;

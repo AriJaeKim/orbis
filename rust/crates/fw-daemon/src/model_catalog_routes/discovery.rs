@@ -55,13 +55,22 @@ impl ModelCatalogProbe for LocalProbe {
         if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
             return None;
         }
-        let record = read_json(&self.t3_home.join("caches").join(format!("{cache_id}.json")))?;
-        if record.get("instanceId").is_some_and(|id| id != cache_id) {
-            return None;
-        }
-        let cached = project_t3(&record)?;
+        let record_path = self.t3_home.join("caches").join(format!("{cache_id}.json"));
+        // Codex keeps its own validated catalog. A T3 record that was never written
+        // says nothing about it. A record that exists but fails validation still does.
+        let missing = provider == "codex"
+            && matches!(crate::storage::regular_exists_no_follow(&record_path), Ok(false));
+        let cached = if missing {
+            None
+        } else {
+            let record = read_json(&record_path)?;
+            if record.get("instanceId").is_some_and(|id| id != cache_id) {
+                return None;
+            }
+            Some(project_t3(&record)?)
+        };
         if provider != "codex" {
-            return Some(cached);
+            return cached;
         }
         let path = self.codex_home.join("models_cache.json");
         let previous = codex_catalog(&path);
@@ -74,11 +83,10 @@ impl ModelCatalogProbe for LocalProbe {
             updated.live = true;
             return Some(updated);
         }
-        Some(
-            previous
-                .filter(|p| p.fetched_at > cached.fetched_at)
-                .unwrap_or(cached),
-        )
+        match (previous, cached) {
+            (Some(codex), Some(t3)) if codex.fetched_at <= t3.fetched_at => Some(t3),
+            (codex, t3) => codex.or(t3),
+        }
     }
 }
 

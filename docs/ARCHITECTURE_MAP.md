@@ -36,13 +36,13 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | Crate | Targets | Module files | Entry points |
 | --- | --- | --- | --- |
 | fw-auth | `lib fw_auth` | 9 | `lib.rs` |
-| fw-cli | `lib fw_cli`, `bin fleet-watch` | 27 | `lib.rs`, `main.rs` |
-| fw-contract | `lib fw_contract` | 32 | `lib.rs` |
+| fw-cli | `lib fw_cli`, `bin fleet-watch` | 29 | `lib.rs`, `main.rs` |
+| fw-contract | `lib fw_contract` | 33 | `lib.rs` |
 | fw-core | `lib fw_core` | 134 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1420 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1434 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 74 | `lib.rs`, `main.rs` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 75 | `lib.rs`, `main.rs` |
 | fw-meters | `lib fw_meters` | 24 | `lib.rs` |
 | fw-ml-onnx | `lib fw_ml_onnx` | 4 | `lib.rs` |
 | fw-workspace-hack | `lib fw_workspace_hack` | 0 | `lib.rs` |
@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**71 API families / 300 paths / 387 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**72 API families / 304 paths / 391 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -238,6 +238,10 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/models | `/v1/models/registry` | GET, POST |
 | /v1/models | `/v1/models/registry/probe` | POST |
 | /v1/models | `/v1/models/registry/{id}` | DELETE, PUT |
+| /v1/onboarding | `/v1/onboarding/apply` | POST |
+| /v1/onboarding | `/v1/onboarding/discover` | GET |
+| /v1/onboarding | `/v1/onboarding/plan` | POST |
+| /v1/onboarding | `/v1/onboarding/verify` | POST |
 | /v1/pack-removals | `/v1/pack-removals/{id}` | DELETE |
 | /v1/packs | `/v1/packs/{id}` | DELETE, PUT |
 | /v1/packs | `/v1/packs/{id}/export` | POST |
@@ -387,7 +391,7 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 
 | Binary | Under rust/crates | Commands or options |
 | --- | --- | --- |
-| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `compact-output` |
+| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `onboard`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-slot`, `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--supervise`, `--version`, `--web`, `--web-index` |
 | fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--eager-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
 | fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module` (14): `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
@@ -670,7 +674,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (119 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (121 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -696,6 +700,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (119
 | `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
 | `peer_identity/replay_cache.json` | state_dir | CanonicalJson | `peer_identity::replay` |
 | `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
+| `onboarding/policy.json` | state_dir | CanonicalJson | `onboarding::policy` |
+| `onboarding.lock` | state_dir | LockOrLog | `onboarding::apply` |
 | `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |

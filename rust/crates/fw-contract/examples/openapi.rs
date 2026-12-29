@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, trace_history::*, work::*,
@@ -148,6 +148,13 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
         ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
+        ("GET", "/v1/peers") => read(json!({"application/json": {"schema": {"anyOf": [
+            schemas.subschema_for::<PeerReadinessView>(), {"type": "object", "additionalProperties": true}
+        ]}}})),
+        ("GET", ONBOARDING_DISCOVER) => read(content::<OnboardingDiscovery>(schemas)),
+        ("POST", ONBOARDING_PLAN) => write(content::<OnboardingDesired>(schemas), content::<OnboardingPlan>(schemas)),
+        ("POST", ONBOARDING_APPLY) => write(content::<OnboardingApply>(schemas), content::<OnboardingReceipt>(schemas)),
+        ("POST", ONBOARDING_VERIFY) => write(content::<OnboardingVerifyRequest>(schemas), content::<OnboardingVerifyResponse>(schemas)),
         ("POST", "/v1/estop" | "/v1/peers/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
@@ -419,6 +426,12 @@ fn main() {
                     ).into(),
                 );
             }
+            ("GET", "/v1/peers") => {
+                operation.insert("description", concat!(
+                    "Use view=readiness for the separately versioned readiness view. Its agents are available ",
+                    "runners and its runs are recent workers. The default view is unchanged."
+                ).into());
+            }
             ("GET", "/v1/fleet/threads") => {
                 operation.insert("description", concat!(
                     "Returns hosts with active threads grouped by computer. Unavailable hosts have null threads. ",
@@ -512,6 +525,7 @@ fn main() {
                 "/v1/traces" if removes_traces => &[("thread_id", "string")],
                 "/v1/traces" => &[("thread_id", "string"), ("before_id", "integer"), ("limit", "integer")],
                 "/v1/traces/{id}" => &[("offset", "integer"), ("limit", "integer")],
+                "/v1/peers" => &[("view", "string")],
                 "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],

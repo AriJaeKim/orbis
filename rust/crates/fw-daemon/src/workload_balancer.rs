@@ -555,6 +555,7 @@ impl WorkloadBalancer {
         let mut endpoints = BTreeMap::new();
         let mut observed_peers = BTreeMap::new();
         let mut derp_peers = BTreeMap::new();
+        let may_send = scope == PlacementScope::Local || crate::onboarding::policy::may_send(&self.state_dir);
         if scope != PlacementScope::Local {
             if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
                 for peer in backend
@@ -664,7 +665,7 @@ impl WorkloadBalancer {
                 })
                 .map(|sample| &sample.capacity);
             // A mesh heartbeat alone only establishes mesh visibility, not daemon reachability.
-            let reachable = online && capacity.is_some();
+            let reachable = online && may_send && capacity.is_some();
             add(&id, reachable, capacity);
         }
         let (mut decision, alternatives) = if scope == PlacementScope::Local {

@@ -195,6 +195,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PreviewHtmlValidate => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::ModelDrift(route) => route.accepts(method),
+        Resource::Onboarding(route) => route.accepts(method),
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",

@@ -94,12 +94,10 @@ HOOK_DOCTOR_TYPES = {
     "RepairChange", "RepairError", "RepairReport", "Scope", "Unrepairable",
 }
 
-
 POOL_TYPES = {
     "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
     "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "RefillMode", "SlotRefill",
 }
-
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
@@ -108,7 +106,6 @@ DELEGATION_TYPES = {
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",
 }
-
 
 # Longer string unions are written one choice per line (file-size gate line limit).
 MAX_ENUM_LINE = 200
@@ -121,7 +118,7 @@ def contract_types(spec, routes):
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = lifecycle = pools = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = pools = peers = HEADER
     backlog = HEADER + 'import type { BacklogItem } from "./v1-work";\n'
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -149,6 +146,9 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
+        elif name.startswith(("Onboarding", "Peer")):
+            peers += definition
+            module = "v1-peers"
         elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage",
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
@@ -208,8 +208,7 @@ def contract_types(spec, routes):
                 members = textwrap.fill(", ".join(listed), width=100, initial_indent="  ",
                                         subsequent_indent="  ", break_long_words=False)
                 declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
-    output = HEADER + "".join(declarations) + output
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog
+    return HEADER + "".join(declarations) + output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog, peers
 
 
 QUERY_PATHS = {
@@ -308,7 +307,7 @@ def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
-     schedules, pools, backlog) = contract_types(spec, routes)
+     schedules, pools, backlog, peers) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -469,7 +468,8 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
         elif path.startswith("/v1/backlog") and name != "getBacklog" and not path.endswith(("/bookmarks", "/release")):
             backlog += "".join("  " + line for line in method.splitlines(keepends=True))
         # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
-        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests", "/v1/harnesses", "/v1/memory-files",
+        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests", "/v1/harnesses", "/v1/license",
+                              "/v1/local-llm", "/v1/memory-files", "/v1/merge-train",
                               "/v1/preview/", "/v1/projects", "/v1/prompt", "/v1/prs", "/v1/ready", "/v1/skills", "/v1/traces")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
@@ -483,7 +483,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
         "v1-approvals": approvals, "v1-onboarding": onboarding, "v1-lifecycle": lifecycle,
         "v1-schedules": schedules, "v1-work": work, "v1-delegation": delegation,
         "v1-pools": pools, "v1-project-memory": memory, "v1-contract": payloads,
-        "v1-authoring": authoring, "v1-backlog": backlog, "v1-client": client,
+        "v1-authoring": authoring, "v1-backlog": backlog, "v1-peers": peers, "v1-client": client,
     }
     targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}
     targets["web/assets/generated/pacing-modes.js"] = pacing_web

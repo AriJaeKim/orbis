@@ -35,6 +35,84 @@ work and sign out. It cannot manage links, relay work, request worktrees or brow
 Each worker has a dedicated parent on the receiver. Signing in again starts a new session
 without access to previous results. Cancel work on the receiver.
 
+## Set up a new computer
+
+Use this to let a linked Main send read-only project work to a new computer. Link the two computers
+first and exchange keys as described in [Signed peer requests](#signed-peer-requests). Run every
+command on the computer you are setting up. Main cannot change this setup.
+
+1. See what this computer has. Nothing is changed or started.
+
+   ```sh
+   fleet-watch onboard discover --json
+   ```
+
+2. Save the setup you want as `setup.json`. Take the folder names, model IDs and sender names from
+   step 1. Orbis never fills in a model for you.
+
+   ```json
+   {
+     "schema_version": 1,
+     "role": "receive_read_only",
+     "runners": [{"provider": "codex", "instance": "codex", "models": ["model-id-from-step-1"]}],
+     "projects": [{"root": "library", "repo": "github.com/example/library", "preferred_id": "library", "name": "Library"}],
+     "incoming": {"allow": true, "senders": ["main.example.ts.net"], "providers": ["codex"], "roots": ["library"], "portable": false, "schedules": false}
+   }
+   ```
+
+   Roles are `local_only`, `peer_only`, `send_only`, `receive_read_only` and `send_and_receive`.
+   `portable` allows tasks without a project. `schedules` allows scheduled work and failover leases.
+
+3. Review the plan. It lists every change, what needs your attention and what blocks the setup.
+
+   ```sh
+   fleet-watch onboard plan --file setup.json --json
+   ```
+
+4. Apply that exact plan. Applying it accepts the confirmations it lists. If anything relevant
+   changed since, nothing is applied and you review a new plan.
+
+   ```sh
+   fleet-watch onboard apply --file setup.json --expect <plan_hash> --json
+   ```
+
+5. On Main, check that a handoff would be accepted. This starts no work and costs nothing.
+
+   ```sh
+   fleet-watch onboard verify --target new-pc.example.ts.net --repo github.com/example/library \
+     --parent <thread-id> --provider codex --model <model-id> --dry-run --json
+   ```
+
+   A pass has `"eligible": true` and `"receiver_checked": true`. Otherwise `stage` and `blockers`
+   say what to fix. A pass describes this moment. Orbis checks again on a real handoff.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done |
+| 2 | Invalid input |
+| 3 | Blocked, or something changed |
+| 4 | Orbis is unavailable, or apply stopped partway |
+
+If apply stops partway, linked computers get no work from this one. Run the same command again to
+finish. To take permission back, set `role` to `local_only` and `incoming` to `{"allow": false}`,
+then plan and apply. New work is refused at once. Work already accepted continues, and projects stay.
+
+A saved setup only narrows access. A request also has to pass service sharing, project sharing, the
+provider and model limits and the load checks. The sender must sign it with the key you pinned. If
+you link that computer again, plan and apply again. While a setup is saved, linked computers cannot
+send messages to threads on this one. Settings sync still works. Computers without a saved setup
+keep their current behavior.
+
+Only GitHub repositories can be matched between computers. The repository of the folder has to match
+`repo`. Forks are different repositories.
+
+The local API is `GET /v1/onboarding/discover` and `POST /v1/onboarding/plan`, `/apply` and
+`/verify`. `GET /v1/peers?view=readiness` lists available runners under `agents` and earlier workers
+under `runs`. The setup is in `onboarding/policy.json` in the daemon state directory. Do not copy it
+to another computer. `fleet-watch doctor` reports `onboarding_not_configured`,
+`onboarding_receiving`, `onboarding_not_receiving`, `onboarding_incomplete` or
+`onboarding_policy_unavailable`.
+
 ## Send work
 
 For automatic placement, use a project-free parent, a portable task such as research,
@@ -61,6 +139,11 @@ worker model on the peer card, enter a task and click **Hand off** beside the pr
 The current thread supplies the parent ID. Its history stays local. The sender posts to
 `/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
 fails the request. The daemon never retries the work on a different computer.
+
+From MCP, call `delegate_task` with `target_node` set to a linked computer. The call needs an exact
+provider, model and `remote_project_id`. It is always read-only.
+Read-only Codex workers also run in folders that are not Git repositories. Codex workers that can
+write still need one.
 
 ## Main and backup configuration
 

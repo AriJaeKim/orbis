@@ -121,6 +121,10 @@ export const V1_ROUTES = Object.freeze({
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
+  postOnboardingApply: "/v1/onboarding/apply",
+  getOnboardingDiscover: "/v1/onboarding/discover",
+  postOnboardingPlan: "/v1/onboarding/plan",
+  postOnboardingVerify: "/v1/onboarding/verify",
   getPacing: "/v1/pacing",
   getPackRemovals: "/v1/pack-removals",
   postPackRemovals: "/v1/pack-removals",
@@ -353,20 +357,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getIntegrationsT3); },
   async getIntegrationsT3AttachmentsId<T>(request: Request<"GET", string, T>, id: string) {
     return request("GET", bind(V1_ROUTES.getIntegrationsT3AttachmentsId, id)); },
-  async getLicense<T>(request: Request<"GET", typeof V1_ROUTES.getLicense, T>) {
-    return request("GET", V1_ROUTES.getLicense); },
-  async postLicenseImport<T>(request: Request<"POST", typeof V1_ROUTES.postLicenseImport, T>) {
-    return request("POST", V1_ROUTES.postLicenseImport); },
   async getLive<T>(request: Request<"GET", typeof V1_ROUTES.getLive, T>) {
     return request("GET", V1_ROUTES.getLive); },
-  async putLocalLlmConfig<T>(request: Request<"PUT", typeof V1_ROUTES.putLocalLlmConfig, T>) {
-    return request("PUT", V1_ROUTES.putLocalLlmConfig); },
-  async postLocalLlmStart<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStart, T>) {
-    return request("POST", V1_ROUTES.postLocalLlmStart); },
-  async getLocalLlmStatus<T>(request: Request<"GET", typeof V1_ROUTES.getLocalLlmStatus, T>) {
-    return request("GET", V1_ROUTES.getLocalLlmStatus); },
-  async postLocalLlmStop<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStop, T>) {
-    return request("POST", V1_ROUTES.postLocalLlmStop); },
   async getLoopsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getLoopsCatalog, T>) {
     return request("GET", V1_ROUTES.getLoopsCatalog); },
   async postLoopsToggle<T>(request: Request<"POST", typeof V1_ROUTES.postLoopsToggle, T>) {
@@ -379,10 +371,6 @@ export const V1_CLIENT = Object.freeze({
     return request("DELETE", bind(V1_ROUTES.deleteMcpServersId, id)); },
   async patchMcpServersId<T>(request: Request<"PATCH", string, T>, id: string) {
     return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
-  async postMergeTrainBuild<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainBuild, T>) {
-    return request("POST", V1_ROUTES.postMergeTrainBuild); },
-  async postMergeTrainPlan<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainPlan, T>) {
-    return request("POST", V1_ROUTES.postMergeTrainPlan); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
@@ -395,6 +383,14 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postModelsProbe); },
   async getModelsRegistry<T>(request: Request<"GET", typeof V1_ROUTES.getModelsRegistry, T>) {
     return request("GET", V1_ROUTES.getModelsRegistry); },
+  async postOnboardingApply<T>(request: Request<"POST", typeof V1_ROUTES.postOnboardingApply, T>) {
+    return request("POST", V1_ROUTES.postOnboardingApply); },
+  async getOnboardingDiscover<T>(request: Request<"GET", typeof V1_ROUTES.getOnboardingDiscover, T>) {
+    return request("GET", V1_ROUTES.getOnboardingDiscover); },
+  async postOnboardingPlan<T>(request: Request<"POST", typeof V1_ROUTES.postOnboardingPlan, T>) {
+    return request("POST", V1_ROUTES.postOnboardingPlan); },
+  async postOnboardingVerify<T>(request: Request<"POST", typeof V1_ROUTES.postOnboardingVerify, T>) {
+    return request("POST", V1_ROUTES.postOnboardingVerify); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing); },
   async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {

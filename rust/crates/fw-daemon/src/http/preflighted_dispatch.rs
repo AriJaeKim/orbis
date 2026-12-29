@@ -125,8 +125,9 @@ pub(super) fn respond_preflighted(
     let needs_pacing = matches!(
         res,
         Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate | Resource::DispatchT3
+            | Resource::Onboarding(_)
     ) || (res == Resource::Delegates && head.method == "POST")
-        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=schedule" | "scope=handoff")));
+        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=schedule" | "scope=handoff" | peers::preflight::QUERY)));
     let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
     let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
         let state = match store.load() {

@@ -5,6 +5,7 @@ mod byte_budget;
 mod daemon_client;
 mod delegate_batch;
 mod delegate_lineage;
+mod delegate_target;
 pub mod delegate_tools;
 mod dispatch_evaluate;
 mod environment_link;

@@ -42,6 +42,8 @@ include!("../balance_tests.rs");
 include!("write_placement.rs");
 include!("../peer_config_sync_tests.rs");
 include!("../peer_verify_tests.rs");
+include!("../onboarding_tests.rs");
+include!("../onboarding_verify_tests.rs");
 include!("peer_svid_estop.rs");
 include!("peer_reconciliation.rs");
 include!("../route_pipeline_tests.rs");

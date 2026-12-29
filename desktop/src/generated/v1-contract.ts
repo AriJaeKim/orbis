@@ -77,6 +77,19 @@ export type {
   Scope, SessionResponse, Unrepairable
 } from "./v1-onboarding";
 import type {
+  OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt,
+  OnboardingVerifyRequest, OnboardingVerifyResponse, PeerReadinessView, PeerVerifyMode
+} from "./v1-peers";
+export type {
+  OnboardingApply, OnboardingApplyStatus, OnboardingChange, OnboardingChangeAction,
+  OnboardingDesired, OnboardingDiscovery, OnboardingIdentity, OnboardingIncoming, OnboardingModel,
+  OnboardingNotice, OnboardingPlan, OnboardingProject, OnboardingProjectAction,
+  OnboardingProjectCandidate, OnboardingProvider, OnboardingReceipt, OnboardingResolvedProject,
+  OnboardingRole, OnboardingRoot, OnboardingRunner, OnboardingRunnerCandidate, OnboardingRunnerKind,
+  OnboardingState, OnboardingVerifyRequest, OnboardingVerifyResponse, PeerCapacity, PeerReadiness,
+  PeerReadinessView, PeerRun, PeerRunner, PeerSharedProject, PeerVerifyMode
+} from "./v1-peers";
+import type {
   EngineLimits, ProjectPoolsResponse, SlotRefill
 } from "./v1-pools";
 export type {
@@ -196,7 +209,6 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
-export type PeerVerifyMode = "observe" | "require";
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -313,6 +325,9 @@ export type V1Requests = {
   postMessagesDeliveriesIdReplay: DeliveryReplayRequest;
   putMessagesLoopGuard: LoopGuardSettings;
   postMessagesIdAck: AckMessageRequest;
+  postOnboardingApply: OnboardingApply;
+  postOnboardingPlan: OnboardingDesired;
+  postOnboardingVerify: OnboardingVerifyRequest;
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
   postPairingDisconnect: PairingDisconnectRequest;
@@ -396,10 +411,15 @@ export type V1Responses = {
   getMessagesLoopGuard: LoopGuardResponse;
   putMessagesLoopGuard: LoopGuardResponse;
   postMessagesIdAck: AckMessageResponse;
+  postOnboardingApply: OnboardingReceipt;
+  getOnboardingDiscover: OnboardingDiscovery;
+  postOnboardingPlan: OnboardingPlan;
+  postOnboardingVerify: OnboardingVerifyResponse;
   postPairingApprove: PairingApproved;
   postPairingBegin: PairingGrant;
   postPairingDisconnect: PairingDisconnected;
   getPairingSessions: PairingSessions;
+  getPeers: PeerReadinessView | Record<string, unknown>;
   postPeersEstop: EstopStatus;
   postPreviewFetch: PreviewFetchResponse;
   postPreviewSnapshot: PreviewSnapshotResponse;

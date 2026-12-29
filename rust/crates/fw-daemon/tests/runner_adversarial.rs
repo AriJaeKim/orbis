@@ -250,6 +250,7 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
             "gpt-5.3-codex",
             "--sandbox",
             "read-only",
+            "--skip-git-repo-check",
             "-"
         ]
     );
