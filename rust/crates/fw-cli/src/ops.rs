@@ -29,6 +29,9 @@ Actions:
   standalone-cutover   GET  /v1/standalone/cutover
   dispatch-evaluate    POST /v1/dispatch/evaluate (--body JSON)
   dispatch-ledger      GET  /v1/dispatch/ledger
+  hygiene-status       GET  /v1/hygiene/status
+  hygiene-config       PATCH /v1/hygiene/config (--body JSON)
+  hygiene-run          POST /v1/hygiene/run (--body JSON)
   t3-status            GET  /v1/integrations/t3
   t3-outputs           GET  /v1/integrations/t3/outputs
   t3-quota             GET  /v1/integrations/t3/quota-source
@@ -60,7 +63,7 @@ Actions:
 
 Options:
   --id ID              Resource identifier (thread or numeric trace ID, as listed above)
-  --body JSON          JSON request payload (for POST/PUT actions)
+  --body JSON          JSON request payload (for POST/PUT/PATCH actions)
   --skill-dir DIR      Fleet Watch data directory
   --endpoint URL       Loopback daemon URL override
   --json               Emit pretty-printed JSON";
@@ -68,6 +71,9 @@ Options:
 /// Actions whose refusal prints the daemon's reason code.
 fn coded_route(action: &str) -> Option<(&'static str, &'static str)> {
     Some(match action {
+        "hygiene-status" => ("GET", "/v1/hygiene/status"),
+        "hygiene-config" => ("PATCH", "/v1/hygiene/config"),
+        "hygiene-run" => ("POST", "/v1/hygiene/run"),
         "peer-identity" => ("GET", "/v1/peers/identity"),
         "peer-host" => ("POST", "/v1/peers/identity/host"),
         "peer-pin" => ("POST", "/v1/peers/identity/pin"),
@@ -240,7 +246,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         return invalid_args("cannot safely delete traces for an ambiguous --id", as_json);
     }
     let dir = skill_dir.map(PathBuf::from).unwrap_or_else(default_skill_dir);
-    let timeout = if action.starts_with("merge-train-") { MERGE_TRAIN_TIMEOUT } else { REQUEST_TIMEOUT };
+    let timeout = if action.starts_with("merge-train-") || action == "hygiene-run" { MERGE_TRAIN_TIMEOUT } else { REQUEST_TIMEOUT };
 
     let (port, token) = match credentials(&dir, port_override) {
         Ok(creds) => creds,

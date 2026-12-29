@@ -42,6 +42,9 @@ pub(super) fn respond(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
+    if matches!(res, Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig) {
+        return crate::build_hygiene::respond(effective_daemon_dir, head);
+    }
     let panel_dir = || panels::state_dir(rw, live_services, modular_choices, rag_policy);
     use crate::slot_refill_publisher::live::pools;
     let pool_services = pools::Services {

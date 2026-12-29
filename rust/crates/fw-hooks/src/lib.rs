@@ -1,6 +1,7 @@
 //! `fw-hooks`: native Fleet Watch hook and statusline implementations.
 
 pub mod auto_refill;
+pub mod post_build_hygiene;
 pub mod child_checkpoint;
 pub mod cli;
 pub mod core_compat;

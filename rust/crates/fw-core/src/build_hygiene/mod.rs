@@ -1,0 +1,184 @@
+//! Opt-in cleanup of linked checkouts and Cargo output under explicit parent directories.
+mod config;
+mod rust_targets;
+#[cfg(test)]
+mod tests;
+mod worktrees;
+
+pub use config::Config;
+use config::{check_entry, checked};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+pub const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    All,
+    Worktrees,
+    Targets,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct BuildHygieneReport {
+    pub dry_run: bool,
+    pub before_free_bytes: Option<u64>,
+    pub after_free_bytes: Option<u64>,
+    pub reclaimed_bytes: u64,
+    pub removed_worktrees: Vec<PathBuf>,
+    pub removed_targets: Vec<PathBuf>,
+    pub candidates: Vec<PathBuf>,
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+fn reject(message: &'static str) -> io::Error {
+    io::Error::other(message)
+}
+
+#[derive(Default)]
+struct Inventory {
+    bytes: u64,
+    locks: Vec<fs::File>,
+    cargo: bool,
+}
+
+fn inspect(path: &Path, minutes: u64, target: bool) -> io::Result<Inventory> {
+    let mut inventory = Inventory::default();
+    let age = Duration::from_secs(minutes * 60);
+    let mut pending = vec![path.to_owned()];
+    checked(path)?;
+    while let Some(item) = pending.pop() {
+        let meta = fs::symlink_metadata(&item)?;
+        check_entry(&item, &meta)?;
+        if !SystemTime::now()
+            .duration_since(meta.modified()?)
+            .is_ok_and(|elapsed| elapsed >= age)
+        {
+            return Err(reject("recent modification"));
+        }
+        let name = item.file_name().ok_or_else(|| reject("missing name"))?;
+        if item != path && name == ".git" && (target || item != path.join(".git")) {
+            return Err(reject("nested repository"));
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(item)? {
+                pending.push(entry?.path());
+            }
+        } else {
+            inventory.bytes = inventory.bytes.saturating_add(meta.len());
+            if name == ".cargo-lock"
+                || name == ".cargo-build-lock"
+                || name == ".cargo-artifact-lock"
+            {
+                inventory.locks.push(rust_targets::claim(&item)?);
+                inventory.cargo = true;
+            } else if name == ".rustc_info.json" && item.parent() == Some(path) {
+                inventory.cargo = true;
+            }
+        }
+    }
+    Ok(inventory)
+}
+
+impl BuildHygieneReport {
+    fn skip(&mut self, path: &Path, error: io::Error) {
+        self.skipped.push(Skipped {
+            path: path.into(),
+            reason: error.to_string(),
+        });
+    }
+    fn record(&mut self, path: &Path, bytes: u64, target: bool) {
+        if self.dry_run {
+            self.candidates.push(path.into());
+            return;
+        }
+        self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
+        if target {
+            self.removed_targets.push(path.into());
+        } else {
+            self.removed_worktrees.push(path.into());
+        }
+    }
+}
+
+/// The disk probe is per volume. The headline reading is the lowest available
+/// space across roots. An unknown reading never enables the shorter age limit.
+pub fn sweep(
+    config: &Config,
+    scope: Scope,
+    dry_run: bool,
+    free: impl Fn(&Path) -> Option<u64>,
+    stopped: impl Fn() -> bool,
+) -> io::Result<BuildHygieneReport> {
+    config.validate()?;
+    if !dry_run && !config.enabled {
+        return Err(reject("disabled"));
+    }
+    let minimum = || config.roots.iter().filter_map(|p| free(p)).min();
+    let mut report = BuildHygieneReport {
+        dry_run,
+        before_free_bytes: minimum(),
+        ..Default::default()
+    };
+    for root in &config.roots {
+        let age = if config.under_pressure(free(root)) {
+            config.low_disk_target_min_age_minutes
+        } else {
+            config.target_min_age_minutes
+        };
+        let entries = match fs::read_dir(root) {
+            Ok(items) => items,
+            Err(error) => {
+                report.skip(root, error);
+                continue;
+            }
+        };
+        for entry in entries {
+            if stopped() {
+                report.skip(root, reject("stopped"));
+                return Ok(report);
+            }
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    report.skip(root, error);
+                    continue;
+                }
+            };
+            match checked(&path) {
+                Ok(meta) if !meta.is_dir() => continue,
+                Err(error) => {
+                    report.skip(&path, error);
+                    continue;
+                }
+                _ => (),
+            }
+            if scope != Scope::Worktrees {
+                rust_targets::clean_old_rust_targets(&path, age, &stopped, &mut report);
+            }
+            if scope != Scope::Targets
+                && let Err(error) = worktrees::clean_old_worktrees(
+                    &path,
+                    config.worktree_min_age_minutes,
+                    &stopped,
+                    &mut report,
+                )
+            {
+                report.skip(&path, error);
+            }
+        }
+    }
+    report.after_free_bytes = minimum();
+    Ok(report)
+}

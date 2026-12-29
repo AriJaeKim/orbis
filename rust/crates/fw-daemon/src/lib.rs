@@ -14,6 +14,7 @@ pub mod attachments_routes;
 pub mod auto_policy;
 pub mod auto_router;
 mod auto_task_routing;
+mod build_hygiene;
 pub mod backlog;
 pub mod backlog_bookmarks;
 mod balance_input;

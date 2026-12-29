@@ -20,6 +20,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
     use TokenScope::{AdminControl, AdminDeploy, AdminEstop, HookIngest, McpTool, UiRead, WorkerDelegate};
     let read = matches!(method, "GET" | "HEAD");
     match res {
+        Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig => &[],
         Resource::Estop => &[AdminEstop],
         Resource::UpdaterStatus | Resource::UpdaterCheck | Resource::UpdaterRemove
         | Resource::UpdaterRestore | Resource::UpdaterRestart(_) => &[AdminDeploy],
@@ -130,6 +131,7 @@ pub(super) fn preflight_head<'a>(
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
     if matches!(res, Resource::Estop | Resource::HooksRepair | Resource::EfficiencyStatus
+        | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
         | Resource::EfficiencyApply | Resource::EfficiencyRollback | Resource::Onboarding(_)
         | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke)
         && (auth::peer_id(head).is_some()
@@ -144,6 +146,7 @@ pub(super) fn preflight_head<'a>(
     let bearer_only = matches!(
         res,
         Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
+            | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
             | Resource::WorktreePrune
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)

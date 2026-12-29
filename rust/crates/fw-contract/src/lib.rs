@@ -80,6 +80,7 @@ pub const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
+pub const HYGIENE_RUN: &str = "/v1/hygiene/run";
 const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
 const COACH_TICK: &str = "/v1/coach/tick";
 const COACH_LESSONS: &str = "/v1/coach/lessons";
@@ -108,6 +109,9 @@ const fn route(
 /// Canonical static paths only. Legacy web aliases and implicit HEAD are omitted.
 #[rustfmt::skip]
 pub const CANONICAL_V1_ROUTES: &[Route] = &[
+    route(GET, "/v1/hygiene/status", Operator, "Read build cleanup policy, disk space and last sweep", true),
+    route(POST, HYGIENE_RUN, Operator, "Preview or run build cleanup", true),
+    route("PATCH", "/v1/hygiene/config", Operator, "Update build cleanup roots and thresholds", true),
     route("GET", "/v1/estop", Operator, "Read the global emergency stop", true),
     route("POST", "/v1/estop", Operator, "Pause new work without interrupting existing runs", true),
     route("DELETE", "/v1/estop", Operator, "Resume admission of new work", true),

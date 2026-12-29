@@ -15,6 +15,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         return None;
     }
     Some(match res {
+        Resource::HygieneRun => WorkKind::Job,
+        Resource::HygieneStatus | Resource::HygieneConfig => return None,
         Resource::WebPrompt | Resource::AdHocThreads => WorkKind::Prompt,
         Resource::HarnessPrompt => WorkKind::Harness,
         Resource::Delegates => WorkKind::Delegate,

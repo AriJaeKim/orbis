@@ -40,6 +40,39 @@ fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
 fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Option<Value>) {
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
+    if route.path.starts_with("/v1/hygiene/") {
+        let media = |schema: Value| json!({"application/json":{"schema":schema}});
+        let minutes = json!({"type":"integer","minimum":0,"maximum":525600});
+        let config = json!({"type":"object","additionalProperties":false,"properties":{
+            "enabled":{"type":"boolean"},"roots":{"type":"array","maxItems":64,"items":{"type":"string"}},
+            "interval_minutes":{"type":"integer","minimum":1,"maximum":525600},
+            "worktree_min_age_minutes":minutes,"target_min_age_minutes":minutes,
+            "low_disk_target_min_age_minutes":minutes,"min_free_gb":{"type":"integer","minimum":0}
+        }});
+        let paths = json!({"type":"array","items":{"type":"string"}});
+        let bytes = json!({"type":["integer","null"],"minimum":0});
+        let report = json!({"type":"object","properties":{
+            "dry_run":{"type":"boolean"},"reason":{"type":"string"},
+            "before_free_bytes":bytes,"after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},
+            "removed_worktrees":paths,"removed_targets":paths,"candidates":paths,
+            "skipped":{"type":"array","items":{"type":"object","properties":{
+                "path":{"type":"string"},"reason":{"type":"string"}}}}
+        }});
+        return match route.method {
+            "GET" => read(media(json!({"type":"object","properties":{
+                "config":config,"last_report":{"anyOf":[report,{"type":"null"}]},
+                "disk_free_gb":{"type":["number","null"]},"estop":{"type":"boolean"},
+                "next_scheduled_sweep":{"type":["integer","null"]}
+            }}))),
+            "PATCH" => write(media(config.clone()),media(config)),
+            "POST" => write(media(json!({"type":"object","additionalProperties":false,
+                "required":["dry_run","scope","reason"],"properties":{
+                "dry_run":{"type":"boolean"},"scope":{"enum":["all","worktrees","targets"]},
+                "reason":{"type":"string","minLength":1,"maxLength":128}
+            }})),media(report)),
+            _ => unreachable!(),
+        };
+    }
     match (route.method, route.path) {
         ("GET", "/v1/analytics/fleet-scorecard") => read(content::<FleetScorecardResponse>(schemas)),
         ("GET", "/v1/analytics/export") => {

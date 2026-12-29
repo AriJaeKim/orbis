@@ -1,12 +1,13 @@
 //! Shared shim argument validation for execution and registration discovery.
 use crate::guards::{BRANCHES, COMMANDS, GuardCli, PATHS};
 use crate::{
-    child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
+    post_build_hygiene, child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
     write_security_scan,
 };
 use std::path::PathBuf;
 
 pub enum Mode {
+    PostBuildHygiene { config: Option<PathBuf>, skill_dir: Option<PathBuf> },
     Guard(GuardCli),
     UsageHook {
         skill_dir: PathBuf,
@@ -60,6 +61,12 @@ pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(
                 config: config?,
                 module: module.clone(),
             }))
+        }
+        post_build_hygiene::MODULE_NAME => {
+            if quiet || wrap || compact || (config.is_none() && skill_dir.is_none()) {
+                return None;
+            }
+            Some(Mode::PostBuildHygiene { config, skill_dir })
         }
         "usage_hook" => {
             if config.is_some() || quiet || wrap {

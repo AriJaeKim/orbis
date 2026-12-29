@@ -378,7 +378,7 @@ pub fn load_config(config_path: Option<&Path>, skill_dir: Option<&Path>) -> RagI
         .unwrap_or_default()
 }
 
-fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
+pub(crate) fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
     let (raw, _) = read_bytes_bounded(path, root, max_bytes);
     parse_strict(&raw?, strict_limits(max_bytes)).ok()
 }
@@ -733,7 +733,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn loopback_request(
+pub(crate) fn loopback_request(
     endpoint: &LocalApiEndpoint,
     method: &str,
     route: &str,

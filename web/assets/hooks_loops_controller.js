@@ -1,6 +1,5 @@
 /* FW Web Hooks & Curated Loops controller.
-   - Capability-driven rendering/editing for all 14 hook modes (no 3-guard filter).
-   - Custom-hook CRUD backed by the daemon's /v1/hook-timers store.
+   - Hook modes and custom hooks backed by the daemon's /v1/hook-timers store.
    - Curated loops: switches follow server enrollment (opted_in / effective_active) only, canonical
      daemon prompts, cadence + UTF-8 byte validation, one-shot Run Now, and custom loops rebuilt from /v1/schedules records (no local overrides).
    DOM output uses createElement/textContent only. */
@@ -78,6 +77,7 @@
     { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop, PreCompact, PostToolUse, SessionStart", capability: CAP_SELF_OPT_IN },
     { key: "child_checkpoint", label: "Child Checkpoint", event: "SessionStart, UserPromptSubmit, PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "lesson_prompt_inject", label: "Lesson Prompt Inject", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },
+    { key: "post_build_hygiene", label: "Post-build cleanup", event: "PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "usage_hook", label: "Usage Hook", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },
     { key: "rag_inject", label: "RAG Inject", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },
     { key: "dispatch_gate_hook", label: "Dispatch Gate", event: "PreToolUse", capability: CAP_CLIENT_INSTALL },

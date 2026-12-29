@@ -649,6 +649,7 @@ where
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     let mut restarting = false;
+    let _hygiene = (!options.shared_state).then(|| crate::build_hygiene::Worker::start(dir)).transpose()?;
     heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {
         heartbeat.tick();

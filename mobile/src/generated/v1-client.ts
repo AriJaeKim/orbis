@@ -82,6 +82,9 @@ export const V1_ROUTES = Object.freeze({
   postHooksRepair: "/v1/hooks/repair",
   getHooksWriteScan: "/v1/hooks/write-scan",
   putHooksWriteScan: "/v1/hooks/write-scan",
+  patchHygieneConfig: "/v1/hygiene/config",
+  postHygieneRun: "/v1/hygiene/run",
+  getHygieneStatus: "/v1/hygiene/status",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -267,7 +270,6 @@ export const V1_ROUTES = Object.freeze({
   getXWatch: "/v1/x-watch",
   patchXWatch: "/v1/x-watch",
 } as const);
-
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;

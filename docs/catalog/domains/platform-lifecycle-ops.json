@@ -1,5 +1,8 @@
 {
   "capabilities": {
+    "Build hygiene": [
+      "hygiene"
+    ],
     "Connectors": [
       "connectors"
     ],
@@ -29,6 +32,34 @@
   },
   "domain": "platform-lifecycle-ops",
   "entries": [
+    {
+      "id": "build-hygiene",
+      "status": "Live & Wired",
+      "summary": "**Build hygiene** · {status}. [Preview and enable cleanup](WORKTREE_HYGIENE.md) for merged agent checkouts and idle Cargo targets. The daemon checks disk pressure and accepts authenticated post-build sweeps from the optional PostToolUse hook.",
+      "title": "Build hygiene",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "crate::build_hygiene::Worker::start(dir)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "crate::build_hygiene::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/build_hygiene.rs",
+          "build_hygiene::sweep("
+        ],
+        [
+          "rust/crates/fw-hooks/src/main.rs",
+          "fw_hooks::post_build_hygiene::run("
+        ],
+        [
+          "rust/crates/fw-hooks/src/post_build_hygiene.rs",
+          "fw_contract::HYGIENE_RUN"
+        ]
+      ]
+    },
     {
       "id": "restart-when-idle",
       "status": "Live & Wired",

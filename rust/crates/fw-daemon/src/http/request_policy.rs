@@ -90,6 +90,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
+        Resource::HygieneStatus => ALLOW,
+        Resource::HygieneRun => "POST",
+        Resource::HygieneConfig => "PATCH",
         Resource::WorktreePrune => "POST",
         Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
@@ -366,6 +369,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::HygieneRun | Resource::HygieneConfig => crate::build_hygiene::LIMIT,
         Resource::ModelDrift(route) => route.max_body_bytes(),
         Resource::Onboarding(route) => route.max_body_bytes(),
         Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) => workspace_routes::MEMORY_BODY_BYTES,
