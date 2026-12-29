@@ -12,6 +12,11 @@ from file_size.state import Snapshot
 
 
 class Inputs(unittest.TestCase):
+    def test_repository_snapshot_walk(self):
+        snapshot = Snapshot.read(Tree("HEAD"), POLICY_DATA)
+        self.assertEqual(snapshot.caps["web/index.html"], 500)
+        self.assertEqual(snapshot.lines.keys(), snapshot.caps.keys())
+
     def test_real_seed_and_yaml(self):
         # General CI checks out one commit. The gate always fetches the full history.
         if subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"]).strip() == b"true":
