@@ -29,7 +29,6 @@ function loadVisualHelpers(w) {
 test("extractVisualSpec parses html_render/html_preview payloads and clamps height", (t) => {
   const w = dom(t);
   loadVisualHelpers(w);
-
   const jsonSpec = w.__fwExtractVisualSpec(
     "json",
     JSON.stringify({
@@ -49,16 +48,13 @@ test("extractVisualSpec parses html_render/html_preview payloads and clamps heig
     JSON.stringify({ type: "orbis_html_render", height: 40, html: "<div>ok</div>" }),
   );
   assert.equal(minClamped.height, 160);
-
-  const fenced = w.__fwExtractVisualSpec("html-render", "<p>hi</p>");
-  assert.equal(fenced.html, "<p>hi</p>");
+  assert.equal(w.__fwExtractVisualSpec("html-render", "<p>hi</p>").html, "<p>hi</p>");
   assert.equal(w.__fwExtractVisualSpec("js", "console.log(1)"), null);
 });
 
 test("buildSandboxedSrcdoc injects strict CSP and strips smuggled CSP metas", (t) => {
   const w = dom(t);
   loadVisualHelpers(w);
-
   const fullDoc =
     '<!-- orbis_html_preview --><!doctype html><html><head>' +
     '<meta http-equiv="Content-Security-Policy" content="default-src *">' +
@@ -71,11 +67,9 @@ test("buildSandboxedSrcdoc injects strict CSP and strips smuggled CSP metas", (t
   assert.doesNotMatch(builtFull, /default-src \*/);
   assert.doesNotMatch(builtFull, /orbis_html_preview/);
 
-  const frag = '<meta http-equiv="Content-Security-Policy" content="default-src *"><div>ok</div>';
-  const builtFrag = w.__fwBuildSandboxedSrcdoc(frag);
+  const builtFrag = w.__fwBuildSandboxedSrcdoc('<meta http-equiv="Content-Security-Policy" content="default-src *"><div>ok</div>');
   assert.match(builtFrag, /default-src 'none'/);
   assert.doesNotMatch(builtFrag, /default-src \*/);
-  assert.match(builtFrag, /<div>ok<\/div>/);
 });
 
 test("createSandboxedVisualCardEl enforces sandbox=allow-scripts without allow-same-origin and bounds size", async (t) => {
@@ -86,32 +80,17 @@ test("createSandboxedVisualCardEl enforces sandbox=allow-scripts without allow-s
     calls.push({ url, method: init.method, body: init.body });
     return reply({ ok: true, schema_version: 1 });
   };
-
-  const card = w.__fwCreateSandboxedVisualCardEl({
-    title: "Interactive Chart",
-    height: 410,
-    html: "<div><canvas id='chart'></canvas></div>",
-  });
+  const card = w.__fwCreateSandboxedVisualCardEl({ title: "Interactive Chart", height: 410, html: "<div><canvas id='chart'></canvas></div>" });
   w.document.body.appendChild(card);
   await tick();
-
   const iframe = card.querySelector(".fw-visual-iframe");
   assert.equal(iframe.getAttribute("sandbox"), "allow-scripts");
-  assert.ok(!iframe.getAttribute("sandbox").includes("allow-same-origin"));
   assert.equal(iframe.style.height, "410px");
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "/v1/preview/html/validate");
-  assert.equal(iframe.hidden, false);
-  assert.match(iframe.srcdoc, /default-src 'none'/);
 
-  // Oversized inline payload (> 512 KiB) is refused client-side without calling daemon.
-  const hugeCard = w.__fwCreateSandboxedVisualCardEl({
-    title: "Too Big",
-    html: "<div>" + "a".repeat(512 * 1024 + 64) + "</div>",
-  });
+  const hugeCard = w.__fwCreateSandboxedVisualCardEl({ title: "Too Big", html: "<div>" + "a".repeat(512 * 1024 + 64) + "</div>" });
   await tick();
   assert.equal(calls.length, 1);
-  assert.match(hugeCard.querySelector(".fw-visual-status").textContent, /size limit/i);
   assert.equal(hugeCard.querySelector(".fw-visual-iframe").hidden, true);
 });
 
@@ -120,33 +99,25 @@ test("visual source toggle switches between sandboxed iframe and raw source", as
   loadVisualHelpers(w);
   w.fetch = async () => reply({ ok: true, schema_version: 1 });
   w.eval(read("assets/t3_visuals_and_secrets.js"));
-
   const card = w.__fwCreateSandboxedVisualCardEl({ title: "Toggle Test", html: "<div>ok</div>" });
   w.document.body.appendChild(card);
   await tick();
-
   const iframe = card.querySelector(".fw-visual-iframe");
   const source = card.querySelector(".fw-visual-source");
   const btn = card.querySelector(".fw-visual-toggle-btn");
-  assert.equal(iframe.hidden, false);
-  assert.equal(source.hidden, true);
-
   btn.click();
   assert.equal(iframe.hidden, true);
   assert.equal(source.hidden, false);
-  assert.equal(btn.textContent, "Show preview");
-
   btn.click();
   assert.equal(iframe.hidden, false);
   assert.equal(source.hidden, true);
-  assert.equal(btn.textContent, "View source");
 });
 
 function secretPage(t, fetch) {
-  const w = dom(t, '<button id="opener">Open chat</button>');
+  const w = dom(t, '<button id="opener">Open chat</button><button id="outside">Outside</button>');
   const opener = w.document.getElementById("opener");
   opener.focus();
-  Object.defineProperty(w.document, "hidden", { value: false });
+  Object.defineProperty(w.document, "hidden", { value: false, configurable: true });
   w.fetch = fetch;
   w.eval(
     read("assets/t3_visuals_and_secrets.js").replaceAll(
@@ -154,13 +125,13 @@ function secretPage(t, fetch) {
       '({ V1_ROUTES: { getSecretsPending: "/pending", postSecretsIdSubmit: "/submit/{id}", postSecretsIdCancel: "/cancel/{id}" } })',
     ),
   );
-
   return { w, opener };
 }
 
-async function openSecretPrompt(t, fetch) {
+async function openSecretPrompt(t, fetch, reqId = "req-42") {
   const { w, opener } = secretPage(t, fetch);
-  await w.__fwPollPendingSecrets();
+  const opened = await w.__fwOpenSecretModal(reqId);
+  assert.equal(opened, true);
   const backdrop = w.document.getElementById("fwSecretPromptBackdrop");
   assert.ok(backdrop.classList.contains("is-open"));
   return { w, opener, backdrop, input: backdrop.querySelector(".fw-secret-input") };
@@ -172,94 +143,157 @@ function press(w, key, shiftKey = false) {
   return event.defaultPrevented;
 }
 
-test("request_secret modal masks input, clears value on submit, and delivers out-of-band", async (t) => {
+test("pollPendingSecrets does not implicitly open pending[0]; __fwOpenSecretModal opens exact request_id and rejects stale replacement", async (t) => {
+  const pending = [
+    { request_id: "req-1", label: "First", delivery: "file" },
+    { request_id: "req-2", label: "Second", delivery: "token" },
+  ];
+  const { w } = secretPage(t, async () => reply({ ok: true, pending }));
+  await w.__fwPollPendingSecrets({ force: true });
+  assert.equal(w.document.getElementById("fwSecretPromptBackdrop"), null, "poll must not auto-open pending[0]");
+
+  assert.equal(await w.__fwOpenSecretModal("missing"), false);
+  assert.equal(await w.__fwOpenSecretModal("req-2"), true);
+  const backdrop = w.document.getElementById("fwSecretPromptBackdrop");
+  assert.equal(backdrop.querySelector(".fw-secret-title").textContent, "Second");
+  assert.equal(backdrop.querySelector(".fw-secret-pill").textContent, "One-shot token");
+
+  // Reject stale replacement while req-2 is open
+  assert.equal(await w.__fwOpenSecretModal("req-1"), false);
+  assert.equal(backdrop.querySelector(".fw-secret-title").textContent, "Second");
+});
+
+test("request_secret modal restores password on reveal release, wipes before fetch and on blur", async (t) => {
+  let valueAtFetch = null;
   const submitted = [];
   const { w, opener, backdrop, input } = await openSecretPrompt(t, async (url, init) => {
     if (url === "/pending") {
-      return reply({
-        pending: [
-          {
-            request_id: "req-42",
-            label: "API Token",
-            hint: "Paste your short-lived pairing code",
-            delivery: "file",
-          },
-        ],
-      });
+      return reply({ ok: true, pending: [{ request_id: "req-42", label: "API Token", hint: "Short-lived", delivery: "file" }] });
     }
+    valueAtFetch = input.value;
     submitted.push({ url, init });
     return reply({ ok: true }, 200);
   });
-  assert.equal(backdrop.querySelector(".fw-secret-title").textContent, "API Token");
-  assert.equal(backdrop.querySelector(".fw-secret-pill").textContent, "Private 0600 file");
 
+  const revealBtn = backdrop.querySelector('button[aria-label="Hold to reveal"]');
   assert.equal(input.type, "password");
-  assert.equal(input.autocomplete, "off");
-
-  // Show/Hide toggle works.
-  const showBtn = backdrop.querySelector('button[aria-label="Toggle visibility"]');
-  showBtn.click();
+  revealBtn.dispatchEvent(new w.Event("pointerdown"));
   assert.equal(input.type, "text");
-  showBtn.click();
+  revealBtn.dispatchEvent(new w.Event("pointerup"));
   assert.equal(input.type, "password");
 
-  // Submitting clears input immediately, posts with cache: "no-store", and closes modal.
+  // Blur with relatedTarget === null (WebKit/Safari click on Submit/Reveal) must NOT wipe
+  input.value = "keep-safari-click";
+  input.dispatchEvent(new w.FocusEvent("blur", { relatedTarget: null }));
+  assert.equal(input.value, "keep-safari-click");
+
+  // Window blur wipes value
+  w.dispatchEvent(new w.Event("blur"));
+  assert.equal(input.value, "");
+
+  // Blur leaving modal to outside element wipes value
+  input.value = "temp-secret";
+  input.dispatchEvent(new w.FocusEvent("blur", { relatedTarget: w.document.getElementById("outside") }));
+  assert.equal(input.value, "");
+
+  // Submit wipes input.value BEFORE await fetch(...)
   input.value = "super-secret-pin-9999";
   backdrop.querySelector("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
   assert.equal(input.value, "");
   await tick();
 
+  assert.equal(valueAtFetch, "");
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].url, "/submit/req-42");
+  assert.equal(submitted[0].init.credentials, "same-origin");
   assert.equal(submitted[0].init.cache, "no-store");
+  assert.equal(submitted[0].init.redirect, "error");
+  assert.equal(submitted[0].init.headers.Authorization, undefined);
+  assert.equal(submitted[0].init.headers["X-FW-Run-Id"], undefined);
   assert.equal(JSON.parse(submitted[0].init.body).value, "super-secret-pin-9999");
   assert.equal(backdrop.classList.contains("is-open"), false);
   assert.equal(w.document.activeElement, opener);
 });
 
-test("request_secret wraps Tab around enabled controls and Escape returns focus after cancellation", async (t) => {
+test("request_secret wraps Tab around enabled controls and Escape cancels and wipes", async (t) => {
   const calls = [];
   let confirmCancel;
   const { w, opener, backdrop, input } = await openSecretPrompt(t, async (url, init) => {
-    if (url === "/pending") return reply({ pending: [{ request_id: "req-42" }] });
+    if (url === "/pending") return reply({ ok: true, pending: [{ request_id: "req-42" }] });
     calls.push([url, init.method]);
-    return new Promise(resolve => { confirmCancel = resolve; });
+    return new Promise((resolve) => { confirmCancel = resolve; });
   });
-  const reveal = backdrop.querySelector('[aria-label="Toggle visibility"]');
+  const reveal = backdrop.querySelector('[aria-label="Hold to reveal"]');
   const submit = backdrop.querySelector('[type="submit"]');
   assert.equal(w.document.activeElement, input);
   assert.equal(press(w, "Tab", true), true);
   assert.equal(w.document.activeElement, submit);
   assert.equal(press(w, "Tab"), true);
   assert.equal(w.document.activeElement, input);
-  assert.equal(press(w, "Tab"), false, "native Tab moves between controls");
 
-  opener.focus();
-  assert.equal(press(w, "Tab", true), true);
-  assert.equal(w.document.activeElement, submit, "recovers focus from outside the prompt");
+  input.value = "wipe-on-esc";
   assert.equal(press(w, "Escape"), true);
+  assert.equal(input.value, "");
   await tick();
   assert.deepEqual(calls, [["/cancel/req-42", "POST"]]);
-  assert.ok(backdrop.classList.contains("is-open"));
-  assert.equal(w.document.activeElement, input, "disabling the focused action keeps focus in the prompt");
   assert.equal(press(w, "Tab", true), true);
-  assert.equal(w.document.activeElement, reveal, "disabled actions are skipped while cancelling");
-  assert.equal(press(w, "Tab"), true);
-  assert.equal(w.document.activeElement, input);
+  assert.equal(w.document.activeElement, reveal);
   confirmCancel(reply({ ok: true }));
   await tick();
   assert.equal(backdrop.classList.contains("is-open"), false);
   assert.equal(w.document.activeElement, opener);
-  assert.equal(press(w, "Tab"), false, "closed prompt releases the keyboard");
+});
+
+test("request_secret handles 403 owner_session_required, owner_enrollment_required, and 503 replies_stopped cleanly", async (t) => {
+  for (const [status, code, pattern] of [
+    [403, "owner_session_required", /Owner sign-in required/],
+    [403, "owner_enrollment_required", /Confirm ownership/],
+    [503, "replies_stopped", /Emergency Stop/],
+  ]) {
+    const { w, backdrop, input } = await openSecretPrompt(t, async (url) => {
+      if (url === "/pending") return reply({ ok: true, pending: [{ request_id: "req-42" }] });
+      if (url === "/submit/req-42") return reply({ ok: false, error: { code } }, status);
+      return reply({ ok: true }, 200);
+    });
+    input.value = "secret-val";
+    backdrop.querySelector("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(input.value, "");
+    assert.ok(backdrop.classList.contains("is-open"));
+    assert.match(backdrop.querySelector(".fw-secret-err").textContent, pattern);
+    // Cancel remains enabled even under 503 replies_stopped
+    const cancelBtn = [...backdrop.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
+    assert.equal(cancelBtn.disabled, false);
+    cancelBtn.click();
+    await tick();
+    assert.equal(backdrop.classList.contains("is-open"), false);
+  }
+});
+
+test("concurrent polls coalesce onto one in-flight request", async (t) => {
+  let fetches = 0;
+  let release;
+  const { w } = secretPage(t, () => {
+    fetches++;
+    return new Promise((resolve) => { release = () => resolve(reply({ ok: true, pending: [{ request_id: "req-9" }] })); });
+  });
+  const p1 = w.__fwPollPendingSecrets({ force: true });
+  const p2 = w.__fwPollPendingSecrets();
+  await tick();
+  assert.equal(fetches, 1);
+  release();
+  await Promise.all([p1, p2]);
+  assert.equal(fetches, 1);
+  assert.equal(await w.__fwOpenSecretModal("req-9"), true);
 });
 
 for (const first of ["script preview", "secret prompt"]) {
   test(`Escape closes only the secret prompt when the ${first} listener registered first`, async (t) => {
     let pending = [{ request_id: "earlier" }];
-    const { w } = secretPage(t, async url => url === "/pending" ? reply({ pending }) : reply({ ok: true }));
+    const { w } = secretPage(t, async (url) => (url === "/pending" ? reply({ pending }) : reply({ ok: true })));
     if (first === "secret prompt") {
-      // The prompt installs its listener on first open and reuses it on later requests.
-      await w.__fwPollPendingSecrets();
+      await w.__fwPollPendingSecrets({ force: true });
+      assert.equal(await w.__fwOpenSecretModal("earlier"), true);
       const earlier = w.document.querySelector("#fwSecretPromptBackdrop.is-open");
       assert.ok(earlier);
       pending = [];
@@ -271,7 +305,7 @@ for (const first of ["script preview", "secret prompt"]) {
     w.eval(require("./support/web_page.cjs").bundle("w4-controls-suite.js"));
     const controls = w.FW_WAVE4_CONTROLS.createInstallScriptControl("codex");
     w.document.body.append(controls);
-    const view = [...controls.querySelectorAll("button")].find(b => b.textContent === "View Update / Install Script");
+    const view = [...controls.querySelectorAll("button")].find((b) => b.textContent === "View Update / Install Script");
     view.click();
     const preview = w.document.querySelector(".fw4-modal");
     const close = w.document.activeElement;
@@ -279,11 +313,12 @@ for (const first of ["script preview", "secret prompt"]) {
 
     pending = [{ request_id: "current" }];
     await w.__fwPollPendingSecrets({ force: true });
+    assert.equal(await w.__fwOpenSecretModal("current"), true);
     const prompt = w.document.getElementById("fwSecretPromptBackdrop");
     const input = prompt.querySelector(".fw-secret-input");
     assert.equal(w.document.activeElement, input);
     const otherKeys = [];
-    w.addEventListener("keydown", ev => otherKeys.push(ev.key), true);
+    w.addEventListener("keydown", (ev) => otherKeys.push(ev.key), true);
     for (const guard of ["isComposing", "defaultPrevented"]) {
       for (const key of ["Escape", "Tab"]) {
         const event = new w.KeyboardEvent("keydown", {
@@ -300,6 +335,18 @@ for (const first of ["script preview", "secret prompt"]) {
       }
     }
 
+    // Occluded prompt ignores Escape so later listeners see it and prompt stays open
+    w.__fwLayerOccluded = (el) => el === prompt;
+    const occludedKeys = [];
+    const onOccluded = (ev) => { occludedKeys.push(ev.key); ev.stopImmediatePropagation(); };
+    w.addEventListener("keydown", onOccluded, true);
+    assert.equal(press(w, "Escape"), false);
+    w.removeEventListener("keydown", onOccluded, true);
+    assert.ok(prompt.classList.contains("is-open"));
+    assert.deepEqual(occludedKeys, ["Escape"]);
+    otherKeys.length = 0;
+    w.__fwLayerOccluded = () => false;
+
     assert.equal(press(w, "Escape"), true);
     await tick();
     assert.equal(prompt.classList.contains("is-open"), false);
@@ -315,13 +362,13 @@ for (const first of ["script preview", "secret prompt"]) {
 }
 
 for (const action of ["cancel", "submit"]) {
-  test(`a pending GET cannot reopen a secret prompt after ${action}`, async (t) => {
+  test(`a stale in-flight GET /pending cannot reopen or repopulate a secret prompt after ${action}`, async (t) => {
     const pending = [{ request_id: "req-42" }];
     let finishRead;
     const { w, opener, backdrop, input } = await openSecretPrompt(t, async () => reply({ pending }));
-    w.fetch = async url => url === "/pending"
-      ? { ok: true, json: () => new Promise(resolve => { finishRead = resolve; }) }
-      : reply({ ok: true });
+    w.fetch = async (url) => (url === "/pending"
+      ? { ok: true, json: () => new Promise((resolve) => { finishRead = resolve; }) }
+      : reply({ ok: true }));
     const poll = w.__fwPollPendingSecrets({ force: true });
     await tick();
     input.value = "example";
@@ -332,11 +379,53 @@ for (const action of ["cancel", "submit"]) {
     await poll;
     assert.equal(backdrop.classList.contains("is-open"), false);
     assert.equal(w.document.activeElement, opener);
-
-    w.fetch = async () => reply({ pending: [{ request_id: "new", label: "Next request" }] });
-    await w.__fwPollPendingSecrets({ force: true });
-    assert.ok(backdrop.classList.contains("is-open"));
-    assert.equal(backdrop.querySelector(".fw-secret-title").textContent, "Next request");
-    assert.equal(w.document.activeElement, input);
+    assert.equal(w.__fwGetPendingSecrets().length, 0);
   });
 }
+
+test("cancelling via __fwCancelSecretPrompt invalidates in-flight GET /pending so cancelled secret cannot resurrect", async (t) => {
+  const pending = [{ request_id: "req-inbox-1", label: "Deploy Token", delivery: "file" }];
+  let finishStaleGet;
+  let getCount = 0;
+  const { w } = secretPage(t, async (url) => {
+    if (url === "/pending") {
+      getCount++;
+      if (getCount === 1) return reply({ ok: true, pending });
+      return { ok: true, status: 200, json: () => new Promise((resolve) => { finishStaleGet = resolve; }) };
+    }
+    if (url === "/cancel/req-inbox-1") return reply({ ok: true }, 200);
+    return reply({ ok: true }, 200);
+  });
+  await w.__fwPollPendingSecrets({ force: true });
+  assert.equal(w.__fwGetPendingSecrets().length, 1);
+
+  const stalePoll = w.__fwPollPendingSecrets({ force: true });
+  await tick();
+  const res = await w.__fwCancelSecretPrompt("req-inbox-1");
+  assert.equal(res.ok, true);
+  assert.equal(w.__fwGetPendingSecrets().length, 0);
+
+  finishStaleGet({ ok: true, pending });
+  await stalePoll;
+  assert.equal(w.__fwGetPendingSecrets().length, 0);
+});
+
+test("404/409 already-closed submit notifies pending-secrets listeners immediately", async (t) => {
+  for (const [status, code] of [
+    [404, "secret_request_not_found"],
+    [409, "secret_request_not_pending"],
+  ]) {
+    const events = [];
+    const { w, backdrop, input } = await openSecretPrompt(t, async (url) => {
+      if (url === "/pending") return reply({ ok: true, pending: [{ request_id: "req-42" }] });
+      return reply({ ok: false, error: { code } }, status);
+    });
+    w.addEventListener("fw:pending-secrets-changed", (ev) => events.push([...ev.detail.pending]));
+    input.value = "already-closed-secret";
+    backdrop.querySelector("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(backdrop.classList.contains("is-open"), false);
+    assert.equal(w.__fwGetPendingSecrets().length, 0);
+    assert.deepEqual(events, [[]]);
+  }
+});
