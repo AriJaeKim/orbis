@@ -939,11 +939,7 @@ test("409 estop_changed, 5xx, and invalid 2xx mutations lock Resume until reconc
   const cases = [
     ["409 estop_changed", () => jsonRes(409, { error: { code: "estop_changed" } })],
     ["502 bad gateway", () => jsonRes(502, { error: "bad_gateway" })],
-    ["200 truncated JSON", () => ({
-      ok: true,
-      status: 200,
-      json: async () => { throw new SyntaxError("Unexpected end of JSON input"); },
-    })],
+    ["200 truncated JSON", () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } })],
     ["200 missing active flag", () => jsonRes(200, { ok: true })],
   ];
   for (const [label, reply] of cases) {
@@ -952,20 +948,12 @@ test("409 estop_changed, 5xx, and invalid 2xx mutations lock Resume until reconc
     let getCount = 0;
     const reconciliation = Promise.withResolvers();
     const { controller: ctrl } = loadEstopRuntime().fwEstopBanner.mount({
-      document: dom.document,
-      routes,
-      autoRefresh: false,
-      confirm: () => true,
+      document: dom.document, routes, autoRefresh: false, confirm: () => true,
       fetch: async (url, opts) => {
         if (opts.method === "GET") {
-          getCount += 1;
-          if (getCount === 1) return jsonRes(200, { active: true, ...stopIdentity });
-          return reconciliation.promise;
+          return (++getCount === 1) ? jsonRes(200, { active: true, ...stopIdentity }) : reconciliation.promise;
         }
-        if (opts.method === "DELETE") {
-          deleteCalls.push(url);
-          return reply();
-        }
+        if (opts.method === "DELETE") deleteCalls.push(url);
         return reply();
       },
     });
@@ -985,13 +973,8 @@ test("409 estop_changed, 5xx, and invalid 2xx mutations lock Resume until reconc
     await flush();
     assert.equal(deleteCalls.length, 1, label + " must not issue a second DELETE");
 
-    reconciliation.resolve(jsonRes(200, {
-      active: true,
-      activated_at: "2026-12-22T05:20:00Z",
-      activated_by: "replacement",
-    }));
-    await flush();
-    await flush();
+    reconciliation.resolve(jsonRes(200, { active: true, activated_at: "2026-12-22T05:20:00Z", activated_by: "replacement" }));
+    await flush(); await flush();
     assert.equal(ctrl.getState().unconfirmed, false, label + " clears unconfirmed after GET");
     assert.equal(ctrl.getState().activated_by, "replacement", label);
     assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, false, label + " re-enables Resume after GET");
