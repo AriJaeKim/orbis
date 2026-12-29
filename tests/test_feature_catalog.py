@@ -250,7 +250,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertIn("### Known scope limits & local-only controls", section)
         for advisory in manifest.get("advisories", ()):
             for item in advisory["items"]:
-                self.assertIn(f"`{item}`", section)
+                self.assertIn(f"`{item.lstrip('/')}`", section)
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 
     def test_reality_section_only_drift(self):

@@ -6,7 +6,7 @@
 use super::{auth, transport::VerifiedTransport, *};
 use crate::{
     approval_inbox::{self, ApprovalInboxStore},
-    auth_store::owner::{OwnerSession, checked_owner},
+    auth_store::owner::{OwnerSession, can_have_owner, checked_owner},
     live_routes::LiveServices,
     t3_chat::ws::human::HumanSession,
     t3_pending::{self, BridgeError, OwnerContext, T3Pending},
@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub(super) const MAX_RESPOND_BODY_BYTES: usize = 32 * 1024;
 pub(super) const MAX_CHECK_BODY_BYTES: usize = 1024;
 const MAX_JSON_DEPTH: usize = 16;
+/// No owner is confirmed and this build cannot confirm one.
+const OWNER_CONFIRMATION_UNAVAILABLE: &str = "owner_confirmation_unavailable";
 
 /// One request and what the server itself knows about its sender.
 pub(super) struct Caller<'a> {
@@ -61,7 +63,8 @@ impl Caller<'_> {
             | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_) => {
                 self.shape().and_then(|()| self.owner()).map(drop)
             }
-            Resource::SecretsRequest | Resource::SecretsConsume(_) => self.local_requester(),
+            Resource::SecretsRequest => self.local_requester().and_then(|()| self.answerable()),
+            Resource::SecretsConsume(_) => self.local_requester(),
             _ => Ok(()),
         };
         checked.map_err(|mut response| {
@@ -127,6 +130,14 @@ impl Caller<'_> {
 
     pub(super) fn is_owner(&self) -> bool {
         self.owner().is_ok()
+    }
+
+    /// Refuse a new secret prompt that no owner could answer, before it takes a waiter or a place
+    /// in the queue. Answering still needs [`Self::owner`].
+    fn answerable(&self) -> Result<(), Response> {
+        let answerable = self.head.method != "POST"
+            || self.auth_root.is_some_and(|root| can_have_owner(root, self.environment).unwrap_or(false));
+        if answerable { Ok(()) } else { Err(error(503, OWNER_CONFIRMATION_UNAVAILABLE)) }
     }
 
     /// An agent on this computer that asks for a secret, or collects one. It never acts for a

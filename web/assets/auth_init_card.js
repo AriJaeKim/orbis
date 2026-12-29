@@ -10,6 +10,26 @@
     return node;
   }
 
+  // Only a build with an operating-system owner check can turn on Login from the browser. The daemon
+  // reports that as owner_confirmation_available. Every other build gets the terminal steps.
+  function terminalSetup() {
+    const box = el("div", "setting-desc");
+    box.id = "fwAuthInitTerminal";
+    box.append(
+      el("p", "", "This build cannot turn on Login from the browser. Open a terminal on this computer and enter:"),
+      el("code", "mono", "fleet-watch auth init"),
+      el("p", "", "It prints one command for PowerShell and one for macOS / Linux. Run the one for your terminal, "
+        + "then type the new password at its hidden prompt."),
+      el("p", "", "Save the single-use recovery codes it prints. Then select Check again and sign in."),
+    );
+    const checkBtn = el("button", "mini-btn is-accent", "Check again");
+    checkBtn.id = "fwAuthInitCheck";
+    checkBtn.type = "button";
+    checkBtn.addEventListener("click", () => window.fwRemoteAccess?.refresh());
+    box.append(checkBtn);
+    return { box, checkBtn };
+  }
+
   function mountCard() {
     const page = document.getElementById("fwLoginSetup");
     const guide = window.fwConnectGuide;
@@ -18,6 +38,7 @@
     card.id = CARD_ID;
     card.hidden = true;
     const steps = el("div");
+    const terminal = terminalSetup();
 
     const form = el("form");
     form.id = "fwAuthInitForm";
@@ -59,8 +80,6 @@
     hostStep.append(
       el("p", "", "Run this in a terminal on this computer to get a confirmation code:"),
       el("code", "mono", "fleet-watch auth confirm-init"),
-      el("p", "", "If it says confirmation is unavailable, set up Login in the terminal instead:"),
-      el("code", "mono", "fleet-watch auth --help"),
     );
 
     const codeInput = el("input", "pro-env-input");
@@ -124,14 +143,14 @@
     recoveryActions.append(copyBtn, dismissBtn);
     recoveryBox.append(recoveryTitle, recoveryHint, recoveryPre, recoveryActions);
 
-    card.append(steps, form, status, recoveryBox);
+    card.append(steps, terminal.box, form, status, recoveryBox);
     page.appendChild(card);
     window.fwOpenLoginSetup = () => {
       if (!window.fwOpenSettings) return false;
       window.fwOpenSettings("general");
       window.fwSettingsSections?.reveal(page);
       page.scrollIntoView?.({ block: "center" });
-      codeInput.focus();
+      (terminal.box.hidden ? codeInput : terminal.checkBtn).focus();
       return true;
     };
 
@@ -160,7 +179,9 @@
         return;
       }
       card.hidden = data?.enabled !== false;
-      form.style.display = card.hidden ? "none" : "flex";
+      const browserSetup = data?.owner_confirmation_available === true;
+      terminal.box.hidden = browserSetup;
+      form.style.display = card.hidden || !browserSetup ? "none" : "flex";
       if (!card.hidden) steps.replaceChildren(guide.progress(document, "local-setup"));
     };
 

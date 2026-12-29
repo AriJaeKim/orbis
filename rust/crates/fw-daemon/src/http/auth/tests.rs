@@ -58,6 +58,7 @@ fn active(root: &Path, pair: &str, now: u64) -> bool {
     );
     assert_eq!(response.status, 200);
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["owner_confirmation_available"], false, "no build ships an OS owner check yet");
     body["authenticated"].as_bool().unwrap()
 }
 

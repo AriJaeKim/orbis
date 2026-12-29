@@ -74,9 +74,8 @@
         "2. Only if Login is off and I want remote access, "
           + "have me use fleet-watch auth --help on " + host + " itself.",
         "I use the auth init command it shows and type the password only at its hidden prompt.",
-        "Enable Login at " + setupLink(origin)
-          + " needs a code from fleet-watch auth confirm-init. "
-          + "If that is unavailable, use auth init.",
+        "This build cannot turn on Login from the browser. " + setupLink(origin)
+          + " only shows the terminal steps.",
         "Remind me to save the single-use recovery codes privately.",
       );
     }
@@ -174,8 +173,8 @@
       } else if (local) {
         const a = link(setup);
         a.onclick = e => { e.preventDefault(); openLogin(); };
-        action.append(el("p", "You’re connected locally. To sign in from another device, set up Login here."), a,
-          el("p", "Setup needs one terminal command on this computer. Save your recovery codes privately."));
+        action.append(el("p", "You’re connected locally. To sign in from another device, turn on Login in a terminal."), a,
+          el("p", "This link shows the steps. Save your recovery codes privately."));
       } else {
         action.append(el("p", "Start Orbis on this computer, then press Connect. Your local dashboard is at"),
           link(url.origin));

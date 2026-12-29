@@ -102,6 +102,10 @@ pub struct AuthStatus {
     pub enabled: bool,
     pub authenticated: bool,
     pub lockout_remaining_s: u64,
+    /// Whether this build can ask a person on the host computer to confirm the owner.
+    /// When false, turn on login from a terminal.
+    #[serde(default)]
+    pub owner_confirmation_available: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

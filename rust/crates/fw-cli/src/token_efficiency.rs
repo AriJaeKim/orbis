@@ -1,9 +1,9 @@
 //! Provider settings live on the daemon host. Never edit the CLI user's files.
 use crate::harness::{credentials, exchange, render, Failure};
+use crate::ops::REQUEST_TIMEOUT;
 use crate::{default_skill_dir, invalid_args, ok_out, CliOutput, EXIT_ERROR};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
 
 const HELP: &str = "fleet-watch token-efficiency status [--skill-dir DIR]
 fleet-watch token-efficiency apply [--dry-run] [--provider claude|codex|gemini]... [--skill-dir DIR]
@@ -198,7 +198,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             method,
             path,
             &body,
-            Duration::from_secs(15),
+            REQUEST_TIMEOUT,
             false,
         )
     });

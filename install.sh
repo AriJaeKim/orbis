@@ -308,7 +308,7 @@ main() {
   parse_args "$@"
   PLATFORM="$(detect_platform)"
   LOCK_DIR="$INSTALL_DIR/.orbis-install.lock"
-  lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer."
+  lock_error="cannot acquire install lock '$LOCK_DIR'. Check for another running installer. If none is running, remove the leftover lock: rmdir '$LOCK_DIR'"
   # Fail before even looking up the latest tag. Only mkdir below grants ownership.
   if ! is_truthy "$DRY_RUN"; then
     [ ! -d "$LOCK_DIR" ] || die "$lock_error"

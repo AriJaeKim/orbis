@@ -89,14 +89,24 @@
   }
   function alertButton(m) {
     const key = acknowledgmentKey(m);
+    // Storage can be blocked or hold bad data. Treat both as nothing acknowledged.
     function read() {
-      const saved = JSON.parse(host.sessionStorage.getItem(ACK_KEY) || "[]");
-      return new Set(Array.isArray(saved) ? saved : []);
+      try {
+        const saved = JSON.parse(host.sessionStorage.getItem(ACK_KEY) || "[]");
+        return new Set(Array.isArray(saved) ? saved : []);
+      } catch (_) {
+        return new Set();
+      }
     }
     const toggle = button("", () => {
       const keys = read();
       if (!keys.delete(key)) keys.add(key);
-      host.sessionStorage.setItem(ACK_KEY, JSON.stringify([...keys]));
+      try {
+        host.sessionStorage.setItem(ACK_KEY, JSON.stringify([...keys]));
+      } catch (_) {
+        toggle.textContent = "Acknowledgment not saved: browser storage is blocked";
+        return;
+      }
       update();
     });
     function update() {

@@ -537,6 +537,32 @@ fn an_agent_asks_for_a_secret_and_only_the_owner_answers() {
     }
 }
 
+/// This build ships no owner verifier, so without an enrolled owner nobody could ever answer.
+#[test]
+fn a_secret_nobody_can_answer_is_refused_before_it_waits() {
+    let unavailable = (503, "owner_confirmation_unavailable");
+    let ask = json!({"label":"Fixture value", "delivery":"token", "timeout_secs":30}).to_string();
+    for via in BOTH {
+        for login in [false, true] {
+            let mut site = Site::without_login();
+            if login {
+                crate::auth_store::init(site.root.path(), test_owner::USERNAME, test_owner::PASSWORD).unwrap();
+                site.login = test_owner::log_in(site.root.path(), ENV, clock());
+            }
+            // Every waiter is taken, so only a refusal that needs none can answer.
+            site.server.active_secret_waits.store(crate::secrets_prompt::MAX_CONCURRENT_SECRET_WAITS, SeqCst);
+            let started = std::time::Instant::now();
+            let refused = site.send(via, "POST", "/v1/secrets/request", &bearer(), &ask);
+            assert_eq!(refused.got(), unavailable, "{via:?} login={login}");
+            assert!(started.elapsed().as_secs() < 5, "{via:?} login={login}: it waited");
+            assert_eq!(site.server.active_secret_waits.load(SeqCst), crate::secrets_prompt::MAX_CONCURRENT_SECRET_WAITS);
+            assert!(site.server.secrets_prompt.list_pending().is_empty(), "{via:?} login={login}");
+            let stranger = site.send(via, "POST", "/v1/secrets/request", "", &ask);
+            assert!(matches!(stranger.status, 401 | 403), "{via:?} login={login}: {}", stranger.status);
+        }
+    }
+}
+
 #[test]
 fn a_stop_blocks_a_secret_but_not_cancelling_it() {
     for via in BOTH {

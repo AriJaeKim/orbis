@@ -54,6 +54,7 @@ struct Daemon {
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     pump: Option<thread::JoinHandle<()>>,
+    owner: std::sync::OnceLock<String>,
 }
 
 impl Daemon {
@@ -101,7 +102,7 @@ impl Daemon {
                 }
             }
         });
-        Self { addr, bus, dir, stop, pump: Some(pump) }
+        Self { addr, bus, dir, stop, pump: Some(pump), owner: Default::default() }
     }
 
     fn inbox(&self) -> ApprovalInboxStore {
@@ -123,8 +124,12 @@ impl Daemon {
         self.send_as(&format!("Authorization: Bearer {TOKEN}\r\n"), method, target, headers, body)
     }
 
-    /// Turn login on and return the owner's headers.
-    fn owner(&self) -> String {
+    /// The owner's headers. The first call turns login on.
+    fn owner(&self) -> &str {
+        self.owner.get_or_init(|| self.enroll())
+    }
+
+    fn enroll(&self) -> String {
         let (origin, environment) = (format!("http://{}", self.addr), Default::default());
         let gate = owner::LocalOwnerGate::new().unwrap();
         let code = gate.confirm_init(&Person, &self.dir, environment, &origin).unwrap();
@@ -156,6 +161,8 @@ impl Daemon {
     }
 
     fn secret(&self, label: &str) -> String {
+        // The daemon refuses a prompt that no owner could answer.
+        self.owner();
         let body = json!({"label": label, "hint": "canary-hint", "delivery": "token", "wait": false});
         let (head, body) = self.send("POST", "/v1/secrets/request", "", &body.to_string());
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
@@ -563,7 +570,7 @@ fn o6_a_closed_secret_request_leaves_the_set() {
     let cancel = format!("/v1/secrets/{first}/cancel");
     let (head, _) = daemon.send("POST", &cancel, "", "{}");
     assert!(head.starts_with("HTTP/1.1 403"), "only the owner cancels: {head}");
-    let (head, _) = daemon.send_as(&daemon.owner(), "POST", &cancel, "", "{}");
+    let (head, _) = daemon.send_as(daemon.owner(), "POST", &cancel, "", "{}");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(ids(&frames.open_requests()["secrets"], "request_id"), [second]);
 }
@@ -695,7 +702,7 @@ fn o13_references_match_the_canonical_routes() {
         assert_eq!(ids(&payload["secrets"], "request_id"), std::slice::from_ref(&secret));
         let (_, approvals) = daemon.send("GET", "/v1/approvals", "", "");
         assert!(approvals.contains(&approval), "{approvals}");
-        let (_, secrets) = daemon.send_as(&daemon.owner(), "GET", "/v1/secrets/pending", "", "");
+        let (_, secrets) = daemon.send_as(daemon.owner(), "GET", "/v1/secrets/pending", "", "");
         assert!(secrets.contains(&secret), "{secrets}");
     }
     // Without a state directory there is no inbox to read.
