@@ -292,7 +292,7 @@ fn graveyard_crash_recovery_on_startup_drains_and_verifies_admin_blake3() {
         .unwrap()
         .join(format!("{QUARANTINE_PREFIX}crash-sim"));
     let dir_id = Directory::capture(&original).unwrap();
-    Record::write_pinned(&admin, &original, &hidden, &dir_id).unwrap();
+    Record::write(&admin, &original, &hidden, &dir_id, None).unwrap();
     fs::rename(&original, &hidden).unwrap();
 
     // Tampering with `.git/worktrees/wt_crash` must fail full-BLAKE3 verification.
@@ -509,7 +509,7 @@ fn prune_retries_graveyard_ticket_and_recovers_partial_admin_unlink() {
     let qname = format!("{QUARANTINE_PREFIX}retry-0001");
     let hidden = root.join(&qname);
     let dir_id = Directory::capture(&original).unwrap();
-    let record = Record::write_pinned(&admin, &original, &hidden, &dir_id).unwrap();
+    let record = Record::write(&admin, &original, &hidden, &dir_id, None).unwrap();
     fs::remove_file(admin.join(RECORD)).unwrap();
     let graveyard = fix.repo.join(".git").join(GRAVEYARD_DIR);
     fs::create_dir_all(&graveyard).unwrap();
@@ -551,6 +551,21 @@ fn prune_retries_graveyard_ticket_and_recovers_partial_admin_unlink() {
 
 #[test]
 fn prune_retries_failed_graveyard_drain_without_touching_recreated_worktree() {
+    retry_recreated_worktree(false, false, true);
+}
+
+#[test]
+fn prune_skips_completed_admin_unlink_even_if_registration_identity_is_reused() {
+    retry_recreated_worktree(true, true, true);
+}
+
+#[test]
+fn prune_preserves_parked_registration_with_legacy_ticket_and_reused_inode() {
+    retry_recreated_worktree(false, true, true);
+    retry_recreated_worktree(false, true, false);
+}
+
+fn retry_recreated_worktree(admin_removed: bool, parked: bool, locked: bool) {
     let fix = TempGitFixture::new("fw-wt-prune-recreated");
     let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
     service.create("wt_reuse", "feat/reuse", Some("main"), None).unwrap();
@@ -560,7 +575,7 @@ fn prune_retries_failed_graveyard_drain_without_touching_recreated_worktree() {
     let qname = format!("{QUARANTINE_PREFIX}retry-0002");
     let hidden = root.join(&qname);
     let dir_id = Directory::capture(&original).unwrap();
-    let record = Record::write_pinned(&admin, &original, &hidden, &dir_id).unwrap();
+    let record = Record::write(&admin, &original, &hidden, &dir_id, None).unwrap();
     fs::remove_file(admin.join(RECORD)).unwrap();
     let graveyard = fix.repo.join(".git").join(GRAVEYARD_DIR);
     fs::create_dir_all(&graveyard).unwrap();
@@ -573,11 +588,34 @@ fn prune_retries_failed_graveyard_drain_without_touching_recreated_worktree() {
     let recreated = service.checkout_branch("wt_reuse", "feat/reuse", None, None).unwrap();
     assert!(PathBuf::from(&recreated.path).is_dir());
 
+    // Force inode reuse on every filesystem, including Windows. Older tickets lack the flag.
+    let mut json = serde_json::to_value(&record).unwrap();
+    json["admin_identity"] = serde_json::to_value(Directory::capture(&admin).unwrap().identity()).unwrap();
+    assert!(json.get("admin_removed").is_none());
+    if admin_removed {
+        json["admin_removed"] = true.into();
+    }
+    if parked {
+        fs::rename(&original, root.join("parked")).unwrap();
+    }
+    if locked {
+        fs::write(admin.join("locked"), b"new registration").unwrap();
+    } else {
+        // Simulate reuse of every file identity, so even full inventory equality cannot help.
+        json["admin_contents"] = serde_json::to_value(inventory(&admin).unwrap()).unwrap();
+    }
+    let before = inventory(&admin).unwrap();
+    fs::write(&ticket, serde_json::to_vec(&json).unwrap()).unwrap();
     let ran = serde_json::to_value(
         service.prune(PruneRequest { dry_run: false, min_idle_secs: Some(60) }).unwrap(),
     ).unwrap();
     assert_eq!(ran["removed_count"].as_u64(), Some(1));
     assert!(!hidden.exists(), "prune must retry and drain failed graveyard checkout");
     assert!(!ticket.exists(), "prune must remove drained ticket");
+    assert_eq!(inventory(&admin).unwrap(), before);
+    assert!(admin.join("gitdir").is_file());
+    if parked {
+        fs::rename(root.join("parked"), &original).unwrap();
+    }
     assert!(PathBuf::from(&recreated.path).is_dir(), "recreated worktree must remain intact");
 }
