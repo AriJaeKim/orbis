@@ -1316,10 +1316,7 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
-        .ok()
-        .and_then(crate::event::decode)
-    else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
         return;
     };
     let skill = cfg.skill_dir.as_deref();
