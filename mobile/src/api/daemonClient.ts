@@ -215,7 +215,7 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       return read(path, IMAGE_ACCEPT, imageDataUri, { signal });
     },
     fetchStatus: (signal?: AbortSignal) => V1_CLIENT.getStatus((_, path) => request(path, parseStatus, { signal })),
-    fetchPeers: (signal?: AbortSignal) => V1_CLIENT.getPeers((_, path) => request(path, parsePeers, { signal })),
+    fetchPeers: (signal?: AbortSignal) => V1_CLIENT.getPeers((_: 'GET', path: string) => request(path, parsePeers, { signal })),
     fetchCompleteThreads: (signal?: AbortSignal) => fetchThreads(signal, undefined, true),
     fetchThreads,
     fetchThreadPage,
