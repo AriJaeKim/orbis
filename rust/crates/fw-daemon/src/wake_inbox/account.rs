@@ -367,7 +367,12 @@ impl WakeInbox {
         }
         self.update(&mut self.lock_state(), |state| {
             if state.last_account_batch.as_deref() == Some(id) {
-                return;
+                return true;
+            }
+            // Preserve the existing newest-window rule for an oversized feed.
+            // If reservations would shrink that window, retry the entire batch.
+            if items.len().min(durable::MAX_PENDING_ACCOUNT_EVENTS) > durable::account_slots(&state.events) {
+                return false;
             }
             for payload in items {
                 state.append(
@@ -380,9 +385,12 @@ impl WakeInbox {
             }
             state.last_account_batch = Some(id.to_owned());
             state.trim_history();
+            true
         })
-        .map_err(|e| eprintln!("account wake persistence failed: {e}"))
-        .is_ok()
+        .unwrap_or_else(|e| {
+            eprintln!("account wake persistence failed: {e}");
+            false
+        })
     }
 }
 
@@ -390,6 +398,61 @@ impl WakeInbox {
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn overflow_preserves_claims_and_holds_and_retries_a_full_batch_after_restart() {
+        let tmp = TempDir::new("fw-account-reserved");
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let submit = |inbox: &WakeInbox, id: &str, thread: &str, n: usize| {
+            let items = (0..n).map(|i| json!({
+                "account": "example", "source": "x_watch", "source_kind": "github_atom",
+                "id": i.to_string(), "title": "post", "url": null,
+            })).collect();
+            inbox.push_account_batch(id, thread, "2026-12-12T00:00:00Z", items)
+        };
+        let nonce = || crate::storage::nonce().unwrap();
+        let reservations = [
+            ("worker", AccountDispatch::Worker { id: "del123".into(), sequences: vec![1, 2] }),
+            ("review", AccountDispatch::NotificationPending { digest: "a".repeat(64) }),
+            ("held", AccountDispatch::AwaitingConfirmation),
+        ];
+        for (thread, dispatch) in &reservations {
+            assert!(submit(&inbox, &nonce(), thread, 2));
+            let batch = inbox.pending_for_prompt(thread);
+            inbox.set_account_dispatch(&batch, Some(dispatch.clone())).unwrap();
+        }
+        let free = durable::MAX_PENDING_ACCOUNT_EVENTS - 6;
+        assert!(submit(&inbox, &nonce(), "other", free));
+        assert!(submit(&inbox, &nonce(), "new", 1));
+        let reopened = WakeInbox::open(tmp.path()).unwrap();
+        for (thread, dispatch) in &reservations {
+            let rows = reopened.pending_account_watch_for_thread_fresh(thread).unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(reopened.account_dispatch(&row).as_ref(), Some(dispatch));
+            }
+        }
+        assert!(reopened.pending_for_prompt("worker").is_empty());
+        assert_eq!(reopened.pending_for_prompt("other")[0].payload["id"], "1");
+        for thread in ["other", "new"] {
+            let rows = reopened.pending_for_prompt(thread);
+            reopened.set_account_dispatch(&rows, Some(AccountDispatch::AwaitingConfirmation)).unwrap();
+        }
+        let id = nonce();
+        let cursor = reopened.latest_sequence();
+        assert!(!submit(&reopened, &id, "retry", 2));
+        let restored = WakeInbox::open(tmp.path()).unwrap();
+        assert_eq!(restored.latest_sequence(), cursor);
+        assert!(restored.pending_for_prompt("retry").is_empty());
+        let held = restored.pending_for_prompt("held");
+        restored.mark_applied_to_prompt(&HashSet::from([held[0].sequence]));
+        assert!(!submit(&restored, &id, "retry", 2));
+        restored.mark_applied_to_prompt(&HashSet::from([held[1].sequence]));
+        assert!(submit(&restored, &id, "retry", 2));
+        let restored = WakeInbox::open(tmp.path()).unwrap();
+        assert!(submit(&restored, &id, "retry", 2));
+        assert_eq!(restored.pending_for_prompt("retry").len(), 2);
+    }
 
     #[test]
     fn batch_over_history_limit_survives_restart_and_replay_after_eviction() {

@@ -183,7 +183,25 @@ pub enum RunnerError {
     AtCapacity { limit: usize },
     /// A policy guard stopped this attempt before the OS was asked to spawn.
     LaunchRefused(&'static str),
+    /// Startup failed before the worker could execute. Generic errors carry no such proof.
+    StartRejected(String),
     ExecutionFailed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchDisposition {
+    Rejected,
+    Uncertain,
+}
+
+impl RunnerError {
+    pub(crate) fn launch_disposition(&self) -> LaunchDisposition {
+        match self {
+            Self::StartRejected(_) | Self::LaunchRefused(_) | Self::CliNotFound
+            | Self::InvalidInput(_) | Self::AtCapacity { .. } => LaunchDisposition::Rejected,
+            _ => LaunchDisposition::Uncertain,
+        }
+    }
 }
 
 impl fmt::Display for RunnerError {
@@ -197,7 +215,7 @@ impl fmt::Display for RunnerError {
             }
             Self::AtCapacity { limit } => write!(f, "subprocess runner capacity reached ({limit})"),
             Self::LaunchRefused(code) => f.write_str(code),
-            Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
+            Self::StartRejected(msg) | Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
         }
     }
 }

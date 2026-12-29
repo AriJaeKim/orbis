@@ -26,6 +26,7 @@ struct TestRunner {
     stub: Arc<StubAgentRunner>,
     stagger: AtomicU64,
     obstruct_reply: Mutex<Option<PathBuf>>,
+    fail_monitor: std::sync::atomic::AtomicBool,
 }
 
 impl AgentRunner for TestRunner {
@@ -48,6 +49,9 @@ impl AgentRunner for TestRunner {
         sink: Arc<dyn CompletionSink>,
     ) -> Result<RunHandle, RunnerError> {
         let handle = self.stub.start(request, plan, sink)?;
+        if self.fail_monitor.swap(false, Ordering::Relaxed) {
+            return Err(RunnerError::ExecutionFailed("monitor unavailable".into()));
+        }
         if let Some(log) = self.obstruct_reply.lock().unwrap().take() {
             fs::rename(&log, log.with_extension("saved")).unwrap();
             fs::create_dir(&log).unwrap();

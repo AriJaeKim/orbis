@@ -166,6 +166,10 @@ pub(super) struct StoredDelegateBody {
 pub(super) struct StoredDelegate {
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) pending_delivery: bool,
+    /// Only newly queued runs prove that the runner has not yet been called.
+    /// Missing on legacy Starting records, where execution is uncertain.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) awaiting_launch: bool,
     /// Positive evidence that the runner never accepted this task. Legacy failures
     /// and failures reported by a running worker must not trigger a second launch.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -189,6 +193,7 @@ impl StoredDelegate {
     ) -> Self {
         Self {
             pending_delivery,
+            awaiting_launch: false,
             failed_to_start: false,
             cancel_intent,
             continued: run.state == DelegateState::Continued,
@@ -223,6 +228,7 @@ impl StoredDelegate {
         let body = self.delegate;
         Ok(LoadedDelegate {
             pending_delivery: self.pending_delivery,
+            awaiting_launch: self.awaiting_launch,
             failed_to_start: self.failed_to_start,
             cancel_intent: self.cancel_intent,
             delegate: DelegateRun {
@@ -254,6 +260,7 @@ impl StoredDelegate {
 /// Decoded delegate envelope projected into memory.
 #[derive(Debug)]
 pub(super) struct LoadedDelegate {
+    pub(super) awaiting_launch: bool,
     pub(super) pending_delivery: bool,
     pub(super) failed_to_start: bool,
     pub(super) cancel_intent: Option<CancelIntent>,

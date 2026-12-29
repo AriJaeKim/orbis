@@ -469,7 +469,16 @@ impl ThreadStore {
         // A staggered launch has no checkpoint to resume. Parent snooze and
         // settlement preferences must not leave an ownerless reservation alive.
         if run.state == DelegateState::Starting {
-            return self.fail_start_locked(run, "Daemon stopped before worker startup.", now);
+            if self.read_delegate_file(&run.id, &self.delegate_path(&run.id)?)?.awaiting_launch {
+                return self.fail_start_locked(run, "Daemon stopped before worker startup.", now);
+            }
+            // The child may have consumed its prompt before Working was written.
+            *run = self.transition_locked(
+                &run.id, DelegateState::Failed,
+                Some("Daemon stopped during launch. Worker execution is uncertain.".into()),
+                None, now,
+            )?;
+            return Ok(());
         }
         let parent_path = self.thread_path(&run.parent_thread_id)?;
         let (parent, _) = match self.read_thread_record(&run.parent_thread_id, &parent_path) {

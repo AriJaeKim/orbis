@@ -655,17 +655,26 @@ pub(super) fn is_durable(row: &RetainedEvent) -> bool {
     !row.completed_batch_runs.is_empty() || durable_pr(row) || account::is_account(row)
 }
 
-/// Count backwards so the newest pending events in each sidecar survive.
+/// Reservations count against the cap regardless of their age.
+pub(super) fn account_slots(events: &VecDeque<RetainedEvent>) -> usize {
+    let reserved = events.iter().filter(|row| {
+        !row.applied_to_prompt && account::is_account(row) && row.account_dispatch.is_some()
+    }).count();
+    MAX_PENDING_ACCOUNT_EVENTS.saturating_sub(reserved)
+}
+
+/// Keep the newest unreserved posts in the remaining slots.
 pub(super) fn pending_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
     let mut pr = 0;
+    let slots = account_slots(events);
     let mut accounts = 0;
     events.iter().rev().filter(|row| !row.applied_to_prompt).filter_map(|row| {
         let excess = if nonterminal_pr(row) {
             pr += 1;
             pr > MAX_PENDING_PR_EVENTS
-        } else if account::is_account(row) {
+        } else if account::is_account(row) && row.account_dispatch.is_none() {
             accounts += 1;
-            accounts > MAX_PENDING_ACCOUNT_EVENTS
+            accounts > slots
         } else {
             false
         };

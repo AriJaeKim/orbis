@@ -57,44 +57,46 @@ fn claimed_worker(
     Ok((!failed_to_start).then_some(worker))
 }
 
+pub(super) fn record_review(
+    batch: Option<&[InboxEvent]>,
+    config: Option<&WebHostConfig>,
+    decision: DelegateReview<'_>,
+) -> std::io::Result<()> {
+    let (batch, cfg) = batch.zip(config)
+        .ok_or_else(|| crate::storage::invalid("missing account review batch"))?;
+    let dispatch = match decision {
+        DelegateReview::NotificationPending(digest) => {
+            AccountDispatch::NotificationPending { digest: digest.to_owned() }
+        }
+        DelegateReview::Requested => AccountDispatch::AwaitingConfirmation,
+    };
+    cfg.prompt_wake_inbox.set_account_dispatch(batch, Some(dispatch))
+}
+
 pub(super) fn launch_failed(
     batch: Option<&[InboxEvent]>,
     config: Option<&WebHostConfig>,
-    review: Option<DelegateReview>,
     response: Response,
 ) -> Response {
     let Some((batch, cfg)) = batch.zip(config) else {
         return response;
     };
     let inbox = &cfg.prompt_wake_inbox;
-    let dispatch = match review {
-        Some(DelegateReview::Requested) => Some(AccountDispatch::AwaitingConfirmation),
-        Some(DelegateReview::NotificationPending(digest)) => {
-            Some(AccountDispatch::NotificationPending { digest })
-        }
-        None => {
-            // A transport error can arrive after the worker started. Preserve the
-            // claim unless the run store positively rules that out.
-            let Some(first) = batch.first() else {
-                return response;
-            };
-            let Some(AccountDispatch::Worker { id, sequences }) = inbox.account_dispatch(first)
-            else {
-                return response;
-            };
-            let Some(store) = cfg.prompt_threads.as_ref().and_then(|s| s.lock().ok()) else {
-                return response;
-            };
-            if !matches!(
-                claimed_worker(&store, &id, &first.thread_id, &sequences),
-                Ok(None)
-            ) {
-                return response;
-            }
-            None
-        }
+    let Some(first) = batch.first() else {
+        return response;
     };
-    if inbox.set_account_dispatch(batch, dispatch).is_err() {
+    // Never unwind a durable review decision, even if its notification failed.
+    let Some(AccountDispatch::Worker { id, sequences }) = inbox.account_dispatch(first) else {
+        return response;
+    };
+    let Some(store) = cfg.prompt_threads.as_ref().and_then(|s| s.lock().ok()) else {
+        return response;
+    };
+    if !matches!(claimed_worker(&store, &id, &first.thread_id, &sequences), Ok(None)) {
+        return response;
+    }
+    drop(store);
+    if inbox.set_account_dispatch(batch, None).is_err() {
         return unavailable();
     }
     response
@@ -211,4 +213,60 @@ pub(in crate::web_host_routes) fn resume(
     drop(store);
     inbox.mark_applied_to_prompt(&sequences.into_iter().collect());
     Some(json_response(200, &json!({"ok":true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auto_policy::DelegatePolicyInput, dispatch_eval::DispatchEvalRequest,
+        storage::tests::TempDir, wake_inbox::WakeInbox};
+    use std::sync::Arc;
+
+    #[test]
+    fn failed_final_hold_reopens_with_the_original_review_and_no_worker_claim() {
+        let root = TempDir::new("fw-watch-hold");
+        let open = || Arc::new(WakeInbox::open(root.path()).unwrap());
+        let inbox = open();
+        let cfg = WebHostConfig::new().with_prompt_wake_inbox(inbox.clone());
+        let thread = "parent";
+        let now = Utc::now();
+        assert!(inbox.push_account_batch(&crate::storage::nonce().unwrap(), thread,
+            &now.to_rfc3339(), vec![json!({
+                "account":"example", "source":"x_watch", "source_kind":"github_atom",
+                "id":"post", "title":"Review", "url":null,
+            })]));
+        let batch = inbox.pending_for_prompt(thread);
+        let mut input = json!({});
+        claim(&batch, Some(&cfg), &mut input, &mut None).unwrap();
+        let policy = AutoPolicyStore::new(root.path());
+        let task = DispatchEvalRequest::inferred("research", &[]);
+        let prompt = "Review authentication with confidential context";
+        let record = |decision: DelegateReview<'_>| {
+            if matches!(decision, DelegateReview::Requested) {
+                return Err(std::io::Error::other("hold write interrupted"));
+            }
+            record_review(Some(&batch), Some(&cfg), decision)
+        };
+        let context = DelegatePolicyInput { task: &task, risk_text: prompt, review: Some(&record) };
+        let failure = policy.authorize_auto_delegate(thread, prompt, Some(context), || Ok(())).unwrap_err();
+        assert_eq!(failure, (503, "account_watch_dispatch_unavailable"));
+        let _ = launch_failed(Some(&batch), Some(&cfg), error(failure.0, failure.1));
+        let approvals = ApprovalInboxStore::new(root.path());
+        let original = approvals.list_pending().unwrap();
+        assert_eq!(original.len(), 1);
+
+        let reopened = open();
+        let cfg = WebHostConfig::new().with_prompt_wake_inbox(reopened.clone());
+        assert_eq!(reopened.account_dispatch(&batch[0]), Some(AccountDispatch::NotificationPending {
+            digest: ApprovalInboxStore::review_digest(prompt),
+        }));
+        for _ in 0..4 {
+            assert_eq!(resume(Some(&cfg), &batch, Some(&policy), now).unwrap().status, 409);
+        }
+        assert_eq!(open().account_dispatch(&batch[0]), Some(AccountDispatch::AwaitingConfirmation));
+        let pending = approvals.list_pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, original[0].id);
+        assert!(policy.authorize_auto_delegate(thread, "Adjust the palette", None, || Ok(())).is_ok());
+    }
 }

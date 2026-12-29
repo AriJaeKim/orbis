@@ -84,7 +84,7 @@ impl PromptDelegation<'_> {
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
         prompt_restore: Option<&(String, u64)>,
         prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
-        policy: Option<&AutoPolicyStore>, review: Option<&std::cell::OnceCell<crate::auto_policy::DelegateReview>>,
+        policy: Option<&AutoPolicyStore>, review: Option<crate::auto_policy::RecordReview<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(crate::threads::DelegateRun, Option<crate::runner::CompletionEvent>), Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.

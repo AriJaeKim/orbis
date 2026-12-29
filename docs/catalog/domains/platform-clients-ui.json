@@ -30,7 +30,7 @@
     {
       "id": "account-watch",
       "status": "Live & Wired",
-      "summary": "**Account Watch** · {status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.",
+      "summary": "**Account Watch** · {status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again. Auto threads with **Always delegate while on** enabled can send up to 16 posts to a local read-only research worker. The thread saves a receipt with the run ID for Workers. After an interruption, Orbis checks the reserved worker before retrying. When confirmation is required, Orbis holds the posts and retries any missing notification for the original request. Review it, then send a message in the thread to handle the posts inline.",
       "title": "Account Watch",
       "wiring_checks": [
         [
@@ -76,6 +76,14 @@
         [
           "rust/crates/fw-daemon/src/web_host_routes/configuration.rs",
           "self.inbox.mark_applied_to_prompt("
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs",
+          "watch::receipt(&worker)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch/watch.rs",
+          "retry_notification(inbox, batch, policy, &digest, now)"
         ]
       ]
     },

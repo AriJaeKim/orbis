@@ -308,7 +308,7 @@ struct BalanceContext<'a> {
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
     prompt_fingerprint: Option<&'a str>,
     recorded: prompt_routes::RecordedPrompt<'a>,
-    review: Option<&'a std::cell::OnceCell<crate::auto_policy::DelegateReview>>,
+    review: Option<crate::auto_policy::RecordReview<'a>>,
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,

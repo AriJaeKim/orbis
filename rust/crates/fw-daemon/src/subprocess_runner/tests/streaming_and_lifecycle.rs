@@ -453,7 +453,7 @@ fn delegate_exempts_only_its_active_parent() {
     .unwrap();
     assert!(matches!(
         runner.start(&sample_request("blocked", "hello"), &plan, sink),
-        Err(RunnerError::ExecutionFailed(reason)) if reason == "checkout busy or unresolved"
+        Err(RunnerError::StartRejected(reason)) if reason == "checkout busy or unresolved"
     ));
 }
 

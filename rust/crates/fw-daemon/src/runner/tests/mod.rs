@@ -123,7 +123,7 @@ impl AgentRunner for CappedStubRunner {
     }
 }
 
-fn parent_thread(svc: &SessionService, id: &str) {
+pub(in crate::runner) fn parent_thread(svc: &SessionService, id: &str) {
     svc.create_thread(
         NewThread {
             id: Some(id.into()),
@@ -137,7 +137,7 @@ fn parent_thread(svc: &SessionService, id: &str) {
     .unwrap();
 }
 
-fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
+pub(in crate::runner) fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
     StartDelegateRequest {
         id: Some(id.into()),
         parent_thread_id: parent.into(),

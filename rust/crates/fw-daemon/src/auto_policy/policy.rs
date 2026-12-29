@@ -260,15 +260,17 @@ impl std::error::Error for AutoPolicyError {}
 
 /// A caller that can retry a notification needs the fingerprint of the exact
 /// packet denied by policy, including recorded history and project context.
-pub(crate) enum DelegateReview {
+pub(crate) enum DelegateReview<'a> {
+    NotificationPending(&'a str),
     Requested,
-    NotificationPending(String),
 }
+
+pub(crate) type RecordReview<'a> = &'a dyn Fn(DelegateReview<'_>) -> std::io::Result<()>;
 
 pub(crate) struct DelegatePolicyInput<'a> {
     pub task: &'a crate::dispatch_eval::DispatchEvalRequest,
     pub risk_text: &'a str,
-    pub review: Option<&'a std::cell::OnceCell<DelegateReview>>,
+    pub review: Option<RecordReview<'a>>,
 }
 
 /// Atomic, fail-closed store for `<state_dir>/auto-policy.json`.
@@ -339,23 +341,26 @@ impl AutoPolicyStore {
             routing.apply_delegate_constraints(context.task.has_ml_context(), context.task);
         }
         if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval() {
-            breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
-            drop(breaker);
             use crate::approval_inbox::{ApprovalError, ApprovalInboxStore};
             let digest = ApprovalInboxStore::review_digest(prompt);
+            let review = input.and_then(|context| context.review);
+            // Persist the original decision before either counting the denial or
+            // notifying. A failed final hold then retries only this digest.
+            let unavailable = |_| (503, "account_watch_dispatch_unavailable");
+            if let Some(record) = review {
+                record(DelegateReview::NotificationPending(&digest)).map_err(unavailable)?;
+            }
+            breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
+            drop(breaker);
             let result = ApprovalInboxStore::new(&self.state_dir)
                 .request_delegate_review_digest(session, &digest, Utc::now().timestamp_millis());
-            if let Some(review) = input.and_then(|context| context.review) {
-                let _ = review.set(if result.is_ok() {
-                    DelegateReview::Requested
-                } else {
-                    DelegateReview::NotificationPending(digest)
-                });
-            }
             result.map_err(|err| match err {
                 ApprovalError::QueueFull => (429, "approval_inbox_full"),
                 _ => (503, "approval_inbox_unavailable"),
             })?;
+            if let Some(record) = review {
+                record(DelegateReview::Requested).map_err(unavailable)?;
+            }
             return Err((409, "auto_delegate_requires_confirmation"));
         }
         breaker.record_allow(session, AUTO_DELEGATE_ACTOR);

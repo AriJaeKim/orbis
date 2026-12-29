@@ -85,14 +85,29 @@ impl ThreadStore {
     ) -> Result<(), StoreError> {
         let path = self.delegate_path(&delegate.id)?;
         // Keep the launch disposition and cancel intent across delivery acknowledgements.
-        let (cancel_intent, failed_to_start) = match self.read_delegate_file(&delegate.id, &path) {
-            Ok(stored) => (stored.cancel_intent, stored.failed_to_start),
-            Err(StoreError::NotFound(_)) => (None, false),
+        let (cancel_intent, failed_to_start, awaiting_launch) = match self.read_delegate_file(&delegate.id, &path) {
+            Ok(stored) => (stored.cancel_intent, stored.failed_to_start, stored.awaiting_launch),
+            Err(StoreError::NotFound(_)) => (None, false, false),
             Err(error) => return Err(error),
         };
         let mut stored = StoredDelegate::from_run(delegate, pending_delivery, cancel_intent);
         stored.failed_to_start = failed_to_start;
+        stored.awaiting_launch = awaiting_launch && delegate.state == DelegateState::Starting;
         self.write_stored(&path, &stored)
+    }
+
+    /// Consume the pre-execution marker atomically before handing the prompt to
+    /// any runner. A crash after this write can never prove rejection.
+    pub(crate) fn record_launch_intent(&self, id: &str) -> Result<(), StoreError> {
+        let _guard = self.thread_lock()?;
+        let path = self.delegate_path(id)?;
+        let stored = self.read_delegate_file(id, &path)?;
+        if !stored.awaiting_launch || stored.delegate.state != DelegateState::Starting
+            || stored.cancel_intent.is_some()
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        self.write_stored(&path, &StoredDelegate::from_run(&stored.delegate, false, None))
     }
 
     /// Read both values from the same atomic record, including after recovery.
@@ -294,7 +309,9 @@ impl ThreadStore {
         if let Some(lineage) = lineage {
             super::delegate_lineage::apply_lineage(&mut record, lineage)?;
         }
-        self.write_delegate(&record, false)?;
+        let mut stored = StoredDelegate::from_run(&record, false, None);
+        stored.awaiting_launch = true;
+        self.write_stored(&path, &stored)?;
         Ok(record)
     }
 

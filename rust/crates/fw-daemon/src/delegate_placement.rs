@@ -1,19 +1,4 @@
-fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
-    let mut requirements = required.to_vec();
-    for cap in &mut requirements {
-        if matches!(cap.as_str(), "provider:gemini" | "provider:antigravity") {
-            *cap = "provider:agy".into();
-        }
-    }
-    let capability = format!("provider:{provider}");
-    if !requirements.contains(&capability) {
-        requirements.push(capability);
-    }
-    if !crate::workload_balancer::valid_capabilities(&requirements) {
-        return Err(error(400, "invalid_delegate_placement"));
-    }
-    Ok(requirements)
-}
+use delegate_guards::delegate_requirements;
 
 fn place_delegate(
     body: &[u8],

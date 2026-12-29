@@ -96,6 +96,31 @@ fn working_failure_and_cancellation_after_lost_receipt_are_terminal() {
 }
 
 #[test]
+fn monitor_failure_keeps_the_claim_until_a_receipt_is_saved() {
+    let f = Fixture::new("auto", "auto", true);
+    f.queue(1);
+    f.launch.fail_monitor.store(true, Ordering::Relaxed);
+    let inbox = f.sessions.wake_inbox();
+    let post = inbox.pending_for_prompt(ID).remove(0);
+    let drainer = AccountWatchDrainer::new();
+    assert_eq!(f.drain(&drainer), DrainOutcome::Failed {
+        status: 502, code: "runner_error".into(),
+    });
+    let id = f.runner.recorded_runs()[0].run_id.clone();
+    assert_eq!(inbox.account_dispatch(&post), Some(AccountDispatch::Worker {
+        id: id.clone(), sequences: vec![post.sequence],
+    }));
+    assert!(!inbox.pending_for_prompt(ID).contains(&post));
+    assert_eq!(f.drain(&drainer), DrainOutcome::Delivered { remaining: 0 });
+    assert_eq!(f.runner.recorded_runs().len(), 1);
+    let thread = f.sessions.get_thread(ID).unwrap();
+    let receipt = thread.messages.last().unwrap();
+    assert!(receipt.content.contains(&id));
+    assert_eq!(receipt.metadata.as_ref().unwrap()[APPLIED_WAKE_SEQUENCES_META_KEY],
+        json!([post.sequence]));
+}
+
+#[test]
 fn synchronous_worker_failure_is_not_a_rejected_start() {
     let f = Fixture::new("auto", "auto", true);
     f.runner.set_behavior(StubBehavior::FailImmediately {
