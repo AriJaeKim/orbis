@@ -176,7 +176,7 @@ pub(super) fn event_name(event: &Map<String, Value>) -> &str {
 
 /// True for work inside a subagent, which shares the parent's session and handoff.
 pub(super) fn is_subagent(event: &Map<String, Value>) -> bool {
-    event.get("root_conversation_id").is_some_and(|root| {
+    event.get("root_conversation_id").filter(|root| !root.is_null()).is_some_and(|root| {
         root.as_str().is_none_or(|id| id.is_empty() || event.get("conversation_id") != Some(root))
     }) || event.get("subagent").and_then(Value::as_bool) == Some(true)
         || event
@@ -315,6 +315,20 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_root_conversation_is_not_a_subagent() {
+        for (root, expected) in [
+            (json!(null), false),
+            (json!("main"), false),
+            (json!("other"), true),
+            (json!(""), true),
+            (json!(7), true),
+        ] {
+            let event = json!({"conversation_id":"main", "root_conversation_id":root});
+            assert_eq!(is_subagent(event.as_object().unwrap()), expected, "{event}");
+        }
+    }
 
     #[test]
     fn options_default_to_snapshot_only_and_reject_out_of_range_values() {

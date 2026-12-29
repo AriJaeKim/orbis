@@ -127,15 +127,11 @@ pub(super) fn value_contains_handoff_snapshot_hook(val: &Value) -> bool {
         if *found {
             return;
         }
-        for field in ["command", "commandWindows"] {
-            if entry
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|cmd| cmd.contains("handoff_snapshot"))
-            {
-                *found = true;
-                return;
-            }
+        if super::hook_command::effective_command(entry, cfg!(windows))
+            .is_some_and(|cmd| cmd.contains("handoff_snapshot"))
+        {
+            *found = true;
+            return;
         }
         if let Some(Value::Array(inner)) = entry.get("hooks") {
             for hook in inner {

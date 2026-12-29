@@ -87,6 +87,30 @@ fn quoted_apostrophes_and_short_names_survive_repair() {
     fx.cleanup();
 }
 
+#[cfg(windows)]
+#[test]
+fn cmd_style_shim_paths_are_found_and_repaired_in_the_same_form() {
+    let fx = HookFixture::new("fw-doctor-cmd");
+    let old = fx.home.join("old bin").join("fw-hook-shim.exe");
+    let command = |path: &Path| {
+        fw_core::context_precedence::hook_command::for_cmd(&format!(
+            r#""{}" --module usage_statusline --skill-dir "C:\my skill""#,
+            path.display()
+        ))
+    };
+    let skill = fx.home.join("new skill");
+    let target = skill.join("bin").join("fw-hook-shim.exe");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"").unwrap();
+    let mut cmd = command(&old);
+    let token = paths::tokens(&cmd, None).into_iter().next().unwrap();
+    assert_eq!(token.path, old);
+    let to = token.replacement(&cmd, &skill).unwrap();
+    cmd.replace_range(token.span, &to);
+    assert_eq!(cmd, command(&target));
+    fx.cleanup();
+}
+
 #[test]
 fn relative_host_overrides_surface_without_home() {
     let files = discover_files(None, &|_| Some("relative".into()), &[]);

@@ -386,8 +386,8 @@ fn v1_contract_decodes_daemon_payloads() {
 
     let patch: TogglePatch = serde_json::from_value(json!({"auto_clear": true})).unwrap();
     let saved = write("/v1/toggles", &serde_json::to_vec(&patch).unwrap());
-    assert!(decode::<TogglesResponse>(saved).toggles.auto_clear);
-    assert!(decode::<TogglesResponse>(read("/v1/toggles")).toggles.auto_clear);
+    assert_eq!(decode::<TogglesResponse>(saved).toggles.auto_clear, Some(true));
+    assert_eq!(decode::<TogglesResponse>(read("/v1/toggles")).toggles.auto_clear, Some(true));
 
     let input: CreateScheduleRequest = serde_json::from_slice(&hourly_schedule("example")).unwrap();
     let saved = write(SCHEDULES_PATH, &serde_json::to_vec(&input).unwrap());

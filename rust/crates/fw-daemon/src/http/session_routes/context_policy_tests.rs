@@ -216,10 +216,16 @@ fn toggles_context_policy_sync_preserves_other_fields_and_reloads_runtime_truth(
     assert_eq!(call("PATCH", r#"{"auto_clear":false,"invalid":true}"#).0, 400);
     assert_eq!(svc.context_policy().unwrap(), policy);
 
-    let before = fs::read(store.path()).unwrap();
     fs::write(dir.path().join("sessions/context-policy.json"), b"broken").unwrap();
-    assert_eq!(call("GET", "").0, 503);
-    assert_eq!(call("PATCH", r#"{"air_gap_mode":false}"#).0, 503);
+    // Only the two context flags depend on the unreadable policy.
+    for (method, body) in [("GET", ""), ("PATCH", r#"{"air_gap_mode":false}"#)] {
+        let (status, state) = call(method, body);
+        assert_eq!(status, 200, "{method}");
+        assert_eq!(state.get("auto_clear"), Some(&Value::Null));
+        assert_eq!(state.get("auto_restore"), Some(&Value::Null));
+    }
+    assert!(!store.load().unwrap().air_gap_mode);
+    let before = fs::read(store.path()).unwrap();
     assert_eq!(call("PATCH", r#"{"auto_clear":false}"#).0, 503);
     assert_eq!(fs::read(store.path()).unwrap(), before);
 }

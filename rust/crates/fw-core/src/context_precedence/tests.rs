@@ -246,7 +246,13 @@ fn antigravity_registration_requires_an_active_named_pack_on_host_or_t3() {
         }
         let windows = json!({"Stop":[{"commandWindows":
             r#""C:\Orbis bin\fw-hook-shim.exe" --config "C:\path with spaces\hooks-config.json" --module handoff_snapshot"#}]});
-        assert_eq!(check(json!({"custom":windows})), PrecedenceState::Ok);
+        let expected = if cfg!(windows) { PrecedenceState::Ok } else { PrecedenceState::Blocked };
+        assert_eq!(check(json!({"custom":windows})), expected);
+        // An unrelated Windows override replaces the shared snapshot command.
+        let mut overridden = command.clone();
+        overridden["commandWindows"] = json!("other-tool.exe");
+        let expected = if cfg!(windows) { PrecedenceState::Blocked } else { PrecedenceState::Ok };
+        assert_eq!(check(json!({"custom":{"Stop":[overridden]}})), expected);
         pack["enabled"] = json!(true);
         assert_eq!(check(json!({"fleet-watch:handoff_snapshot": pack})), PrecedenceState::Ok);
     }

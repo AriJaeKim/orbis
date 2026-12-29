@@ -68,7 +68,7 @@ fn context_policy_failed_toggle_write_restores_exact_bytes_or_absence() {
         let policy = guard.context_policy().unwrap();
         let patch = parse_toggle_patch(br#"{"auto_restore":false}"#).unwrap();
         let result = store.apply_patch_with_mirror(&patch, 1, |next| {
-            let written = ContextWrite::apply(&guard, &svc, policy, next)?;
+            let written = ContextWrite::apply(&guard, &svc, policy, next, (false, true))?;
             assert!(!guard.context_policy().unwrap().auto_restore_enabled);
             // Another writer changes the revision, and the old policy would
             // now fail validation. Restoring it is a byte-for-byte undo.
@@ -142,6 +142,86 @@ fn context_policy_managed_flags_control_get_runtime_and_locked_sibling() {
     assert!(!effective.auto_clear_enabled && !effective.auto_restore_enabled);
     fs::remove_file(&store.policy_path).unwrap();
     assert!(svc.context_policy().unwrap().auto_restore_enabled);
+}
+
+#[test]
+fn context_policy_choice_matching_an_unlocked_managed_default_outlives_it() {
+    for (flag, value) in [("auto_restore", false), ("auto_clear", false)] {
+        for locked in [false, true] {
+            let dir = TempDir::new("context-mirror-default");
+            let (store, svc) = services(&dir);
+            let path = dir.path().join("sessions/context-policy.json");
+            let managed = json!({
+                "schema_version": 1, "organization": "Example",
+                "settings": {(format!("toggles.{flag}")): {"value":value, "locked":locked}}
+            });
+            fs::write(&store.policy_path, managed.to_string()).unwrap();
+            assert_eq!(parsed_body(&call(&store, &svc, ""))["toggles"][flag], value);
+            // An unrelated change records no choice.
+            assert_eq!(call(&store, &svc, r#"{"air_gap_mode":true}"#).status, 200);
+            assert!(!path.exists());
+
+            let change = json!({(flag): value}).to_string();
+            assert_eq!(call(&store, &svc, &change).status, 200, "{flag} locked={locked}");
+            // A locked value belongs to the organization, not the user.
+            assert_eq!(path.exists(), !locked, "{flag}");
+            fs::remove_file(&store.policy_path).unwrap();
+            let policy = svc.context_policy().unwrap();
+            let kept = if flag == "auto_clear" {
+                policy.auto_clear_enabled
+            } else {
+                policy.auto_restore_enabled
+            };
+            assert_eq!(kept, locked, "{flag}");
+            assert_eq!(parsed_body(&call(&store, &svc, ""))["toggles"][flag], kept);
+        }
+    }
+}
+
+#[test]
+fn context_policy_corruption_only_blocks_context_flags() {
+    let dir = TempDir::new("context-mirror-corrupt");
+    let (store, svc) = services(&dir);
+    let hub = ConfigHub::for_store(&store).unwrap();
+    // Leave a context change unproven, so its undo is pending at the rollback.
+    assert_eq!(call(&store, &svc, r#"{"auto_restore":false}"#).status, 200);
+    let path = dir.path().join("sessions/context-policy.json");
+    let corrupt = b"{ not json";
+    fs::write(&path, corrupt).unwrap();
+
+    let unavailable = |response: Response| {
+        let body = parsed_body(&response);
+        assert_eq!(response.status, 200, "{body}");
+        for flag in ["auto_clear", "auto_restore"] {
+            assert_eq!(body["toggles"].get(flag), Some(&Value::Null), "{flag}");
+        }
+        body
+    };
+    unavailable(call(&store, &svc, ""));
+    let body = unavailable(call(
+        &store,
+        &svc,
+        r#"{"air_gap_mode":true,"provider_pacing":{"claude":{"mode":"burn"}}}"#,
+    ));
+    assert_eq!(body["toggles"]["air_gap_mode"], true);
+    let saved = store.load().unwrap();
+    assert!(saved.air_gap_mode && saved.provider_pacing.contains_key("claude"));
+
+    let before = fs::read(store.path()).unwrap();
+    for change in [
+        r#"{"auto_clear":true}"#,
+        r#"{"auto_restore":true}"#,
+        r#"{"auto_restore":true,"air_gap_mode":false}"#,
+    ] {
+        let response = call(&store, &svc, change);
+        assert_eq!(response.status, 503, "{change}");
+        assert_eq!(parsed_body(&response)["error"]["code"], "context_policy_unavailable");
+    }
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    assert_eq!(call(&store, &svc, r#"{"token_cache_economics_enabled":true}"#).status, 200);
+    assert!(fail_canary(&hub), "a corrupt policy must not block the safety rollback");
+    assert!(!store.load().unwrap().token_cache_economics_enabled);
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
 }
 
 #[test]

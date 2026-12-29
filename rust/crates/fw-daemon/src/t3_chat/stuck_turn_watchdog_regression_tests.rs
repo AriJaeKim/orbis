@@ -768,3 +768,33 @@ fn bookmark_expiring_while_waiting_for_the_store_cannot_be_sent() {
     );
     assert_eq!((report.scanned, report.failed, report.restarted), (1, 1, 0));
 }
+
+#[test]
+fn runs_settling_while_a_recheck_waits_cannot_be_sent() {
+    let runs = [("run-queued", "cancelled"), ("run-queued", "completed"), ("run-active", "completed")];
+    for (bookmark, (run, status)) in runs.into_iter().flat_map(|run| [(true, run), (false, run)]) {
+        let fix = Fixture::new("settled-in-recheck");
+        setup_stuck_pair(&fix, BASE_NOW_SECS, 40 * 60);
+        if bookmark { fix.save_bookmark("Fresh checkpoint", BASE_NOW_SECS - 120); }
+        // The first sample belongs to the early check. Settle the run at the next one.
+        let samples = std::cell::Cell::new(None);
+        let clock = || {
+            samples.set(samples.get().map(|count| count + 1));
+            if samples.get() == Some(2) {
+                let sql = "UPDATE orchestration_v2_projection_runs SET status=?1, completed_at=?2 WHERE run_id=?3";
+                fix.db().execute(sql, [status, &iso(BASE_NOW_SECS), run]).unwrap();
+            }
+            BASE_NOW_SECS * MS_PER_SEC
+        };
+        let report = run_page_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), clock, &Mutex::default(),
+            |_, _, plan, recheck| {
+                assert_eq!(plan.action == EscalationAction::RestartFresh, bookmark);
+                samples.set(Some(0));
+                assert!(!recheck(true), "{run} {status} bookmark={bookmark}");
+                Err(DeliveryError::NotSendable)
+            },
+        );
+        assert_eq!((report.failed, report.restarted, report.steered), (1, 0, 0));
+    }
+}

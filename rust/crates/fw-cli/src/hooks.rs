@@ -406,6 +406,13 @@ fn install(args: &[String]) -> BoxResult<String> {
     let flag = req.mode.shim_arg.flag();
     let args = format!("--module {} {flag} {}", req.mode.name, quoted_path(&target)?);
     let command = format!("{} {args}", shim_command(&req.skill)?);
+    // Antigravity runs hooks through cmd.exe on Windows. The other clients use
+    // shells that keep these quotes, and Git Bash needs them for backslashes.
+    let command = if cfg!(windows) && req.client == Client::Antigravity {
+        fw_core::context_precedence::hook_command::for_cmd(&command)
+    } else {
+        command
+    };
     let managed = Managed {
         canonical: command.clone(),
         legacy: if req.mode.shim_arg == ShimArg::Config {

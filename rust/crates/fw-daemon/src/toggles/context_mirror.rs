@@ -30,17 +30,26 @@ pub(crate) struct ContextWrite<'a> {
 }
 
 impl<'a> ContextWrite<'a> {
+    /// `chosen` marks the clear and restore flags the caller set itself, as
+    /// opposed to a sibling filled in from the current policy.
     pub(super) fn apply(
         store: &'a ThreadStore,
         service: &SessionService,
         mut policy: ContextPolicy,
         state: &ToggleState,
+        chosen: (bool, bool),
     ) -> Result<Self, ToggleError> {
         let flags = (policy.auto_clear_enabled, policy.auto_restore_enabled);
         // Even an idempotent PATCH can repair a stale toggle projection.
         // Its canary must remember the real flags, not the stale projection.
         let before = store.context_policy_bytes().map_err(map_error)?;
-        let after = if flags == (state.auto_clear, state.auto_restore) {
+        // With no saved policy the flags are only defaults, and a later change to
+        // an unlocked managed default would override them. Save the choice even
+        // when it matches. A locked flag is never the caller's choice.
+        let unsaved_choice = before.is_none()
+            && ((chosen.0 && policy.managed_auto_clear.is_none())
+                || (chosen.1 && policy.managed_auto_restore.is_none()));
+        let after = if !unsaved_choice && flags == (state.auto_clear, state.auto_restore) {
             before.clone()
         } else {
             policy.auto_clear_enabled = state.auto_clear;
@@ -99,11 +108,15 @@ impl ContextUndo {
         store: &ThreadStore,
         next: &mut ToggleState,
     ) -> Result<bool, ToggleError> {
-        let unchanged = store.context_policy_bytes().map_err(map_error)? == self.after;
+        let unchanged = store.context_policy_bytes().is_ok_and(|bytes| bytes == self.after);
         (next.auto_clear, next.auto_restore) = if unchanged {
             self.flags
         } else {
-            let current = store.context_policy().map_err(map_error)?;
+            // An unreadable policy has nothing to undo, and must not stop the
+            // canary from rolling back the other settings.
+            let Ok(current) = store.context_policy() else {
+                return Ok(false);
+            };
             (current.auto_clear_enabled, current.auto_restore_enabled)
         };
         Ok(unchanged && self.before != self.after)

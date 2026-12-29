@@ -104,6 +104,7 @@ fn install_preview_backup_verify_and_repeat() {
 
 mod hook_modes {
     use super::cli;
+    use fw_core::context_precedence::hook_command::{arguments, for_cmd};
     use serde_json::{json, Value};
     use std::{
         fs,
@@ -317,20 +318,25 @@ mod hook_modes {
         input
     }
 
+    /// The form a client gets on this platform. windows_hook_command.rs runs the
+    /// Antigravity form through a real cmd.exe.
+    fn registered(client: &str, command: &str) -> String {
+        if cfg!(windows) && client == "antigravity" { for_cmd(command) } else { command.to_owned() }
+    }
+
     /// Run a registered `fw-hook-shim ... "<target>"` command with a fixture event.
     fn run_registered(command: &str, stdin: &Value, home: &Path) -> Output {
-        let (program, rest) = if let Some(rest) = command.strip_prefix("fw-hook-shim ") {
-            (shim(), rest)
-        } else {
-            let (path, rest) = command.strip_prefix('"').unwrap().split_once("\" ").unwrap();
-            assert!(Path::new(path).is_absolute());
-            (Path::new(path), rest)
-        };
-        let (flags, target) = rest.split_once(" \"").unwrap();
+        let mut quoted = false;
+        let end = command.find(|c| {
+            quoted ^= c == '"';
+            c == ' ' && !quoted
+        });
+        let program = command[..end.unwrap()].replace('"', "");
+        let program = if program == "fw-hook-shim" { shim() } else { Path::new(&program) };
+        assert!(program.is_absolute());
         let mut child = Command::new(program)
             .env_remove("PATH")
-            .args(flags.split_whitespace())
-            .arg(target.strip_suffix('"').unwrap())
+            .args(arguments(command).unwrap())
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
@@ -429,6 +435,7 @@ mod hook_modes {
                     installed.display(),
                     std::path::absolute(&target).unwrap().display()
                 );
+                let expected = registered(client, &expected);
                 assert!(found.iter().all(|(_, cmd)| *cmd == expected), "{found:?}");
                 let again = install(&home, &skill, client, module, false);
                 assert!(String::from_utf8_lossy(&again.stdout).starts_with("Already installed"));
@@ -524,14 +531,15 @@ mod hook_modes {
             assert!(apply().status.success());
             let file = home.join(rel);
             let expected = fs::read_to_string(&file).unwrap();
-            let program = serde_json::to_string(&installed).unwrap();
-            let pattern = format!(r#"{}\" --module {module}"#, program.trim_matches('"'));
-            let old = expected.replace(&pattern, &format!(r#"/old bin/fw-hook-shim.exe\" --module {module}"#));
+            let program = registered(client, &format!("\"{}\"", installed.display()));
+            let program = serde_json::to_string(&program).unwrap();
+            let pattern = format!("{} --module {module}", &program[1..program.len() - 1]);
+            let old = expected.replace(&pattern, &format!(r#"\"/old bin/fw-hook-shim.exe\" --module {module}"#));
             assert_ne!(old, expected);
             fs::write(&file, old).unwrap();
             assert!(apply().status.success());
             assert_eq!(fs::read_to_string(&file).unwrap(), expected);
-            let custom = expected.replace(&pattern, &format!(r#"/old bin/other-tool\" --module {module}"#));
+            let custom = expected.replace(&pattern, &format!(r#"\"/old bin/other-tool\" --module {module}"#));
             fs::write(&file, &custom).unwrap();
             assert!(!apply().status.success());
             assert_eq!(fs::read_to_string(&file).unwrap(), custom);
@@ -600,7 +608,7 @@ mod hook_modes {
         let path = root.join(".gemini/config/hooks.json");
         let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let (_, cmd) = commands_for(&doc, "guard_commands").pop().unwrap();
-        assert!(cmd.starts_with(&format!("\"{}\" ", installed.display())));
+        assert!(cmd.starts_with(&registered("antigravity", &format!("\"{}\" ", installed.display()))));
         let mut event = antigravity_event("PreToolUse", &skill);
         let check = |event: &Value, rule: &str| {
             let reply = decision(&run_registered(&cmd, event, &root));

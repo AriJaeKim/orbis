@@ -23,10 +23,7 @@ pub fn parse_flags(args: impl IntoIterator<Item = OsString>) -> Option<ShimArgs>
     while let Some(flag) = iter.next() {
         match flag.to_str()? {
             "--config" if config.is_none() => {
-                let value = iter
-                    .next()
-                    .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))?;
-                config = Some(value.into());
+                config = Some(path_value(&mut iter)?);
             }
             "--module" if module.is_none() => {
                 let value = iter
@@ -35,10 +32,7 @@ pub fn parse_flags(args: impl IntoIterator<Item = OsString>) -> Option<ShimArgs>
                 module = Some(value.into_string().ok()?);
             }
             "--skill-dir" if skill_dir.is_none() => {
-                let value = iter
-                    .next()
-                    .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))?;
-                skill_dir = Some(value.into());
+                skill_dir = Some(path_value(&mut iter)?);
             }
             "--quiet" => quiet = true,
             "--wrap" => wrap = true,
@@ -61,6 +55,50 @@ pub fn parse_flags(args: impl IntoIterator<Item = OsString>) -> Option<ShimArgs>
         wrap,
         compact,
     })
+}
+
+/// A caller that escapes the whole command for `cmd /c` turns its quotes into
+/// literal characters, so a quoted Windows path arrives split at each space.
+/// Quotes are not valid in Windows file names, so the pieces can be rejoined.
+fn path_value(args: &mut impl Iterator<Item = OsString>) -> Option<PathBuf> {
+    let value = args
+        .next()
+        .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))?;
+    let Some(first) = value.to_str().and_then(|v| v.strip_prefix('"')).filter(|_| cfg!(windows)) else {
+        return Some(value.into());
+    };
+    let mut path = first.to_owned();
+    while !path.ends_with('"') {
+        path.push(' ');
+        path.push_str(args.next()?.to_str()?);
+    }
+    path.pop();
+    (!path.is_empty()).then(|| path.into())
+}
+
+/// Requote a command made of quoted absolute paths so `cmd.exe` can run it.
+///
+/// `cmd /c` drops the first and last quote when a command starts with one and
+/// has more than two. Keep a program's drive and file name outside its quotes,
+/// as in `C:"\Orbis bin"\fw-hook-shim.exe`, and quote only what needs it.
+pub fn for_cmd(command: &str) -> String {
+    let requote = |(index, part): (usize, &str)| {
+        let plain = |c: char| c.is_alphanumeric() || "\\/:._-~+".contains(c);
+        if index % 2 == 0 || part.chars().all(plain) {
+            return part.to_owned();
+        }
+        let separator = |c| matches!(c, '\\' | '/');
+        if index == 1
+            && command.starts_with('"')
+            && let Some(root) = part.find(|c| !separator(c))
+            && let Some(start) = part[root..].find(separator).map(|i| root + i)
+            && let Some(end) = part.rfind(separator).filter(|end| start < *end)
+        {
+            return format!("{}\"{}\"{}", &part[..start], &part[start..end], &part[end..]);
+        }
+        format!("\"{part}\"")
+    };
+    command.split('"').enumerate().map(requote).collect()
 }
 
 pub fn arguments(command: &str) -> Option<impl Iterator<Item = OsString>> {
@@ -104,6 +142,16 @@ fn is_shim_binary(token: &str) -> bool {
     base.strip_suffix(".exe").unwrap_or(&base) == "fw-hook-shim"
 }
 
+/// The command a client runs on this platform. `commandWindows` replaces
+/// `command` on Windows, and other platforms ignore it.
+pub fn effective_command(entry: &Value, windows: bool) -> Option<&str> {
+    entry
+        .get("commandWindows")
+        .filter(|command| windows && !command.is_null())
+        .or_else(|| entry.get("command"))
+        .and_then(Value::as_str)
+}
+
 /// Antigravity groups tool matchers, but dispatches lifecycle events directly.
 /// A Claude-style top-level hooks wrapper is never an Antigravity pack.
 pub fn antigravity_handlers(doc: &Value) -> impl Iterator<Item = (&str, &str)> {
@@ -129,13 +177,74 @@ pub fn antigravity_handlers(doc: &Value) -> impl Iterator<Item = (&str, &str)> {
                     } else {
                         std::slice::from_ref(group)
                     };
-                    entries.iter().flat_map(move |entry| {
-                        ["command", "commandWindows"]
-                            .into_iter()
-                            .filter_map(move |field| {
-                                entry[field].as_str().map(|cmd| (event.as_str(), cmd))
-                            })
+                    entries.iter().filter_map(move |entry| {
+                        effective_command(entry, cfg!(windows)).map(|cmd| (event.as_str(), cmd))
                     })
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn each_platform_resolves_its_own_command() {
+        for (entry, unix, windows) in [
+            (json!({"command":"u"}), Some("u"), Some("u")),
+            (json!({"command":"u", "commandWindows":null}), Some("u"), Some("u")),
+            (json!({"command":"u", "commandWindows":"w"}), Some("u"), Some("w")),
+            (json!({"commandWindows":"w"}), None, Some("w")),
+            (json!({"command":"u", "commandWindows":7}), Some("u"), None),
+            (json!("u"), None, None),
+        ] {
+            assert_eq!(effective_command(&entry, false), unix, "{entry}");
+            assert_eq!(effective_command(&entry, true), windows, "{entry}");
+        }
+        let doc = json!({"pack":{"Stop":[
+            {"command":"unix", "commandWindows":"windows"}, {"commandWindows":"only-windows"}
+        ]}});
+        let found: Vec<_> = antigravity_handlers(&doc).map(|(_, cmd)| cmd).collect();
+        let expected: &[&str] = if cfg!(windows) { &["windows", "only-windows"] } else { &["unix"] };
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn cmd_quoting_never_starts_with_a_quote_and_keeps_every_argument() {
+        for (command, expected) in [
+            (
+                r#""C:\bin\fw-hook-shim.exe" --module m --config "C:\s\c.json""#,
+                r"C:\bin\fw-hook-shim.exe --module m --config C:\s\c.json",
+            ),
+            (
+                r#""C:\a b\c (d)\fw-hook-shim.exe" --module m --config "C:\a b\c.json""#,
+                r#"C:"\a b\c (d)"\fw-hook-shim.exe --module m --config "C:\a b\c.json""#,
+            ),
+            (
+                r#""\\host\my share\fw-hook-shim.exe" --module m --skill-dir "\\host\my share""#,
+                r#"\\host"\my share"\fw-hook-shim.exe --module m --skill-dir "\\host\my share""#,
+            ),
+            (
+                r#"fw-hook-shim --module m --config "C:\a b\c.json""#,
+                r#"fw-hook-shim --module m --config "C:\a b\c.json""#,
+            ),
+        ] {
+            assert_eq!(for_cmd(command), expected);
+            assert!(arguments(expected).unwrap().eq(arguments(command).unwrap()));
+        }
+    }
+
+    #[test]
+    fn literal_quotes_around_a_windows_path_are_rejoined() {
+        let parse = |args: &[&str]| parse_flags(args.iter().map(OsString::from));
+        let args = ["--config", "\"C:\\a", "b", "c.json\"", "--module", "guard_paths"];
+        assert_eq!(
+            parse(&args).and_then(|a| a.config),
+            cfg!(windows).then(|| r"C:\a b c.json".into())
+        );
+        assert!(parse(&["--module", "m", "--skill-dir", "\"C:\\a", "b"]).is_none());
+        let plain = parse(&["--module", "m", "--skill-dir", "C:\\a b"]).unwrap();
+        assert_eq!(plain.skill_dir, Some(r"C:\a b".into()));
+    }
 }

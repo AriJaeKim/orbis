@@ -182,9 +182,9 @@ fn hooks_toggle_registered_modules_reads_enabled_antigravity_packs() {
             "PreInvocation":[{"commandWindows":"fw-hook-shim.exe --config /s/config.json --module lesson_prompt_inject"}]
         }
     }), true);
-    assert!(found["lesson_prompt_inject"].contains("PreInvocation"));
+    assert_eq!(found.contains_key("lesson_prompt_inject"), cfg!(windows));
     assert!(!found.contains_key("rag_inject"));
-    assert_eq!(found.len(), 3);
+    assert_eq!(found.len(), if cfg!(windows) { 3 } else { 2 });
     assert_eq!(
         found["handoff_snapshot"],
         BTreeSet::from(["PreInvocation", "SessionStart", "Stop"].map(String::from))
@@ -608,6 +608,10 @@ fn hooks_toggle_antigravity_file_ignores_wrappers_and_incomplete_commands() {
     fs::write(&path, doc.to_string()).unwrap();
     assert_eq!(read_host_registrations(std::slice::from_ref(&path)), Some(BTreeMap::new()));
     doc["custom"]["Stop"][0] = json!({"commandWindows":cmd});
+    fs::write(&path, doc.to_string()).unwrap();
+    let found = read_host_registrations(std::slice::from_ref(&path)).unwrap();
+    assert_eq!(found.contains_key("handoff_snapshot"), cfg!(windows));
+    doc["custom"]["Stop"][0] = json!({"command":cmd});
     fs::write(&path, doc.to_string()).unwrap();
     assert!(read_host_registrations(&[path]).unwrap()["handoff_snapshot"].contains("Stop"));
     let _ = fs::remove_dir_all(home);

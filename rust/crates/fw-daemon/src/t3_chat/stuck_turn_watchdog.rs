@@ -538,7 +538,7 @@ where
         let queued_run_id = plan.queued_run_id.clone();
         let ml_tainted_restart =
             plan.action == EscalationAction::RestartFresh && plan.ml_tainted;
-        let recheck = |persist: bool| {
+        let still_stuck = || {
             if crate::estop::active(daemon_dir)
                 || !local_runtime(userdata, service.port)
                 || !sendable(daemon_dir, &thread_id)
@@ -548,18 +548,20 @@ where
             let Ok(db) = open(userdata) else {
                 return false;
             };
-            let now_ms = clock();
-            if !scan::verify_candidate_still_stuck(
+            scan::verify_candidate_still_stuck(
                 &db,
                 &thread_id,
                 &active_run_id,
                 &queued_run_id,
                 config,
-                now_ms,
-            ) {
+                clock(),
+            )
+        };
+        let recheck = |persist: bool| {
+            // Check first so a settled turn never triggers takeover side effects.
+            if !still_stuck() {
                 return false;
             }
-            drop(db);
             let restricted = ml_tainted_restart
                 || crate::wake_inbox::delivery_adapter::profile_excluded(
                     threads,
@@ -580,19 +582,22 @@ where
                 return false;
             }
             // Profile checks and takeover reconciliation can wait on session
-            // and file locks. Re-read the exact bookmark after those waits,
-            // with no more blocking work before returning to the transport.
-            let Some(expected) = &plan.bookmark_sha256 else {
-                return true;
-            };
-            let current = load_bookmark_status(
-                threads, &thread_id, candidate.active_started_at_ms, &clock, config,
-            );
-            matches!(
-                current,
-                BookmarkStatus::Fresh { ref sha256, ml_tainted, .. }
-                    if sha256 == expected && (!ml_tainted || restricted)
-            )
+            // and file locks. Re-read the exact bookmark after those waits.
+            if let Some(expected) = &plan.bookmark_sha256 {
+                let current = load_bookmark_status(
+                    threads, &thread_id, candidate.active_started_at_ms, &clock, config,
+                );
+                if !matches!(
+                    current,
+                    BookmarkStatus::Fresh { ref sha256, ml_tainted, .. }
+                        if sha256 == expected && (!ml_tainted || restricted)
+                ) {
+                    return false;
+                }
+            }
+            // The bookmark read waits on the same locks. Confirm last that the
+            // queued run is still pending and the active run has not finished.
+            still_stuck()
         };
         match send(userdata, service.port, &plan, &recheck) {
             Ok(_) => {
