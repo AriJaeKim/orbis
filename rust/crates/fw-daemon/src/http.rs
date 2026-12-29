@@ -54,6 +54,8 @@ mod list_queries;
 mod local_media;
 mod method_policy;
 mod misc_routes;
+pub(crate) mod onboarding;
+mod onboarding_routes;
 mod preflight;
 mod preflighted_data;
 mod preflighted_dispatch;

@@ -162,6 +162,31 @@ impl LoopbackServer {
         }
     }
 
+    /// Asks the other computer off the request loop, within the outbound worker budget.
+    pub(super) fn serve_onboarding_verify(
+        &self,
+        stream: &mut crate::tls::HttpStream,
+        conn_slot: ActiveSlotGuard,
+        ready: Box<onboarding_routes::Ready>,
+    ) {
+        let Some(slot) =
+            try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
+        else {
+            write_response(stream, error(429, "peer_dispatch_busy"));
+            return;
+        };
+        let (Some(store), Ok(mut reply)) = (self.toggles.clone(), stream.try_clone()) else {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+            return;
+        };
+        if spawn_response_worker("fw-onboarding-verify", move || {
+            let _guards = (conn_slot, slot);
+            write_response(&mut reply, ready.ask(&store));
+        }).is_err() {
+            write_response(stream, error(503, "peer_dispatch_unavailable"));
+        }
+    }
+
     /// Answers a forwarded claim off the request loop. The sender is already
     /// verified, and the reply is sealed for it.
     pub(super) fn serve_backlog_claim(

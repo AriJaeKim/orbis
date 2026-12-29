@@ -122,9 +122,9 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **71 API families / 300 paths / 387 operations** across the /v1 namespace, excluding HEAD.
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **72 API families / 304 paths / 391 operations** across the /v1 namespace, excluding HEAD.
 
-The repository contains **11 Rust crates**, **74 canonical MCP tools**, **17 CLI commands**, **14 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **11 Rust crates**, **74 canonical MCP tools**, **18 CLI commands**, **14 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |

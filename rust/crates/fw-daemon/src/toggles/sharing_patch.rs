@@ -145,3 +145,29 @@ impl FleetSharingPatch {
         Ok(())
     }
 }
+
+impl ToggleStore {
+    /// Add and remove shared projects in one write, keeping every other setting.
+    pub(crate) fn merge_shared_projects(
+        &self,
+        add: &[String],
+        remove: &[String],
+        now_ms: i64,
+    ) -> Result<(), ToggleError> {
+        let guard = self.write_guard()?;
+        let policy = self.policy()?;
+        let mut next = self.load_with_policy(policy.as_ref())?;
+        let ids = &mut next.fleet_sharing.shared_project_ids;
+        let before = ids.clone();
+        ids.retain(|id| !remove.contains(id));
+        for id in add {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        if *ids == before {
+            return Ok(());
+        }
+        self.commit(&guard, next, policy.as_ref(), now_ms, |_| Ok(())).map(drop)
+    }
+}

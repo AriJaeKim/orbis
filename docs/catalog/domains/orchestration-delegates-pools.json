@@ -91,7 +91,7 @@
           "if estop_active(skill)"
         ],
         [
-          "rust/crates/fw-daemon/src/http/peers.rs",
+          "rust/crates/fw-daemon/src/http/peers/preflight.rs",
           "svc.check_estop()"
         ],
         [
@@ -357,6 +357,34 @@
         [
           "rust/crates/fw-cli/src/ops.rs",
           "\"/v1/peers/identity/pin\""
+        ]
+      ]
+    },
+    {
+      "id": "computer-onboarding",
+      "status": "Live & Wired",
+      "summary": "**Computer onboarding** · {status}. Set up a computer to accept read-only project work from a linked Main with `fleet-watch onboard discover`, `plan`, `apply` and `verify`, or the onboarding API. You choose the senders, folders, providers and exact models, review a plan and apply that plan. An unfinished or damaged setup denies linked work. `verify` checks the other computer without starting a run. There is no web or desktop wizard yet. See [Set up a new computer](PEER_NODES.md).",
+      "title": "Computer onboarding",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/resource_lookup.rs",
+          "OnboardingRoute::lookup("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "onboarding_routes::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "serve_onboarding_verify("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peers.rs",
+          "Access::check("
+        ],
+        [
+          "rust/crates/fw-cli/src/lib.rs",
+          "onboard::run("
         ]
       ]
     },

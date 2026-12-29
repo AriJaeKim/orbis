@@ -193,6 +193,12 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(codes["202"]["content"], codes["2XX"]["content"])
         self.assertEqual(codes["409"]["content"], codes["default"]["content"])
 
+    def test_peer_readiness_is_the_only_explicit_view(self):
+        params = self.paths["/v1/peers"]["get"]["parameters"]
+        view = next(p["schema"] for p in params if p["name"] == "view")
+        self.assertEqual(view["enum"], ["readiness"])
+        self.assertNotIn("default", view)
+
     def test_thread_views_and_delivery(self):
         def query(path):
             return {p["name"]: p["schema"] for p in self.paths[path]["get"]["parameters"] if p["in"] == "query"}

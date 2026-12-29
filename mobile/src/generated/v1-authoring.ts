@@ -36,8 +36,24 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("GET", V1_ROUTES.getHarnesses); },
     async postHarnesses<T>(request: Request<"POST", typeof V1_ROUTES.postHarnesses, T>) {
       return request("POST", V1_ROUTES.postHarnesses); },
+    async getLicense<T>(request: Request<"GET", typeof V1_ROUTES.getLicense, T>) {
+      return request("GET", V1_ROUTES.getLicense); },
+    async postLicenseImport<T>(request: Request<"POST", typeof V1_ROUTES.postLicenseImport, T>) {
+      return request("POST", V1_ROUTES.postLicenseImport); },
+    async putLocalLlmConfig<T>(request: Request<"PUT", typeof V1_ROUTES.putLocalLlmConfig, T>) {
+      return request("PUT", V1_ROUTES.putLocalLlmConfig); },
+    async postLocalLlmStart<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStart, T>) {
+      return request("POST", V1_ROUTES.postLocalLlmStart); },
+    async getLocalLlmStatus<T>(request: Request<"GET", typeof V1_ROUTES.getLocalLlmStatus, T>) {
+      return request("GET", V1_ROUTES.getLocalLlmStatus); },
+    async postLocalLlmStop<T>(request: Request<"POST", typeof V1_ROUTES.postLocalLlmStop, T>) {
+      return request("POST", V1_ROUTES.postLocalLlmStop); },
     async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
       return request("GET", V1_ROUTES.getMemoryFiles); },
+    async postMergeTrainBuild<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainBuild, T>) {
+      return request("POST", V1_ROUTES.postMergeTrainBuild); },
+    async postMergeTrainPlan<T>(request: Request<"POST", typeof V1_ROUTES.postMergeTrainPlan, T>) {
+      return request("POST", V1_ROUTES.postMergeTrainPlan); },
     async postPreviewFetch<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewFetch, T>) {
       return request("POST", V1_ROUTES.postPreviewFetch); },
     async postPreviewSnapshot<T>(request: Request<"POST", typeof V1_ROUTES.postPreviewSnapshot, T>) {

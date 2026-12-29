@@ -221,6 +221,32 @@
     }
 
     #[test]
+    fn a_named_target_node_is_sent_as_one_keyed_read_only_handoff() {
+        let input = json!({"prompt": "Read it", "target_node": "pc-b.example.org", "remote_project_id": "shared",
+            "provider": "codex", "model": "gpt-6.2-sol", "task_kind": "research"});
+        let sent = |input: &Value| -> Value {
+            let request = parse_request(DELEGATE_TASK, &args(input.clone())).unwrap();
+            serde_json::from_str(&request.http_parts().2).unwrap()
+        };
+        let body = sent(&input);
+        for (key, value) in input.as_object().unwrap() {
+            assert_eq!(&body[key], value, "{key}");
+        }
+        assert_eq!(body["permission_mode"], "read_only");
+        let key = body["client_request_id"].as_str().unwrap();
+        assert!(is_safe_id(key) && sent(&input)["client_request_id"] != key);
+        let mut keyed = input.clone();
+        keyed["client_request_id"] = json!("mine");
+        assert_eq!(sent(&keyed)["client_request_id"], "mine");
+        // A batch shares its arguments, so it can't carry a handoff either.
+        let mut batch = input;
+        batch["items"] = json!([{"prompt": "a"}, {"prompt": "b"}]);
+        assert!(super::super::delegate_batch::validate(&args(batch)).is_err());
+        let local = sent(&json!({"prompt": "x", "target_node": "local"}));
+        assert!(local["target_node"] == "local" && local.get("client_request_id").is_none());
+    }
+
+    #[test]
     fn delegate_batch_requires_paired_bounded_arguments() {
         for invalid in [
             json!({"prompt": "x", "batch_group_id": "group"}),

@@ -1,6 +1,7 @@
 {
   "capabilities": {
     "Authenticated peer computers": [
+      "onboarding",
       "peers"
     ],
     "Colab pacing": [

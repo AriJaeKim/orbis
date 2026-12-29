@@ -343,6 +343,11 @@ pub(super) fn build_command_plan_with_effort(
             if let Some(sandbox) = request.permission_mode.codex_sandbox() {
                 args.splice(..0, ["-c".into(), "approval_policy=\"never\"".into()]);
                 args.extend(["--sandbox".into(), sandbox.into()]);
+                // Codex refuses a folder outside Git because it can't undo edits there.
+                // A read-only run makes none, so shared folders without Git still work.
+                if sandbox == "read-only" {
+                    args.push("--skip-git-repo-check".into());
+                }
             } else {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
             }

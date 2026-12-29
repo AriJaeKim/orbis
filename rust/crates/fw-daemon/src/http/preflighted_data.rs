@@ -217,6 +217,12 @@ pub(super) fn respond(
         return respond_updater(UpdaterRoute::Restore, head, repo_updater, schedules, now);
     }
     let policy_dir = rag_policy.map(RagPolicyStore::state_dir);
+    if let Resource::Onboarding(route) = res {
+        return onboarding_routes::respond(
+            route, head, snap, rw, sessions, toggles, design_docs, workspace_roots,
+            workload_balancer, live_services, custom_providers, rag_policy, now,
+        );
+    }
     if res == Resource::XWatch {
         let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
         return crate::x_watch::respond(head, fw_dir);
@@ -271,7 +277,7 @@ pub(super) fn respond(
         return peer_identity_routes::respond(head, toggles, now);
     }
     if res == Resource::Peers {
-        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, verified_peer, now);
+        return peers::respond(head, token, workload_balancer, sessions, resource_telemetry, snap, toggles, auto_policy, live_services, verified_peer, workspace_roots, now);
     }
     if matches!(res, Resource::DelegationBalance | Resource::DelegationBalancePolicy) {
         return crate::workload_balancer::respond(

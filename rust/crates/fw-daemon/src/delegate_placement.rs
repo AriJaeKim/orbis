@@ -600,10 +600,9 @@ fn place_admitted_delegate(
                 }
                 crate::runner::validate_delegate_fields(runner_provider, &model, &input.prompt, ml_isolation)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider)) {
-                    Ok(mode) => input.permission_mode = Some(mode),
-                    Err(err) => return Err(map_service_error(err)),
-                }
+                if handoff { onboarding_routes::check_identity(svc, parent.project_id.as_deref(), balancer.peer_projects(&node_id), input.remote_project_id.as_deref())?; }
+                input.permission_mode = Some(svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider))
+                    .map_err(map_service_error)?);
                 if local_rules {return Err(error(409,"peer_requires_local_policy"));}
                 input.prompt.clone_from(&packet_prompt);
                 peer_export::filter(&mut input)?;

@@ -283,6 +283,7 @@ pub(super) fn representation_for(
         | Resource::ProviderEval
         | Resource::ProviderOutcome
         | Resource::ModelDrift(_)
+        | Resource::Onboarding(_)
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
         | Resource::ImportService

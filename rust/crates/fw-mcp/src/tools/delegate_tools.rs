@@ -359,8 +359,9 @@ fn delegate_task_descriptor() -> Value {
     let mut properties = super::dispatch_evaluate::task_properties();
     properties["isolation"] = json!({"type":"string","enum":["worktree","none"]});
     properties["output_schema"] = json!({"type":"object","description":"JSON Schema for the final reply. A reply that does not match gets one read-only repair attempt. Local placement only."});
-    descriptor["inputSchema"]["properties"].as_object_mut().unwrap()
-        .append(properties.as_object_mut().unwrap());
+    for mut extra in [properties, super::delegate_target::schema_properties()] {
+        descriptor["inputSchema"]["properties"].as_object_mut().unwrap().append(extra.as_object_mut().unwrap());
+    }
     descriptor
 }
 

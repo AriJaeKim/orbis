@@ -60,6 +60,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("peer_identity_trust_store_lock", "peer_identity/trust_store.json.lock", LockOrLog, "peer_identity::trust", None),
     store!("peer_identity_replay_cache", "peer_identity/replay_cache.json", CanonicalJson, "peer_identity::replay", None),
     store!("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", LockOrLog, "peer_identity::replay", None),
+    store!("onboarding_policy", "onboarding/policy.json", CanonicalJson, "http::onboarding::policy", None),
+    store!("onboarding_lock", "onboarding.lock", LockOrLog, "http::onboarding::apply", None),
     store!("execution_unknown", "execution-unknown-*.json", CanonicalJson, "execution_journal", None),
     store!("execution_journal", "execution-journal.json", CanonicalJson, "execution_journal", None),
     store!("execution_lock", "execution-journal.lock", LockOrLog, "execution_journal", None),

@@ -371,6 +371,15 @@ pub(crate) fn estop(
     Ok(receipt)
 }
 
+/// Ask a linked computer to check one handoff. It launches nothing.
+pub(crate) fn handoff_preflight(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint,
+    input: &crate::http::peer_export::Export,
+) -> Option<(u16, Vec<u8>)> {
+    endpoint.session.as_ref()?;
+    request(store, endpoint, "/v1/peers?scope=handoff_preflight", Some(input), || Some(()))
+}
+
 pub(crate) fn lease(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::failover_leases::Lease>,
     mut before_write: impl FnMut(),

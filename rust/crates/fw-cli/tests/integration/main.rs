@@ -31,6 +31,9 @@ mod doctor_context_precedence;
 #[path = "../harness.rs"]
 mod harness;
 
+#[path = "../onboard.rs"]
+mod onboard;
+
 #[path = "../update.rs"]
 mod update;
 
