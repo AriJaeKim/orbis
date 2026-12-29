@@ -249,7 +249,7 @@ fn diff_cache_hit_avoids_git_worktree_list_and_invalidates_on_ref_move() {
     assert_eq!(WORKTREE_LIST_LAUNCHES.with(std::cell::Cell::get), 1);
     assert!(first.diff.contains("+cached line"));
 
-    // Second call hits DiffCache BEFORE `git worktree list` â€” zero git subprocesses!
+    // Second call hits DiffCache BEFORE `git worktree list` — zero git subprocesses!
     WORKTREE_LIST_LAUNCHES.with(|c| c.set(0));
     BEFORE_DIFF_PHASE_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|| panic!("cache hit launched git diff")));
@@ -551,15 +551,21 @@ fn prune_retries_graveyard_ticket_and_recovers_partial_admin_unlink() {
 
 #[test]
 fn prune_retries_failed_graveyard_drain_without_touching_recreated_worktree() {
-    retry_recreated_worktree(false);
+    retry_recreated_worktree(false, false, true);
 }
 
 #[test]
 fn prune_skips_completed_admin_unlink_even_if_registration_identity_is_reused() {
-    retry_recreated_worktree(true);
+    retry_recreated_worktree(true, true, true);
 }
 
-fn retry_recreated_worktree(admin_removed: bool) {
+#[test]
+fn prune_preserves_parked_registration_with_legacy_ticket_and_reused_inode() {
+    retry_recreated_worktree(false, true, true);
+    retry_recreated_worktree(false, true, false);
+}
+
+fn retry_recreated_worktree(admin_removed: bool, parked: bool, locked: bool) {
     let fix = TempGitFixture::new("fw-wt-prune-recreated");
     let service = WorktreeService::new(&fix.worktree_root, &fix.repo).unwrap();
     service.create("wt_reuse", "feat/reuse", Some("main"), None).unwrap();
@@ -585,25 +591,30 @@ fn retry_recreated_worktree(admin_removed: bool) {
     // Force inode reuse on every filesystem, including Windows. Older tickets lack the flag.
     let mut json = serde_json::to_value(&record).unwrap();
     json["admin_identity"] = serde_json::to_value(Directory::capture(&admin).unwrap().identity()).unwrap();
+    assert!(json.get("admin_removed").is_none());
     if admin_removed {
         json["admin_removed"] = true.into();
-        // Even a temporarily absent checkout cannot make this registration ours again.
-        fs::rename(&original, root.join("parked")).unwrap();
-    } else {
-        json.as_object_mut().unwrap().remove("admin_removed");
     }
+    if parked {
+        fs::rename(&original, root.join("parked")).unwrap();
+    }
+    if locked {
+        fs::write(admin.join("locked"), b"new registration").unwrap();
+    } else {
+        // Simulate reuse of every file identity, so even full inventory equality cannot help.
+        json["admin_contents"] = serde_json::to_value(inventory(&admin).unwrap()).unwrap();
+    }
+    let before = inventory(&admin).unwrap();
     fs::write(&ticket, serde_json::to_vec(&json).unwrap()).unwrap();
-    let marker = admin.join("locked");
-    fs::write(&marker, b"new registration").unwrap();
     let ran = serde_json::to_value(
         service.prune(PruneRequest { dry_run: false, min_idle_secs: Some(60) }).unwrap(),
     ).unwrap();
     assert_eq!(ran["removed_count"].as_u64(), Some(1));
     assert!(!hidden.exists(), "prune must retry and drain failed graveyard checkout");
     assert!(!ticket.exists(), "prune must remove drained ticket");
-    assert_eq!(fs::read(&marker).unwrap(), b"new registration");
+    assert_eq!(inventory(&admin).unwrap(), before);
     assert!(admin.join("gitdir").is_file());
-    if admin_removed {
+    if parked {
         fs::rename(root.join("parked"), &original).unwrap();
     }
     assert!(PathBuf::from(&recreated.path).is_dir(), "recreated worktree must remain intact");

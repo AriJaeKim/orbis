@@ -17,8 +17,7 @@ pub(in crate::worktrees) fn execute_quarantine_removal(
         rollback_hidden(&record, &ticket_path);
         return Err(err);
     }
-    // Synchronously verify (full BLAKE3 + case-insensitive markers) and remove `.git/worktrees/<id>`
-    // BEFORE returning so an immediate `create` with the same id or branch never conflicts.
+    // Unregister before returning so Git can immediately reuse the id and branch.
     if let Err(err) = unlink_pinned_admin(&record, pinned_admin) {
         return match err {
             AdminUnlinkError::BeforeUnlink(err) => { rollback_hidden(&record, &ticket_path); Err(err) }
@@ -26,6 +25,10 @@ pub(in crate::worktrees) fn execute_quarantine_removal(
         };
     }
     record.admin_removed = true;
+    // Unlink is irreversible. If persistence fails, recovery uses the conservative legacy path.
+    if let Err(err) = write(&ticket_path, &record) {
+        eprintln!("worktree graveyard ticket update failed for {}: {err}", ticket_path.display());
+    }
     // Release external CARGO_TARGET_DIR slot only after quarantine rename and admin unlink succeed.
     release_cargo_target_slot(canonical_root, worktree_id, Some(canonical_target));
     crate::worktrees::cleanup::enqueue_graveyard_ticket(
@@ -185,7 +188,7 @@ pub(in crate::worktrees) struct Record {
     identity: FileIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contents: Option<Inventory>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     admin_removed: bool,
     admin_identity: FileIdentity,
     admin_contents: Inventory,
@@ -248,13 +251,12 @@ impl Record {
     pub(in crate::worktrees) fn is_graveyard(&self) -> bool { self.contents.is_none() }
 
     pub(in crate::worktrees) fn admin_matches_identity(&self) -> io::Result<bool> {
-        // Legacy tickets and crashes between unlink and ticket update lack the flag.
-        // A live original path disqualifies the registration even if its inode was recycled.
+        // A parked checkout can reuse every inode. Only resume a partial unlink with no gitdir.
         if self.admin_removed || entry_present(&self.original)? {
             return Ok(false);
         }
         match Directory::capture(&self.admin) {
-            Ok(d) => Ok(d.identity == self.admin_identity),
+            Ok(d) => Ok(d.identity == self.admin_identity && !entry_present(&self.admin.join("gitdir"))?),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
         }
@@ -278,13 +280,17 @@ impl Record {
         Ok(true)
     }
 
-    fn verify_admin_common(&self, allow_missing_backlink: bool) -> Result<(), WorktreeError> {
+    fn verify_admin_common(&self, partial_unlink: bool) -> Result<(), WorktreeError> {
         let id = self.original.file_name().and_then(OsStr::to_str)
             .ok_or_else(|| io::Error::other("missing worktree ID"))?;
         verify_worktree_absent(&self.original, id)?;
         verify_dir_no_reparse(&self.admin)?;
         check_admin_markers(&self.admin)?;
-        if !allow_missing_backlink || entry_present(&self.admin.join("gitdir"))? {
+        if partial_unlink {
+            if entry_present(&self.admin.join("gitdir"))? {
+                return Err(WorktreeError::Conflict("registration backlink reappeared".into()));
+            }
+        } else {
             verify_backlink(&self.original, &self.admin)?;
         }
         Ok(())
@@ -619,10 +625,6 @@ pub(in crate::worktrees) fn drain_graveyard_ticket(
 ) -> Result<(), WorktreeError> {
     #[cfg(windows)]
     let _root_pin = pin_directory(root)?;
-    // Persist completion off the synchronous removal path. A failed write leaves a legacy ticket.
-    if record.admin_removed && let Err(err) = write(ticket_path, record) {
-        eprintln!("worktree graveyard ticket update failed for {}: {err}", ticket_path.display());
-    }
     if !admin_removed && record.admin_matches_identity()? { verify_admin_without_record(record)?; }
     drain_hidden_tree(root, record, record.preflight_hidden()?)?;
     if !admin_removed && record.admin_matches_identity()? { remove_admin_without_record(record)?; }
