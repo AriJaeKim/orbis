@@ -116,7 +116,14 @@ class Graph:
                 js.manifest(self, name, decode(self.blobs[name]))
             if basename(name).startswith("vite.config.") and name.endswith(JS):
                 js.vite(self, name, decode(self.blobs[name]))
-        while self.queue:
+        while self.queue or self.deferred_worker_imports:
+            if not self.queue:
+                # Only fall back to the script directory after all workers have been discovered.
+                for name in self.deferred_worker_imports - self.worker_bases.keys():
+                    self.worker_bases[name] = {dirname(name)}
+                    self.enqueue(name)
+                self.deferred_worker_imports.clear()
+                continue
             name = self.source = heapq.heappop(self.queue)
             self.pending.remove(name)
             self.seen.add(name)

@@ -2,6 +2,8 @@ import json
 import unittest
 
 from file_size_support import Graph, POLICY_DATA, blobs, graph
+from file_size.reachability_js import resolve
+from file_size.scan_cache import ScanCache
 
 
 class Web(unittest.TestCase):
@@ -192,27 +194,34 @@ class Web(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unresolved worker.*live.js from tests/b"):
             graph(files)
 
+    def test_resolve_requeues_seen_script_once_for_new_bases(self):
+        script = "shared.js"
+        g = graph({script: ""})
+        bases = ((g.document_bases, {"web"}), (g.worker_bases, {"jobs"}))
+        resolve(g, script, bases=bases)
+        self.assertEqual(g.document_bases[script], {"web"})
+        self.assertEqual(g.worker_bases[script], {"jobs"})
+        self.assertEqual(g.queue, [script])
+        g.walk()
+        resolve(g, script, bases=bases)
+        self.assertFalse(g.queue)
+        self.assertFalse(g.pending)
+
     def test_import_scripts_fallback_waits_for_worker_discovery(self):
         shared = "lib/shared.js"
-        files = {"app.js": 'new Worker("jobs/start.js")',
-                 "jobs/start.js": 'importScripts("../lib/shared.js")',
-                 shared: 'importScripts("tests/live.js")',
-                 "jobs/tests/live.js": "", "lib/tests/live.js": ""}
-
-        class Pending(set):
-            def pop(self):
-                name = min(self, key=lambda item: (item == shared) != shared_first)
-                self.remove(name)
-                return name
-
-        for shared_first in (True, False):
-            with self.subTest(shared_first=shared_first):
-                g = Graph(blobs(files), POLICY_DATA)
-                g.pending = Pending(g.pending)
-                g.walk()
-                self.assertEqual(g.caps["jobs/tests/live.js"], 500)
+        source = 'importScripts("tests/live.js")'
+        cache = ScanCache()
+        # Heap order visits the shared helper before or after the worker entry.
+        for folder in ("a", "z"):
+            with self.subTest(folder=folder):
+                tree = blobs({"app.js": f'new Worker("{folder}/start.js")',
+                              f"{folder}/start.js": 'importScripts("../lib/shared.js")',
+                              shared: source, f"{folder}/tests/live.js": "", "lib/tests/live.js": ""})
+                tree.cache = cache
+                g = Graph(tree, POLICY_DATA).walk()
+                self.assertEqual(g.caps[f"{folder}/tests/live.js"], 500)
                 self.assertEqual(g.caps["lib/tests/live.js"], 1000)
-        standalone = graph({shared: files[shared], "lib/tests/live.js": ""})
+        standalone = graph({shared: source, "lib/tests/live.js": ""})
         self.assertEqual(standalone.caps["lib/tests/live.js"], 500)
 
     def test_worker_location_in_an_imported_script_uses_the_worker_base(self):
