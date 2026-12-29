@@ -157,7 +157,7 @@
         }
       }
       summary.append(el("span", " " + (host.status !== "online" ? host.status :
-        host.partial ? "Partial results" : count + " chats"), "section-sub"));
+        host.partial ? "Partial results" : count === 1 ? "1 chat" : count + " chats"), "section-sub"));
       groups.push(group);
     }
     if (hosts === null) groups.push(el("small", "Linked computers unavailable."));
@@ -165,8 +165,8 @@
   }
 
   function inspect(host, row) {
-    const dialog = el("dialog");
-    dialog.style.cssText = "width:min(40rem,90vw);max-height:85vh;overflow:auto;overflow-wrap:anywhere;background:var(--panel);color:inherit";
+    const dialog = el("dialog", null, "fw-peer-chat-dialog");
+    dialog.style.cssText = "width:min(40rem,90vw);max-height:85vh;overflow:auto;overflow-wrap:anywhere;background:var(--bg,#131314);color:var(--ink,#e8eaed)";
     dialog.setAttribute("aria-label", "Remote conversation on " + host.host_name);
     const target = { peer_id: host.peer_id ?? host.host_id, source: row.source, thread_id: row.thread_id };
     const history = el("div");
@@ -180,6 +180,7 @@
     draft.maxLength = 4096;
     const send = button("Send to " + host.host_name, submit);
     const reload = button("Refresh", load);
+    const unavailableHistory = "History unavailable. Check peer access.";
     let attempt, busy = false, loaded = false;
     function update() {
       const online = hosts?.some(h => h.host_id === host.host_id && h.status === "online");
@@ -188,7 +189,7 @@
       reload.disabled = busy || !online;
       if (!online) {
         loaded = false;
-        history.textContent = "Offline or access denied.";
+        history.textContent = unavailableHistory;
       }
     }
     selected = update;
@@ -216,7 +217,7 @@
         history.scrollTop = history.scrollHeight;
         loaded = true;
       } catch {
-        history.textContent = "History unavailable. Check peer access.";
+        history.textContent = unavailableHistory;
       } finally {
         busy = false;
         update();
