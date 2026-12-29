@@ -62,7 +62,12 @@ class SecurityWorkflowTextTests(unittest.TestCase):
                 self.assertRegex(text, rf"(?m)^  {trigger}:", f"{path.name}: {trigger}")
             self.assertEqual(text.count("    branches: [dev, main]\n"), 2, path.name)
             self.assertIn("\npermissions:\n  contents: read\n\n", text, path.name)
-            self.assertRegex(text, r"(?m)^concurrency:\n  group: \S+", path.name)
+            self.assertIn(
+                f"\nconcurrency:\n  group: {path.stem}-"
+                "${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}\n"
+                "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+                text, path.name,
+            )
             self.assertNotRegex(text, r"(?m)^\s*pull_request_target:", path.name)
             self.assertNotIn("write-all", text, path.name)
             self.assertEqual(set(re.findall(r"([\w-]+): write\b", text)), {"security-events"})
@@ -76,6 +81,9 @@ class SecurityWorkflowTextTests(unittest.TestCase):
                 self.assertRegex(ref, PINNED_ACTION_RE, f"{path.name}: {ref}")
             checkouts = sum(ref.startswith("actions/checkout@") for ref in refs)
             self.assertEqual(text.count("persist-credentials: false"), checkouts, path.name)
+
+    def test_osv_does_not_filter_by_changed_paths(self):
+        self.assertNotRegex(text_of(OSV), r"(?m)^\s*paths(?:-ignore)?:")
 
     def test_every_scan_covers_every_committed_lockfile(self):
         expected = tracked_lockfiles()
@@ -144,10 +152,8 @@ class SecurityWorkflowStructureTests(unittest.TestCase):
         document, triggers = self.load(OSV)
         self.assertEqual(document["permissions"], {"contents": "read"})
         self.assertEqual(set(triggers), {"push", "pull_request", "schedule", "workflow_dispatch"})
-        self.assertEqual(triggers["push"]["paths"], triggers["pull_request"]["paths"])
-        for pattern in ("**/Cargo.lock", "**/Cargo.toml", "**/package-lock.json",
-                        "**/package.json", ".github/workflows/osv-scanner.yml"):
-            self.assertIn(pattern, triggers["pull_request"]["paths"])
+        for event in ("push", "pull_request"):
+            self.assertEqual(triggers[event], {"branches": ["dev", "main"]})
         self.assertEqual(set(document["jobs"]), {"pull-request", "full"})
         for job in document["jobs"].values():
             self.assertEqual(job["permissions"], SCAN_PERMISSIONS)

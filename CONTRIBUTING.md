@@ -33,7 +33,7 @@ The doctor's `--json` report replaces home directory prefixes with `~`. Use `--s
 
 ## Security scanning
 
-CI scans the committed Cargo and npm lockfiles with OSV-Scanner and analyzes JavaScript, TypeScript, Python and Rust with CodeQL. A pull request that changes dependencies fails only on advisories it adds. Pushes to `dev` and `main` record all advisories as code scanning alerts, and the weekly and manual runs fail while any remain. Add each new lockfile to every scan step in [the OSV-Scanner workflow](.github/workflows/osv-scanner.yml).
+CI runs OSV-Scanner and CodeQL on every pull request and push to `dev` and `main`. CodeQL analyzes JavaScript, TypeScript, Python and Rust. OSV-Scanner checks the committed Cargo and npm lockfiles. On pull requests, only new advisories fail the dependency check. Pushes record all advisories as code scanning alerts, and weekly and manual runs fail while any remain. Add each new lockfile to every scan step in [the OSV-Scanner workflow](.github/workflows/osv-scanner.yml).
 
 ## Auditable release builds
 
