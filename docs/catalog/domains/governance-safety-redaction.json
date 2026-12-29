@@ -128,7 +128,7 @@
       "wiring_checks": [
         [
           "rust/crates/fw-hooks/src/guards.rs",
-          "pub fn preview_builtin_command("
+          "pub fn preview_builtin_command_with_shell("
         ],
         [
           "rust/crates/fw-hooks/src/guards/commands.rs",

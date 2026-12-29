@@ -617,8 +617,9 @@ pub(super) fn extract_encoded_ps_payload(args: &[String]) -> Option<String> {
 pub(super) fn extract_windows_carrier_payload(exe: &str, args: &[String]) -> Option<String> {
     if matches!(exe, "cmd" | "cmd.exe") {
         for (i, arg) in args.iter().enumerate() {
+            // `cmd` skips words that are not switches, so `/c` can follow them.
             if !arg.starts_with('/') {
-                break;
+                continue;
             }
             if let Some(pos) = arg.as_bytes().windows(2).position(|pair| {
                 pair[0] == b'/' && matches!(pair[1], b'c' | b'C' | b'k' | b'K' | b'r' | b'R')

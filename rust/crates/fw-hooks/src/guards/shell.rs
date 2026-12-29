@@ -460,6 +460,7 @@ fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Findi
     pending.push((lex_root, 0, cwd_dir, powershell, false));
     // Text over a limit is reported only when nothing else decides the command.
     let mut budget_hit = false;
+    let mut wrapped_words = Some(super::wrappers::WRAPPED_WORDS);
     while let Some((raw_body, depth, local, powershell, detection_only)) = pending.pop() {
         let mut dirs = Tracker::new(local.clone());
         // Rewritten text can lose escape characters. Only the original source
@@ -621,6 +622,11 @@ fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Findi
                 if exe.contains('^') && exe.replace('^', "") == "cmd" {
                     review = Some(Finding::Windows);
                 }
+                if !super::wrappers::within_limit(exe, raw_args, &mut wrapped_words) {
+                    // The command that the wrappers run is still read.
+                    offset = raw_words.len() - super::wrappers::wrapper_tail(exe, raw_args).len();
+                    continue;
+                }
                 let here = wrapped.clone().or_else(|| dirs.shared());
                 let local = here.as_deref();
                 let rules = if detection_only {
@@ -778,7 +784,7 @@ fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Findi
         Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
         Err(_) => {}
     }
-    if budget_hit {
+    if budget_hit || wrapped_words.is_none() {
         return Some(budget_or_hardline(text));
     }
     original_review

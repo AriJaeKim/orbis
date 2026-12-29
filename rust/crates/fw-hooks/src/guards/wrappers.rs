@@ -79,6 +79,20 @@ fn is_one_expansion(word: &str) -> bool {
     word.starts_with("${") && end == Some(word.len() - 1)
 }
 
+/// The most words that the wrappers of one text can have after them in total. Each wrapper is read
+/// with all of its words, so the time for `env env ... x` grows with the square of its length.
+pub(super) const WRAPPED_WORDS: usize = 16 * 1024;
+
+/// Whether the command can be read in full. A wrapper takes the words after it from `left`, which
+/// is `None` once the limit was passed.
+pub(super) fn within_limit(exe: &str, args: &[String], left: &mut Option<usize>) -> bool {
+    if !is_wrapper(exe) || is_command_carrier(exe, args) {
+        return true;
+    }
+    *left = left.and_then(|words| words.checked_sub(args.len()));
+    left.is_some()
+}
+
 pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
     while let Some((program, rest)) = parts.split_first() {
         if redirects::is_operator(program) {

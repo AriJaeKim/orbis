@@ -302,6 +302,8 @@ fn scripts_have_a_bounded_cost() {
         "([type]('a'+'b'))::Create(1);".repeat(1500),
         format!("{}::Create(1)", "([type]".repeat(3000)),
         "Set-Item ('al'+'ias:x') git;.'x' a;".repeat(1000),
+        "env ".repeat(2000) + "ls",
+        "xargs ".repeat(2000) + "ls",
     ];
     for some in texts.chunks(4) {
         std::thread::scope(|scope| {
