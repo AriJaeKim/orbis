@@ -2,9 +2,19 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.8.1] - 2026-12-29
+
+**Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire formats (upgrade linked computers together before saving `0.8.1` routing tiers, model pins, or efforts, as `0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field` and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Two behavioral changes take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires restoring built-in `light`/`standard`/`complex` rules with `0.8.0`-compatible models/efforts and removing any saved `classifier_label` policy fields first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+
+### Routing, model catalog & pacing
+
+- **Live Pro Routing Rules & sundowned model resolution:** Saved `auto_routing_rules` now load with `enabled: pro.enabled` and steer Auto dispatch in order (trying primary and fallback models before tier defaults), resolving `sundowned`/`superseded_by` model IDs while keeping legacy IDs available as explicit pins and carrying saved legacy `burn_mode_models` choices over to their successors. Effort levels are clamped to discovered model capabilities when available, and `ml_target` allows eligible Claude targets under ML isolation.
+- **85% burn cap & live step-down ladder:** Worker pacing now enforces the 85% hard cap even in Burn mode, `step_down_enabled` drives a live ladder that offloads light work to unmetered providers when available, then lowers effort before failing over, downgrading models, or holding work, the dashboard warns when `reserve_5h_pct` (`Keep free (5h) %`) exceeds 50%, and `doctor` flags a missing RAG index in an explicitly selected state directory.
+- **GLiClass labels & high-risk policy narrowing:** Local ONNX `/v1/auto/classify` sends descriptive `classifier_label` prompts to GLiClass, stops offering `high_risk_sensitive` as a classifier choice, and narrows `ach`, `patient`, and `contract` matching in the deterministic high-risk policy rules.
+
 ## [0.8.0] - 2026-12-28
 
-**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [release checklist](docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
+**Before you upgrade:** Upgrade linked computers together and keep their system clocks within 5 seconds of each other so peer metadata reconciliation stays consistent alongside backlog-claim failover and signed configuration sync. See the [v0.8.0 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.8.0/docs/RELEASE_CHECKLIST.md#4-upgrade-to-080) for upgrade and rollback steps.
 
 ### Linked computers & failover
 

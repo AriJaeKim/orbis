@@ -138,7 +138,7 @@
       "source": "web/assets/bundles/ux-w2/05-on-applied.js",
       "route": "/v1/toggles",
       "source_token": "The offload target is saved but not used yet.",
-      "note": "Rules save to the daemon as auto_routing_rules and Auto dispatch evaluates primary and fallback models in order; offload_target is saved but not wired yet."
+      "note": "Rules save to the daemon as auto_routing_rules and Auto dispatch evaluates primary and fallback models in order; offload is saved but not wired yet."
     },
     {
       "surface": "Settings groups",

@@ -8,7 +8,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
    - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
-   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.8.0` these include 11 Rust crates and 74 MCP tools.
+   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.8.1` these include 11 Rust crates and 74 MCP tools.
 2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
    python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
@@ -91,19 +91,24 @@ Use unsigned mobile artifacts for build verification. Before commercial distribu
 
 GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
-## 4. Upgrade to 0.8.0
+## 4. Upgrade to 0.8.1
 
-1. **Upgrade linked computers together.** Keep linked computers' system clocks within 5 seconds of each other (`0.8.0` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
-2. **Review Colab runtime budgets.** Single-runtime Colab starts now use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
-3. **Do not share one state directory between versions.** Stop every `0.7.0` daemon on a shared state directory before starting `0.8.0`.
-4. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.0` with the archives or installers.
+1. **Upgrading from `0.8.0`:** Upgrading from `0.8.0` to `0.8.1` keeps existing state and key formats intact. Upgrade linked computers together before saving new `0.8.1` routing tiers, model pins, or efforts (`0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field`, and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Review any previously saved Pro Routing Rules before restarting (they now execute in Auto dispatch when enabled) and note that Burn mode now enforces the 85% hard cap. Stop the `0.8.0` daemon before replacing binaries on each host, and verify `/v1/live` and peer `in_sync` status after restart.
+2. **Upgrading from `0.7.0`:** Upgrade linked computers together and keep system clocks within 5 seconds of each other (`0.8.0+` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0+` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
+3. **Review Colab runtime budgets.** Single-runtime Colab starts use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
+4. **Do not share one state directory between versions.** Stop every older daemon on a shared state directory before starting `0.8.1`.
+5. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.1` with the archives or installers.
 
 ## 5. Rollback Procedure
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.
    - Mark the faulty GitHub Release as a pre-release (or note the known issue in its release body) and cut a forward patch release (`vX.Y.(Z+1)`) once the fix is verified.
-2. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
+2. **Prepare a downgrade from 0.8.1 to 0.8.0 before reinstalling**
+   - Before stopping `0.8.1`, ensure built-in routing rules with IDs `light`, `standard`, and `complex` all exist, each on its matching tier (no `trivial`, `deep`, or `critical` tiers or IDs), set each rule's `model` to `auto` or a `0.8.0`-valid pin, and set `effort` to the tier default — `0.8.0`'s toggle loader rejects unknown tiers, missing built-in IDs, or `0.8.1`-only model/effort combinations (such as `claude-opus-5-6`, `gemini-helium` on `standard`/`complex`, or `light` + `medium`) with `StoreUnavailable`.
+   - If you saved custom `classifier_label` fields in auto-policy categories, remove `classifier_label` from the policy file before starting `0.8.0` — `0.8.0`'s `TaskCategory` uses `deny_unknown_fields` and returns `StoreUnavailable`.
+   - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.1` keeps the `0.8.0` on-disk key formats).
+3. **Prepare a downgrade from 0.8.0 to 0.7.0 before reinstalling**
    - Clear any custom Colab `per_runtime_cu_cap` override in the dashboard and stop any managed Colab workers via their lease controls so `0.7.0` reads the settings file cleanly.
    - If you selected the `material` (Material 3) interface style, switch back to `gallery`, `instrument`, or `glass` before stopping `0.8.0` (otherwise `0.7.0` rejects `ui_theme.json` until it is edited or removed).
    - If you use failover or `backlog_main = lease_leader`, prepare the whole group in the exact order documented in [Peer Nodes — Claims that follow the failover lease](PEER_NODES.md#claims-that-follow-the-failover-lease):
@@ -112,7 +117,7 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
      3. If using a GitHub or R2 witness, delete only its top-level `backlog` field (do not delete the witness record).
      4. If `backlog_main = lease_leader` was used, clear replication state from `backlog.sqlite3` on each member (`DELETE FROM replicated_claims;`).
    - Keep `peer_identity/host_key.json`, `peer-links/`, and `auth/` in place (`0.8.0` keeps the `0.7.0` on-disk key formats).
-3. **Native binaries and desktop app**
+4. **Native binaries and desktop app**
    - Stop the daemon and desktop app. Preserve the state directory.
    - Verify the previous known-good archive or installer against its own `SHA256SUMS.txt` and reinstall it using [Setup](SETUP.md).
    - Only if you are restoring an older pre-upgrade `auth/` backup or resetting browser login: keep the daemon stopped, run `fleet-watch auth init` (if `auth/` was moved aside) or `fleet-watch auth reset-password` (if restoring an older backup) to invalidate restored sessions, save the new recovery codes privately, and confirm `fleet-watch auth status` reports enabled before restarting.
