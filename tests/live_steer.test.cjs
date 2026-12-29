@@ -338,16 +338,71 @@ test("Queue excludes withdrawn uploads and dismisses on last attachment removal"
   assert.equal(m.banner().hidden, true);
 });
 
-test("an earlier Queue receipt cannot dismiss a newer Steer on the same chat", async () => {
-  const m = t3Composer();
+function pendingChatsQueue(m) {
+  m.setAttachments([{ upload_id: "delivered" }]);
   let finish;
   m.win.__fwReplyT3 = () => new Promise(resolve => { finish = resolve; });
   press(m);
   m.banner().children[1].click();
+  return () => finish(true);
+}
+
+test("a late Queue receipt removes only the original thread's files", async () => {
+  const m = t3Composer();
+  const owner = { attachments: [] };
+  m.win.__fwAttachmentDraft = () => owner;
+  const finish = pendingChatsQueue(m);
+  owner.attachments = m.state.attachments;
+  m.win.__fwCurrentT3 = () => ({ id: "two", runtime_mode: "full-access" });
+  m.win.__fwAttachmentDraft = () => m.state;
+  m.setAttachments([{ upload_id: "other" }]);
+  press(m);
+  finish();
+  await settle();
+  assert.equal(owner.attachments.length, 0);
+  assert.equal(m.state.attachments[0].upload_id, "other");
+  assert.equal(m.banner().hidden, false);
+  assert.equal(m.draft.value, "Keep the draft");
+});
+
+test("Orbit keeps its offer while Chats clears delivered text and files", async () => {
+  const m = t3Composer();
+  const finish = pendingChatsQueue(m);
+  const orbit = { value: "Other draft" };
+  const mount = m.ctx.document.createElement("div");
+  m.ctx.$ = id => id === "orbitPrompterBar" ? mount : m.ctx.document.getElementById(id);
+  await m.ctx.sendT3Draft(m.chat, orbit.value, [], [], "steer", orbit);
+  assert.equal(m.altBtn.hidden, false);
+  finish();
+  await settle();
+  assert.equal(m.draft.value, "");
+  assert.equal(m.state.attachments.length, 0);
+  assert.equal(mount.children[0].hidden, false);
+  m.win.__fwReplyT3 = async () => true;
+  await m.ctx.sendT3Draft(m.chat, "Chats", [], [m.draft], "queue");
+  assert.equal(mount.children[0].hidden, false);
+});
+
+test("Queue confirms against the refreshed chat object", async () => {
+  const m = t3Composer();
+  press(m);
+  const current = { ...m.chat };
+  m.win.__fwCurrentT3 = () => current;
+  let received;
+  m.win.__fwReplyT3 = async chat => { received = chat; return true; };
+  m.banner().children[1].click();
+  await settle();
+  assert.equal(received, current);
+});
+
+test("an earlier Queue receipt cannot dismiss a newer Steer on the same chat", async () => {
+  const m = t3Composer();
+  const finish = pendingChatsQueue(m);
   // Resubmitting identical text still creates a distinct banner.
   press(m);
-  finish(true);
+  finish();
   await settle();
+  assert.equal(m.state.attachments.length, 0);
   assert.equal(m.banner().hidden, false);
   assert.equal(m.banner().children[1].disabled, false);
   assert.equal(m.draft.value, "Keep the draft");

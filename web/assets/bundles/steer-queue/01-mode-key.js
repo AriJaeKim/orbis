@@ -234,7 +234,7 @@
     const preparing = window.__fwOrchIsPreparingHere?.();
     const t3Here = isT3RunHere();
     const fullAccess = t3Here && isFullAccessT3();
-    const fallback = activeT3Fallback();
+    const fallback = activeT3Fallback() && mounted === bar;
     const sig = [
       key, t3Here, fullAccess, fallback, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
       t.paused, t.pauseReason || "",

@@ -1,11 +1,10 @@
   function isFullAccessT3(chat = window.__fwCurrentT3?.()) {
-    return (chat?.tail?.runtime_mode ?? chat?.runtime_mode ?? chat?.snapshot?.runtime_mode) === "full-access";
+    return (chat?.tail?.runtime_mode ?? chat?.runtime_mode) === "full-access";
   }
 
   let fallbackChat = null;
   const sending = new Set();
   let mounted = null;
-  let submissionId = 0;
   const banner = document.createElement("div");
   banner.className = "fw-sq-t3-fallback";
   banner.dataset.fwT3SteerFallback = "";
@@ -42,14 +41,14 @@
     return Boolean(fallbackChat);
   }
 
-  function showT3QueueFallback(chat, sendQueue, empty, mount = bar) {
+  function showT3QueueFallback(chat, sendQueue, empty, input, mount = bar) {
     if (!chat?.id || chat.id !== window.__fwCurrentT3?.()?.id) return;
     if (mounted !== mount) {
       if (mount === bar) bar.insertBefore(banner, row);
       else mount.append(banner);
       mounted = mount;
     }
-    fallbackChat = { id: chat.id, token: ++submissionId, sendQueue, empty };
+    fallbackChat = { id: chat.id, token: { id: chat.id, input, origin: mount === bar ? "chats" : "orbit" }, sendQueue, empty };
     banner.hidden = false;
     queueButton.disabled = sending.has(chat.id);
     render();

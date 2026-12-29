@@ -364,8 +364,9 @@
     const controls = window.__fwSteerQueue;
     if (!message.trim() && !sent.length) return false;
     const submitted = inputs.map(input => input.value);
+    const input = orbitInput || inputs[0];
+    const origin = orbitInput ? "orbit" : "chats";
     if (mode === "steer" && controls?.isFullAccessT3?.(chat)) {
-      const input = orbitInput || inputs[0];
       const empty = () => !input?.value.trim() && (!!orbitInput || !state.attachments.length);
       controls.showT3QueueFallback(chat, () => {
         if (!orbitInput && state.attachmentUploads) {
@@ -373,14 +374,17 @@
           return false;
         }
         const files = orbitInput ? [] : state.attachments.slice(0, 8);
-        return sendT3Draft(chat, input.value.trim(), files, inputs, "queue", orbitInput);
-      }, empty, orbitInput ? $("orbitPrompterBar") : undefined);
+        const current = window.__fwCurrentT3?.();
+        if (current?.id !== chat.id) return false;
+        return sendT3Draft(current, input.value.trim(), files, inputs, "queue", orbitInput);
+      }, empty, input, orbitInput ? $("orbitPrompterBar") : undefined);
       return false;
     }
     return deliver(mode);
 
     async function deliver(deliveryMode) {
-      const token = controls?.fallbackToken?.() ?? null;
+      const pending = controls?.fallbackToken?.();
+      const token = pending?.id === chat.id && pending.origin === origin ? pending : null;
       const revision = orbitInput?.fwRevision;
       const orbitValue = orbitInput?.value;
       // A user can retype the same text before the receipt arrives.
@@ -394,9 +398,11 @@
         for (const input of inputs) input.removeEventListener?.("input", markEdited);
       }
       const activeToken = controls?.fallbackToken?.();
-      if (activeToken != null && activeToken !== token) return true;
+      const resubmitted = activeToken && activeToken !== token && activeToken.input === input
+        && activeToken.origin === origin && activeToken.id === chat.id;
       controls?.clearT3QueueFallback?.(chat, token);
       if (sent.length) removeAttachments(sent, owner);
+      if (resubmitted) return true;
       if (orbitInput) {
         if (window.__fwCurrentT3()?.id === chat.id && orbitInput === $("orbitPromptInput")
             && revision === orbitInput.fwRevision && orbitInput.value === orbitValue
