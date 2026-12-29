@@ -19,7 +19,7 @@ mod init;
 pub(super) use init::Local;
 
 pub(super) const MAX_BODY: u64 = 8 * 1024;
-pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, run \
+pub(super) const REMOTE_LOGIN_HELP: &str = "Remote access needs Login. On the host computer, use the terminal command \
     fleet-watch auth init, then sign in here. To use the browser instead, open \
     http://127.0.0.1:39180/#login (Settings > General > Login & Remote Access). \
     Enable Login there needs a code from fleet-watch auth confirm-init.";
