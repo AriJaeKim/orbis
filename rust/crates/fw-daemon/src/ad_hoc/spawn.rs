@@ -206,13 +206,14 @@ impl AdHocStore {
         } else {
             (None, None)
         };
+        let explicit_effort = effort.is_some();
         let mut effort = effort.or_else(|| {
             configured_route
                 .as_ref()
                 .map(|route| route.effort.as_str().to_owned())
         });
         let (provider, resolved_model) = if is_auto && has_image {
-            select_vision_candidate_from_map(
+            let route = select_vision_candidate_from_map(
                 snap.status,
                 snap.providers,
                 Some(executor.as_ref()),
@@ -221,7 +222,9 @@ impl AdHocStore {
                 toggle_state.as_ref(),
                 now,
             )
-            .map_err(AdHocError::Vision)?
+            .map_err(AdHocError::Vision)?;
+            effort.get_or_insert_with(|| route.effort.as_str().to_owned());
+            (route.provider, Some(route.model))
         } else if let Some(route) = configured_route {
             (route.provider, Some(route.model))
         } else if is_auto {
@@ -281,8 +284,11 @@ impl AdHocStore {
             )
         };
 
-        if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
-            && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
+        if explicit_effort
+            && let (Some(model), Some(level)) = (resolved_model.as_deref(), effort.as_deref())
+            && crate::web_host_routes::supported_thread_effort(
+                Some(level), Some(model), &provider, snap.providers,
+            ).is_none()
         {
             return Err(AdHocError::InvalidInput("invalid_effort"));
         }

@@ -56,7 +56,7 @@ pub(crate) fn select_vision_candidate_from_map(
     risk: RiskLevel,
     toggles: Option<&ToggleState>,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), PromptError> {
+) -> Result<TaskRoute, PromptError> {
     // Override tier preference for vision, retaining task, isolation and managed policy.
     let mut policy = task_policy.clone();
     policy.is_high_risk = false;
@@ -92,5 +92,10 @@ pub(crate) fn select_vision_candidate_from_map(
     {
         selected = "gemini".to_owned();
     }
-    Ok((selected, Some(route.model)))
+    Ok(TaskRoute {
+        provider: selected,
+        model: route.model,
+        effort: route.effort,
+        alternatives: Vec::new(),
+    })
 }

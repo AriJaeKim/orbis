@@ -27,7 +27,8 @@ pub(crate) struct Model<'a> {
     pub tiers: &'static [ModelTier],
     /// Preferred at the tier's default effort when discovery supplies no effort data.
     pub preferred: bool,
-    pub legacy_pin: Option<ModelTier>,
+    /// Additional explicit pin tiers from the pre-catalog routing rules.
+    pub legacy_pins: &'static [ModelTier],
 }
 
 const fn model(
@@ -41,32 +42,35 @@ const fn model(
         id,
         tiers,
         preferred,
-        legacy_pin: None,
+        legacy_pins: &[],
+    }
+}
+
+impl Model<'static> {
+    const fn with_pins(self, legacy_pins: &'static [ModelTier]) -> Self {
+        Self { legacy_pins, ..self }
     }
 }
 
 pub(crate) const CATALOG: &[Model<'static>] = &[
     model(Claude, "claude-haiku-5-5", &[Lightweight], true),
-    model(Claude, "claude-sonnet-5-5", &[MidWeight], true),
-    model(Claude, "claude-sonnet-5-6", &[MidWeight], true),
-    model(Claude, "claude-opus-5-5", &[Flagship], true),
+    model(Claude, "claude-sonnet-5-5", &[MidWeight], true).with_pins(&[Flagship]),
+    model(Claude, "claude-sonnet-5-6", &[MidWeight], true).with_pins(&[Flagship]),
+    model(Claude, "claude-opus-5-5", &[Flagship], true).with_pins(&[MidWeight]),
     model(Claude, "claude-opus-5-6", &[Flagship], true),
     model(Claude, "claude-fable-5-2", &[MidWeight, Flagship], false),
     model(Codex, "gpt-6-luna", &[Lightweight], true),
-    model(Codex, "gpt-5.6-luna", &[Lightweight], false),
-    model(Codex, "gpt-6-sol", &[MidWeight], false),
-    model(Codex, "gpt-6.1-sol", &[MidWeight], false),
-    model(Codex, "gpt-6-astra", &[Flagship], false),
-    Model {
-        legacy_pin: Some(Flagship),
-        ..model(Codex, "gpt-6.2-sol", &[MidWeight], true)
-    },
-    model(Codex, TERRA_MODEL, &[MidWeight], false),
-    model(Codex, "gpt-6.2-astra", &[Flagship], false),
+    model(Codex, "gpt-5.6-luna", &[Lightweight], false).with_pins(&[MidWeight]),
+    model(Codex, "gpt-6-sol", &[MidWeight], false).with_pins(&[Flagship]),
+    model(Codex, "gpt-6.1-sol", &[MidWeight], false).with_pins(&[Flagship]),
+    model(Codex, "gpt-6-astra", &[Flagship], false).with_pins(&[MidWeight]),
+    model(Codex, "gpt-6.2-sol", &[MidWeight], true).with_pins(&[Flagship]),
+    model(Codex, TERRA_MODEL, &[MidWeight], false).with_pins(&[Flagship]),
+    model(Codex, "gpt-6.2-astra", &[Flagship], false).with_pins(&[MidWeight]),
     model(Codex, ASTRA_MODEL, &[Flagship], true),
     model(Antigravity, "gemini-helium", &[Lightweight, MidWeight, Flagship], true),
-    model(Antigravity, "gemini-4-hydrogen", &[Lightweight], true),
-    model(Antigravity, "gemini-4-carbon", &[MidWeight], false),
+    model(Antigravity, "gemini-4-hydrogen", &[Lightweight], true).with_pins(&[MidWeight]),
+    model(Antigravity, "gemini-4-carbon", &[MidWeight], false).with_pins(&[Lightweight, Flagship]),
     model(Antigravity, "gemini-4-neon", &[MidWeight, Flagship], false),
     model(Bonsai, "bonsai-2.5-27b", &[Lightweight], true),
     model(Qwen4, DEFAULT_QWEN4_LOCAL_MODEL, &[Lightweight], true),

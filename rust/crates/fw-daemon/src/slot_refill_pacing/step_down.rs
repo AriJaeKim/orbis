@@ -282,7 +282,11 @@ fn step_down(
     for route in &mut routes {
         let band = band_of(route.provider);
         if band >= Band::EffortDrop {
-            route.effort = drop_effort(route.effort, work.effort_floor());
+            let lower = drop_effort(route.effort, work.effort_floor());
+            // A discovery clamp must not cross the floor or skip a notch.
+            if lower != route.effort && served(route.provider, &route.model, lower) == Some(lower) {
+                route.effort = lower;
+            }
         }
         if band >= Band::ModelDowngrade && work.may_change_model() {
             downgrade_model(route, work, served);

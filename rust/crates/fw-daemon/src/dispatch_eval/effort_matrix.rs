@@ -91,11 +91,42 @@ pub(super) fn served(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CATALOG: std::cell::RefCell<Option<(P, ProviderDiscovery)>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Exercise the real admission paths without reading the host's discovery cache.
+#[cfg(test)]
+pub(crate) fn with_low_only_offer(provider: P, id: &str, run: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CATALOG.take();
+        }
+    }
+    let mut catalog = fixture_catalog(provider).unwrap();
+    catalog.models.retain(|m| m.id == id);
+    assert_eq!(catalog.models.len(), 1);
+    catalog.models[0].supported_effort_levels = vec!["low".into()];
+    TEST_CATALOG.set(Some((provider, catalog)));
+    let _reset = Reset;
+    run();
+}
+
 pub(super) fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
     let probe = (!cfg!(test))
         .then(crate::model_catalog_routes::LocalProbe::from_env)
         .flatten();
     move |p| {
+        #[cfg(test)]
+        if let Some(catalog) = TEST_CATALOG.with_borrow(|entry| {
+            entry.as_ref().filter(|(kind, _)| *kind == p).map(|(_, c)| c.clone())
+        }) {
+            return Some(catalog);
+        }
         if let Some(probe) = &probe {
             return probe.discover(crate::model_registry::catalog_provider(p.as_str()), false);
         }
@@ -104,23 +135,33 @@ pub(super) fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
 }
 
 /// Explicit request levels must be served verbatim, including provider-specific levels.
-pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: &str) -> bool {
-    // The CLI accepts qualified Gemini names and effort suffixes. Prefer exact
-    // metadata in each source so an alias cannot bypass its own restrictions.
+pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: Option<&str>) -> bool {
+    // Prefer exact metadata in each source so a CLI alias cannot bypass its own restrictions.
     let base = match provider {
+        P::Claude if id.eq_ignore_ascii_case("opus") => "claude-opus-5-6",
+        P::Claude if id.eq_ignore_ascii_case("sonnet") => "claude-sonnet-5-6",
+        P::Claude if id.eq_ignore_ascii_case("haiku") => "claude-haiku-5-5",
         P::Antigravity if fw_core::direct_cli_runner::is_helium(id) => "gemini-helium",
         P::Antigravity if fw_core::direct_cli_runner::is_carbon(id) => "gemini-4-carbon",
         _ => id,
     };
     let configured = models::configured_id(providers, provider, id, base);
-    models::catalog_allows(providers, provider, configured, Some(level))
-        && discovery()(provider).is_none_or(|catalog| {
-            let lookup = |key: &str| catalog.models.iter().find(|m| m.id.eq_ignore_ascii_case(key));
-            lookup(id).or_else(|| lookup(base)).is_some_and(|m| {
-                m.supported_effort_levels.is_empty()
-                    || m.supported_effort_levels.iter().any(|v| v == level)
-            })
-        })
+    if !models::catalog_allows(providers, provider, configured, level) {
+        return false;
+    }
+    let Some(catalog) = discovery()(provider) else {
+        return true;
+    };
+    let lookup = |key: &str| catalog.models.iter().find(|m| m.id.eq_ignore_ascii_case(key));
+    let Some(model) = lookup(id).or_else(|| lookup(base)) else {
+        // A native cache cannot enumerate every custom CLI target. The configured
+        // list still applies, and missing built-in targets remain unavailable.
+        return !CATALOG.iter().any(|m| m.provider == provider && m.id.eq_ignore_ascii_case(base));
+    };
+    level.is_none_or(|level| {
+        model.supported_effort_levels.is_empty()
+            || model.supported_effort_levels.iter().any(|v| v == level)
+    })
 }
 
 /// [`served`] against the provider's current discovery cache.
@@ -349,6 +390,24 @@ mod tests {
     }
     fn first(plan: &[Choice], p: P) -> Option<(&'static str, E)> {
         plan.iter().find(|c| c.0 == p).map(|c| (c.1, c.2))
+    }
+
+    #[test]
+    fn explicit_cli_aliases_and_uncached_custom_models_respect_known_offers() {
+        with_low_only_offer(P::Claude, "claude-opus-5-6", || {
+            let check = |providers, id, level| offers_level(providers, P::Claude, id, Some(level));
+            assert!(check(&Value::Null, "opus", "low"));
+            assert!(!check(&Value::Null, "Opus", "high"));
+            assert!(!check(&Value::Null, "claude-sonnet-5-6", "low"));
+            assert!(check(&Value::Null, "vendor/custom", "high"));
+            let providers = json!({"claude":{"models":[
+                "claude-opus-5-6", {"id":"vendor/custom", "supported_effort_levels":["low"]}
+            ]}});
+            assert!(check(&providers, "opus", "low"));
+            assert!(check(&providers, "vendor/custom", "low"));
+            assert!(!check(&providers, "vendor/custom", "high"));
+            assert!(!check(&providers, "vendor/other", "low"));
+        });
     }
 
     #[test]

@@ -67,7 +67,7 @@ fn catalog_respects_sundowns_and_every_prompt_tier_choice_round_trips() {
             .filter(|m| {
                 m.provider.has_weekly_quota()
                     && (m.tiers.contains(&tier.model_tier())
-                        || m.legacy_pin == Some(tier.model_tier()))
+                        || m.legacy_pins.contains(&tier.model_tier()))
             })
             .map(|m| m.id)
             .collect();

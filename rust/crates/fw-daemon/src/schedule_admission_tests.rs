@@ -213,6 +213,22 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn scheduled_pin_checks_discovery_even_when_configured() {
+        use crate::dispatch_eval::{ASTRA_MODEL, effort_matrix::with_low_only_offer};
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["codex"]["models"] = json!([ASTRA_MODEL]);
+        with_low_only_offer(ProviderKind::Codex, ASTRA_MODEL, || {
+            let admit = |level| schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                "codex", Some(ASTRA_MODEL), Some(level), &AutoRoutePolicy::default(), None, false,
+                ComputeContext::default(), false, None, fixed_now(),
+            );
+            assert_eq!(admit("high").unwrap_err(), "scheduled_model_unavailable");
+            assert_eq!(admit("low").unwrap().as_deref(), Some(ASTRA_MODEL));
+        });
+    }
+
+    #[test]
     fn blind_pin_uses_the_selected_reviewer_family() {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(

@@ -92,7 +92,7 @@ fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
             id,
             tiers,
             preferred: false,
-            legacy_pin: None,
+            legacy_pins: &[],
         }
     };
     Some(Candidate { model, efforts })
@@ -173,7 +173,7 @@ pub(crate) fn tier_models(
         .filter(move |&provider| !provider_is_disabled(providers, provider))
         .flat_map(move |provider| candidates(provider, providers))
         .map(|c| c.model)
-        .filter(move |m| m.tiers.contains(&tier) || m.legacy_pin == Some(tier))
+        .filter(move |m| m.tiers.contains(&tier) || m.legacy_pins.contains(&tier))
         .map(|m| (m.provider, m.id))
 }
 

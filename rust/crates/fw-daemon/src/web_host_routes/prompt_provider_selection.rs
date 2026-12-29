@@ -236,7 +236,7 @@ pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&
 }
 
 /// The thread's saved effort, unless the selected model does not support it.
-pub(super) fn supported_thread_effort(
+pub(crate) fn supported_thread_effort(
     saved: Option<&str>,
     model: Option<&str>,
     provider: &str,
@@ -245,8 +245,10 @@ pub(super) fn supported_thread_effort(
     let carbon = model.is_some_and(fw_core::direct_cli_runner::is_carbon);
     saved
         .filter(|level| {
-            if let (Some(model), Some(kind)) = (model, schedule_runner::admission::cloud_kind(provider))
-                && !crate::dispatch_eval::effort_matrix::offers_level(providers, kind, model, level)
+            if let Some(model) = model
+                && let Some(kind) = ProviderKind::ALL.into_iter()
+                    .find(|&kind| provider_aliases(kind).contains(&provider))
+                && !crate::dispatch_eval::effort_matrix::offers_level(providers, kind, model, Some(level))
             {
                 return false;
             }
@@ -337,7 +339,10 @@ pub(super) fn select_provider(
                 toggle_state,
                 now,
             ) {
-                Ok(route) => route,
+                Ok(route) => {
+                    admitted_effort = Some(route.effort);
+                    (route.provider, Some(route.model))
+                }
                 Err(err) => return Err(vision_error_response(&err)),
             }
         }

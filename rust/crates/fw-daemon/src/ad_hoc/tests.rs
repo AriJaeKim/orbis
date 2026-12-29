@@ -55,6 +55,34 @@ fn dummy_snap() -> (Value, Value) {
 }
 
 #[test]
+fn explicit_effort_cannot_override_low_only_haiku_discovery() {
+    use crate::dispatch_eval::{ProviderKind, effort_matrix::with_low_only_offer};
+    let dir = crate::storage::tests::temp_root("adhoc-offer");
+    let store = AdHocStore::new(&dir);
+    let now = Utc::now();
+    let status = json!({"meters":{"claude":{
+        "ok":true, "as_of":now, "five_hour":{"pct":10.0}, "weekly":{"pct":20.0,"window_min":10080}
+    }}});
+    let model = "claude-haiku-5-5";
+    let providers = json!({"claude":{"enabled":true,"models":[model]}});
+    let mut cfg = WebHostConfig::new().with_prompt_executor(Arc::new(
+        crate::web_host_routes::HarnessPromptExecutor::unavailable(),
+    ));
+    cfg.task_routing_toggles = Some(crate::toggles::ToggleStore::new(&dir));
+    with_low_only_offer(ProviderKind::Claude, model, || {
+        for (provider, requested) in [("claude", Some(model)), ("auto", None)] {
+            let req = serde_json::from_value(json!({
+                "prompt":"check CSS", "provider":provider, "model":requested, "effort":"high"
+            })).unwrap();
+            let snap = Snapshot { status: &status, providers: &providers };
+            let result = store.spawn_detached(req, &snap, Some(&cfg), None, None, now);
+            assert!(matches!(result, Err(AdHocError::InvalidInput("invalid_effort"))), "{provider}: {result:?}");
+            assert!(!store.store_path().exists());
+        }
+    });
+}
+
+#[test]
 fn auto_image_routes_to_vision_cloud_or_fails_closed() {
     let dir = crate::storage::tests::temp_root("fw-adhoc-vision");
     let store = AdHocStore::new(&dir);

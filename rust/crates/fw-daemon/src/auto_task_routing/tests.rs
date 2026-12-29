@@ -46,6 +46,16 @@ fn explicit_pins_keep_legacy_hydrogen_and_fable() {
 }
 
 #[test]
+fn mixed_case_legacy_retry_keeps_the_same_providers_sibling() {
+    let mut rule = ml_retry_rule(None);
+    let pro = rule.pro.as_mut().unwrap();
+    pro.primary = "Claude-Opus-5-5".into();
+    pro.fallbacks = vec!["CLAUDE-OPUS-5-5".into(), "claude-sonnet-5-6".into()];
+    assert!(rule.skip_attempted_model("claude-opus-5-6"));
+    assert_eq!(rule.chain().collect::<Vec<_>>(), ["", "claude-sonnet-5-6"]);
+}
+
+#[test]
 fn skip_attempted_model_reports_only_a_real_removal() {
     let mut rule = ml_retry_rule(None);
     let pro = rule.pro.as_mut().unwrap();

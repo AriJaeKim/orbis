@@ -330,6 +330,19 @@ pub(crate) fn dispatch_auto(
                     && (oversized || err.permits_loopback_retry(current_is_cloud, true))
                     && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref());
 
+                // Both vision and text retries use the new route's admitted effort.
+                // Keep a requested model only when it can also serve that level.
+                let cloud_retry = |provider: String, model: String, level: EffortLevel| {
+                    let effort = level.as_str();
+                    let selected = model_for_fallback_provider(
+                        &provider, Some(model.clone()), ctx.requested_model.as_deref(),
+                    ).filter(|id| {
+                        id == &model || supported_thread_effort(
+                            Some(effort), Some(id), &provider, &remaining_providers,
+                        ).is_some()
+                    }).unwrap_or(model);
+                    (provider, Some(selected), Some(effort.to_owned()), false)
+                };
                 let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
                     if should_try_loopback_now {
                         tried_loopback = true;
@@ -349,14 +362,7 @@ pub(crate) fn dispatch_auto(
                             ctx.toggles.as_ref(),
                             ctx.now,
                         ) {
-                            Ok((p, m)) => {
-                                let model = model_for_fallback_provider(
-                                    &p,
-                                    m,
-                                    ctx.requested_model.as_deref(),
-                                );
-                                Some((p, model, current_req.effort.clone(), false))
-                            }
+                            Ok(route) => Some(cloud_retry(route.provider, route.model, route.effort)),
                             Err(PromptError::ForbiddenModel(msg)) => {
                                 last_err = Some(PromptError::ForbiddenModel(msg));
                                 None
@@ -396,20 +402,9 @@ pub(crate) fn dispatch_auto(
                                 ctx.now,
                             ) {
                                 Ok(route) => {
-                                    let provider = route.provider.as_str();
-                                    let effort = route.effort.as_str();
-                                    // Preserve an explicit same-provider model only if it
-                                    // can execute at the effort admitted for this retry.
-                                    let model = model_for_fallback_provider(
-                                        provider,
-                                        Some(route.model.clone()),
-                                        ctx.requested_model.as_deref(),
-                                    ).filter(|id| {
-                                        id == &route.model || supported_thread_effort(
-                                            Some(effort), Some(id), provider, &remaining_providers,
-                                        ).is_some()
-                                    }).unwrap_or(route.model);
-                                    picked = Some((provider.into(), Some(model), Some(effort.into()), false));
+                                    picked = Some(cloud_retry(
+                                        route.provider.as_str().into(), route.model, route.effort,
+                                    ));
                                 }
                                 Err("forbidden_model") => {
                                     last_err = Some(PromptError::ForbiddenModel(

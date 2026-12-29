@@ -425,7 +425,9 @@ impl AutoRoutingRule {
         };
         let attempted = |stored: &str| {
             !stored.is_empty()
-                && (stored.eq_ignore_ascii_case(id) || crate::dispatch_eval::effort_matrix::successor(stored).eq_ignore_ascii_case(id))
+                && (stored.eq_ignore_ascii_case(id)
+                    || crate::dispatch_eval::effort_matrix::successor(&stored.to_ascii_lowercase())
+                        .eq_ignore_ascii_case(id))
         };
         let before = pro.fallbacks.len();
         pro.fallbacks.retain(|other| !attempted(other));

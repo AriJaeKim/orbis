@@ -487,6 +487,8 @@ use managed::managed_settings;
 pub(super) mod config_sync;
 
 #[cfg(test)]
+mod legacy_pins;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::tests::temp_root;

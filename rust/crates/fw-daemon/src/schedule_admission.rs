@@ -218,7 +218,7 @@ pub(super) fn check_cloud_pin(
         return Err("provider_disabled");
     }
     if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto"))
-        && (!dispatch_eval::catalog_allows(snap.providers, kind, id, effort)
+        && (!dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
             || !policy.is_candidate_capable(name, id))
     {
         return Err("scheduled_model_unavailable");

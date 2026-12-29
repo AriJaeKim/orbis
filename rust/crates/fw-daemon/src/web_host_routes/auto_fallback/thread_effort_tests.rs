@@ -86,3 +86,24 @@ fn auto_fallback_unclassified_cloud_retry_uses_the_admitted_effort_when_saved_le
     assert_eq!(calls[1].model.as_deref(), Some("gpt-6.2-sol"));
     assert_eq!(calls[1].effort.as_deref(), Some("medium"));
 }
+
+#[test]
+fn vision_auto_fallback_uses_the_next_models_admitted_effort() {
+    let exec = Runner {
+        tool: false,
+        failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+        calls: Mutex::default(),
+    };
+    let mut ctx = context(true);
+    ctx.has_image = true;
+    ctx.providers["codex"]["models"] = json!([{
+        "id":"gpt-6.2-sol", "supported_effort_levels":["medium"]
+    }]);
+    let mut req = request();
+    req.effort = Some("high".into());
+    dispatch_auto(&exec, &req, None, ctx, &mut || {}).ok().unwrap();
+    let calls = exec.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(calls[1].effort.as_deref(), Some("medium"));
+}

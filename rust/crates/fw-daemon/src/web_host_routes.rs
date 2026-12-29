@@ -419,7 +419,7 @@ pub(crate) mod routine;
 
 use prompt_execution_response::{PromptExecution, execution_response};
 use prompt_preparation::prepare_prompt;
-pub(crate) use prompt_provider_selection::thread_permission_limit;
+pub(crate) use prompt_provider_selection::{supported_thread_effort, thread_permission_limit};
 use prompt_provider_selection::{
     ProviderContext, SelectedProvider, model_preferences, select_provider,
 };

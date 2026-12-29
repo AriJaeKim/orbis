@@ -32,6 +32,8 @@ pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
 
 pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
     use super::AgentProvider;
+    let normalized = model.to_ascii_lowercase();
+    let model = normalized.as_str();
     match AgentProvider::parse(provider).ok() {
         Some(AgentProvider::Claude) => matches!(model,"claude-opus-5-6"|"claude-sonnet-5-6"),
         Some(AgentProvider::Codex) => model == crate::dispatch_eval::ASTRA_MODEL,
@@ -87,6 +89,14 @@ fn builtin_aliases_are_reserved() {
         assert!(reserved_target(alias));
     }
     assert_eq!(super::AgentProvider::parse("openai codex").unwrap(), super::AgentProvider::Codex);
+}
+
+#[test]
+fn ml_target_preserves_mixed_case_catalog_identity() {
+    assert!(ml_target("antigravity", "Gemini-Helium"));
+    assert!(ml_target("claude", "Claude-Sonnet-5-6"));
+    assert!(ml_target("codex", "GPT-6.3-Astra"));
+    assert!(!ml_target("codex", "Gemini-Helium"));
 }
 
 #[test]
