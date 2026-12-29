@@ -10,8 +10,15 @@
     "web/assets/generated/**"
   ],
   "implicit_hub_locks": [
+    ".github/workflows/ci.yml",
+    "desktop/package.json",
+    "desktop/package-lock.json",
+    "desktop/src-tauri/Cargo.toml",
+    "desktop/src-tauri/Cargo.lock",
+    "docs/catalog/domains/**",
     "rust/Cargo.toml",
     "rust/Cargo.lock",
+    "rust/crates/fw-daemon/Cargo.toml",
     "rust/crates/fw-daemon/src/lib.rs",
     "rust/crates/fw-daemon/src/http.rs",
     "rust/crates/fw-daemon/src/http/resource.rs",
@@ -20,16 +27,24 @@
     "rust/crates/fw-daemon/src/http/request_policy.rs",
     "rust/crates/fw-daemon/src/http/representation.rs",
     "rust/crates/fw-daemon/src/http/preflight.rs",
+    "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
     "rust/crates/fw-daemon/src/http/connection.rs",
     "rust/crates/fw-daemon/src/db_maintenance.rs",
     "rust/crates/fw-daemon/src/store_registry.rs",
     "rust/crates/fw-core/src/lib.rs",
     "rust/crates/fw-contract/src/lib.rs",
     "rust/crates/fw-contract/examples/openapi.rs",
+    "tools/conflict_policy.json",
+    "tools/generate_architecture_map.py",
+    "tools/generate_feature_catalog.py",
     "tools/generate_v1_clients.py",
+    "tools/verify.py",
     "tests/test_store_registry.py"
   ],
-  "hard_source": [],
+  "hard_source": [
+    "docs/catalog/changelog.d/**",
+    "docs/catalog/overrides/**"
+  ],
   "regenerators": {
     "docs/ARCHITECTURE_MAP.md": "python -I -B -X utf8 tools/generate_architecture_map.py",
     "docs/FEATURE_CATALOG.md": "python -I -B -X utf8 tools/generate_feature_catalog.py",

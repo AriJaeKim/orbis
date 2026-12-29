@@ -31,6 +31,9 @@ fn validate_slice(slice: &TrainSlice) -> Result<String, &'static str> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrainPlanReport {
     pub plan: MergeTrainPlan,
+    /// Unquoted paths from base, pair and cumulative three-way conflicts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub conflicting_paths: BTreeSet<String>,
     /// Generators to run once over the finished rollup, because kept slices collide only in
     /// files those generators write.
     pub regenerate: Vec<RegenerationStep>,
@@ -94,9 +97,9 @@ pub fn plan_train(
         let tree_oid = match git.merge_tree(repo_path, &base_sha, &slice.head_sha, None)? {
             MergeTreeOutcome::Clean { tree_oid }
             | MergeTreeOutcome::GeneratedOnly { tree_oid, .. } => tree_oid,
-            MergeTreeOutcome::Conflict { detail } => {
+            MergeTreeOutcome::Conflict { detail, paths } => {
                 let reason = TrainDropReason::BaseConflict { detail };
-                return Ok(Err(DroppedTrainSlice { slice: slice.clone(), reason }));
+                return Ok(Err((DroppedTrainSlice { slice: slice.clone(), reason }, paths)));
             }
         };
         let msg = format!("rollup plan base-merge #{}", slice.pr_number);
@@ -106,10 +109,14 @@ pub fn plan_train(
         Ok(Ok(BaseMerged { slice: slice.clone(), commit, touched }))
     })?;
     let mut base_clean: Vec<BaseMerged> = Vec::new();
+    let mut conflicting_paths = BTreeSet::new();
     for result in merged {
         match result {
             Ok(merged) => base_clean.push(merged),
-            Err(drop) => dropped.push(drop),
+            Err((drop, paths)) => {
+                conflicting_paths.extend(paths);
+                dropped.push(drop);
+            }
         }
     }
 
@@ -130,9 +137,10 @@ pub fn plan_train(
     let mut pairwise_conflicts = Vec::new();
     let mut conflict_map: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
     for ((a, b), outcome) in pairs.into_iter().zip(probes) {
-        let MergeTreeOutcome::Conflict { detail } = outcome else {
+        let MergeTreeOutcome::Conflict { detail, paths } = outcome else {
             continue;
         };
+        conflicting_paths.extend(paths);
         let (a, b) = (a.slice.pr_number, b.slice.pr_number);
         conflict_map.entry(a).or_default().insert(b, detail.clone());
         conflict_map.entry(b).or_default().insert(a, detail.clone());
@@ -181,7 +189,8 @@ pub fn plan_train(
                 stale_generated.extend(generated_paths);
                 tree_oid
             }
-            MergeTreeOutcome::Conflict { detail } => {
+            MergeTreeOutcome::Conflict { detail, paths } => {
+                conflicting_paths.extend(paths);
                 let reason = TrainDropReason::RollupMergeConflict { detail };
                 dropped.push(DroppedTrainSlice { slice, reason });
                 continue;
@@ -202,6 +211,7 @@ pub fn plan_train(
             pairwise_conflicts,
             rollup_tree_oid,
         },
+        conflicting_paths,
         regenerate: regeneration_steps(&stale_generated),
         pair_probes_run,
         pair_probes_skipped,

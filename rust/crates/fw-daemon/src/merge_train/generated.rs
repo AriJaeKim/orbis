@@ -2,7 +2,7 @@
 //! Both come from the compiled `tools/conflict_policy.json`.
 #![forbid(unsafe_code)]
 
-use crate::backlog::file_scope::{ConflictPolicy, PathClass, glob_matches, normalize_match_path};
+use crate::backlog::file_scope::{ConflictPolicy, PathClass, literal_glob_matches};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -17,13 +17,17 @@ pub struct RegenerationStep {
 /// The generated pattern covering `path` and its command. `None` for hand-written files and
 /// for generated files no command rebuilds, whose conflicts stay real.
 fn rebuildable(path: &str) -> Option<(&'static str, &'static str)> {
+    // Git's -z output is literal. Do not turn a different Unix filename into a
+    // generated path by trimming it or translating a literal backslash.
+    if path != path.trim() || path.contains('\\') {
+        return None;
+    }
     let policy = ConflictPolicy::trusted_policy();
     if policy.classify(path) != PathClass::GeneratedArtifact {
         return None;
     }
-    let normalized = normalize_match_path(path)?;
     let pattern =
-        policy.generated_artifacts.iter().find(|pattern| glob_matches(pattern, &normalized))?;
+        policy.generated_artifacts.iter().find(|pattern| literal_glob_matches(pattern, path))?;
     Some((pattern, policy.regenerators.get(pattern)?))
 }
 
@@ -69,10 +73,14 @@ mod tests {
         }
         for path in [
             "docs/README.md",
+            "docs/architecture_map.md",
+            "docs/feature_catalog.md",
+            "Web/assets/generated/client.js",
             "docs/ARCHITECTURE_MAP.md.bak",
             "web/assets/generated2/x.js",
             "rust/Cargo.lock",
-            // `git` quotes unusual names. A quoted name is never trusted as generated.
+            "docs/ARCHITECTURE_MAP.md ",
+            "docs\\ARCHITECTURE_MAP.md",
             "\"docs/ARCHITECTURE_MAP.md\"",
             "",
         ] {
