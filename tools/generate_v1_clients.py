@@ -7,7 +7,7 @@ import textwrap
 
 ROOT = Path(__file__).resolve().parents[1]
 V1_PREFIX = "/v1/"
-HEADER = """// GENERATED â€” DO NOT EDIT
+HEADER = """// GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 """
 
@@ -276,7 +276,7 @@ def route_helpers(typescript):
   return encodeURIComponent(id);
 }
 """ + thread_key + """ {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }

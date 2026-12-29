@@ -454,7 +454,7 @@ class GeneratedClients(unittest.TestCase):
             file = root / path
             file.parent.mkdir(parents=True)
             file.write_text("""
-                // Astral character before the module offsets: ðŸ›°
+                // Astral character before the module offsets: 🛰
                 import type { DaemonClient } from '../api/daemonClient';
                 import {
                     imageGroups, type Image

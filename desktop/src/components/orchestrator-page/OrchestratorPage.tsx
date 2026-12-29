@@ -461,17 +461,11 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       effortLevels={effort.levels}
       changeRoute={id ? patch => effort.saves && patch.effort !== undefined ? effort.pick(patch.effort)
         : setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
-      entries={props.entries}
-      draft={composer.draft}
+      entries={props.entries} draft={composer.draft}
       files={composer.files} onFilesChange={composer.onFilesChange}
-      clarify={clarify}
-      delegateMode={mode}
-      delegateStreams={streams}
-      readOnly={readOnly}
-      sending={composer.sending}
-      notice={composer.notice}
-      resume={composer.resume}
-      failure={composer.failure}
+      clarify={clarify} delegateMode={mode} delegateStreams={streams}
+      readOnly={readOnly} sending={composer.sending}
+      notice={composer.notice} resume={composer.resume} failure={composer.failure}
       error={composer.error ?? effort.error ?? syncError}
       threadPills={props.threadPills}
       onSelectThread={props.onSelectThread}

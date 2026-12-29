@@ -1,4 +1,4 @@
-// GENERATED â€” DO NOT EDIT
+// GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type { BacklogItem } from "./v1-work";
 export type BacklogHeartbeatResponse = {

@@ -124,7 +124,8 @@ test("Orbit drops the previous transcript while an ad-hoc or delegate view is lo
     const requested = Promise.withResolvers(), response = Promise.withResolvers();
     const ctx = vm.createContext({
       window, CustomEvent, AbortController, activeThreadId: "chat_1", MAIN_CONSOLE_ID: "main-console",
-      isDockedOrch: false, streamEl: {}, allThreads: [], setDrawerOpen: noop, renderThreadList: noop,
+      isDockedOrch: false, streamEl: {}, titleEl: null, orchTitleEl: null, srcTagEl: null,
+      allThreads: [], setDrawerOpen: noop, renderThreadList: noop,
       findSubagentById: () => ({ execution_role: "worker" }), renderSubagentThreadFallback: () => true,
       loadV1Routes: async () => ({ getDelegatesId: "/v1/delegates/{id}" }),
       fetch(url) { requested.resolve(url); return response.promise; },

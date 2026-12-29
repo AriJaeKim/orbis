@@ -1,4 +1,4 @@
-// GENERATED â€” DO NOT EDIT
+// GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
 import { authoringClient } from "./v1-authoring";

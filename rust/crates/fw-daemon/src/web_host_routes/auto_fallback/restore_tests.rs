@@ -65,14 +65,9 @@ fn context_actions_overflowing_fallback_cannot_replace_history_with_a_reset() {
     req.model = Some("gpt-6.3-astra".into());
     req.history = vec![ChatMessage::assistant("after reset ".repeat(2000))];
     let before = req.history.clone();
-    assert_eq!(
-        source.prepare(&mut req, &mut context(true).policy),
-        Err(PromptError::Unavailable(
-            "fallback_context_unavailable".into()
-        ))
-    );
+    assert_eq!(source.prepare(&mut req, &mut context(true).policy),
+        Err(PromptError::Unavailable("fallback_context_unavailable".into())));
     assert_eq!(req.history, before);
-
     save("new progress");
     source.prepare(&mut req, &mut context(true).policy).unwrap();
     assert_eq!(req.history.len(), 1);

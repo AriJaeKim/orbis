@@ -1,4 +1,4 @@
-// GENERATED â€” DO NOT EDIT
+// GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type ElasticPoolsReason = "ok" | "ram_gated" | "ram_unknown" | "cpu_gated" | "provider_held" | "global_limit";
 export type EngineLimits = {
