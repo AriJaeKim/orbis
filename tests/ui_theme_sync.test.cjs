@@ -140,6 +140,187 @@ describe("ui_theme_sync live web bridge", () => {
     assert.equal(applied.length, 2);
   });
 
+  for (const method of ["GET", "PATCH"]) {
+    it("ignores a delayed " + method + " body superseded by a newer theme choice", async () => {
+      const { document, storage, attrs } = makeFakeDom();
+      const reading = Promise.withResolvers();
+      const delayed = Promise.withResolvers();
+      const first = { revision: 1, theme_preset: "alabaster" };
+      const latest = { revision: 2, theme_preset: "forest-calm", sidebar_rows: { density: "compact" } };
+      const replies = [
+        () => { reading.resolve(); return delayed.promise; },
+        () => latest,
+        () => first,
+        () => latest,
+        () => ({ ...first, revision: 3 }),
+      ];
+      const ctrl = syncMod.createUiThemeController({
+        document, storage, endpoint: "/theme",
+        fetch: async () => ({ ok: true, json: replies.shift() }),
+      });
+      const earlier = method === "GET" ? ctrl.syncFromDaemon({ force: true })
+        : ctrl.patchDaemon({ theme_preset: first.theme_preset });
+      await reading.promise;
+      const next = ctrl.patchDaemon({ theme_preset: latest.theme_preset });
+      if (method === "GET") {
+        await next;
+        // Equal revisions still require request ordering. A later poll may also return an older revision.
+        delayed.resolve(first);
+        assert.equal((await earlier).applied, false);
+      } else {
+        delayed.resolve({ ...first, revision: 2 });
+        assert.equal((await earlier).applied, false);
+        assert.equal(attrs.get("data-theme-id"), undefined);
+        await next;
+      }
+      const saved = storage.getItem(syncMod.LOCAL_STORAGE_KEY);
+      assert.equal(JSON.parse(saved).revision, 2);
+      assert.equal((await ctrl.syncFromDaemon()).applied, false);
+      assert.equal(attrs.get("data-theme-id"), "forest-calm");
+      assert.equal(attrs.get("data-sidebar-density"), "compact");
+      assert.equal(storage.getItem(syncMod.LOCAL_STORAGE_KEY), saved);
+      assert.equal(ctrl.getLastRevision(), 2);
+      assert.equal((await ctrl.syncFromDaemon()).applied, false);
+      assert.equal((await ctrl.syncFromDaemon()).applied, true);
+      assert.equal(attrs.get("data-theme-id"), "alabaster");
+    });
+  }
+
+  it("captures Gallery clicks before the dashboard button stops propagation", async t => {
+    const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+    const html = require("./support/web_page.cjs").dashboardPage();
+    const start = html.indexOf("const DESIGN_THEMES =");
+    const end = html.indexOf('document.addEventListener("keydown"', start);
+    assert.ok(start > 0 && end > start);
+    const { window: win } = new JSDOM(
+      '<button data-design-theme-pick="gallery"><span>Gallery</span></button>',
+      { url: "https://example.test/", runScripts: "outside-only" },
+    );
+    t.after(() => win.close());
+    win.$ = id => win.document.getElementById(id);
+    win.showToast = () => {};
+    win.fwVisibleInterval = () => {};
+    win.eval(html.slice(start, end));
+    const read = Promise.withResolvers();
+    const write = Promise.withResolvers();
+    const patches = [];
+    const ctrl = syncMod.createUiThemeController({
+      window: win, endpoint: "/theme",
+      fetch: async (_, init) => {
+        if (init.method === "GET") return { ok: true, json: () => read.promise };
+        const patch = JSON.parse(init.body);
+        patches.push(patch);
+        if (patch.theme_preset) return { ok: true, json: () => write.promise };
+        return { ok: true, json: async () => ({ revision: 3, ...patch }) };
+      },
+    });
+    ctrl.start();
+    const prior = ctrl.patchDaemon({ theme_preset: "alabaster" });
+    win.document.querySelector("button span").click();
+    assert.equal(win.localStorage.getItem("fw.designTheme"), "gallery");
+    await new Promise(resolve => setImmediate(resolve));
+    read.resolve({ revision: 1, interface_style: "glass" });
+    write.resolve({ revision: 2, interface_style: "glass" });
+    await prior;
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(patches, [{ theme_preset: "alabaster" }, { interface_style: "gallery" }]);
+    assert.equal(win.document.documentElement.dataset.designTheme, "gallery");
+    assert.equal(win.localStorage.getItem("fw.designTheme"), "gallery");
+    assert.equal(JSON.parse(win.localStorage.getItem(syncMod.LOCAL_STORAGE_KEY)).interface_style, "gallery");
+    assert.equal(ctrl.getLastRevision(), 3);
+  });
+
+  it("defers polls until the latest PATCH settles, including failure and out-of-order replies", async () => {
+    const { document, attrs, storage } = makeFakeDom();
+    const first = Promise.withResolvers();
+    const latest = Promise.withResolvers();
+    const writes = [first, latest];
+    let polls = 0;
+    const ctrl = syncMod.createUiThemeController({
+      document, storage, endpoint: "/theme",
+      fetch: async (_, init) => {
+        if (init.method === "PATCH") return writes.shift().promise;
+        polls++;
+        return { ok: true, json: async () => ({ revision: 4, theme_preset: "alabaster" }) };
+      },
+    });
+    const prior = ctrl.patchDaemon({ theme_preset: "obsidian" });
+    const current = ctrl.patchDaemon({ theme_preset: "forest-calm" });
+    document.documentElement.setAttribute("data-theme-id", "forest-calm");
+    first.resolve({ ok: true, json: async () => ({ revision: 3, theme_preset: "obsidian" }) });
+    await prior;
+    assert.equal((await ctrl.syncFromDaemon()).skipped, true);
+    assert.equal(polls, 0);
+    assert.equal(attrs.get("data-theme-id"), "forest-calm");
+    latest.reject(new Error("offline"));
+    assert.equal((await current).ok, false);
+    assert.equal((await ctrl.syncFromDaemon()).applied, true);
+    assert.equal(polls, 1);
+    assert.equal(attrs.get("data-theme-id"), "alabaster");
+  });
+
+  it("accepts the latest save after the daemon revision counter restarts", async () => {
+    const { document, storage, attrs } = makeFakeDom();
+    const replies = [40, 1, 2, 3];
+    const ctrl = syncMod.createUiThemeController({
+      document, storage, endpoint: "/theme",
+      fetch: async (_, init) => ({
+        ok: true,
+        json: async () => ({ revision: replies.shift(), theme_preset: init.body ? "forest-calm" : "alabaster" }),
+      }),
+    });
+    await ctrl.syncFromDaemon();
+    assert.equal((await ctrl.syncFromDaemon()).applied, false);
+    assert.equal(ctrl.getLastRevision(), 40);
+    await ctrl.patchDaemon({ theme_preset: "forest-calm" });
+    assert.equal(ctrl.getLastRevision(), 2);
+    assert.equal(attrs.get("data-theme-id"), "forest-calm");
+    assert.equal(JSON.parse(storage.getItem(syncMod.LOCAL_STORAGE_KEY)).revision, 2);
+    assert.equal((await ctrl.syncFromDaemon()).applied, true);
+    assert.equal(ctrl.getLastRevision(), 3);
+  });
+
+  it("tracks revision from a superseded PATCH after theme restore so later polls apply if the latest PATCH fails", async () => {
+    const { document, storage, attrs } = makeFakeDom();
+    const firstPatch = Promise.withResolvers();
+    const secondPatch = Promise.withResolvers();
+    const patches = [firstPatch, secondPatch];
+    const getReplies = [
+      { revision: 40, theme_preset: "obsidian" },
+      { revision: 3, theme_preset: "alabaster" },
+    ];
+    const ctrl = syncMod.createUiThemeController({
+      document, storage, endpoint: "/theme",
+      fetch: async (_, init) => {
+        if (init.method === "PATCH") return patches.shift().promise;
+        return { ok: true, json: async () => getReplies.shift() };
+      },
+    });
+    await ctrl.syncFromDaemon();
+    assert.equal(ctrl.getLastRevision(), 40);
+    assert.equal(attrs.get("data-theme-id"), "obsidian");
+
+    const prior = ctrl.patchDaemon({ theme_preset: "forest-calm" });
+    const latest = ctrl.patchDaemon({ theme_preset: "amber-terminal" });
+    firstPatch.resolve({ ok: true, json: async () => ({ revision: 2, theme_preset: "forest-calm" }) });
+    const priorResult = await prior;
+    assert.equal(priorResult.ok, true);
+    assert.equal(priorResult.applied, false);
+    assert.equal(attrs.get("data-theme-id"), "obsidian", "superseded choice must not be applied");
+    assert.equal(ctrl.getLastRevision(), 2, "superseded successful write must update lastRevision");
+
+    secondPatch.resolve({ ok: false, status: 503 });
+    assert.equal((await latest).ok, false);
+    assert.equal(ctrl.getLastRevision(), 2);
+
+    const poll = await ctrl.syncFromDaemon();
+    assert.equal(poll.ok, true);
+    assert.equal(poll.applied, true);
+    assert.equal(ctrl.getLastRevision(), 3);
+    assert.equal(attrs.get("data-theme-id"), "alabaster");
+  });
+
   it("patches /v1/ui/theme when user clicks theme or interface style controls", async () => {
     const { document, storage } = makeFakeDom();
     const calls = [];

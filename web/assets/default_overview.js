@@ -41,7 +41,10 @@
     const sendBtn = document.getElementById("composerSendBtn");
     const taEl = document.getElementById("composerTextarea");
     if (sendBtn) sendBtn.addEventListener("click", () => { if ((taEl?.value || "").trim()) revealTraces(); }, true);
-    if (taEl) taEl.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey && (taEl.value || "").trim()) revealTraces(); }, true);
+    if (taEl) taEl.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
+      if (ev.key === "Enter" && !ev.shiftKey && (taEl.value || "").trim()) revealTraces();
+    }, true);
   }
 
   function renderInlineTraces(traces) {

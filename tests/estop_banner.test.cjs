@@ -79,6 +79,8 @@ function makeFakeDom() {
 function loadEstopRuntime() {
   const sandbox = {
     __fwEstopNoAutoInit: true,
+    AbortController,
+    Date,
     setTimeout,
     clearTimeout,
     URL,
@@ -92,6 +94,7 @@ function loadEstopRuntime() {
     JSON,
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(sourceBlock("async function fwTimedRequest", "const HTTP_UNAUTHORIZED"), sandbox);
   vm.runInNewContext(DELEGATE_SCRIPT, sandbox);
   vm.runInNewContext(ESTOP_SCRIPT, sandbox);
   return sandbox;
@@ -382,6 +385,181 @@ test("Resume reconciles a daemon conflict and never retries an unidentified stop
   assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true);
   await controller.clear();
   assert.deepEqual(seen, [stopIdentity]);
+});
+
+test("ESTOP deadlines cover stalled fetch and body reads, then reconcile mutations only by GET", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const routes = await loadRoutes();
+  for (const method of ["GET", "POST", "DELETE"]) {
+    for (const phase of ["fetch", "body"]) {
+      const dom = makeFakeDom();
+      const calls = [];
+      const headers = Promise.withResolvers();
+      const stalled = Promise.withResolvers();
+      const recovery = Promise.withResolvers();
+      const wasPaused = method === "DELETE";
+      let signal;
+      const mounted = loadEstopRuntime().fwEstopBanner.mount({
+        document: dom.document, routes, autoRefresh: false,
+        fetch: async (_, opts) => {
+          calls.push(opts.method);
+          if (calls.length === 1) return jsonRes(200, { active: wasPaused, ...stopIdentity });
+          if (calls.length > 2) return recovery.promise;
+          signal = opts.signal;
+          return phase === "fetch" ? stalled.promise : headers.promise;
+        },
+      });
+      const ctrl = mounted.controller;
+      await ctrl.refresh();
+      const pending = method === "GET" ? ctrl.refresh() : method === "POST" ? ctrl.engage() : ctrl.clear();
+      await flush();
+      assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, method !== "GET");
+      // Receiving headers midway through the request must not restart the deadline.
+      t.mock.timers.tick(6000);
+      headers.resolve({ ok: true, status: 200, json: () => stalled.promise });
+      await flush();
+      t.mock.timers.tick(3999);
+      assert.equal(signal.aborted, false);
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(signal.aborted, true, method + " " + phase);
+      await pending;
+      assert.equal(ctrl.getState().unconfirmed, true);
+      assert.equal(ctrl.getState().busy, false);
+      assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, false);
+      assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, false);
+      assert.equal(mounted.banner.hidden, !wasPaused);
+      if (wasPaused) assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, true);
+      assert.match(ctrl.getState().error, /timed out/i);
+      if (method === "GET") assert.equal(ctrl.handleHeartbeat(), true);
+      assert.equal(ctrl.handleHeartbeat(), false);
+      assert.deepEqual(calls, ["GET", method, "GET"]);
+      recovery.resolve(jsonRes(200, { active: !wasPaused, ...stopIdentity }));
+      await flush();
+      assert.equal(ctrl.getState().unconfirmed, false);
+      assert.equal(mounted.banner.hidden, wasPaused);
+      if (method !== "GET") assert.match(ctrl.getState().error, /timed out/i);
+      // A WebView that ignores abort can still deliver the stale result.
+      const late = { active: wasPaused, ...stopIdentity };
+      stalled.resolve(phase === "fetch" ? jsonRes(200, late) : late);
+      await flush();
+      assert.equal(ctrl.getState().active, !wasPaused);
+      assert.equal(ctrl.handleHeartbeat(), false);
+      assert.equal(calls.length, 3);
+    }
+  }
+});
+
+test("a failed stream resnapshot retries on heartbeats with capped backoff until the pause is visible", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const api = loadEstopRuntime().fwEstopBanner;
+  let calls = 0;
+  let reply = jsonRes(200, { active: false });
+  const mounted = api.mount({
+    document: makeFakeDom().document, routes: await loadRoutes(), autoRefresh: false,
+    fetch: async () => { calls++; return reply; },
+  });
+  api.activeController = mounted.controller;
+  await api.refresh();
+  reply = jsonRes(503, { error: "unavailable" });
+  const stale = await api.refresh({ preserveError: true });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.unconfirmed, false);
+  assert.equal(mounted.banner.hidden, true);
+  for (const delay of [0, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+    const before = calls;
+    if (delay) {
+      t.mock.timers.tick(delay - 1);
+      assert.equal(api.handleHeartbeat(), false);
+      t.mock.timers.tick(1);
+    }
+    assert.equal(api.handleHeartbeat(), true);
+    assert.equal(api.handleHeartbeat(), false);
+    await flush();
+    assert.equal(calls, before + 1);
+  }
+  reply = jsonRes(200, { active: true });
+  t.mock.timers.tick(30000);
+  assert.equal(api.handleHeartbeat(), true);
+  await flush();
+  assert.equal(mounted.banner.hidden, false);
+  assert.equal(api.handleHeartbeat(), false);
+  reply = jsonRes(503, {});
+  await api.refresh({ preserveError: true });
+  assert.equal(api.handleHeartbeat(), true, "confirmation reset the backoff");
+  await flush();
+});
+
+test("ordinary inactive readings recover a failed resnapshot without an idle heartbeat", async () => {
+  const replies = [jsonRes(200, { active: false }), jsonRes(503, {}), jsonRes(200, { active: true })];
+  const { controller: ctrl, banner } = loadEstopRuntime().fwEstopBanner.mount({
+    document: makeFakeDom().document, routes: await loadRoutes(), autoRefresh: false,
+    fetch: async () => replies.shift(),
+  });
+  await ctrl.refresh();
+  await ctrl.refresh({ preserveError: true });
+  assert.equal(ctrl.getState().stale, true);
+  assert.equal(banner.hidden, true);
+  assert.equal(ctrl.handleSseEvent({ snapshot: { estop: { active: false } } }), true);
+  await flush();
+  assert.equal(ctrl.getState().stale, false);
+  assert.equal(banner.hidden, false);
+});
+
+test("repeated ESTOP readings respect retry delays and leave pending confirmations intact", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const active of [false, true]) {
+    const pending = Promise.withResolvers();
+    let calls = 0;
+    const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+      routes: await loadRoutes(),
+      fetch: async () => {
+        calls++;
+        if (calls === 1) return jsonRes(200, { active });
+        if (calls <= 3) throw new Error("offline");
+        return pending.promise;
+      },
+    });
+    const reading = { snapshot: { estop: { active } } };
+    await ctrl.refresh();
+    await ctrl.refresh({ preserveError: true });
+    assert.equal(ctrl.handleSseEvent(reading), true);
+    await flush();
+    t.mock.timers.tick(999);
+    assert.equal(ctrl.handleSseEvent(reading), false);
+    assert.equal(calls, 3);
+    t.mock.timers.tick(1);
+    assert.equal(ctrl.handleSseEvent(reading), true);
+    for (let i = 0; i < 4; i++) assert.equal(ctrl.handleSseEvent(reading), false);
+    pending.resolve(jsonRes(200, { active, reason: "confirmed" }));
+    await flush();
+    assert.equal(calls, 4);
+    assert.equal(ctrl.getState().reason, "confirmed");
+    assert.equal(ctrl.getState().unconfirmed, false);
+    assert.equal(ctrl.getState().stale, false);
+  }
+});
+
+test("ESTOP transitions and explicit markers bypass backoff while repeated clear readings wait", async () => {
+  let calls = 0;
+  const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+    routes: await loadRoutes(),
+    fetch: async () => ++calls === 1 ? jsonRes(200, { active: false }) : jsonRes(503, {}),
+  });
+  const reading = (active, reason) => ctrl.handleSseEvent({ snapshot: { estop: { active }, reason } });
+  await ctrl.refresh();
+  await ctrl.refresh();
+  await ctrl.refresh();
+  assert.equal(reading(true), true);
+  assert.equal(ctrl.getState().active, true);
+  await flush();
+  assert.equal(reading(false), true);
+  await flush();
+  assert.equal(ctrl.getState().active, true, "a reading cannot release the pause");
+  assert.equal(reading(false), false);
+  assert.equal(reading(false, "estop_changed"), true);
+  await flush();
+  assert.equal(calls, 6);
 });
 
 test("failed mutations reconcile from GET without SSE", async () => {
@@ -753,5 +931,54 @@ test("failed /v1/status fallback and missing routes keep the mutation error duri
     assert.equal(ctrl.getState().error, "estop_store_error");
     await ctrl.refresh();
     assert.equal(ctrl.getState().error, overrides.hasOwnProperty("getStatus") ? "routes_unavailable" : "status_unavailable");
+  }
+});
+
+test("409 estop_changed, 5xx, and invalid 2xx mutations lock Resume until reconciliation GET confirms", async () => {
+  const routes = await loadRoutes();
+  const cases = [
+    ["409 estop_changed", () => jsonRes(409, { error: { code: "estop_changed" } })],
+    ["502 bad gateway", () => jsonRes(502, { error: "bad_gateway" })],
+    ["200 truncated JSON", () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } })],
+    ["200 missing active flag", () => jsonRes(200, { ok: true })],
+  ];
+  for (const [label, reply] of cases) {
+    const dom = makeFakeDom();
+    const deleteCalls = [];
+    let getCount = 0;
+    const reconciliation = Promise.withResolvers();
+    const { controller: ctrl } = loadEstopRuntime().fwEstopBanner.mount({
+      document: dom.document, routes, autoRefresh: false, confirm: () => true,
+      fetch: async (url, opts) => {
+        if (opts.method === "GET") {
+          return (++getCount === 1) ? jsonRes(200, { active: true, ...stopIdentity }) : reconciliation.promise;
+        }
+        if (opts.method === "DELETE") deleteCalls.push(url);
+        return reply();
+      },
+    });
+    await ctrl.refresh();
+    assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, false, label);
+    assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, false, label);
+
+    await ctrl.clear();
+    assert.equal(ctrl.getState().unconfirmed, true, label + " locks state.unconfirmed");
+    assert.equal(ctrl.getState().busy, false, label);
+    assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true, label + " disables panel Resume");
+    assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, true, label + " disables banner Resume");
+
+    // Retrying Resume while reconciliation GET is still pending must not send a second DELETE.
+    dom.byId.get("fwEstopResumeBtn").click();
+    await ctrl.clear();
+    await flush();
+    assert.equal(deleteCalls.length, 1, label + " must not issue a second DELETE");
+
+    reconciliation.resolve(jsonRes(200, { active: true, activated_at: "2026-12-22T05:20:00Z", activated_by: "replacement" }));
+    await flush(); await flush();
+    assert.equal(ctrl.getState().unconfirmed, false, label + " clears unconfirmed after GET");
+    assert.equal(ctrl.getState().activated_by, "replacement", label);
+    assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, false, label + " re-enables Resume after GET");
+    assert.equal(dom.byId.get("fwEstopBannerResumeBtn").disabled, false, label);
+    assert.equal(deleteCalls.length, 1, label);
   }
 });

@@ -84,9 +84,7 @@
   function normalizeThemeState(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
     return {
-      revision: typeof src.revision === "number" && Number.isFinite(src.revision)
-        ? src.revision
-        : 0,
+      revision: Number.isFinite(src.revision) ? src.revision : 0,
       updated_at: typeof src.updated_at === "string" ? src.updated_at : null,
       theme_preset: THEME_PRESETS.includes(src.theme_preset)
         ? src.theme_preset
@@ -188,6 +186,9 @@
     let lastSig = "";
     let timerHandle = null;
     let inFlight = false;
+    // Each choice supersedes earlier reads and writes, even while their JSON is still loading.
+    let writeGeneration = 0;
+    let writePending = false;
 
     function hydrateLocalSidebar() {
       ensureSidebarStyle(doc);
@@ -206,8 +207,9 @@
     const demoActive = () => Boolean(win && (win.fwDemoActive?.() || win.FW_DEMO));
 
     async function syncFromDaemon(syncOpts) {
-      if (!fetchFn || inFlight || demoActive()) return { ok: false, skipped: true };
+      if (!fetchFn || inFlight || writePending || demoActive()) return { ok: false, skipped: true };
       const force = Boolean(syncOpts && syncOpts.force);
+      const generation = writeGeneration;
       inFlight = true;
       try {
         const url = endpoint || (await loadV1Routes()).getUiTheme;
@@ -217,15 +219,15 @@
           credentials: "same-origin"
         });
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
-        const data = await res.json();
-        const state = normalizeThemeState(data);
+        const state = normalizeThemeState(await res.json());
+        if (generation !== writeGeneration || state.revision < lastRevision) {
+          return { ok: true, applied: false, state };
+        }
         const sig = stateSignature(state);
-        // A slow reply must not revert a newer state that was applied while it was in flight.
-        if (state.revision < lastRevision) return { ok: true, applied: false, state };
         const shouldApply = force
           || (state.revision > 0 && (!initialized || state.revision > lastRevision || sig !== lastSig));
         initialized = true;
-        lastRevision = Math.max(lastRevision, state.revision);
+        lastRevision = state.revision;
         if (shouldApply) {
           applyThemeState(state, { window: win, document: doc, storage });
           lastSig = sig;
@@ -248,12 +250,14 @@
       if (!fetchFn || !patch || typeof patch !== "object") {
         return Promise.resolve({ ok: false, error: "invalid_patch" });
       }
+      const generation = ++writeGeneration;
+      writePending = true;
       // sendPatch never rejects, so one failed write cannot block the next.
-      patchQueue = patchQueue.then(() => sendPatch(patch));
+      patchQueue = patchQueue.then(() => sendPatch(patch, generation));
       return patchQueue;
     }
 
-    async function sendPatch(patch) {
+    async function sendPatch(patch, generation) {
       let timer;
       try {
         const controller = new AbortController();
@@ -274,22 +278,25 @@
         }), deadline]);
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
         const data = await Promise.race([res.json(), deadline]);
-        const stale = normalizeThemeState(data);
-        if (stale.revision < lastRevision) return { ok: true, applied: false, state: stale };
+        const normalized = normalizeThemeState(data);
+        // Serialized writes settle in order; record the server's new baseline even when superseded.
+        lastRevision = normalized.revision;
+        if (generation !== writeGeneration) return { ok: true, applied: false };
         const state = applyThemeState(data, { window: win, document: doc, storage });
         initialized = true;
-        lastRevision = Math.max(lastRevision, state.revision);
         lastSig = stateSignature(state);
         return { ok: true, state };
       } catch (_) {
         return { ok: false, error: "patch_failed" };
       } finally {
         clearTimeout(timer);
+        if (generation === writeGeneration) writePending = false;
       }
     }
 
     function bindUiControls() {
       if (!doc || typeof doc.addEventListener !== "function") return;
+      // Design theme buttons stop bubbling after applying the choice locally.
       doc.addEventListener("click", (event) => {
         if (demoActive()) return;
         const target = event && event.target;
@@ -309,7 +316,6 @@
             patchDaemon({ interface_style: style });
           }
         }
-        // Capture phase: the design-style buttons stop propagation in their own handler.
       }, true);
     }
 
