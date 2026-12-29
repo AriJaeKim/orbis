@@ -39,10 +39,10 @@ Paths are relative to each `rust/crates/<crate>/src/`. Module counts exclude mai
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 27 | `lib.rs`, `main.rs` |
 | fw-contract | `lib fw_contract` | 32 | `lib.rs` |
 | fw-core | `lib fw_core` | 134 | `lib.rs` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1417 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1420 | `lib.rs`, `main.rs`, `bin/fw-golden-worker.rs`, `bin/fw-golden.rs` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 44 | `lib.rs`, `main.rs` |
 | fw-http-proto | `lib fw_http_proto` | 7 | `lib.rs` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 73 | `lib.rs`, `main.rs` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 74 | `lib.rs`, `main.rs` |
 | fw-meters | `lib fw_meters` | 24 | `lib.rs` |
 | fw-ml-onnx | `lib fw_ml_onnx` | 4 | `lib.rs` |
 | fw-workspace-hack | `lib fw_workspace_hack` | 0 | `lib.rs` |
@@ -670,7 +670,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 ## RAG & Storage Architecture
 
-Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (117 active entries).
+Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (119 active entries).
 `state_dir` paths are relative to the daemon state directory; `external` paths use `<parent>`, `<fw>`,
 `<skill>`, `<spill-dir>` or `<home>` roots. Unregistered SQLite stores (`index/symbols.sqlite3`,
 `index/vectors/*.vectors.sqlite3`, `lessons/lessons.sqlite3`) and legacy JSON seams remain tracked in
@@ -787,6 +787,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (117
 | `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
 | `<fw>/backlog-queue.json` | external | ExternalJson | `backlog::queue` |
 | `<spill-dir>/<session>/*.txt` | external | ExternalText | `fw_hooks::output_spill` |
+| `<secret-spool>/fw-secret-*.pending` | external | ExternalText | `secrets_prompt::spool` |
+| `<secret-spool>/fw-secret-*.tmp` | external | ExternalText | `secrets_prompt::spool` |
 | `<fw>/hooks-config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
 | `<skill>/config.json` | external | ExternalJson | `web_host_routes::hooks_toggle` |
 | `<fw>/<warm-profile>/budget.json` | external | ExternalJson | `colab_clear_lock` |
