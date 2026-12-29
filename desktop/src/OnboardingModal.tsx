@@ -11,6 +11,7 @@ import {
   type ExperienceMode, type ProHookKey, type ProOperatorEnvelope,
 } from "./shellState";
 import { CheckComputerCard, FirstProjectCard } from "./components/onboarding/ReadinessCards";
+import { FirstRunSetupCard } from "./components/peer-onboarding/SetUpComputerCard";
 import { focusModalOnOpen, handleModalKeyDown, restoreModalFocus, type FocusableElementLike } from "./modalFocus";
 
 export type GateField = "ramGatePct" | "cpuGatePct" | "diskFreeGb" | "maxParallelRuns" | "openPrQueueCap";
@@ -339,6 +340,7 @@ export function OnboardingModal({
             {step === 1 && (
               <div className="ob-pro-stack">
                 <CheckComputerCard />
+                <FirstRunSetupCard />
                 {onStartProject && <FirstProjectCard onStart={onStartProject} />}
               </div>
             )}
