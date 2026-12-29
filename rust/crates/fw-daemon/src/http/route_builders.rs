@@ -83,6 +83,7 @@ pub(super) struct RouteServices<'a> {
     pub(super) repo_updater: Option<&'a Arc<RepoUpdater>>,
     pub(super) secrets_prompt: Option<&'a SecretPromptStore>,
     pub(super) preview_sessions: Option<&'a PreviewSessionStore>,
+    pub(super) event_bus: Option<&'a crate::sse::EventBus>,
     /// A verified connection and T3 fixture. Real in-process requests have neither, so they can
     /// never act as the owner.
     #[cfg(test)]

@@ -117,6 +117,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("config_sync_lock", "config-sync.json.lock", LockOrLog, "config_sync", None),
     store!("failover_leases", "failover-leases.json", CanonicalJson, "failover_leases", None),
     store!("failover_leases_lock", "failover-leases.json.lock", LockOrLog, "failover_leases", None),
+    store!("catalog_drift_state", "catalog_drift_state.json", CanonicalJson, "model_drift::catalog_store", None),
+    store!("catalog_drift_state_lock", "catalog_drift_state.json.lock", LockOrLog, "model_drift::catalog_store", None),
     store!("delegation_placement_claims", "delegation-placement-claims.json", CanonicalJson, "workload_balancer::claims", None),
     store!("restart_intent", "restart-intent.json", LockOrLog, "service::relaunch", None),
     store!("restart_result", "restart-result.json", LockOrLog, "service::relaunch", None),

@@ -54,6 +54,17 @@ pub enum LiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_tokens: Option<u64>,
     },
+    /// A live provider catalog exposed a new model ID or changed effort/option schema.
+    ModelCatalogDrift {
+        provider: String,
+        model_id: String,
+        kind: String,
+        #[serde(default)]
+        missing_efforts: Vec<String>,
+        #[serde(default)]
+        new_options: Vec<String>,
+        detected_at: String,
+    },
 }
 
 /// Stable entity key tracked by the bounded SSE delta resume ring.
@@ -67,16 +78,19 @@ pub enum DeltaKey {
     LocalReading,
     /// Native harness prompt lifecycle (`harness:<request_id>`).
     HarnessRequest(String),
+    /// Live provider model catalog drift (`model_catalog:<provider>:<model_id>`).
+    ModelCatalog(String),
 }
 
 impl DeltaKey {
-    /// Canonical string representation (`thread:<id>`, `delegate:<id>`, `reading:local`, `harness:<id>`).
+    /// Canonical string representation (`thread:<id>`, `delegate:<id>`, `reading:local`, `harness:<id>`, `model_catalog:<id>`).
     pub fn as_key_string(&self) -> String {
         match self {
             Self::Thread(id) => format!("thread:{id}"),
             Self::Delegate(id) => format!("delegate:{id}"),
             Self::LocalReading => "reading:local".to_owned(),
             Self::HarnessRequest(id) => format!("harness:{id}"),
+            Self::ModelCatalog(id) => format!("model_catalog:{id}"),
         }
     }
 }
@@ -93,6 +107,9 @@ impl LiveEvent {
             | Self::HarnessPromptFinished { request_id, .. } => {
                 Some(DeltaKey::HarnessRequest(request_id.clone()))
             }
+            Self::ModelCatalogDrift {
+                provider, model_id, ..
+            } => Some(DeltaKey::ModelCatalog(format!("{provider}:{model_id}"))),
         }
     }
 
@@ -104,6 +121,7 @@ impl LiveEvent {
             Self::DaemonDraining { .. } => "daemon",
             Self::Heartbeat { .. } => "heartbeat",
             Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
+            Self::ModelCatalogDrift { .. } => "model_catalog",
         }
     }
 
@@ -117,6 +135,7 @@ impl LiveEvent {
             Self::DaemonDraining { .. } => "daemon_draining",
             Self::HarnessPromptStarted { .. } => "harness_prompt_started",
             Self::HarnessPromptFinished { .. } => "harness_prompt_finished",
+            Self::ModelCatalogDrift { .. } => "model_catalog_drift",
         }
     }
 
@@ -170,6 +189,34 @@ impl LiveEvent {
                     .filter(|p| p.starts_with("https://") && crate::pairing::valid_origin(p))
                     .take(8)
                     .collect(),
+            },
+            Self::ModelCatalogDrift {
+                provider,
+                model_id,
+                kind,
+                missing_efforts,
+                new_options,
+                detected_at,
+            } => Self::ModelCatalogDrift {
+                provider: truncate_utf8(&sanitize_sse_field(&provider), TRUNCATED_SHORT_FIELD_MAX_BYTES),
+                model_id: truncate_utf8(&sanitize_sse_field(&model_id), TRUNCATED_FIELD_MAX_BYTES),
+                kind: match kind.as_str() {
+                    "new_model" | "schema_changed" => kind,
+                    _ => "schema_changed".into(),
+                },
+                missing_efforts: missing_efforts
+                    .into_iter()
+                    .take(16)
+                    .map(|s| truncate_utf8(&sanitize_sse_field(&s), TRUNCATED_SHORT_FIELD_MAX_BYTES))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                new_options: new_options
+                    .into_iter()
+                    .take(32)
+                    .map(|s| truncate_utf8(&sanitize_sse_field(&s), TRUNCATED_SHORT_FIELD_MAX_BYTES))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                detected_at: truncate_utf8(&sanitize_sse_field(&detected_at), TRUNCATED_SHORT_FIELD_MAX_BYTES),
             },
             other => other,
         }

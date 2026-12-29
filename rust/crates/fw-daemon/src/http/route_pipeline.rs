@@ -171,6 +171,7 @@ pub(super) fn route_full(
                     services.resource_telemetry,
                     services.workload_balancer,
                     verified.as_ref(),
+                    services.event_bus,
                 )
             }
         }

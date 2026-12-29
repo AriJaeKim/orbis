@@ -331,6 +331,8 @@ class StoreRegistry(unittest.TestCase):
             ("delivery_obligations_lock", "delivery-obligations.lock",
              "LockOrLog", "delivery_ledger::schema"),
             # Created only when a failover group is configured.
+            ("catalog_drift_state", "catalog_drift_state.json", "CanonicalJson", "model_drift::catalog_store"),
+            ("catalog_drift_state_lock", "catalog_drift_state.json.lock", "LockOrLog", "model_drift::catalog_store"),
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first replayed provider outage or held prompt only.

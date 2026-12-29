@@ -65,6 +65,10 @@ pub struct DiscoveredModel {
     pub tier: Option<String>,
     #[serde(skip)]
     pub capabilities: crate::model_registry::Capabilities,
+    #[serde(skip)]
+    pub option_keys: Vec<String>,
+    #[serde(skip)]
+    pub raw_observed_efforts: Option<Vec<String>>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -173,9 +177,12 @@ fn build_model(
         }
     }
     let advertised = item.pointer("/capabilities/optionDescriptors").is_some();
-    let label = if id == "gemini-helium" {
-        if !advertised && supported_effort_levels.is_empty() {
-            supported_effort_levels = ["low", "medium", "high", "xhigh"]
+    let raw_observed_efforts = Some(supported_effort_levels.clone());
+    let label = if fw_core::direct_cli_runner::is_helium(id) {
+        if advertised || !supported_effort_levels.is_empty() {
+            supported_effort_levels.retain(|v| fw_core::direct_cli_runner::HELIUM_EFFORTS.contains(&v.as_str()));
+        } else {
+            supported_effort_levels = fw_core::direct_cli_runner::HELIUM_EFFORTS
                 .map(str::to_owned)
                 .to_vec();
         }
@@ -196,6 +203,28 @@ fn build_model(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let mut option_keys = Vec::new();
+    if let Some(descriptors) = item
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)
+    {
+        for desc in descriptors {
+            if let Some(opt_id) = desc["id"].as_str().map(str::trim)
+                && !opt_id.is_empty()
+                && !option_keys.iter().any(|existing| existing == opt_id)
+            {
+                option_keys.push(opt_id.to_owned());
+            }
+        }
+    }
+    if item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        && !option_keys.iter().any(|k| k == "reasoningEffort")
+    {
+        option_keys.push("reasoningEffort".to_owned());
+    }
     Some(DiscoveredModel {
         sundowned: false,
         superseded_by: None,
@@ -204,14 +233,13 @@ fn build_model(
         supported_effort_levels,
         tier,
         capabilities: crate::provider_ingest::catalog_capabilities(item),
+        option_keys,
+        raw_observed_efforts,
     })
 }
 
 pub(crate) fn ready(record: &Value) -> bool {
-    record["enabled"] == true
-        && record["installed"] == true
-        && record["status"] == "ready"
-        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+    fw_core::t3_instances::t3_cache_ready(record)
 }
 
 mod model_sundown;
