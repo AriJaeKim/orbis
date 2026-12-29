@@ -24,14 +24,18 @@ export function ReviewStep({ plan, consents, busy, failure, onConsent }: ReviewS
   const removals = plan.changes.filter((change) => change.action === "remove");
   const others = plan.changes.filter((change) => change.action !== "remove");
   const required = requiredConsents(plan);
+  // The daemon's audience also names computers that lose access, so it never says who may send work.
+  const { incoming } = plan.desired;
+  const trusted = incoming?.allow ? (incoming.senders ?? []) : [];
   return (
     <div className="po-stack">
       <StepHeading>Step 3 of 3: Review changes on {plan.host}</StepHeading>
       <p className="fms-note">
-        Role: {roleLabel(plan.desired.role)}. {plan.audience.length
-          ? `Computers that can send work: ${plan.audience.join(", ")}.`
-          : "No computer can send work here."}
+        Role: {roleLabel(plan.desired.role)}. {trusted.length
+          ? `Computers that can send work after you apply: ${trusted.join(", ")}.`
+          : "No computer can send work here after you apply."}
       </p>
+      {plan.audience.length > 0 && <p className="fms-note">Computers affected by this change: {plan.audience.join(", ")}.</p>}
       {plan.unchanged && <p className="banner">This matches the saved setup. Applying it changes nothing.</p>}
       {plan.blockers.length > 0 && (
         <div className="banner error" role="alert">

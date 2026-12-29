@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
 import { FirstRunSetupCard, PeerSetupSettingsCard } from "./SetUpComputerCard";
 import { OPT_OUT_KEY } from "./setupDraft";
-import { discovery, fakeClient, plan, readiness, receipt, REPO } from "./testFixtures";
+import { discovery, fakeClient, plan, receipt, REPO } from "./testFixtures";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn(async () => undefined) }));
 vi.mock("./QuickConnectHandoff", () => ({ default: () => <p>Quick Connect panel</p> }));
@@ -283,8 +283,8 @@ describe("verify", () => {
 
 describe("first run", () => {
   it("never writes the setup or a permission to browser storage", async () => {
-    render(<FirstRunSetupCard client={fakeClient({ discover: vi.fn(async () => ACTIVE), readiness: vi.fn(async () => readiness()) })} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Stop incoming work" }));
+    render(<FirstRunSetupCard client={fakeClient()} />);
+    await toReview();
     fireEvent.click(await screen.findByRole("button", { name: "Apply to desk-1" }));
     await screen.findByText("Setup applied on desk-1.");
     expect(writes).not.toHaveBeenCalled();

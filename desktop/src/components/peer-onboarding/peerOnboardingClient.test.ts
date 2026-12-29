@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyFailure, codeText } from "./onboardingText";
 import { OnboardingError, peerOnboardingClient, refusal, toOnboardingError, UNSUPPORTED } from "./peerOnboardingClient";
-import { desiredFrom, draftFrom, draftProblems, requiredConsents, revokeDesired, toggleItem, toggleRunner } from "./setupDraft";
+import { desiredFrom, draftFrom, draftProblems, requiredConsents, revokeDraft, toggleItem, toggleRunner } from "./setupDraft";
 import { discovery, plan, readiness, receipt, REPO } from "./testFixtures";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -116,7 +116,9 @@ describe("draft", () => {
   });
 
   it("revokes to a role that receives nothing", () => {
-    expect(revokeDesired("receive_read_only")).toMatchObject({ role: "local_only", incoming: { allow: false } });
-    expect(revokeDesired("send_and_receive").role).toBe("send_only");
+    expect(desiredFrom(revokeDraft("receive_read_only"), discovery())).toEqual({
+      schema_version: 1, role: "local_only", runners: [], projects: [], incoming: { allow: false },
+    });
+    expect(revokeDraft("send_and_receive").role).toBe("send_only");
   });
 });

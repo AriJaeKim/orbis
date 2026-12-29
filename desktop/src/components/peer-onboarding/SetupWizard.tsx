@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AccessStep } from "./AccessStep";
+import { receives } from "./onboardingText";
 import { ReviewStep, canApply } from "./ReviewStep";
 import { RoleHealthStep } from "./RoleHealthStep";
 import { desiredFrom, draftProblems, type SetupDraft } from "./setupDraft";
@@ -8,7 +9,8 @@ import type { PeerOnboarding } from "./usePeerOnboarding";
 export interface SetupWizardProps {
   setup: PeerOnboarding;
   draft: SetupDraft;
-  onDraft: (draft: SetupDraft) => void;
+  /** Null starts again from the saved setup. */
+  onDraft: (draft: SetupDraft | null) => void;
   /** Leaves the wizard. The draft and an unfinished plan stay in memory until the page closes. */
   onClose: () => void;
   onApplied: () => void;
@@ -51,10 +53,17 @@ export function SetupWizard({ setup, draft, onDraft, onClose, onApplied }: Setup
     refresh();
   };
   const close = () => { onClose(); refresh(); };
-  // The same desired setup is planned again, which also covers a revoke that has no draft behind it.
+  // The same desired setup is planned again. If that fails, the draft still holds the same choices.
   const replan = () => { setGiven({ hash: "", keys: NONE }); if (plan) void setup.review(plan.desired); };
   const apply = async () => {
-    if (plan && canApply(plan, consents) && await setup.apply()) onApplied();
+    if (!plan || !canApply(plan, consents)) return;
+    const outcome = await setup.apply();
+    if (outcome === "applied") onApplied();
+    if (outcome !== "superseded") return;
+    // Old choices must not reopen access over the newer setup. A choice to receive nothing is safe to keep.
+    if (receives(draft.role)) onDraft(null);
+    setGiven({ hash: "", keys: NONE });
+    setStep("role");
   };
 
   const working = busy !== null;

@@ -2,14 +2,14 @@
 // The daemon on this computer keeps the setup. This card never saves a role or a permission in the browser.
 import { useCallback, useId, useRef, useState, type KeyboardEvent } from "react";
 import { CollapsibleCard } from "../../CollapsibleCard";
-import type { OnboardingReceipt } from "../../generated/v1-contract";
+import type { OnboardingReceipt, OnboardingState } from "../../generated/v1-contract";
 import "../fleetMeshSharing.css";
 import { noticeKey, noticeText, roleLabel, sends, STATE_TEXT } from "./onboardingText";
 import "./peerOnboarding.css";
 import { peerOnboardingClient, type PeerOnboardingClient } from "./peerOnboardingClient";
 import { PeerReadinessList } from "./PeerReadinessList";
 import { HealthFacts } from "./RoleHealthStep";
-import { draftFrom, loadOptOut, revokeDesired, saveOptOut, type SetupDraft } from "./setupDraft";
+import { desiredFrom, draftFrom, loadOptOut, revokeDraft, saveOptOut } from "./setupDraft";
 import { focusOnMount } from "./setupParts";
 import { SetupWizard } from "./SetupWizard";
 import { usePeerOnboarding, type PeerOnboarding } from "./usePeerOnboarding";
@@ -45,9 +45,8 @@ interface SetupBodyProps {
 }
 
 function SetupBody({ setup, client, full, onOptOut }: SetupBodyProps) {
-  const { discovery, plan, receipt, error, busy } = setup;
+  const { discovery, plan, receipt, error, busy, draft, setDraft } = setup;
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState<SetupDraft | null>(null);
   const returning = useRef(false);
   const entry = useCallback((button: HTMLButtonElement | null) => {
     if (button && returning.current) {
@@ -71,14 +70,24 @@ function SetupBody({ setup, client, full, onOptOut }: SetupBodyProps) {
   }
   const { host, state, role, incoming } = discovery;
   const close = () => { returning.current = true; setOpen(false); };
+  // The draft is set first and the wizard opens even if the plan is refused, so Back or a new review
+  // starts from "receive nothing" and not from the access being stopped.
   const revoke = async () => {
-    if (await setup.review(revokeDesired(role))) setOpen(true);
+    const next = revokeDraft(role);
+    setDraft(next);
+    await setup.review(desiredFrom(next, discovery));
+    setOpen(true);
   };
   const label = plan || state === "denied" ? "Resume setup" : state === "unconfigured" ? TITLE : "Review changes";
   return (
     <div className="po-stack">
       <p className="ob-mode-desc">Computer: <strong>{host}</strong>. {STATE_TEXT[state]} {role && `Role: ${roleLabel(role)}.`}</p>
       {receipt && !open && <Receipt receipt={receipt} />}
+      {setup.superseded && (
+        <div className="banner warn" role="alert">
+          A newer setup replaced this one, so it is not in effect. Check the current settings and review your changes again.
+        </div>
+      )}
       {error && (
         <div className="banner error" role="alert">
           {error} <button type="button" className="btn" disabled={busy !== null} onClick={() => void setup.load()}>Check again</button>
@@ -133,6 +142,11 @@ export function FirstRunSetupCard({ client = peerOnboardingClient }: { client?: 
   const [hidden, setHidden] = useState(loadOptOut);
   const setup = usePeerOnboarding(client, !hidden);
   const choose = (next: boolean) => { saveOptOut(next); setHidden(next); };
+  // Only the first answer counts, so a setup finished in this card still shows its result.
+  const [firstState, setFirstState] = useState<OnboardingState | null>(null);
+  if (setup.discovery && firstState === null) setFirstState(setup.discovery.state);
+  // Already set up: nothing to offer. Settings keeps the full card. An unfinished setup reports "denied".
+  if (firstState === "active") return null;
   return (
     <section className="ob-section" aria-labelledby={titleId} onKeyDown={keepEnterInside} data-testid="first-run-setup-card">
       <h3 className="ob-section-title" id={titleId}>{TITLE}</h3>

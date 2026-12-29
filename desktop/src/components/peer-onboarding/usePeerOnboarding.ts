@@ -5,8 +5,13 @@ import type {
 } from "../../generated/v1-contract";
 import { applyFailure, codeText, type ApplyFailure } from "./onboardingText";
 import { toOnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
+import type { SetupDraft } from "./setupDraft";
 
 export type Busy = "load" | "plan" | "apply" | "models" | null;
+
+/** "superseded" means a newer setup replaced the resumed one, so nothing here may be called applied. */
+export type ApplyOutcome = "applied" | "superseded" | "failed";
+const SUPERSEDED = "policy_superseded";
 
 const newRequestId = () => `setup-${crypto.randomUUID()}`;
 const errorText = (error: unknown) => {
@@ -23,6 +28,9 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
   const [plan, setPlan] = useState<OnboardingPlan | null>(null);
   const [failure, setFailure] = useState<ApplyFailure | null>(null);
   const [receipt, setReceipt] = useState<OnboardingReceipt | null>(null);
+  const [superseded, setSuperseded] = useState(false);
+  // Kept beside the plan, so collapsing the card cannot drop a revoke and fall back to the saved access.
+  const [draft, setDraft] = useState<SetupDraft | null>(null);
   // Repeating the same request is what lets the daemon resume it, so a retry must not get a new ID.
   const attempt = useRef<OnboardingApply | null>(null);
   // Each read or plan replaces the one before it. Unmounting invalidates all of them.
@@ -72,6 +80,7 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     setPlan(null);
     setFailure(null);
     setReceipt(null);
+    setSuperseded(false);
     setError(null);
     try {
       const next = await client.plan(desired);
@@ -87,8 +96,8 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
   }, [client]);
 
   /** Sends the reviewed plan. Call it only after every consent is ticked. */
-  const apply = useCallback(async (): Promise<boolean> => {
-    if (!plan || applying.current) return false;
+  const apply = useCallback(async (): Promise<ApplyOutcome> => {
+    if (!plan || applying.current) return "failed";
     applying.current = true;
     const turn = ++latest.current;
     const request = attempt.current ?? {
@@ -99,19 +108,21 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     setFailure(null);
     try {
       const done = await client.apply(request);
-      if (turn !== latest.current) return false;
+      if (turn !== latest.current) return "failed";
+      const replaced = done.drift.some((notice) => notice.code === SUPERSEDED);
       attempt.current = null;
-      setReceipt(done);
+      setReceipt(replaced ? null : done);
+      setSuperseded(replaced);
       setPlan(null);
       void load();
-      return true;
+      return replaced ? "superseded" : "applied";
     } catch (cause) {
-      if (turn !== latest.current) return false;
+      if (turn !== latest.current) return "failed";
       const next = applyFailure(toOnboardingError(cause));
       if (next.replan) attempt.current = null;
       setFailure(next);
       setBusy(null);
-      return false;
+      return "failed";
     } finally {
       applying.current = false;
     }
@@ -131,7 +142,10 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     if (await load() && problem) setError(problem);
   }, [client, load]);
 
-  return { discovery, readiness, sync, busy, error, plan, failure, receipt, load, review, apply, discardPlan, refreshModels };
+  return {
+    discovery, readiness, sync, busy, error, plan, failure, receipt, superseded, draft,
+    load, review, apply, discardPlan, refreshModels, setDraft,
+  };
 }
 
 export type PeerOnboarding = ReturnType<typeof usePeerOnboarding>;

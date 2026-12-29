@@ -100,11 +100,10 @@ export function desiredFrom(draft: SetupDraft, discovery: OnboardingDiscovery): 
 }
 
 /** Stops incoming work. Sending is kept only for a role that already sends. */
-export function revokeDesired(role: OnboardingRole | null | undefined): OnboardingDesired {
+export function revokeDraft(role: OnboardingRole | null | undefined): SetupDraft {
   return {
-    schema_version: 1,
     role: role === "send_and_receive" ? "send_only" : "local_only",
-    runners: [], projects: [], incoming: { allow: false },
+    runners: {}, roots: [], senders: [], providers: [], incomingRoots: [], portable: false, schedules: false,
   };
 }
 
