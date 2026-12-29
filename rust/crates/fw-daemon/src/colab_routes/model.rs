@@ -318,7 +318,7 @@ pub struct ColabCommandOutput {
 /// Injectable subprocess runner for [`LocalColabController::start`] / `stop`.
 pub trait ColabProcessRunner: Send + Sync {
     /// Unknown remote state must never authorize clearing a managed lease.
-    fn idle_balance(&self, _python: &str, _names: &[String]) -> Option<f64> {
+    fn idle_balance(&self, _python: &str) -> Option<f64> {
         None
     }
 

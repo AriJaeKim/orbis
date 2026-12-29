@@ -1,4 +1,12 @@
 use super::*;
+use fw_meters::ChildGuard;
+
+const STDERR_READ_CHUNK_BYTES: usize = 4096;
+const STDERR_TAIL_WAIT_SECS: u64 = 1;
+const STARTUP_POLL_INTERVAL_MS: u64 = 500;
+const PROCESS_POLL_INTERVAL_MS: u64 = 25;
+// Two 15-second provider calls plus interpreter and pilot startup.
+const IDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
 
 fn is_allowed_colab_profile(profile: &str) -> bool {
     COLAB_PROFILE_SPECS
@@ -131,8 +139,44 @@ impl StdColabProcessRunner {
     }
 }
 
+fn probe_idle_balance(mut cmd: Command, timeout: Duration) -> Option<f64> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null()); // Discard diagnostics without allocating a second pipe.
+    let deadline = Instant::now() + timeout;
+    let mut child = ChildGuard::spawn_in_tree(&mut cmd).ok()?;
+    let stdout = child.child_mut().stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        // Never parse a truncated numeric prefix as an authoritative balance.
+        let mut buf = String::new();
+        let mut reader = stdout.take(COLAB_OUTPUT_CAPTURE_LIMIT as u64 + 1);
+        if let Ok(n) = reader.read_to_string(&mut buf)
+            && n <= COLAB_OUTPUT_CAPTURE_LIMIT
+        {
+            let _ = tx.send(buf);
+        }
+    });
+    // ChildGuard kills the tree and reaps the child on timeout or poll failure.
+    while Instant::now() < deadline {
+        if let Some(status) = crate::runtime::interrupt::try_wait_exited(&mut child).ok()? {
+            if !status.success() {
+                return None;
+            }
+            drop(child);
+            // Even a descendant retaining stdout cannot extend the probe deadline.
+            let output = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()?;
+            return output.trim().parse().ok();
+        }
+        thread::sleep(Duration::from_millis(PROCESS_POLL_INTERVAL_MS));
+    }
+    None
+}
+
 impl ColabProcessRunner for StdColabProcessRunner {
-    fn idle_balance(&self, python: &str, names: &[String]) -> Option<f64> {
+    fn idle_balance(&self, python: &str) -> Option<f64> {
         if !is_allowed_python_program(python) {
             return None;
         }
@@ -149,25 +193,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             include_str!("pool.py"),
             "check-sessions",
         ])
-        .args(names)
-        .current_dir(tools)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = cmd.output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        std::str::from_utf8(&output.stdout)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        .current_dir(tools);
+        probe_idle_balance(cmd, IDLE_PROBE_TIMEOUT)
     }
 
     fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
@@ -269,7 +296,7 @@ impl StdColabProcessRunner {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut tail = Vec::new();
-            let mut chunk = [0; 4096];
+            let mut chunk = [0; STDERR_READ_CHUNK_BYTES];
             while let Ok(n) = stderr.read(&mut chunk) {
                 if n == 0 {
                     break;
@@ -282,7 +309,7 @@ impl StdColabProcessRunner {
         let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
         while Instant::now() < deadline {
             if child.try_wait().map_err(|_| unavailable())?.is_some() {
-                if let Ok(bytes) = rx.recv_timeout(Duration::from_secs(1))
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_secs(STDERR_TAIL_WAIT_SECS))
                     && let Some(line) = String::from_utf8_lossy(&bytes)
                         .lines()
                         .rev()
@@ -304,7 +331,7 @@ impl StdColabProcessRunner {
                 });
                 return Ok(ColabCommandOutput::default());
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(STARTUP_POLL_INTERVAL_MS));
         }
         thread::spawn(move || {
             let _ = child.wait();
@@ -353,7 +380,7 @@ impl StdColabProcessRunner {
                         }
                         return Err(ColabError::Unavailable("colab runner timed out".into()));
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(PROCESS_POLL_INTERVAL_MS));
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -456,17 +483,52 @@ pub(in crate::colab_routes) fn runner_failure_message(
 }
 
 #[test]
-fn colab_early_exit_carries_scrubbed_stderr() {
-    let dir = crate::storage::tests::TempDir::new("colab-early-exit");
+fn idle_probe_times_out_and_terminates_hung_child() {
+    let dir = crate::storage::tests::TempDir::new("colab-hung-probe");
+    let pid = dir.path().join("pid");
+    let mut cmd = test_python_command(
+        "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); print(42, flush=True); time.sleep(60)",
+    );
+    cmd.arg(&pid);
+    let start = Instant::now();
+    let timeout = Duration::from_secs(2);
+    assert_eq!(probe_idle_balance(cmd, timeout), None);
+    assert!((timeout..Duration::from_secs(10)).contains(&start.elapsed()));
+    let pid = fs::read_to_string(pid).unwrap().parse().unwrap();
+    assert!(!crate::launcher_watch::is_process_alive(pid));
+}
+
+#[test]
+fn idle_probe_requires_success_and_complete_output() {
+    for (script, expected) in [
+        (
+            "import sys; sys.stderr.write('x' * 100000); print(42.5)",
+            Some(42.5),
+        ),
+        ("import sys; print(42); sys.exit(1)", None),
+        ("print('42' + ' ' * 100000 + 'unexpected')", None),
+    ] {
+        assert_eq!(
+            probe_idle_balance(test_python_command(script), IDLE_PROBE_TIMEOUT),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+fn test_python_command(script: &str) -> Command {
     let mut cmd = fw_core::child_env::command(
         if cfg!(windows) { "python" } else { "python3" },
         fw_core::child_env::Child::ModelRuntime,
     );
-    cmd.args([
-        "-I",
-        "-c",
-        "import sys; sys.exit('ValueError: roster failed token=SECRET')",
-    ]);
+    cmd.args(["-I", "-c", script]);
+    cmd
+}
+
+#[test]
+fn colab_early_exit_carries_scrubbed_stderr() {
+    let dir = crate::storage::tests::TempDir::new("colab-early-exit");
+    let cmd = test_python_command("import sys; sys.exit('ValueError: roster failed token=SECRET')");
     let Err(ColabError::Unavailable(detail)) = StdColabProcessRunner::serve(cmd, dir.path()) else {
         panic!("expected failed startup")
     };

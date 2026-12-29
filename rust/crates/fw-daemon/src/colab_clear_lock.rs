@@ -302,7 +302,7 @@ pub(crate) fn clear_stale_locks(
     fw_dir: &Path,
     state_dir: Option<&Path>,
     is_alive: &dyn Fn(u32) -> bool,
-    idle_balance: &dyn Fn(&[String]) -> Option<f64>,
+    idle_balance: &dyn Fn() -> Option<f64>,
 ) -> Result<(), ColabError> {
     if let Some(path) = admission
         && regular_file_present(path)?
@@ -335,7 +335,6 @@ pub(crate) fn clear_stale_locks(
     let mut guards = Vec::new();
     let mut updates = Vec::new();
     let mut errors = Vec::new();
-    let mut sessions = Vec::new();
     let mut managed = Vec::new();
     let mut receipts = Vec::new();
     for dir in warm_dirs(fw_dir) {
@@ -358,7 +357,7 @@ pub(crate) fn clear_stale_locks(
                 if admission.is_none() {
                     return Err(conflict());
                 }
-                let session = active["session"]
+                active["session"]
                     .as_str()
                     .filter(|s| {
                         !s.is_empty()
@@ -367,7 +366,6 @@ pub(crate) fn clear_stale_locks(
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                     })
                     .ok_or_else(conflict)?;
-                sessions.push(session.to_owned());
                 managed_lease = true;
                 managed.push(updates.len());
             } else {
@@ -402,7 +400,7 @@ pub(crate) fn clear_stale_locks(
     let mut checkpoints = Vec::new();
     if admission.is_some() || !receipts.is_empty() {
         let lock = admission.ok_or_else(conflict)?;
-        let balance = idle_balance(&sessions)
+        let balance = idle_balance()
             .filter(|b| b.is_finite() && *b >= 0.0)
             .ok_or_else(conflict)?;
         checkpoints = balance_updates(fw_dir, state_dir, balance)?;
@@ -495,10 +493,10 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
-        clear_stale_locks(Some(&lock), &root, None, &|_| false, &|_| Some(197.)).unwrap();
+        clear_stale_locks(Some(&lock), &root, None, &|_| false, &|| Some(197.)).unwrap();
         assert!(!lock.exists());
         assert!(!root.join(TEARDOWN_MARKER).exists());
-        clear_stale_locks(Some(&lock), &root, None, &|_| true, &|_| None)
+        clear_stale_locks(Some(&lock), &root, None, &|_| true, &|| None)
             .expect("absent locks are a no-op");
         let _ = fs::remove_dir_all(&root);
     }
@@ -519,7 +517,7 @@ mod tests {
             fs::write(&budget, ledger.to_string()).unwrap();
             budget
         }).collect();
-        let clear = || clear_stale_locks(Some(&lock), root, None, &|_| false, &|_| Some(90.0));
+        let clear = || clear_stale_locks(Some(&lock), root, None, &|_| false, &|| Some(90.0));
         assert!(matches!(clear(), Err(ColabError::Conflict(_))));
         fs::write(&meter, r#"{"lock":"old","balance":97}"#).unwrap();
         assert!(matches!(clear(), Err(ColabError::Conflict(_))));
@@ -573,7 +571,7 @@ mod tests {
                 }
                 fs::write(path.join("budget.json"), budget.to_string()).unwrap();
             }
-            let clear = |b| clear_stale_locks(Some(&lock), root, None, &|_| false, &|_| Some(b));
+            let clear = |b| clear_stale_locks(Some(&lock), root, None, &|_| false, &|| Some(b));
             assert!(matches!(clear(200.), Err(ColabError::Conflict(_))));
             clear(provider).unwrap();
             let read = |p: &Path| read_strict_json_object(p).unwrap().unwrap().0;
@@ -599,8 +597,8 @@ mod tests {
         let balance = root.join(COLAB_BALANCE_FILE_NAME);
         fs::write(&balance, r#"{"balance_cu":200}"#).unwrap();
         let clear = |value| {
-            clear_stale_locks(Some(&lock), root, None, &|_| false, &|names| {
-                assert!(names.is_empty() && lock.exists());
+            clear_stale_locks(Some(&lock), root, None, &|_| false, &|| {
+                assert!(lock.exists());
                 value
             })
         };
@@ -625,12 +623,7 @@ mod tests {
         fs::write(profile.join("budget.json"), r#"{"active":null,"spent":3}"#).unwrap();
         let original = r#"{"status":"unverified","lease_id":"worker","teardown_verified":false}"#;
         fs::write(&status, original).unwrap();
-        let clear = |balance| {
-            clear_stale_locks(Some(&lock), root, None, &|_| false, &|names| {
-                assert!(names.is_empty());
-                balance
-            })
-        };
+        let clear = |balance| clear_stale_locks(Some(&lock), root, None, &|_| false, &|| balance);
         assert!(clear(Some(197.)).is_err());
         fs::write(&lock, r#"{"pid":2147483647}"#).unwrap();
         assert!(clear(None).is_err());
@@ -662,14 +655,9 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(
-            clear_stale_locks(Some(&lock), root, Some(&daemon), &|_| false, &|_| None).is_err()
-        );
+        assert!(clear_stale_locks(Some(&lock), root, Some(&daemon), &|_| false, &|| None).is_err());
         assert_eq!(read_colab_balance_for_dir(&daemon), Some(200.));
-        clear_stale_locks(Some(&lock), root, Some(&daemon), &|_| false, &|_| {
-            Some(197.)
-        })
-        .unwrap();
+        clear_stale_locks(Some(&lock), root, Some(&daemon), &|_| false, &|| Some(197.)).unwrap();
         for path in [daemon.as_path(), root] {
             assert_eq!(read_colab_balance_for_dir(path), Some(197.));
             let doc = read_strict_json_object(&path.join(COLAB_BALANCE_FILE_NAME))
@@ -688,7 +676,7 @@ mod tests {
         fs::write(&lock, r#"{"pid":4242}"#).unwrap();
         fs::write(root.join(TEARDOWN_MARKER), "x").unwrap();
         let err =
-            clear_stale_locks(Some(&lock), &root, None, &|pid| pid == 4242, &|_| None).unwrap_err();
+            clear_stale_locks(Some(&lock), &root, None, &|pid| pid == 4242, &|| None).unwrap_err();
         assert!(matches!(err, ColabError::Conflict(_)), "{err:?}");
         assert!(lock.exists() && root.join(TEARDOWN_MARKER).exists());
         let _ = fs::remove_dir_all(&root);
@@ -702,9 +690,9 @@ mod tests {
         fs::write(f.target.join(TEARDOWN_MARKER), "x").unwrap();
         let via_link = f.link.join("admission.lock");
         let err =
-            clear_stale_locks(Some(&via_link), &f.root, None, &|_| false, &|_| None).unwrap_err();
+            clear_stale_locks(Some(&via_link), &f.root, None, &|_| false, &|| None).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
-        let err = clear_stale_locks(None, &f.link, None, &|_| false, &|_| None).unwrap_err();
+        let err = clear_stale_locks(None, &f.link, None, &|_| false, &|| None).unwrap_err();
         assert!(matches!(err, ColabError::Unavailable(_)), "{err:?}");
         assert!(lock.exists() && f.target.join(TEARDOWN_MARKER).exists());
     }
@@ -728,7 +716,7 @@ mod tests {
         fs::write(&marker, "unverified").unwrap();
         let path = default_admission_lock_path();
         assert!(path.is_none());
-        let result = clear_stale_locks(path.as_deref(), dir.path(), None, &|_| false, &|_| None);
+        let result = clear_stale_locks(path.as_deref(), dir.path(), None, &|_| false, &|| None);
         assert!(matches!(result, Err(ColabError::Conflict(_))));
         assert!(marker.exists());
     }
@@ -747,7 +735,7 @@ mod tests {
             .share_mode(0)
             .open(&lock)
             .unwrap();
-        assert!(clear_stale_locks(Some(&lock), dir.path(), None, &|_| false, &|_| None).is_err());
+        assert!(clear_stale_locks(Some(&lock), dir.path(), None, &|_| false, &|| None).is_err());
         assert!(lock.exists() && marker.exists());
     }
 
@@ -783,7 +771,7 @@ mod tests {
             &live,
         ] {
             fs::write(&lock, record).unwrap();
-            let result = clear_stale_locks(Some(&lock), &root, None, &|_| false, &|_| None);
+            let result = clear_stale_locks(Some(&lock), &root, None, &|_| false, &|| None);
             assert!(matches!(result, Err(ColabError::Conflict(_))));
             assert_eq!(fs::read_to_string(&lock).unwrap(), record);
             for (path, data) in &files {

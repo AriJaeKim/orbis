@@ -109,16 +109,18 @@
 
   function hydrateRagEngineFields(data) {
     const setBoth = (a, b, val) => {
-      if (val == null) return;
-      if (a) a.value = String(val);
-      if (b) b.value = String(val);
+      if (val !== undefined) {
+        const value = String(val ?? "");
+        if (a) a.value = value;
+        if (b) b.value = value;
+      }
     };
-    if (data.external_url) setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
-    if (data.external_adapter) setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter);
-    if (data.external_collection) setBoth(ragExternalCollection, engRagExternalCollection, data.external_collection);
-    if (data.external_api_key_env) setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
-    if (data.external_timeout_ms != null) setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
-    if (data.bge_model_dir) setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
+    setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
+    setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter);
+    setBoth(ragExternalCollection, engRagExternalCollection, data.external_collection);
+    setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
+    setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
+    setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
     if (data.bge_status && typeof data.bge_status === "object") {
       const ready = !!data.bge_status.ready;
       if (ragBgeBadge) {

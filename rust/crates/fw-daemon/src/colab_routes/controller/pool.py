@@ -13,6 +13,9 @@ import time
 import uuid
 
 STANDING = "t4-qwen4-abliterated"
+STANDING_PORT = 8099
+TEARDOWN_POLL_MAX_ATTEMPTS = 280
+ERROR_STDERR_MAX_BYTES = 2048
 METER_TRIES = 6
 TRANSITION_TIMEOUT_S = 480
 
@@ -128,7 +131,7 @@ def install(w, cap, limit, job, runtime_cap, default_cap):
                     self.close_connection = True
                     return self.reply(401, {"error": "Unauthorized"})
                 lease = getattr(self.server.warm, "lease", None)
-                if not lease or self.path != "/stop/" + lease or w.PORT == 8099:
+                if not lease or self.path != "/stop/" + lease or w.PORT == STANDING_PORT:
                     self.close_connection = True
                     return self.reply(409, {"error": "Pinned or stale lease"})
                 self.path = "/stop"
@@ -321,11 +324,11 @@ def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
     w._guard_root(w.ROOT)
     receipt = w.ROOT / "status.json"
     if action == "stop":
-        require(profile != STANDING and w.PORT != 8099)
+        require(profile != STANDING and w.PORT != STANDING_PORT)
         a = w._strict_object(w.ROOT / "budget.json")["active"]
         require(a["lease_id"] == label and a["pinned"] is False)
         w.local_request(w.ROOT, w.PORT, "/stop/" + label, {})
-        for _ in range(280):
+        for _ in range(TEARDOWN_POLL_MAX_ATTEMPTS):
             doc = w._strict_object(receipt)
             if doc and doc.get("teardown_verified") and doc["lease_id"] == label:
                 require(doc["target_assignments"] == 0 and doc["target_cu_per_hour"] == 0)
@@ -341,7 +344,7 @@ def main(script, action, profile, cap, limit, label, runtime_cap, default_cap):
 def report_error(exc):
     if isinstance(exc, subprocess.CalledProcessError):
         # Avoid echoing argv. Prefer the provider diagnostic, even for binary stderr.
-        reason = (exc.stderr or "")[:2048]
+        reason = (exc.stderr or "")[:ERROR_STDERR_MAX_BYTES]
         if isinstance(reason, bytes):
             reason = reason.decode("utf8", errors="replace")
         message = f"exit {exc.returncode} {reason}"
@@ -357,12 +360,17 @@ def report_error(exc):
         with contextlib.suppress(Exception):
             w._guard_root(w.ROOT)
             path = w.ROOT / "last-error.txt"
-            with tempfile.NamedTemporaryFile(mode="w", dir=w.ROOT, encoding="utf8", delete=False) as tmp:
-                tmp.write(detail)
-            os.replace(tmp.name, path)
+            tmp = tempfile.NamedTemporaryFile(mode="w", dir=w.ROOT, encoding="utf8", delete=False)
+            try:
+                with tmp:
+                    tmp.write(detail)
+                os.replace(tmp.name, path)
+            except Exception:
+                os.unlink(tmp.name)
+                raise
 
 
-def check_sessions(names):
+def check_sessions():
     # Use the same pilot (and its venv) as allocation. No other runtime may be billing.
     w = warm_server(Path.cwd() / "qwen4_colab_warm_server.py")
     live, ticks, balance = meter(w.Colab().pilot)
@@ -374,7 +382,7 @@ def check_sessions(names):
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "check-sessions":
-            print(check_sessions(sys.argv[2:]))
+            print(check_sessions())
         else:
             main(*sys.argv[1:])
     except Exception as exc:

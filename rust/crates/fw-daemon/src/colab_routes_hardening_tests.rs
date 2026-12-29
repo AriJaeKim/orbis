@@ -37,13 +37,13 @@ struct SlowRunner {
     delay: Duration,
     gate: Option<Arc<Gate>>,
     calls: AtomicUsize,
+    idle_balance: Option<f64>,
     result: Result<ColabCommandOutput, ColabError>,
 }
 
 impl ColabProcessRunner for SlowRunner {
-    fn idle_balance(&self, _: &str, names: &[String]) -> Option<f64> {
-        // A failed launch can leave a dead lock even when the provider is idle.
-        (names.is_empty() || (names == ["managed-test"] && self.result.is_ok())).then_some(96.5)
+    fn idle_balance(&self, _: &str) -> Option<f64> {
+        self.idle_balance
     }
 
     fn run(&self, _spec: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
@@ -61,6 +61,7 @@ fn runner(delay_ms: u64, result: Result<ColabCommandOutput, ColabError>) -> Arc<
         delay: Duration::from_millis(delay_ms),
         gate: None,
         calls: AtomicUsize::new(0),
+        idle_balance: Some(96.5),
         result,
     })
 }
@@ -160,6 +161,7 @@ fn stop_reports_stopping_until_runner_finishes() {
         delay: Duration::ZERO,
         gate: Some(gate.clone()),
         calls: AtomicUsize::new(0),
+        idle_balance: Some(96.5),
         result: Ok(ColabCommandOutput::default()),
     });
     let ctrl = LocalColabController::new(&fw_dir, &toggles, slow.clone());
@@ -252,11 +254,10 @@ fn pinned_lock_requires_dead_owner_and_confirmed_remote_absence() {
             json!({"balance":baseline,"lock":"pool-token"}).to_string(),
         )
         .unwrap();
-        let probe = absent
-            .then(ColabCommandOutput::default)
-            .ok_or(ColabError::CuBudgetUnknown);
+        let mut probe = runner(0, Ok(ColabCommandOutput::default()));
+        Arc::get_mut(&mut probe).unwrap().idle_balance = absent.then_some(96.5);
         let ctrl: Arc<dyn ColabController> = Arc::new(
-            LocalColabController::new(&fw, &toggles, runner(0, probe))
+            LocalColabController::new(&fw, &toggles, probe)
                 .with_admission_lock_path(Some(lock.clone())),
         );
         let state = ctrl.status().unwrap();

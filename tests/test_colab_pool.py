@@ -229,6 +229,22 @@ class PoolTests(unittest.TestCase):
         self.assertNotIn("SECRET", detail)
         self.assertLessEqual(len(detail), 240)
 
+    def test_report_error_removes_temp_file_on_write_or_replace_failure(self):
+        server = SimpleNamespace(ROOT=self.root, PROFILE_NAME="worker", _guard_root=lambda _: None)
+        previous = self.root / "last-error.txt"
+        previous.write_text("previous", encoding="utf8")
+        before = set(self.root.iterdir())
+        with patch.dict(sys.modules, qwen4_colab_warm_server=server), patch.object(
+                sys, "argv", ["pool", "script", "start", "worker"]), contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(pool.os, "replace", side_effect=OSError("replace failed")) as replace:
+                pool.report_error(ValueError("bad roster"))
+                replace.assert_called_once()
+            self.assertEqual(set(self.root.iterdir()), before)
+            # An unpaired surrogate makes the real UTF-8 temporary file write fail.
+            pool.report_error(ValueError("bad roster \ud800"))
+            self.assertEqual(set(self.root.iterdir()), before)
+            self.assertEqual(previous.read_text(encoding="utf8"), "previous")
+
     def test_single_worker_override_and_reset_are_rechecked(self):
         w = self.worker.module
         config = read(w.RUST_TOGGLES_PATH)
@@ -267,20 +283,17 @@ class PoolTests(unittest.TestCase):
     def test_remote_probe_requires_idle_pilot_and_returns_balance(self):
         with patch.object(pool, "warm_server", return_value=self.worker.module), patch.object(
                 subprocess, "run", side_effect=AssertionError("unexpected PATH lookup")):
-            for name in ["missing", self.pin.transport.pilot.NAME]:
-                with self.assertRaises(ValueError):
-                    pool.check_sessions([name])
+            with self.assertRaises(ValueError):
+                pool.check_sessions()
             self.api.sessions = {"unrelated": 0}
             with self.assertRaises(ValueError):
-                pool.check_sessions(["missing"])
+                pool.check_sessions()
             self.api.sessions.clear()
             self.api.extra_ticks = 1
-            for names in (["missing"], []):
-                with self.assertRaises(ValueError):
-                    pool.check_sessions(names)
+            with self.assertRaises(ValueError):
+                pool.check_sessions()
             self.api.extra_ticks = 0
-            self.assertEqual(pool.check_sessions(["missing"]), self.api.balance)
-            self.assertEqual(pool.check_sessions([]), self.api.balance)
+            self.assertEqual(pool.check_sessions(), self.api.balance)
 
     def test_failed_new_after_allocation_stops_and_charges_remote(self):
         self.worker.settle()
