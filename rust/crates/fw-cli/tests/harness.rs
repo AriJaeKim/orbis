@@ -308,6 +308,14 @@ fn token_reply(args: &[&str], status: u16, report: &Value) -> (Request, Output) 
     (request, output)
 }
 
+fn token_status() -> Value {
+    let providers = ["codex", "gemini", "claude"].map(|provider| {
+        json!({"provider": provider, "current": {}, "recommended": {},
+               "drift": "missing_file", "backups": [], "error": null})
+    });
+    json!({"rtk_available": false, "providers": providers})
+}
+
 #[test]
 fn token_efficiency_accepts_daemon_reports_and_keeps_diffs_and_backup_ids() {
     let diff = json!([{"field": "tool_output_token_limit", "before": 12000, "after": 10000}]);
@@ -315,10 +323,7 @@ fn token_efficiency_accepts_daemon_reports_and_keeps_diffs_and_backup_ids() {
         (
             &["status"][..],
             "GET /v1/token-efficiency/status HTTP/1.1",
-            json!({"rtk_available": false, "providers": [{
-                "provider": "codex", "current": {}, "recommended": {}, "drift": "missing_file",
-                "backups": [], "error": null
-            }]}),
+            token_status(),
         ),
         (
             &["apply", "--provider", "codex", "--dry-run"],
@@ -407,6 +412,13 @@ fn unversioned_reports_are_only_accepted_for_token_efficiency() {
 fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
     for (status, report, error) in [
         (
+            202,
+            json!({"dry_run": true, "changes": [
+                {"provider": "claude", "diff": []}, {"provider": "codex", "diff": []}
+            ]}),
+            "invalid_daemon_response",
+        ),
+        (
             409,
             json!({"error": {"code": "conflict"}}),
             "daemon_http_error",
@@ -439,10 +451,8 @@ fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
         let (_, output) = token_reply(&["apply", "--dry-run"], status, &report);
         assert_eq!(document(&output, 1)["error"]["code"], error);
     }
-    let report = json!({"rtk_available": false, "providers": [{
-        "provider": "claude", "current": {}, "recommended": {}, "drift": "drifted",
-        "backups": [], "error": "config_unavailable"
-    }]});
+    let mut report = token_status();
+    report["providers"][2]["error"] = json!("config_unavailable");
     let (_, output) = token_reply(&["status"], 200, &report);
     assert_eq!(document(&output, 1), report);
 }

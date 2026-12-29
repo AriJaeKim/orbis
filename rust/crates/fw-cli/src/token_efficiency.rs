@@ -15,11 +15,12 @@ Rollback restores the latest backup for one provider unless an ID is supplied.";
 const STATUS: &str = "/v1/token-efficiency/status";
 const APPLY: &str = "/v1/token-efficiency/apply";
 const ROLLBACK: &str = "/v1/token-efficiency/rollback";
+const PROVIDERS: [&str; 3] = ["claude", "codex", "gemini"];
 
 type Call = (&'static str, &'static str, Option<Value>);
 
 fn valid_provider(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "gemini")
+    PROVIDERS.contains(&provider)
 }
 
 fn parse(args: &[String]) -> Option<(Call, Option<PathBuf>)> {
@@ -97,16 +98,23 @@ fn valid_inspection(row: &Value) -> bool {
         && (row["error"].is_null() || row["error"].is_string())
 }
 
-fn valid_change(row: &Value) -> bool {
+fn valid_change(row: &Value, dry_run: bool) -> bool {
+    let Some(diff) = row["diff"].as_array() else {
+        return false;
+    };
+    let backup = &row["backup_id"];
+    let valid_backup = if backup.is_null() {
+        dry_run || diff.is_empty()
+    } else {
+        !dry_run && valid_backup_id(backup)
+    };
     row["provider"].as_str().is_some_and(valid_provider)
         && row["error"].is_null()
-        && (row["backup_id"].is_null() || valid_backup_id(&row["backup_id"]))
-        && row["diff"].as_array().is_some_and(|diff| {
-            diff.iter().all(|entry| {
-                entry["field"].is_string()
-                    && entry.get("before").is_some()
-                    && entry.get("after").is_some()
-            })
+        && valid_backup
+        && diff.iter().all(|entry| {
+            entry["field"].is_string()
+                && entry.get("before").is_some()
+                && entry.get("after").is_some()
         })
 }
 
@@ -124,18 +132,24 @@ fn report(call: &Call, value: &Value) -> Option<CliOutput> {
     }
     let valid = match *path {
         STATUS => {
+            let rows = value["providers"].as_array()?;
             value["rtk_available"].is_boolean()
-                && value["providers"].as_array()?.iter().all(valid_inspection)
+                && rows.len() == PROVIDERS.len()
+                && rows.iter().all(valid_inspection)
+                && PROVIDERS
+                    .iter()
+                    .all(|provider| rows.iter().any(|row| row["provider"] == *provider))
         }
         APPLY => {
             let request = request.as_ref()?;
+            let dry_run = request["dry_run"].as_bool()?;
             let providers = request["providers"].as_array()?;
             let changes = value["changes"].as_array()?;
             // Requests contain unique providers. Require one row per provider,
             // including unchanged settings, without depending on response order.
-            value["dry_run"] == request["dry_run"]
+            value["dry_run"] == dry_run
                 && changes.len() == providers.len()
-                && changes.iter().all(valid_change)
+                && changes.iter().all(|row| valid_change(row, dry_run))
                 && providers
                     .iter()
                     .all(|provider| changes.iter().any(|row| &row["provider"] == provider))
@@ -189,7 +203,8 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
         )
     });
     match result {
-        Ok((_, data)) => report(&call, &data).unwrap_or_else(|| Failure::Response.output(true)),
+        Ok((200, data)) => report(&call, &data).unwrap_or_else(|| Failure::Response.output(true)),
+        Ok(_) => Failure::Response.output(true),
         Err(err) => err.output(true),
     }
 }
@@ -206,6 +221,42 @@ mod tests {
         )
         .map(|(call, _)| call)
     }
+    #[test]
+    fn status_requires_each_provider_once() {
+        let status = call("status").unwrap();
+        let [claude, codex, gemini] = PROVIDERS.map(|provider| {
+            json!({"provider": provider, "current": {}, "recommended": {},
+                   "drift": "aligned", "backups": []})
+        });
+        for providers in [
+            json!([]),
+            json!([claude, codex]),
+            json!([claude, codex, codex]),
+            json!([claude, codex, gemini, gemini]),
+        ] {
+            let reply = json!({"rtk_available": true, "providers": providers});
+            assert!(report(&status, &reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn live_changes_require_a_backup_and_previews_reject_one() {
+        let apply = call("apply --provider codex").unwrap();
+        let preview = call("apply --provider codex --dry-run").unwrap();
+        let mut reply = json!({"dry_run": false, "changes": [{
+            "provider": "codex", "diff": [{"field": "limit", "before": 2, "after": 1}]
+        }]});
+        assert!(report(&apply, &reply).is_none());
+        for id in [json!(null), json!(""), json!(" ")] {
+            reply["changes"][0]["backup_id"] = id;
+            assert!(report(&apply, &reply).is_none());
+        }
+        reply["changes"][0]["backup_id"] = json!("codex-1");
+        assert!(report(&apply, &reply).is_some());
+        reply["dry_run"] = json!(true);
+        assert!(report(&preview, &reply).is_none());
+    }
+
     #[test]
     fn routes_and_bodies() {
         assert_eq!(
