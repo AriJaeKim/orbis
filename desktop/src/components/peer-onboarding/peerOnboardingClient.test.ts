@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "../../generated/v1-client";
 import { applyFailure, codeText } from "./onboardingText";
 import { OnboardingError, peerOnboardingClient, refusal, toOnboardingError, UNSUPPORTED } from "./peerOnboardingClient";
 import { desiredFrom, draftFrom, draftProblems, requiredConsents, revokeDraft, toggleItem, toggleRunner } from "./setupDraft";
@@ -49,13 +50,13 @@ describe("desktop window", () => {
       task_kind: "research", permission_mode: "read_only",
     };
     const calls: [() => Promise<unknown>, unknown, object][] = [
-      [() => peerOnboardingClient.discover(), discovery(), { method: "GET", route: "/v1/onboarding/discover" }],
-      [() => peerOnboardingClient.readiness(), readiness(), { method: "GET", route: "/v1/peers?view=readiness" }],
-      [() => peerOnboardingClient.plan(desired), plan(), { method: "POST", route: "/v1/onboarding/plan", body: desired }],
-      [() => peerOnboardingClient.apply(apply), receipt(), { method: "POST", route: "/v1/onboarding/apply", body: apply }],
-      [() => peerOnboardingClient.verify(verify), { eligible: true }, { method: "POST", route: "/v1/onboarding/verify", body: verify }],
+      [() => peerOnboardingClient.discover(), discovery(), { method: "GET", route: V1_ROUTES.getOnboardingDiscover }],
+      [() => peerOnboardingClient.readiness(), readiness(), { method: "GET", route: `${V1_ROUTES.getPeers}?view=readiness` }],
+      [() => peerOnboardingClient.plan(desired), plan(), { method: "POST", route: V1_ROUTES.postOnboardingPlan, body: desired }],
+      [() => peerOnboardingClient.apply(apply), receipt(), { method: "POST", route: V1_ROUTES.postOnboardingApply, body: apply }],
+      [() => peerOnboardingClient.verify(verify), { eligible: true }, { method: "POST", route: V1_ROUTES.postOnboardingVerify, body: verify }],
       [() => peerOnboardingClient.probe("claude", "model-a"), {},
-        { method: "POST", route: "/v1/models/probe", body: { provider_id: "claude", model_id: "model-a" } }],
+        { method: "POST", route: V1_ROUTES.postModelsProbe, body: { provider_id: "claude", model_id: "model-a" } }],
     ];
     for (const [call, reply, request] of calls) {
       tauri.invoke.mockResolvedValueOnce(reply);

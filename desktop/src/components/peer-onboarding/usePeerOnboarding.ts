@@ -58,10 +58,15 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
     }
   }, [client]);
 
+  // eslint-disable-next-line no-restricted-syntax -- external sync: invalidate outstanding requests on unmount or client change.
+  useEffect(() => () => { latest.current += 1; }, [load]);
+
   // eslint-disable-next-line no-restricted-syntax -- external sync: read the daemon's setup while the card is shown.
   useEffect(() => {
+    // Apply owns the next refresh, even if the card closes and reopens before its receipt arrives.
+    if (applying.current) return;
     if (enabled) void load();
-    return () => { latest.current += 1; };
+    else latest.current += 1;
   }, [enabled, load]);
 
   const discardPlan = useCallback(() => {
@@ -113,6 +118,7 @@ export function usePeerOnboarding(client: PeerOnboardingClient, enabled: boolean
       attempt.current = null;
       setReceipt(replaced ? null : done);
       setSuperseded(replaced);
+      if (replaced) setDiscovery(null);
       setPlan(null);
       void load();
       return replaced ? "superseded" : "applied";

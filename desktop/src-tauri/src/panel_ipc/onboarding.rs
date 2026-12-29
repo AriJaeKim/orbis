@@ -117,8 +117,13 @@ fn blocker(value: &Value) -> Option<Value> {
         return Some(json!(code));
     }
     let code = code(&value["code"])?;
-    let subject = &value["subject"];
-    Some(if text(subject) { json!({"code": code, "subject": subject}) } else { json!({"code": code}) })
+    let subject = value["subject"].as_str().filter(|id| {
+        id.len() <= 64 && id.split(':').all(super::valid_identifier)
+    });
+    Some(match subject {
+        Some(id) => json!({"code": code, "subject": id}),
+        None => json!({"code": code}),
+    })
 }
 
 /// Copies the known fields of a refusal and drops everything else.

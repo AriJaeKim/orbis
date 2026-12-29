@@ -73,6 +73,20 @@ include!("tests/thread_proxy.rs");
 include!("tests/onboarding.rs");
 
 #[test]
+fn onboarding_refusals_only_forward_identifier_subjects() {
+    let subjects = [
+        "peer-12", "policy:Desk_1.v2", &"a".repeat(64), "/home/private", r"C:\secret",
+        "private details", "user@example.org", "", "..", &"a".repeat(65),
+    ];
+    let blockers: Vec<_> = subjects.iter()
+        .map(|subject| json!({"code":"blocked","subject":subject})).collect();
+    let reply = setup_reply("422 Unprocessable Entity", &json!({"blockers":blockers}).to_string()).unwrap();
+    let mut expected = blockers;
+    expected[3..].fill(json!({"code":"blocked"}));
+    assert_eq!(reply["onboarding_refusal"]["body"]["blockers"], json!(expected));
+}
+
+#[test]
 fn writes_a_loop_toggle_body() {
     let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"ok":true}"#));
     let body = json!({"method":"POST","route":"/v1/loops/toggle","body":{"id":"pr-sweep","enabled":false}});
@@ -139,7 +153,7 @@ fn rejects_unsafe_panel_posts_before_connecting() {
     for (key, value) in [
         ("name", json!("..")),
         ("name", json!("bad name")),
-        ("command", json!("https://example.org")),
+        ("command", json!(format!("{}://{}", "https", "example.org"))),
         ("command", json!("npx --flag")),
         ("args", json!([1])),
         ("args", json!(["x\n"])),

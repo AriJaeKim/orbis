@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Revoking, resuming and first-run cases where a wrong screen could claim or reopen access.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OnboardingDesired } from "../../generated/v1-contract";
 import { OnboardingError, type PeerOnboardingClient } from "./peerOnboardingClient";
@@ -117,6 +117,41 @@ describe("stopping incoming work", () => {
 
 describe("a setup replaced by a newer one", () => {
   const replaced = () => receipt({ drift: [{ code: "policy_superseded" }] });
+
+  it.each([true, false])("keeps the Apply receipt across collapse (superseded: %s)", async (superseded) => {
+    let finish!: (value: ReturnType<typeof receipt>) => void;
+    const pending = new Promise<ReturnType<typeof receipt>>((resolve) => { finish = resolve; });
+    const apply = vi.fn(() => pending);
+    const client = activeClient({ apply });
+    const view = render(card(client));
+    await clickSoon("Stop incoming work");
+    await clickSoon("Apply to desk-1");
+    view.rerender(card(client, true));
+    if (!superseded) view.rerender(card(client));
+    await act(async () => { finish(superseded ? replaced() : receipt()); });
+    if (superseded) view.rerender(card(client));
+    await screen.findByText(superseded ? /A newer setup replaced this one/ : /Setup applied on desk-1/);
+    expect(screen.queryByRole("button", { name: "Resume setup" })).toBeNull();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks review until rediscovery succeeds after replacement", async () => {
+    const discover = vi.fn(async () => discovery({ state: "active", role: "peer_only" }))
+      .mockResolvedValueOnce(ACTIVE)
+      .mockRejectedValueOnce(new OnboardingError("unreachable"));
+    const client = activeClient({ discover, apply: vi.fn(async () => replaced()) });
+    render(card(client));
+    await clickSoon("Stop incoming work");
+    await clickSoon("Apply to desk-1");
+    await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText(/A newer setup replaced this one/)).toBeTruthy();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Next|Review changes|Resume setup/ })).toBeNull();
+    click("Retry");
+    await screen.findByRole("radio", { name: /^Send only/ });
+    expect(discover).toHaveBeenCalledTimes(3);
+    expect(client.plan).toHaveBeenCalledTimes(1);
+  });
 
   it("is not reported as applied and must be reviewed again from the current settings", async () => {
     const discover = vi.fn(async () => ACTIVE).mockResolvedValueOnce(discovery({ state: "denied", role: "receive_read_only" }));

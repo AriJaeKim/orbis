@@ -55,10 +55,16 @@ function SetupBody({ setup, client, full, onOptOut }: SetupBodyProps) {
     }
   }, []);
 
+  const replacementWarning = setup.superseded && (
+    <div className="banner warn" role="alert">
+      A newer setup replaced this one, so it is not in effect. Check the current settings and review your changes again.
+    </div>
+  );
   if (!discovery) {
     return error
       ? (
         <div className="po-stack">
+          {replacementWarning}
           <div className="banner error" role="alert">{error}.</div>
           <div className="po-actions">
             <button type="button" className="btn" onClick={() => void setup.load()}>Retry</button>
@@ -83,11 +89,7 @@ function SetupBody({ setup, client, full, onOptOut }: SetupBodyProps) {
     <div className="po-stack">
       <p className="ob-mode-desc">Computer: <strong>{host}</strong>. {STATE_TEXT[state]} {role && `Role: ${roleLabel(role)}.`}</p>
       {receipt && !open && <Receipt receipt={receipt} />}
-      {setup.superseded && (
-        <div className="banner warn" role="alert">
-          A newer setup replaced this one, so it is not in effect. Check the current settings and review your changes again.
-        </div>
-      )}
+      {replacementWarning}
       {error && (
         <div className="banner error" role="alert">
           {error} <button type="button" className="btn" disabled={busy !== null} onClick={() => void setup.load()}>Check again</button>
@@ -100,7 +102,7 @@ function SetupBody({ setup, client, full, onOptOut }: SetupBodyProps) {
         <>
           {full && <HealthFacts discovery={discovery} readiness={setup.readiness} sync={setup.sync} />}
           <div className="po-actions">
-            <button type="button" className="btn primary" ref={entry} disabled={busy === "plan"} onClick={() => setOpen(true)}>{label}</button>
+            <button type="button" className="btn primary" ref={entry} disabled={busy === "plan" || busy === "apply"} onClick={() => setOpen(true)}>{label}</button>
             {state === "active" && incoming?.allow && (
               <button type="button" className="btn" disabled={busy !== null} onClick={() => void revoke()}>Stop incoming work</button>
             )}
