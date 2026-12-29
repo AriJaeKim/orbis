@@ -1,12 +1,13 @@
 use super::*;
 use crate::tokens::FileIdentity;
+use fw_core::storage::{VerifiedDir, open_verified_dir};
 use crate::worktrees::cleanup::{QuarantineGuard, quarantine_name, verify_backlink};
 
 pub(in crate::worktrees) fn execute_quarantine_removal(
     canonical_repo: &Path, canonical_root: &Path, canonical_target: &Path,
     worktree_id: &str, wt_git_dir: PathBuf, contents: Option<Inventory>, identity: &Directory,
 ) -> Result<WorktreeRemoval, WorktreeError> {
-    let (mut record, ticket_path, guard, pinned_admin) = quarantine_for_graveyard(
+    let (mut record, ticket_path, guard, pinned_admin, graveyard) = quarantine_for_graveyard(
         canonical_root, canonical_target, worktree_id, wt_git_dir, contents, identity,
     )?;
     if record.contents.is_some()
@@ -26,7 +27,7 @@ pub(in crate::worktrees) fn execute_quarantine_removal(
     }
     record.admin_removed = true;
     // Unlink is irreversible. If persistence fails, recovery uses the conservative legacy path.
-    if let Err(err) = write(&ticket_path, &record) {
+    if let Err(err) = write(&graveyard, &ticket_path, &record) {
         eprintln!("worktree graveyard ticket update failed for {}: {err}", ticket_path.display());
     }
     // Release external CARGO_TARGET_DIR slot only after quarantine rename and admin unlink succeed.
@@ -194,12 +195,11 @@ pub(in crate::worktrees) struct Record {
     admin_contents: Inventory,
 }
 
-fn write(path: &Path, record: &Record) -> Result<(), WorktreeError> {
-    let parent = path.parent().ok_or_else(|| io::Error::other("missing record parent"))?;
+fn write(dir: &VerifiedDir, path: &Path, record: &Record) -> Result<(), WorktreeError> {
     let name = path.file_name().and_then(OsStr::to_str)
         .ok_or_else(|| io::Error::other("missing record name"))?;
     let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
-    fw_core::storage::open_verified_dir(parent)?.atomic_replace(name, &bytes)?;
+    dir.atomic_replace(name, &bytes)?;
     Ok(())
 }
 
@@ -209,7 +209,7 @@ impl Record {
         contents: impl Into<Option<Inventory>>,
     ) -> Result<Self, WorktreeError> {
         let record = Self::build(admin, original, hidden, before, contents.into(), true, false, None)?;
-        write(&admin.join(RECORD), &record)?;
+        write(&open_verified_dir(admin)?, &admin.join(RECORD), &record)?;
         Ok(record)
     }
 
@@ -443,7 +443,7 @@ pub(in crate::worktrees) fn quarantine(
 fn quarantine_for_graveyard(
     root: &Path, target: &Path, id: &str, admin: PathBuf,
     contents: Option<Inventory>, before: &Directory,
-) -> Result<(Record, PathBuf, QuarantineGuard, PinnedAdmin), WorktreeError> {
+) -> Result<(Record, PathBuf, QuarantineGuard, PinnedAdmin, VerifiedDir), WorktreeError> {
     let name = quarantine_name()?;
     let hidden = root.join(&name);
     let (parent, pinned) = open_pinned_target(root, target, id, before, contents.is_some())?;
@@ -464,8 +464,8 @@ fn quarantine_for_graveyard(
     let record = Record::build(
         &admin, target, &hidden, before, contents, false, true, Some(&mut pinned_admin),
     )?;
-    // `write` delegates to `fw_core::storage::VerifiedDir::atomic_replace` (pinned dir + sync + rename).
-    write(&ticket_path, &record)?;
+    let graveyard = open_verified_dir(&graveyard_dir)?;
+    write(&graveyard, &ticket_path, &record)?;
     if let Err(err) = rename_to_hidden(
         #[cfg(unix)] &parent,
         #[cfg(windows)] &pinned,
@@ -474,7 +474,7 @@ fn quarantine_for_graveyard(
         let _ = crate::storage::remove_if_present(&ticket_path);
         return Err(err);
     }
-    Ok((record, ticket_path, guard, pinned_admin))
+    Ok((record, ticket_path, guard, pinned_admin, graveyard))
 }
 
 fn rollback_hidden(record: &Record, ticket_path: &Path) {
