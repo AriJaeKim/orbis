@@ -20,6 +20,11 @@ const RESUME_NOTE: &str =
 const FAILED_NOTE: &str =
     "The daemon stopped during this turn too many times. The interrupted run was marked failed.";
 
+impl DelegateRun {
+    pub(crate) const UNCERTAIN_LAUNCH_SUMMARY: &str =
+        "Daemon stopped during launch. Worker execution is uncertain.";
+}
+
 fn fail_reason(reason: FailReason) -> String {
     serde_json::to_value(reason)
         .ok()
@@ -475,7 +480,7 @@ impl ThreadStore {
             // The child may have consumed its prompt before Working was written.
             *run = self.transition_locked(
                 &run.id, DelegateState::Failed,
-                Some("Daemon stopped during launch. Worker execution is uncertain.".into()),
+                Some(DelegateRun::UNCERTAIN_LAUNCH_SUMMARY.into()),
                 None, now,
             )?;
             return Ok(());

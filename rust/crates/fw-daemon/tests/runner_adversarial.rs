@@ -288,7 +288,7 @@ fn oversized_unicode_start_error_returns_structured_failure_and_persists_termina
 
     let error = service.create_delegate(request(), now).unwrap_err();
     assert!(
-        matches!(&error, ServiceError::Runner(RunnerError::ExecutionFailed(actual)) if actual == &message)
+        matches!(&error, ServiceError::Runner(RunnerError::StartRejected(actual)) if actual == &message)
     );
     assert!(!error.to_string().contains(SECRET));
     assert!(stub.recorded_runs().is_empty());

@@ -113,7 +113,7 @@ fn retry_notification(
         return unavailable();
     };
     let approvals = ApprovalInboxStore::new(policy.state_dir());
-    match approvals.request_delegate_review_digest(
+    match approvals.retry_delegate_review_digest(
         &batch[0].thread_id,
         digest,
         now.timestamp_millis(),
@@ -139,6 +139,14 @@ fn retry_notification(
 pub(super) fn receipt(worker: &crate::threads::DelegateRun) -> Result<String, Response> {
     match worker.state {
         DelegateState::Starting => Err(error(503, "account_watch_delegate_starting")),
+        DelegateState::Failed
+            if worker.summary.as_deref() == Some(DelegateRun::UNCERTAIN_LAUNCH_SUMMARY) =>
+        {
+            Ok(format!(
+                "Research worker {} may not have run. The daemon stopped during launch. Check Workers for details.",
+                worker.id
+            ))
+        }
         DelegateState::Failed => Ok(format!(
             "Research worker {} failed after launch. Check Workers for details.",
             worker.id
@@ -218,12 +226,24 @@ pub(in crate::web_host_routes) fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval_inbox::{ApprovalDecision, DecisionInput};
     use crate::{auto_policy::DelegatePolicyInput, dispatch_eval::DispatchEvalRequest,
         storage::tests::TempDir, wake_inbox::WakeInbox};
     use std::sync::Arc;
 
     #[test]
     fn failed_final_hold_reopens_with_the_original_review_and_no_worker_claim() {
+        recover_failed_hold(None);
+    }
+
+    #[test]
+    fn decision_before_hold_recovery_does_not_reopen_the_review() {
+        for decision in [ApprovalDecision::Approve, ApprovalDecision::Reject] {
+            recover_failed_hold(Some(decision));
+        }
+    }
+
+    fn recover_failed_hold(decision: Option<ApprovalDecision>) {
         let root = TempDir::new("fw-watch-hold");
         let open = || Arc::new(WakeInbox::open(root.path()).unwrap());
         let inbox = open();
@@ -254,6 +274,18 @@ mod tests {
         let approvals = ApprovalInboxStore::new(root.path());
         let original = approvals.list_pending().unwrap();
         assert_eq!(original.len(), 1);
+        if let Some(decision) = decision {
+            let input = DecisionInput {
+                decision,
+                revision: original[0].revision.clone(),
+                attempt_id: "attempt".into(),
+                actor: "operator".into(),
+                note: None,
+                action_sha256: None,
+                response: None,
+            };
+            approvals.decide_approval(&original[0].id, &input, now.timestamp_millis()).unwrap();
+        }
 
         let reopened = open();
         let cfg = WebHostConfig::new().with_prompt_wake_inbox(reopened.clone());
@@ -265,8 +297,40 @@ mod tests {
         }
         assert_eq!(open().account_dispatch(&batch[0]), Some(AccountDispatch::AwaitingConfirmation));
         let pending = approvals.list_pending().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, original[0].id);
+        if let Some(decision) = decision {
+            assert!(pending.is_empty());
+            let saved = approvals.get(&original[0].id).unwrap();
+            assert_eq!(saved.decided.unwrap().decision, decision);
+            // A subsequent turn still requires its own review, even for the same prompt.
+            let next = approvals.request_delegate_review_digest(
+                thread, &ApprovalInboxStore::review_digest(prompt), now.timestamp_millis(),
+            ).unwrap();
+            assert_ne!(next.id, saved.id);
+        } else {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, original[0].id);
+        }
         assert!(policy.authorize_auto_delegate(thread, "Adjust the palette", None, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn interrupted_launch_receipt_preserves_uncertainty() {
+        use crate::threads::{NewDelegate, NewThread};
+        let root = TempDir::new("fw-watch-interrupted");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let now = Utc::now();
+        let parent = store.create_thread(NewThread {
+            id: None, title: "Parent".into(), provider: "codex".into(),
+            model: "test".into(), project_id: None,
+        }, now).unwrap();
+        let run = store.create_delegate(NewDelegate {
+            id: None, parent_thread_id: parent.id, provider: "codex".into(),
+            model: "test".into(), worktree: None,
+        }, now).unwrap();
+        store.record_launch_intent(&run.id).unwrap();
+        store.reconcile_interrupted_runs(now).unwrap();
+        let reply = receipt(&store.get_delegate(&run.id).unwrap()).unwrap();
+        assert!(reply.contains(&run.id));
+        assert!(reply.contains("may not have run"));
     }
 }
