@@ -1,44 +1,30 @@
 //! Secure interactive `request_secret` broker for `fw-daemon`.
 //!
-//! Lets agents and MCP tools request sensitive input (passwords, tokens, PINs,
-//! pairing codes) from the user via the web UI modal without ever logging or
-//! persisting secret values into chat history, thread storage, or diagnostics:
-//! - `POST /v1/secrets/request` — creates a pending secret prompt and either
-//!   blocks until submitted/cancelled/timed out (`wait: true`, default) or
-//!   returns `request_id` immediately for polling (`wait: false`).
-//! - `GET /v1/secrets/pending` — lists active pending prompts (metadata only,
-//!   NEVER secret values or delivery file paths).
-//! - `POST /v1/secrets/{id}/submit` — receives the secret from the UI, writes
-//!   it to a `0600`/user-only temp file (`delivery == "file"`) or stores it in a
-//!   one-shot in-memory buffer (`delivery == "token"`), immediately clears
-//!   plaintext from the request buffer, and wakes the waiting caller.
-//! - `POST /v1/secrets/{id}/cancel` — cancels a pending prompt and wakes any
-//!   waiter.
-//! - `POST /v1/secrets/{id}/consume` — one-shot claim endpoint for callers
-//!   using non-blocking `wait: false` polling.
-#![forbid(unsafe_code)]
+//! Blocking deliveries belong to the parked connection. Polling deliveries
+//! require a separate machine-only capability. Public prompt IDs never authorize reads.
+#![deny(unsafe_code)]
 
-use crate::{
-    ports::redaction::redact_text,
-    storage::{nonce, verify_dir_no_reparse},
-};
+mod spool;
+use crate::{ports::redaction::redact_text, storage::nonce};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fw_core::json::{Limits, parse_strict};
 use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use spool::{UnclaimedFile, write_private_secret_file};
+use std::sync::{Arc, MutexGuard};
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// Canonical route to create a secret prompt (and optionally block for delivery).
 pub const SECRETS_REQUEST_PATH: &str = "/v1/secrets/request";
@@ -111,18 +97,9 @@ impl DeliveryMode {
 /// Never exposes plaintext via `Debug` and scrubs its buffer on drop.
 struct SecretBuf(Vec<u8>);
 
-impl SecretBuf {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn take_string(mut self) -> Result<String, &'static str> {
-        let owned = std::mem::take(&mut self.0);
-        String::from_utf8(owned).map_err(|_| "invalid_utf8_secret")
+impl<'de> Deserialize<'de> for SecretBuf {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(|s| Self(s.into_bytes()))
     }
 }
 
@@ -134,9 +111,7 @@ impl fmt::Debug for SecretBuf {
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        self.0.fill(0);
-        std::hint::black_box(&self.0);
-        self.0.clear();
+        self.0.zeroize();
     }
 }
 
@@ -149,16 +124,40 @@ pub struct PendingSecretMetadata {
     pub delivery: DeliveryMode,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+enum DeliveryOwner {
+    WaitingConnection,
+    Polling { claim_digest: [u8; 32] },
+}
+
+struct PromptBinding {
+    thread_id: String,
+    run_id: String,
+}
+
+/// Supplied only by authenticated daemon execution. The predicate must be
+/// nonblocking and must not re-enter the broker. It includes run and stop state.
+pub(crate) struct RequestContext {
+    pub verified_run: Option<(String, String)>,
+    pub active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 enum EntryState {
     Pending,
+    Submitting {
+        reservation: [u8; 16],
+    },
     FulfilledFile {
-        file_path: String,
+        file: UnclaimedFile,
         resolved_at: Instant,
     },
     FulfilledToken {
-        secret: Option<SecretBuf>,
+        secret: SecretBuf,
         resolved_at: Instant,
     },
     Cancelled {
@@ -166,22 +165,76 @@ enum EntryState {
     },
 }
 
+impl EntryState {
+    fn unresolved(&self) -> bool {
+        matches!(self, Self::Pending | Self::Submitting { .. })
+    }
+}
+
 struct SecretEntry {
     meta: PendingSecretMetadata,
     deadline: Instant,
     state: EntryState,
+    owner: DeliveryOwner,
+    binding: Option<PromptBinding>,
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    wake: Arc<Condvar>,
 }
+
+impl SecretEntry {
+    fn metadata(&self) -> PendingSecretMetadata {
+        let mut meta = self.meta.clone();
+        if let Some(binding) = &self.binding {
+            meta.thread_id = Some(binding.thread_id.clone());
+            meta.run_id = Some(binding.run_id.clone());
+        }
+        meta
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        match &self.state {
+            EntryState::Pending | EntryState::Submitting { .. } => now >= self.deadline,
+            EntryState::FulfilledFile { resolved_at, .. }
+            | EntryState::FulfilledToken { resolved_at, .. }
+            | EntryState::Cancelled { resolved_at } => {
+                now.saturating_duration_since(*resolved_at) >= UNCONSUMED_TTL
+            }
+        }
+    }
+}
+
+const MAX_SECRET_ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct StoreInner {
     entries: BTreeMap<String, SecretEntry>,
+    stopped: bool,
+    sweeping: bool,
 }
 
-/// Thread-safe in-memory coordinator for interactive secret prompts.
+impl StoreInner {
+    // Drop file handles (and unlink) only after releasing the broker mutex.
+    fn sweep(&mut self, now: Instant) -> Vec<SecretEntry> {
+        let keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let remove = entry.expired(now) || !(entry.active)();
+                if remove {
+                    entry.wake.notify_one();
+                }
+                remove.then(|| id.clone())
+            })
+            .collect();
+        keys.iter()
+            .filter_map(|id| self.entries.remove(id))
+            .collect()
+    }
+}
+
 pub struct SecretPromptStore {
-    inner: Mutex<StoreInner>,
-    cv: Condvar,
-    temp_dir: Option<PathBuf>,
+    inner: Arc<Mutex<StoreInner>>,
+    temp_dir: PathBuf,
 }
 
 impl Default for SecretPromptStore {
@@ -192,108 +245,120 @@ impl Default for SecretPromptStore {
 
 impl fmt::Debug for SecretPromptStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretPromptStore")
-            .field("temp_dir", &self.temp_dir)
-            .finish()
+        f.write_str("SecretPromptStore { .. }")
     }
 }
 
 impl SecretPromptStore {
-    /// Create a store writing `delivery == "file"` secrets into the OS user temp directory.
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(StoreInner::default()),
-            cv: Condvar::new(),
-            temp_dir: None,
-        }
+        let dir = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        Self::with_temp_dir(dir)
     }
 
-    /// Create a store writing `delivery == "file"` secrets into an explicit directory
-    /// (primarily for isolated tests).
     pub fn with_temp_dir(dir: PathBuf) -> Self {
+        spool::sweep_startup(&dir);
         Self {
-            inner: Mutex::new(StoreInner::default()),
-            cv: Condvar::new(),
-            temp_dir: Some(dir),
+            inner: Arc::default(),
+            temp_dir: dir,
         }
     }
 
-    /// Wake all blocked `POST /v1/secrets/request` waiters and clean up unconsumed secret files on shutdown.
+    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // One timer per nonempty store. No store lifetime extension or dependence
+    // on another HTTP request for expiry.
+    fn ensure_timer(&self, guard: &mut StoreInner) -> std::io::Result<()> {
+        if !guard.sweeping {
+            let weak = Arc::downgrade(&self.inner);
+            std::thread::Builder::new()
+                .name("fw-secret-expiry".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let Some(inner) = weak.upgrade() else { break };
+                        let mut guard = inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let expired = guard.sweep(Instant::now());
+                        let done = guard.entries.is_empty();
+                        guard.sweeping = !done;
+                        drop(guard);
+                        drop(expired);
+                        if done {
+                            break;
+                        }
+                    }
+                })?;
+            guard.sweeping = true;
+        }
+        Ok(())
+    }
+
     pub fn notify_all(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, entry) in std::mem::take(&mut guard.entries) {
-            if let EntryState::FulfilledFile { file_path, .. } = entry.state {
-                let _ = std::fs::remove_file(file_path);
-            }
-        }
+        let mut guard = self.lock();
+        guard.stopped = true;
+        let entries = std::mem::take(&mut guard.entries);
         drop(guard);
-        self.cv.notify_all();
+        for entry in entries.into_values() {
+            entry.wake.notify_one();
+        }
     }
 
-    fn resolved_temp_dir(&self) -> PathBuf {
-        self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
-    }
-
-    fn sweep_locked(inner: &mut StoreInner, now_mono: Instant) {
-        inner.entries.retain(|_, entry| {
-            let keep = match &entry.state {
-                EntryState::Pending => now_mono < entry.deadline,
-                EntryState::FulfilledFile { resolved_at, .. }
-                | EntryState::FulfilledToken { resolved_at, .. }
-                | EntryState::Cancelled { resolved_at } => {
-                    now_mono.saturating_duration_since(*resolved_at) < UNCONSUMED_TTL
-                }
-            };
-            if !keep && let EntryState::FulfilledFile { file_path, .. } = &entry.state {
-                let _ = std::fs::remove_file(file_path);
-            }
-            keep
-        });
-    }
-
-    /// List currently pending secret prompt metadata (never values or file paths).
     pub fn list_pending(&self) -> Vec<PendingSecretMetadata> {
-        let now_mono = Instant::now();
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::sweep_locked(&mut guard, now_mono);
-        guard
+        let mut guard = self.lock();
+        let expired = guard.sweep(Instant::now());
+        let pending = guard
             .entries
             .values()
             .filter(|e| matches!(e.state, EntryState::Pending))
-            .map(|e| e.meta.clone())
-            .collect()
+            .map(SecretEntry::metadata)
+            .collect();
+        drop(guard);
+        drop(expired);
+        pending
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSecretRequest {
     label: String,
-    #[serde(default)]
     hint: Option<String>,
-    #[serde(default)]
     delivery: Option<String>,
-    #[serde(default)]
     timeout_secs: Option<u64>,
-    #[serde(default)]
     wait: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSecretSubmit {
-    value: String,
+    value: SecretBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClaim {
+    claim: SecretBuf,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyActionBody {}
+
+// Serde's typed struct visitor rejects duplicate and unknown fields. Restrict
+// it to object form (structs otherwise also accept positional JSON arrays).
+fn action<T: serde::de::DeserializeOwned>(body: &[u8], limit: usize) -> Result<T, Response> {
+    if body.len() > limit || body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(error(400, "invalid_json"));
+    }
+    serde_json::from_slice(body).map_err(|_| error(400, "invalid_payload"))
+}
 
 struct ParsedSecretRequest {
     label: String,
@@ -316,7 +381,7 @@ pub fn is_valid_request_id(id: &str) -> bool {
 }
 
 fn parse_request_body(body: &[u8]) -> Result<ParsedSecretRequest, &'static str> {
-    if body.is_empty() {
+    if body.trim_ascii_start().first() != Some(&b'{') {
         return Err("invalid_json");
     }
     let val = parse_strict(
@@ -353,60 +418,6 @@ fn parse_request_body(body: &[u8]) -> Result<ParsedSecretRequest, &'static str> 
         timeout_secs,
         wait: raw.wait.unwrap_or(true),
     })
-}
-
-fn parse_optional_empty_body(body: &[u8]) -> Result<(), &'static str> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    let val = parse_strict(
-        body,
-        Limits {
-            max_bytes: MAX_SECRET_ACTION_BODY_BYTES,
-            ..Limits::default()
-        },
-    )
-    .map_err(|_| "invalid_json")?;
-    let _: EmptyActionBody = serde_json::from_value(val).map_err(|_| "invalid_payload")?;
-    Ok(())
-}
-
-/// Write secret bytes to a freshly created, user-only (`0600` on Unix) temporary file
-/// without following symlinks or Windows reparse points.
-fn write_private_secret_file(dir: &Path, secret: &SecretBuf) -> io::Result<PathBuf> {
-    verify_dir_no_reparse(dir)?;
-    let filename = format!("fw-secret-{}.tmp", nonce()?);
-    let path = dir.join(filename);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_ATTRIBUTE_TEMPORARY (0x100) + FILE_FLAG_OPEN_REPARSE_POINT (0x200000)
-        opts.attributes(0x0000_0100);
-        opts.custom_flags(0x0020_0000);
-    }
-    let mut file = opts.open(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if let Err(err) = file
-        .write_all(secret.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(err);
-    }
-    Ok(path)
 }
 
 #[cfg(test)]
