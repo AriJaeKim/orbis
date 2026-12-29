@@ -171,19 +171,33 @@ fn run_with(args: &[String], wait: Duration, retry: Duration) -> CliOutput {
             CliOutput { exit_code: verdict(action, &value), stdout: format!("{}\n", render(&value)), stderr: String::new() }
         }
         Ok((status, value)) => {
+            let exit_code = refusal_exit(action, status, &value);
             let detail = refusal_detail(&value);
             let mut out = crate::backlog::refusal(status, value, as_json);
             if !as_json {
                 out.stderr = format!("{}{detail}\n", out.stderr.trim_end());
             }
-            out.exit_code = match status {
-                400 | 413 => EXIT_INVALID_ARGS,
-                403 | 409 | 422 => EXIT_BLOCKED,
-                _ => EXIT_UNAVAILABLE,
-            };
+            out.exit_code = exit_code;
             out
         }
         Err(failure) => CliOutput { exit_code: EXIT_UNAVAILABLE, ..failure.output(as_json) },
+    }
+}
+
+fn refusal_exit(action: &str, status: u16, value: &Value) -> i32 {
+    // After review, the daemon journals each step before running it.
+    if action == "apply"
+        && matches!(
+            value["stage"].as_str(),
+            Some("projects" | "capabilities" | "shared_projects" | "revalidate" | "activate")
+        )
+    {
+        return EXIT_UNAVAILABLE;
+    }
+    match status {
+        400 | 413 => EXIT_INVALID_ARGS,
+        403 | 409 | 422 => EXIT_BLOCKED,
+        _ => EXIT_UNAVAILABLE,
     }
 }
 
@@ -237,6 +251,16 @@ fn verdict(action: &str, value: &Value) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onboard_partial_apply_is_distinct_from_review_refusals() {
+        for status in [403, 409, 422] {
+            assert_eq!(refusal_exit("apply", status, &json!({"stage":"review"})), 3);
+            assert_eq!(refusal_exit("apply", status, &json!({"stage":"revalidate"})), 4);
+        }
+        assert_eq!(refusal_exit("apply", 409, &json!({})), 3);
+        assert_eq!(refusal_exit("apply", 403, &json!({"stage":"shared_projects"})), 4);
+    }
 
     #[test]
     fn onboard_exit_codes_separate_ready_from_blocked_answers() {

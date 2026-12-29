@@ -125,14 +125,22 @@ pub(super) fn respond(
 ) -> Result<Response, Response> {
     let _: CreateDelegateBody = parse_json_body(head.body)?;
     let checked = admit(head, project_ids, b, svc, snap, access, roots)
-        .and_then(|input| placeable(&input, b, svc, snap, toggles, live, telemetry, now));
-    let blockers = checked.err().map(|refusal| code(&refusal)).into_iter().collect::<Vec<_>>();
+        .map_err(|r| ("admission", r))
+        .and_then(|input| {
+            placeable(&input, b, svc, snap, toggles, live, telemetry, now)
+                .map_err(|r| ("placement", r))
+        });
+    let (stage, blockers) = match checked {
+        Ok(_) => (None, Vec::new()),
+        Err((stage, refusal)) => (Some(stage.to_owned()), vec![code(&refusal)]),
+    };
     Ok(json_response(
         200,
         &json!(HandoffPreflight {
             schema_version: ONBOARDING_SCHEMA_VERSION,
             eligible: blockers.is_empty(),
             launched: false,
+            stage,
             blockers,
         }),
     ))

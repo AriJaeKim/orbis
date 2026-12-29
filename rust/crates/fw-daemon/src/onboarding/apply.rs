@@ -96,7 +96,7 @@ pub(super) fn apply(ctx: &Context<'_>, request: OnboardingApply) -> Result<Respo
     if let Some(refusal) = blocked(&reviewed.plan) {
         return Err(refusal);
     }
-    let policy = reviewed.stored.policy().cloned().unwrap_or_else(Policy::new);
+    let mut policy = reviewed.stored.policy().cloned().unwrap_or_else(Policy::new);
     if reviewed.plan.unchanged {
         let receipt = receipt(
             &reviewed,
@@ -104,11 +104,19 @@ pub(super) fn apply(ctx: &Context<'_>, request: OnboardingApply) -> Result<Respo
             OnboardingApplyStatus::Unchanged,
             policy.revision,
         );
+        record_receipt(&mut policy, key, body_hash, &receipt);
+        policy::save(ctx.dir, &policy).map_err(|_| error(503, "onboarding_policy_unavailable"))?;
         return Ok(json_response(200, &json!(receipt)));
     }
     let mut run = Run { ctx, policy };
     let receipt = run.finish(reviewed, key, body_hash, &plan_hash)?;
     Ok(json_response(200, &json!(receipt)))
+}
+
+fn record_receipt(policy: &mut Policy, key: String, body_hash: String, receipt: &OnboardingReceipt) {
+    policy.receipts.push(StoredReceipt { key, body_hash, receipt: receipt.clone() });
+    let excess = policy.receipts.len().saturating_sub(MAX_RECEIPTS);
+    policy.receipts.drain(..excess);
 }
 
 fn receipt(
@@ -231,9 +239,7 @@ impl Run<'_, '_> {
         done.pending = None;
         let receipt =
             receipt(&reviewed, plan_hash, OnboardingApplyStatus::Applied, done.revision);
-        done.receipts.push(StoredReceipt { key, body_hash, receipt: receipt.clone() });
-        let excess = done.receipts.len().saturating_sub(MAX_RECEIPTS);
-        done.receipts.drain(..excess);
+        record_receipt(&mut done, key, body_hash, &receipt);
         policy::save(self.ctx.dir, &done).map_err(|_| {
             refuse(error(503, "onboarding_policy_unavailable"), Stage::Activate.as_str(), &[])
         })?;

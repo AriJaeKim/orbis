@@ -362,7 +362,7 @@ mod tests {
             (denied, "service_sharing_disabled", false),
             (checked(false, false, json!([])), "preflight_failed", true),
             (checked(true, false, json!(["delegation_saturated"])), "delegation_saturated", true),
-            (checked(false, false, json!(["C:/Users/someone"])), "preflight_failed", true),
+            (checked(false, false, json!(["C:/Users/example"])), "preflight_failed", true),
         ] {
             let answer = read(reply);
             assert_eq!(answer["eligible"], false, "{blocker}");

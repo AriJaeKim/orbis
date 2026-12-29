@@ -576,6 +576,8 @@ fn main() {
                     json!({"type": kind, "description": "Inclusive end date in YYYYMMDD format"})
                 } else if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if name == "view" && route.path == "/v1/peers" {
+                    json!({"type": kind, "enum": ["readiness"]})
                 } else if name == "view" {
                     json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
                 } else if name == "refresh" {

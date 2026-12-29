@@ -108,12 +108,16 @@ fn onboard_apply_repeats_one_key_and_maps_every_refusal() {
     let (_, again) = dir.exchange(&apply, vec![host(), (200, json!({"drift": []}))]);
     assert_eq!(first[1].1["client_request_id"], again[1].1["client_request_id"]);
 
-    for (status, exit) in [(400, 2), (403, 3), (409, 3), (422, 3), (503, 4), (500, 4), (404, 4)] {
-        let refusal = json!({"error": {"code": "refused"}, "stage": "projects", "blockers": []});
+    for (status, stage, exit) in [
+        (400, "review", 2), (403, "review", 3), (409, "review", 3), (422, "review", 3),
+        (403, "shared_projects", 4), (409, "revalidate", 4), (422, "projects", 4),
+        (503, "activate", 4), (500, "review", 4), (404, "review", 4),
+    ] {
+        let refusal = json!({"error": {"code": "refused"}, "stage": stage, "blockers": []});
         let (out, _) = dir.exchange(&apply, vec![host(), (status, refusal)]);
         assert_eq!(code(&out), exit, "{status}");
         let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!((&shown["ok"], &shown["stage"]), (&json!(false), &json!("projects")));
+        assert_eq!((&shown["ok"], &shown["stage"]), (&json!(false), &json!(stage)));
     }
     // Discovery failed, so nothing was applied.
     let (out, sent) = dir.exchange(&apply, vec![(503, json!({"error": {"code": "projects_unavailable"}}))]);

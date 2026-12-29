@@ -103,6 +103,11 @@ you link that computer again, plan and apply again. While a setup is saved, link
 send messages to threads on this one. Settings sync still works. Computers without a saved setup
 keep their current behavior.
 
+For outbound work, the sender's `may_send` check governs remote placement. A saved setup
+must be active and its role must allow sending. Revoking a peer stops new work and placement
+with that peer. Existing T3 auto-failover checkpoints keep their own opt-in settings. Use
+**Cancel mirror** on the source to withdraw that opt-in.
+
 Only GitHub repositories can be matched between computers. The repository of the folder has to match
 `repo`. Forks are different repositories.
 

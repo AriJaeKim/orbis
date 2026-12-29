@@ -197,6 +197,7 @@ fn onboarding_takes_an_empty_computer_to_ready_without_starting_work() {
     pc.restart();
     assert_eq!(pc.offer(), (json!({"codex":[MODEL]}), shared_row()));
     let (status, checked) = pc.peer("POST", PREFLIGHT, &pc.handoff("del_check").to_string());
+    assert!(checked.get("stage").is_none());
     assert_eq!((status, &checked["eligible"], &checked["blockers"]), (200, &json!(true), &json!([])), "{checked}");
     assert_eq!(checked["launched"], false);
     assert!(pc.stub.recorded_runs().is_empty());
@@ -221,6 +222,7 @@ fn onboarding_grant_refuses_everything_outside_it() {
         body[field] = value;
         assert_eq!(pc.peer_code("POST", HANDOFF, &body), (403, code.to_owned()), "{field}");
         let (status, checked) = pc.peer("POST", PREFLIGHT, &body.to_string());
+        assert_eq!(checked["stage"], "admission");
         assert_eq!((status, &checked["eligible"], &checked["blockers"]), (200, &json!(false), &json!([code])), "{field}");
     };
     refused("remote_project_id", json!("other"), "peer_project_not_shared");
@@ -452,9 +454,18 @@ fn onboarding_receipt_reports_later_drift() {
     let desired = wanted();
     let hash = pc.plan(&desired)["plan_hash"].clone();
     assert_eq!(pc.apply(&desired, &hash, "first").0, 200);
+    let settled = pc.plan(&desired)["plan_hash"].clone();
+    assert_eq!(pc.apply(&desired, &settled, "second").1["status"], "unchanged");
+    let (status, conflict) = pc.apply(&desired, &hash, "second");
+    assert_eq!(status, 409);
+    assert_eq!(conflict["error"]["code"], "onboarding_key_conflict");
     let raw = json_request("PATCH", "/v1/toggles", &pc.mesh.owner, br#"{"fleet_sharing":{"shared_project_ids":[]}}"#);
     assert_eq!(pc.mesh.send(&raw).0, 200);
+    let (status, replay) = pc.apply(&desired, &settled, "second");
+    assert_eq!(status, 200);
+    assert_eq!(replay["status"], "unchanged");
     let (status, receipt) = pc.apply(&desired, &hash, "first");
+    assert_eq!(replay["drift"], receipt["drift"]);
     assert_eq!((status, codes(&receipt["drift"])), (200, vec!["project_not_shared".to_owned()]), "{receipt}");
     // A replay reports the change and doesn't undo it.
     assert_eq!(pc.offer().1, json!([]));
@@ -583,6 +594,9 @@ fn onboarding_preflight_names_receiver_limits_and_holds_nothing() {
     let check = |pc: &NewComputer| {
         let (status, checked) = pc.peer("POST", PREFLIGHT, &pc.handoff("del_check").to_string());
         assert_eq!((status, &checked["launched"]), (200, &json!(false)), "{checked}");
+        if checked["blockers"] == json!(["model_unavailable"]) {
+            assert_eq!(checked["stage"], "placement");
+        }
         checked["blockers"].clone()
     };
     let threads = |pc: &NewComputer| std::fs::read_dir(pc.mesh.root.join("threads")).map_or(0, Iterator::count);
