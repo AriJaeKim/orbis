@@ -4,7 +4,7 @@ import type {
   ApprovalAnswer, ApprovalCard, ApprovalChoice, ApprovalQuestion, ApprovalSecretMetadata,
 } from '../generated/v1-approvals';
 import { Button, Card, Copy, Field, Metric } from '../ui';
-import { ApprovalController, validReply } from './approvalController';
+import { ApprovalController, validReply } from '../api/approvalController';
 
 type Props = { controller: ApprovalController; card: ApprovalCard | ApprovalSecretMetadata };
 const labels = { accept: 'Accept once', decline: 'Decline', cancel: 'Cancel' };

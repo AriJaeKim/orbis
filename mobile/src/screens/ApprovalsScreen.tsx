@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { messages } from '../api/humanApprovals';
 import { Button, Card, Copy, Page } from '../ui';
-import type { ApprovalController } from './approvalController';
+import type { ApprovalController } from '../api/approvalController';
 import { InteractionCard } from './InteractionCard';
 
 export function ApprovalsScreen({ controller }: { controller: ApprovalController }) {

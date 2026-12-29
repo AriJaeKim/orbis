@@ -1,7 +1,7 @@
 import type {
   ApprovalCard, ApprovalCheckInput, ApprovalReply, ApprovalSecretMetadata, PendingApproval,
 } from '../generated/v1-approvals';
-import { OwnerError, type Issue, type OwnerClient } from '../api/humanApprovals';
+import { OwnerError, type Issue, type OwnerClient } from './humanApprovals';
 
 type Attempt = ApprovalCheckInput & {
   id: string; state: 'sending' | 'unconfirmed' | 'recorded' | 'resolved_elsewhere';

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Image, View } from 'react-native';
-import { boundCards, type ApprovalController } from './approvalController';
+import { boundCards, type ApprovalController } from '../api/approvalController';
 import { InteractionCard } from './InteractionCard';
 import { messages as approvalMessages } from '../api/humanApprovals';
 import type { ThreadPage, ThreadSummary } from '../api/contracts';

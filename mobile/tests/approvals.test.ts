@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { humanApprovals, OwnerError, type OwnerTransport } from '../src/api/humanApprovals';
 import type { ApprovalCard, ApprovalSecretMetadata } from '../src/generated/v1-approvals';
-import { ApprovalController, createApprovalSessions, boundCards, validReply } from '../src/screens/approvalController';
+import { ApprovalController, createApprovalSessions, boundCards, validReply } from '../src/api/approvalController';
 
 const origin = 'https://daemon.example:7443';
 const id = 't3r-' + 'a'.repeat(48);

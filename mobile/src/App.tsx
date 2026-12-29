@@ -3,7 +3,7 @@ import { fetch } from 'expo/fetch';
 import { randomUUID } from 'expo-crypto';
 import { requireOptionalNativeModule } from 'expo';
 import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
-import { createApprovalSessions } from './screens/approvalController';
+import { createApprovalSessions } from './api/approvalController';
 import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
