@@ -7,7 +7,7 @@ use crate::{
     live_routes::{LocalServiceStatus, ServiceProbeBackend},
     native_harness::SecretValue,
     storage::tests::TempDir,
-    t3_chat::ws::{Failure, human::HumanSession, loopback::*},
+    t3_chat::ws::{Failure, human::HumanSession, loopback_tests::*},
     test_owner,
 };
 use fw_auth::{auth_store, browser::Browser};

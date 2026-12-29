@@ -318,6 +318,39 @@ fn read(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
     storage::read(&path, MAX_AUTH_STORE_BYTES)
 }
 impl Transaction {
+    /// The caller holds the lock and has checked that login is off.
+    fn init(
+        root: &Path, dir: PathBuf, guard: AuthLock, username: &str, password: &str,
+        enroll: impl FnOnce(&mut State) -> io::Result<()>,
+    ) -> io::Result<Vec<String>> {
+        owner::refresh_marker(&dir)?;
+        let mut tx = Self {
+            dir,
+            _lock: guard,
+            key: Zeroizing::new(random()?),
+            state: State {
+                generation: 0,
+                session_epoch: 0,
+                username: digest(username),
+                salt: [0; SALT_BYTES],
+                verifier: vec![],
+                recovery: vec![],
+                sessions: vec![],
+                pairing: None,
+                owner_enrollment: None,
+                failures: vec![],
+            },
+        };
+        let codes = tx.state.rotate(password)?;
+        enroll(&mut tx.state)?;
+        storage::atomic_private(
+            &tx.dir.join(KEY),
+            &SecretKeyVault::new(root).wrap(KEY_CONTEXT, &*tx.key)?,
+        )?;
+        storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
+        tx.save()?;
+        Ok(codes)
+    }
     fn load(root: &Path) -> io::Result<Self> {
         let dir = directory(root);
         let guard = lock(&dir)?;
@@ -394,40 +427,7 @@ pub fn init(root: &Path, username: &str, password: &str) -> io::Result<Vec<Strin
     if enabled(root)? {
         return Err(invalid("auth already enabled"));
     }
-    create_owner(root, dir, guard, username, password, |_| Ok(()))
-}
-/// The caller holds the lock and has checked that login is off.
-fn create_owner(
-    root: &Path, dir: PathBuf, guard: AuthLock, username: &str, password: &str,
-    enroll: impl FnOnce(&mut State) -> io::Result<()>,
-) -> io::Result<Vec<String>> {
-    owner::refresh_marker(&dir)?;
-    let mut tx = Transaction {
-        dir,
-        _lock: guard,
-        key: Zeroizing::new(random()?),
-        state: State {
-            generation: 0,
-            session_epoch: 0,
-            username: digest(username),
-            salt: [0; SALT_BYTES],
-            verifier: vec![],
-            recovery: vec![],
-            sessions: vec![],
-            pairing: None,
-            owner_enrollment: None,
-            failures: vec![],
-        },
-    };
-    let codes = tx.state.rotate(password)?;
-    enroll(&mut tx.state)?;
-    storage::atomic_private(
-        &tx.dir.join(KEY),
-        &SecretKeyVault::new(root).wrap(KEY_CONTEXT, &*tx.key)?,
-    )?;
-    storage::atomic(&tx.dir.join(FLOOR), &0u64.to_be_bytes(), None)?;
-    tx.save()?;
-    Ok(codes)
+    Transaction::init(root, dir, guard, username, password, |_| Ok(()))
 }
 pub fn disable(root: &Path) -> io::Result<()> {
     if !enabled(root)? {

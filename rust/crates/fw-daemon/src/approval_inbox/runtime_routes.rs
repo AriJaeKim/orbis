@@ -10,8 +10,10 @@ pub const MAX_RUNTIME_REQUEST_BODY_BYTES: usize = 8 * 1024;
 const HTTP_CREATED: u16 = 201;
 const COLLECTION_METHODS: &str = "GET, HEAD, POST";
 const STATE_ALL: &str = "all";
+/// How the ID of a T3 card starts.
+pub(crate) const T3_CARD_ID_PREFIX: &str = "t3r-";
 /// How T3 request IDs and T3 card IDs start.
-const T3_REQUEST_PREFIXES: [&str; 2] = ["runtime-request:", crate::t3_pending::ID_PREFIX];
+const T3_REQUEST_PREFIXES: [&str; 2] = ["runtime-request:", T3_CARD_ID_PREFIX];
 
 /// A state change on one runtime request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

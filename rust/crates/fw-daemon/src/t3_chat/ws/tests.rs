@@ -2,7 +2,7 @@ use super::{
     Failure,
     client::{Target, respond, respond_by},
     human::HumanSession,
-    loopback::*,
+    loopback_tests::*,
     protocol::{self, Answer, Decision, MAX_FRAME, MAX_TICKET, Receipt, Respond},
 };
 use crate::{

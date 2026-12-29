@@ -38,7 +38,7 @@ pub(crate) mod client;
 pub(crate) mod human;
 pub(crate) mod protocol;
 #[cfg(test)]
-pub(crate) mod loopback;
+pub(crate) mod loopback_tests;
 #[cfg(test)]
 mod tests;
 

@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     approval_inbox::{ApprovalCategory, ApprovalRisk, NewApproval},
     storage::tests::TempDir,
-    t3_chat::ws::loopback::{finish, serve, write_runtime},
+    t3_chat::ws::loopback_tests::{finish, serve, write_runtime},
     t3_pending::tests as t3,
     test_owner,
 };

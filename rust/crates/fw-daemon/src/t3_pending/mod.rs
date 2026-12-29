@@ -19,7 +19,7 @@ pub(crate) use dispatch::{check, reply};
 pub(crate) use session::{RevocationHandle, RpcLease, Runtime};
 pub(crate) use session::{OwnerContext, RpcSessions};
 
-use crate::live_routes::LiveServices;
+use crate::{approval_inbox::T3_CARD_ID_PREFIX as ID_PREFIX, live_routes::LiveServices};
 use fw_contract::payload::{ApprovalAvailability, ApprovalCard, ApprovalCardState, ApprovalInputMode, ApprovalSection};
 use std::{
     collections::BTreeMap,
@@ -27,8 +27,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError, atomic::AtomicUsize},
 };
 
-/// Card IDs are this prefix and [`ID_HEX`] lowercase hex digits.
-pub(crate) const ID_PREFIX: &str = "t3r-";
+/// Card IDs are [`ID_PREFIX`] and this many lowercase hex digits.
 const ID_HEX: usize = 48;
 /// Largest total size of the cards in one list, in bytes of JSON.
 const MAX_SECTION_BYTES: usize = 1024 * 1024;

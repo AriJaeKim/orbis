@@ -299,7 +299,7 @@ fn init_confirmed_at(
     let Some(principal) = gate.redeem(marker, &input, clock())? else {
         return gate.denied();
     };
-    Ok(create_owner(input.root, dir, guard, input.username, input.password, |state| {
+    Ok(Transaction::init(input.root, dir, guard, input.username, input.password, |state| {
         state.enroll(principal, input.environment)
     })?)
 }
