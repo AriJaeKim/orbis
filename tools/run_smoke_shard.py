@@ -9,7 +9,7 @@ TESTS = Path(__file__).resolve().parents[1] / "tests"
 
 # Windows native shards 1/3 (Cargo-only), 2/3 (fw-daemon), 3/3 (workspace bins).
 NATIVE_SHARDS = (
-    ("test_store_registry.py", "test_contract_openapi.py"),
+    ("test_store_registry.py", "test_contract_openapi.py", "test_verify_impact.py"),
     ("test_live_daemon_regression.py", "e2e/test_daemon_seams.py", "e2e/test_lifecycle_mailbox_e2e.py"),
     ("test_rust_parity.py", "test_release_license.py"),
 )

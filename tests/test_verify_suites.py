@@ -68,6 +68,45 @@ class VerifySuites(unittest.TestCase):
         self.assertEqual(inspected["suite_scope"]["core_lane"], "full_core")
         self.assertEqual(inspected["suite_totals"], report["suites"])
 
+    def test_changed_only_receipt_and_rust_argv(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=(
+                {"rust/lib/": "lib"}, {"lib": {"consumer"}, "consumer": set(), "other": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", return_value={"rust/lib/src/lib.rs"}):
+            report = self.invoke("--base-sha", "topic", "--suite", "rust")
+        self.focused(report)
+        self.assertEqual(report["changed_base"], "topic")
+        self.assertEqual(report["changed_path_count"], 1)
+        self.assertEqual(report["selected_suites"], ["rust", "python"])
+        self.assertEqual(report["checks"][0]["argv"][-5:],
+                         ["tools/verify_rust.py", "-p", "consumer", "-p", "lib"])
+        self.assertEqual(report["impact"]["skipped_crates"], ["other"])
+        self.assertIn("skipped crates: other", self.out.getvalue())
+
+    def test_python_impact_and_full_override(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=({}, {"lib": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", return_value={"tools/sample.py"}) as diff:
+            report = self.invoke("--changed-only")
+            self.focused(report)
+            self.assertEqual([c["name"] for c in report["checks"]], ["docs", "python"])
+            self.assertEqual(report["impact"]["skipped_crates"], ["lib"])
+            self.assertEqual(report["changed_base"], "origin/dev")
+            full = self.invoke("--full", "--changed-only", "--suite", "web")
+            self.assert_core_receipt(full, "passed")
+            self.assertEqual([c["name"] for c in full["checks"]], CORE)
+            self.assertEqual(full["checks"][0]["argv"][-1], "tools/verify_rust.py")
+            diff.assert_called_once()
+
+    def test_impact_fallback_and_all_checks_focused(self):
+        with patch.object(verify.verify_rust, "workspace", return_value=(
+                {"rust/core/": "fw-core"}, {"fw-core": {"fw-cli", "fw-daemon"},
+                "fw-cli": set(), "fw-daemon": set(), "other": set()})), \
+                patch.object(verify.verify_rust, "changed_paths", side_effect=[
+                    {"rust/core/lib.rs", "docs/guide.md"}, {"rust/Cargo.lock"}]):
+            report = self.invoke("--changed-only")
+            self.assertEqual([c["name"] for c in report["checks"]], CORE)
+            self.focused(report)
+            self.assert_core_receipt(self.invoke("--changed-only"), "passed")
+
     def test_default_and_explicit_core_accepted_by_gate(self):
         for args in ([], ["--suite", "core"], ["--suite", "core,core", "--serial"]):
             with self.subTest(args=args):
