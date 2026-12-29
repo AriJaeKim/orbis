@@ -1,4 +1,5 @@
 """Contract tests for the checked-in source map."""
+import io
 import json
 from pathlib import Path
 import re
@@ -262,6 +263,31 @@ class ArchitectureMapTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(mirror.read_bytes(), MAP.read_bytes())
             self.assertEqual(list(mirror_dir.iterdir()), [mirror])
+
+    def test_out_never_replaces_canonical_authored_sources(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(atlas.atlas_output, "publish") as publish, \
+                mock.patch.object(atlas, "render", return_value="map"), \
+                mock.patch.object(atlas, "section_fragments", return_value=[]):
+            for name in atlas.AUTHORED:
+                source = atlas.FRAGMENTS_DIR / name
+                for extra in ([], ["--fragments-dir", directory],
+                              ["--fragments-dir", str(atlas.FRAGMENTS_DIR)]):
+                    argv = ["atlas", "--out", str(source), *extra]
+                    with self.subTest(argv=argv), mock.patch.object(sys, "argv", argv), \
+                            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                        self.assertEqual(atlas.main(), 1)
+                        self.assertIn("separate from its fragments", stderr.getvalue())
+                        publish.assert_not_called()
+
+    def test_custom_fragments_require_explicit_map_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = generate("--check", "--fragments-dir", directory)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("requires --out", result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        result = generate("--check", "--fragments-dir", atlas.FRAGMENTS_DIR.relative_to(ROOT))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_complete_custom_sources_include_both_embedded_sections(self):
         with tempfile.TemporaryDirectory() as directory:
