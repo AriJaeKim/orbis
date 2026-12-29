@@ -9,12 +9,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
-from tools import atlas_inventory, daemon_routes
+from tools import atlas_inventory, atlas_output, daemon_routes
 
 CRATES = ROOT / "rust/crates"
 OUTPUT = ROOT / "docs/ARCHITECTURE_MAP.md"
 FRAGMENTS_DIR = ROOT / "docs/fragments/architecture_map"
 STATIC_FRAGMENTS = ("01-topology.md", "08-test-suites.md", "09-continuous-updates.md")
+EMBEDDED_FRAGMENTS = ("static/03-typed-v1-payloads.md", "static/07-rag-notes.md")
+AUTHORED = STATIC_FRAGMENTS + EMBEDDED_FRAGMENTS
 MAP_HEADER = (
     "# Orbis Application Architecture Map\n\n"
     "Generated from repository source and `docs/fragments/architecture_map/`. "
@@ -327,7 +329,25 @@ def storage_table_sorted():
     return table(["Path (from `store_registry.rs`)", "Root scope", "Authority", "Owner module"], rows)
 
 
-def generated_fragments():
+def authored_fragments(directory):
+    # An output-only directory inherits the whole canonical set. Never mix two sets.
+    if directory != FRAGMENTS_DIR and not any((directory / name).exists() for name in AUTHORED):
+        directory = FRAGMENTS_DIR
+    parts = {}
+    for name in AUTHORED:
+        path = directory / name
+        if not path.is_file():
+            raise ValueError(f"Incomplete architecture map sources, missing {path}")
+        body = read(path).strip()
+        if not body:
+            raise ValueError(f"Empty architecture map source {path}")
+        parts[name] = body
+    return parts
+
+
+def generated_fragments(authored=None):
+    if authored is None:
+        authored = authored_fragments(FRAGMENTS_DIR)
     desktop = ROOT / "desktop/src"
     folders = sorted(p.name for p in desktop.iterdir() if p.is_dir() and re.fullmatch(r"[\w-]+", p.name) and p.name != "__pycache__")
     builds = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "android").glob("**/build*apk.py")
@@ -358,7 +378,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 
 {routes()}
 
-{read(FRAGMENTS_DIR / "static/03-typed-v1-payloads.md").replace(chr(13) + chr(10), chr(10)).strip()}
+{authored["static/03-typed-v1-payloads.md"]}
 """,
         "04-cli-mcp.md": f"## CLI & MCP Surface\n\n{commands()}\n\n{tools()}\n",
         "05-web-ui.md": f"""## Web UI Architecture
@@ -390,20 +410,16 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 
 {stores_md}
 
-{read(FRAGMENTS_DIR / "static/07-rag-notes.md").replace(chr(13) + chr(10), chr(10)).strip()}
+{authored["static/07-rag-notes.md"]}
 """,
     }
 
 
-def section_fragments(fragments_dir=FRAGMENTS_DIR, generated=None):
-    source_dir = fragments_dir if all((fragments_dir / name).is_file() for name in STATIC_FRAGMENTS) else FRAGMENTS_DIR
-    parts = {
-        name: read(source_dir / name).replace("\r\n", "\n").strip() + "\n"
-        for name in STATIC_FRAGMENTS
-    }
-    for name, body in (generated if generated is not None else generated_fragments()).items():
-        parts[name] = body.replace("\r\n", "\n").strip() + "\n"
-    return sorted(parts.items())
+def section_fragments(fragments_dir=FRAGMENTS_DIR):
+    authored = authored_fragments(fragments_dir)
+    parts = {name: authored[name] for name in STATIC_FRAGMENTS}
+    parts.update(generated_fragments(authored))
+    return sorted((name, body.strip() + "\n") for name, body in parts.items())
 
 
 def assemble_map(fragments):
@@ -414,68 +430,59 @@ def render(fragments_dir=FRAGMENTS_DIR):
     return assemble_map(section_fragments(fragments_dir))
 
 
-def _sync_fragments(target_dir, generated, check_only):
-    if check_only:
-        for name, body in sorted(generated.items()):
-            path = target_dir / name
-            expected = body.replace("\r\n", "\n").strip().encode("utf-8") + b"\n"
-            if not path.is_file():
-                print(f"Architecture map fragment missing: {path}. Run the generator.", file=sys.stderr)
-                return 1
-            old = path.read_bytes()
-            if old != expected:
-                print(f"Architecture map fragment drift in {path} ({len(old)} → {len(expected)} bytes). Regenerate.",
-                      file=sys.stderr)
-                return 1
-        return 0
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for name, body in sorted(generated.items()):
-        (target_dir / name).write_bytes(body.replace("\r\n", "\n").strip().encode("utf-8") + b"\n")
+def check_outputs(outputs, out, title):
+    for path, data in outputs.items():
+        label = title if path == out else f"{title} fragment"
+        if not path.is_file():
+            print(f"{label} missing at {path}. Run the generator.", file=sys.stderr)
+            return 1
+        old = path.read_bytes()
+        if old != data:
+            line = next((n for n, (a, b) in enumerate(zip(old.splitlines(True), data.splitlines(True)), 1)
+                         if a != b), min(len(old.splitlines()), len(data.splitlines())) + 1)
+            print(f"{label} drift at line {line} in {path} ({len(old)} → {len(data)} bytes). Regenerate.",
+                  file=sys.stderr)
+            return 1
     return 0
 
 
-def generate(render, output, title, description, *, fragments=None, fragments_dir=None):
+def generate(render, output, title, description, *, fragments_dir=None):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--out", type=Path, default=output)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--strict", action="store_true", help="Exact byte check (also the default for --check)")
-    if fragments is not None:
-        parser.add_argument("--fragments-dir", type=Path, default=None,
-                            help="Directory for per-domain generated fragments (defaults to docs/fragments/architecture_map when writing the canonical map)")
+    if fragments_dir is not None:
+        parser.add_argument("--fragments-dir", type=Path,
+                            help="Generated output directory. Supply all five authored files here to override sources.")
     args = parser.parse_args()
-    check_only = args.check or args.strict
-    target_fragments = None
-    if fragments is not None:
-        if args.fragments_dir is not None:
-            target_fragments = args.fragments_dir
-        elif fragments_dir is not None and args.out.resolve() == output.resolve():
-            target_fragments = fragments_dir
-    if target_fragments is not None:
-        generated = fragments()
-        if _sync_fragments(target_fragments, generated, check_only) != 0:
-            return 1
-        data = assemble_map(section_fragments(target_fragments, generated=generated)).encode("utf-8")
-    else:
-        data = render().encode("utf-8")
-    if check_only:
-        if not args.out.is_file():
-            print(f"{title} missing. Run the generator.", file=sys.stderr)
-            return 1
-        old = args.out.read_bytes()
-        if old != data:
-            line = next((n for n, (a, b) in enumerate(zip(old.splitlines(True), data.splitlines(True)), 1)
-                         if a != b), min(len(old.splitlines()), len(data.splitlines())) + 1)
-            print(f"{title} drift at line {line} ({len(old)} → {len(data)} bytes). Regenerate.", file=sys.stderr)
-            return 1
-    else:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_bytes(data)
+    target = getattr(args, "fragments_dir", None)
+    if target is None and args.out.resolve() == output.resolve():
+        target = fragments_dir
+    outputs = {}
+    try:
+        if target is not None:
+            sections = section_fragments(target)
+            outputs = {target / name: body.encode("utf-8") for name, body in sections
+                       if name not in STATIC_FRAGMENTS}
+            reserved = {target / name for name in AUTHORED} | set(outputs)
+            if args.out.resolve() in {path.resolve() for path in reserved}:
+                raise ValueError("Map output must be separate from its fragments")
+            data = assemble_map(sections)
+        else:
+            data = render()
+        outputs[args.out] = data.encode("utf-8")
+        with atlas_output.output_lock():
+            if args.check or args.strict:
+                return check_outputs(outputs, args.out, title)
+            atlas_output.publish(outputs)
+    except (OSError, ValueError) as error:
+        print(f"{title} generation failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 
 def main():
-    return generate(render, OUTPUT, "Architecture map", __doc__,
-                    fragments=generated_fragments, fragments_dir=FRAGMENTS_DIR)
+    return generate(render, OUTPUT, "Architecture map", __doc__, fragments_dir=FRAGMENTS_DIR)
 
 
 if __name__ == "__main__":
