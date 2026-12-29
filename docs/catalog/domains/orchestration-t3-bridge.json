@@ -54,8 +54,14 @@
     {
       "id": "t3-delivery-and-mailbox",
       "status": "Live & Wired",
-      "summary": "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.",
+      "summary": "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Sends go only through T3's MCP `send`, because the T3 CLI can answer an open question with an ordinary message. A thread whose runtime mode exceeds the Orbis grant refuses every send with `403 t3_runtime_restricted`. A thread with an open request refuses with `409 t3_interaction_required`. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.",
       "title": "T3 delivery and mailbox"
+    },
+    {
+      "id": "t3-approvals",
+      "status": "Partial",
+      "summary": "**T3 approvals and questions** — Partial. `GET /v1/approvals` adds the requests T3 is waiting on for a signed-in browser whose owner was confirmed on this computer. `POST /v1/approvals/{id}/respond` and `/check` are the only reply routes. No operating-system confirmation and no T3 session issuer ship yet, so nobody can become a confirmed owner in this build, and a reply returns `503 t3_rpc_unavailable`. Answer in T3.",
+      "title": "T3 approvals and questions"
     },
     {
       "id": "bookmark-restore",
@@ -74,6 +80,7 @@
   "schema_version": 1,
   "section": "Multi-Agent Orchestration & Routing",
   "source_modules": [
-    "t3_chat"
+    "t3_chat",
+    "t3_pending"
   ]
 }

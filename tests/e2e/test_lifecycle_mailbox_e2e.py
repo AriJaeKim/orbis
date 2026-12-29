@@ -25,7 +25,8 @@ class LifecycleAndMailboxE2E(LiveDaemonCase):
         cli = self.binary.with_name(name)
         if not cli.is_file():
             message = f"Missing {name}. Run cargo build --manifest-path rust/Cargo.toml --bin fleet-watch --locked"
-            if "FW_E2E_REQUIRE_BINARY" in os.environ:
+            # The Windows CI job builds only fw-daemon. The Linux job builds both and runs this.
+            if "FW_E2E_REQUIRE_BINARY" in os.environ and os.name != "nt":
                 raise FileNotFoundError(message)
             self.skipTest(message)
         done = subprocess.run(

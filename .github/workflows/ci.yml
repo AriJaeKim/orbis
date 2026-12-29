@@ -161,7 +161,7 @@ jobs:
         run: cargo build --manifest-path rust/Cargo.toml --workspace --bins --locked
       - name: Build daemon for Windows live tests
         if: runner.os == 'Windows' && matrix.shard == '2/3'
-        run: cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --bin fleet-watch --locked
+        run: cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked
       - name: Test TLS 1.3 policy on Windows and Linux
         if: matrix.python != '3.9' && (runner.os != 'Windows' || matrix.shard == '2/3')
         run: |

@@ -320,9 +320,9 @@ fn owner_note(route: &Route) -> Option<&'static str> {
             "Bearer, paired and linked-computer credentials are refused. A 202 means the outcome is unconfirmed. ",
             "Use check, never a second reply."
         ),
-        ("POST", APPROVAL_CHECK) => concat!(
+        ("POST", APPROVAL_CHECK) => {
             "Same access as respond. Reads the saved receipt for one attempt and sends nothing to T3."
-        ),
+        }
         _ => return None,
     })
 }
