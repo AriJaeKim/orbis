@@ -670,7 +670,9 @@ pub(super) fn classify_bookmark(
     now_ms: i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
-    if verified.is_context_reset() {
+    if verified.is_context_reset()
+        || profile.may_have_reset(Some(&verified.bookmark.content_sha256))
+    {
         return BookmarkStatus::Missing;
     }
     let Ok(saved) = DateTime::parse_from_rfc3339(&verified.bookmark.saved_at) else {

@@ -304,7 +304,7 @@ fn context_actions_t3_reconcile_only_the_queued_run_after_reopening() {
         assert_eq!(queued.unwrap_err().status, 409);
         let reopened = ThreadStore::open(dir.path()).unwrap();
         let profile = reopened.thread_profile(&key).unwrap();
-        assert_eq!(profile.pending_t3_context.unwrap().run_id, "r:1");
+        assert_eq!(profile.pending_t3_context.unwrap().run_id.as_deref(), Some("r:1"));
         assert!(profile.runtime.last_clear.is_none());
         db.execute_batch(
             "INSERT INTO orchestration_v2_projection_runs VALUES('other','completed',1,'r:1')",
@@ -437,4 +437,160 @@ fn context_actions_t3_large_utf8_reply_empty_context_and_estop() {
             code
         );
     }
+}
+
+fn checkpoint() -> crate::t3_handoff::Checkpoint {
+    serde_json::from_value(json!({
+        "source_node":"a.tailnet.example","source_thread_id":"mcp:1","title":"Tests",
+        "repo_remote_url":"https://git.example/team/demo","branch":"topic",
+        "head_sha":"a".repeat(40),"handoff_summary":"cached reply","auto_failover":false,
+        "epoch":1,"active_node":"a.tailnet.example","updated_at_secs":1,
+    }))
+    .unwrap()
+}
+
+fn export(dir: &TempDir) -> Option<crate::t3_handoff::Checkpoint> {
+    let mut c = checkpoint();
+    transfer::prefer_bookmark(dir.path(), dir.path(), &mut c).map(|()| c)
+}
+
+fn attempt(
+    dir: &TempDir,
+    threads: &Mutex<ThreadStore>,
+    now: DateTime<Utc>,
+    outcome: Result<&str, DeliveryError>,
+) -> u16 {
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let mut result = response(ThreadContextAction::ClearContext);
+    start_with(dir.path(), threads, &key, &mut result, now, |_, _| {
+        // The uncertainty is durable before T3 can accept the turn.
+        let stored = ThreadStore::open(dir.path()).unwrap();
+        let pending = stored.thread_profile(&key).unwrap().pending_t3_context;
+        assert_eq!(pending.unwrap().lost_after.as_deref(), Some("m2"));
+        outcome.map(|delivery| {
+            let mut data = started();
+            data["delivery"] = json!(delivery);
+            data
+        })
+    })
+    .map_or_else(|err| err.status, |()| 200)
+}
+
+fn save(threads: &Mutex<ThreadStore>, text: &str, now: DateTime<Utc>) {
+    use crate::threads::bookmark::ThreadBookmarkSaveRequest;
+    let input: ThreadBookmarkSaveRequest = serde_json::from_value(json!({"summary":text})).unwrap();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let store = threads.lock().unwrap();
+    store.save_bookmark(&key, input.into(), now).unwrap();
+}
+
+fn lost_setup() -> (TempDir, Connection, Mutex<ThreadStore>) {
+    let (dir, db, threads) = setup();
+    db.execute_batch(
+        "ALTER TABLE orchestration_v2_projection_messages ADD COLUMN run_id;
+         ALTER TABLE orchestration_v2_projection_runs ADD COLUMN ordinal;",
+    )
+    .unwrap();
+    save(&threads, "old notes", Utc::now());
+    (dir, db, threads)
+}
+
+fn stale() -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::hours(1)
+}
+
+#[test]
+fn context_actions_t3_lost_clean_receipt_withholds_the_prior_bookmark() {
+    // The turn started, so its projection settles the reset.
+    let (dir, db, threads) = lost_setup();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let lost = || Err(DeliveryError::Unconfirmed);
+    assert_eq!(attempt(&dir, &threads, Utc::now(), lost()), 502);
+    assert!(export(&dir).is_none());
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('m3','mcp:1','user',3,json_object('text',?1),'r:9')",
+        [CLEAN_PROMPT],
+    )
+    .unwrap();
+    assert!(export(&dir).is_none(), "a prompt without a run is undecided");
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','completed',1,'r:9',2)",
+    )
+    .unwrap();
+    let sent = export(&dir).unwrap();
+    assert_eq!(sent.handoff_summary, "Context cleared.");
+    let store = threads.lock().unwrap().clone();
+    let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    assert_eq!(profile.t3_reset_run.as_deref(), Some("r:9"));
+    assert!(saved.unwrap().is_context_reset());
+
+    // No run ever appears. Exports resume without the possibly cleared text.
+    let (dir, db, threads) = lost_setup();
+    assert_eq!(attempt(&dir, &threads, stale(), lost()), 502);
+    let sent = export(&dir).unwrap();
+    assert_eq!(sent.handoff_summary, "Context reset unconfirmed.");
+    assert!(sent.bookmark_sha256.is_none() && sent.generation.is_none());
+    db.execute_batch("INSERT INTO orchestration_v2_projection_messages VALUES('m4','mcp:1','assistant',4,json_object('text','later work'),'r:3')").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "later work");
+    let store = threads.lock().unwrap().clone();
+    let profile = store.thread_profile(&key).unwrap();
+    let old = store.load_bookmark(&key).unwrap().unwrap();
+    assert_eq!(old.bookmark.summary, "old notes");
+    assert!(profile.may_have_reset(Some(&old.bookmark.content_sha256)));
+    // A newer save describes the current context and ends the uncertainty.
+    save(&threads, "new notes", Utc::now());
+    assert_eq!(export(&dir).unwrap().handoff_summary, "new notes");
+    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_none());
+
+    // A turn that failed, or that T3 refused, never cleared the context.
+    let (dir, db, threads) = lost_setup();
+    assert_eq!(attempt(&dir, &threads, Utc::now(), Err(DeliveryError::Unavailable)), 503);
+    assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
+    assert_eq!(attempt(&dir, &threads, Utc::now(), lost()), 502);
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('m3','mcp:1','user',3,json_object('text',?1),'r:9')",
+        [CLEAN_PROMPT],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','failed',1,'r:9',2)",
+    )
+    .unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
+}
+
+#[test]
+fn context_actions_t3_dropped_queued_run_expires_without_a_permanent_lock() {
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let (dir, _db, threads) = lost_setup();
+    assert_eq!(attempt(&dir, &threads, Utc::now(), Ok("queued")), 409);
+    assert!(export(&dir).is_none());
+    let store = threads.lock().unwrap().clone();
+    let status = |now| reconcile(dir.path(), "mcp:1", &store, &key, now).map_err(|e| e.status);
+    let recorded = store.thread_profile(&key).unwrap().pending_t3_context.unwrap().recorded_at;
+    assert_eq!(status(recorded + chrono::Duration::seconds(899)), Err(409));
+    assert_eq!(status(recorded + chrono::Duration::seconds(900)), Ok(()));
+    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_none());
+    assert_eq!(export(&dir).unwrap().handoff_summary, "old notes");
+
+    // A run that still exists stays fenced, however old its receipt is.
+    let (dir, db, threads) = lost_setup();
+    assert_eq!(attempt(&dir, &threads, stale(), Ok("queued")), 409);
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','queued',NULL,'r:1',2)",
+    )
+    .unwrap();
+    assert!(export(&dir).is_none());
+
+    // Dropping a queued retry must not forget the earlier lost reset.
+    let (dir, _db, threads) = lost_setup();
+    assert_eq!(attempt(&dir, &threads, stale(), Err(DeliveryError::Unconfirmed)), 502);
+    assert_eq!(attempt(&dir, &threads, stale(), Ok("queued")), 409);
+    assert_eq!(export(&dir).unwrap().handoff_summary, "Context reset unconfirmed.");
+    // The next operator action is no longer blocked and settles it.
+    assert_eq!(attempt(&dir, &threads, Utc::now(), Ok("started")), 200);
+    let store = threads.lock().unwrap().clone();
+    let (profile, saved) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none() && saved.unwrap().is_context_reset());
 }

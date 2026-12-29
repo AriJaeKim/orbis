@@ -1,4 +1,5 @@
 use super::*;
+use crate::threads::profile::PendingT3Context;
 
 pub(super) const MIRROR_WARNING: &str = "custom_bookmark_mirror_failed";
 
@@ -85,13 +86,53 @@ impl ThreadStore {
         tx.rollback()
     }
 
+    /// Record a clean reset before sending it. A crash or lost receipt then leaves
+    /// durable evidence that the prior bookmark may describe a cleared context.
+    pub(crate) fn begin_t3_reset(
+        &self,
+        key: &ThreadKey,
+        prior: Option<&str>,
+        source: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingT3Context>, StoreError> {
+        let _lock = self.thread_lock()?;
+        let mut previous = None;
+        self.edit_profile_locked(key, now, |p| {
+            previous = p.pending_t3_context.take();
+            let earliest = previous.as_ref().and_then(|p| p.lost_after.clone());
+            p.pending_t3_context = Some(PendingT3Context {
+                run_id: None,
+                bookmark_sha256: None,
+                prior_bookmark_sha256: prior.map(str::to_owned),
+                lost_after: Some(earliest.unwrap_or_else(|| source.to_owned())),
+                recorded_at: now,
+            });
+            Ok(())
+        })?;
+        Ok(previous)
+    }
+
+    /// T3 refused the turn, so only the state from before this attempt applies.
+    pub(crate) fn cancel_t3_reset(
+        &self,
+        key: &ThreadKey,
+        previous: Option<PendingT3Context>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let _lock = self.thread_lock()?;
+        self.edit_profile_locked(key, now, |p| {
+            p.pending_t3_context = previous;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Neither a queued run nor a lost receipt proves that the new context started.
     pub(crate) fn retain_t3_submission(
         &self,
         key: &ThreadKey,
         digest: Option<&str>,
-        queued: Option<String>,
-        prior_bookmark_sha256: Option<String>,
+        pending: Option<PendingT3Context>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
@@ -99,7 +140,7 @@ impl ThreadStore {
             Some(sha) => match self.verify_t3_snapshot(key, sha) {
                 Ok(_) => Some(sha),
                 // A concurrent save already superseded this queued snapshot.
-                Err(StoreError::HistoryChanged) if queued.is_some() => None,
+                Err(StoreError::HistoryChanged) if pending.is_some() => None,
                 Err(err) => return Err(err),
             },
             None => None,
@@ -110,42 +151,43 @@ impl ThreadStore {
                 p.runtime.last_bookmark_sha = Some(sha.to_owned());
                 p.runtime.last_bookmark_warning = None;
             }
-            p.pending_t3_context = queued.map(|run_id| crate::threads::profile::PendingT3Context {
-                run_id,
-                bookmark_sha256: digest.map(str::to_owned),
-                prior_bookmark_sha256,
-            });
+            p.pending_t3_context = pending;
             Ok(())
         })?;
         Ok(())
     }
 
-    /// A manual save may have superseded either action since submission. Keep
-    /// the run fenced until its projection settles, then retire just its receipt.
+    /// A manual save may have superseded either action since submission. Settle
+    /// only the inspected receipt. `started` names the run that began the context.
     pub(crate) fn reconcile_t3_submission(
         &self,
         key: &ThreadKey,
-        run_id: &str,
-        started: bool,
+        pending: &PendingT3Context,
+        started: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        let profile = self.thread_profile(key)?;
-        let Some(pending) = profile.pending_t3_context.filter(|p| p.run_id == run_id) else {
+        if self.thread_profile(key)?.pending_t3_context.as_ref() != Some(pending) {
             return Ok(());
-        };
-        if started
+        }
+        if let Some(run) = started
             && self.confirm_t3_clear_locked(
                 key,
                 pending.bookmark_sha256.as_deref(),
                 pending.prior_bookmark_sha256.as_deref(),
+                run,
                 now,
             )?
         {
             return Ok(());
         }
         self.edit_profile_locked(key, now, |p| {
-            p.pending_t3_context = None;
+            // Dropping a queued retry says nothing about an earlier lost reset.
+            p.pending_t3_context = p
+                .pending_t3_context
+                .take()
+                .filter(|p| started.is_none() && p.run_id.is_some() && p.lost_after.is_some())
+                .map(|p| PendingT3Context { run_id: None, ..p });
             Ok(())
         })?;
         Ok(())
@@ -156,10 +198,11 @@ impl ThreadStore {
         key: &ThreadKey,
         restore: Option<&str>,
         prior: Option<&str>,
+        run: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        self.confirm_t3_clear_locked(key, restore, prior, now)?
+        self.confirm_t3_clear_locked(key, restore, prior, run, now)?
             .then_some(())
             .ok_or(StoreError::HistoryChanged)
     }
@@ -170,6 +213,7 @@ impl ThreadStore {
         key: &ThreadKey,
         restore: Option<&str>,
         prior: Option<&str>,
+        run: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let current = self.load_bookmark_locked(key)?;
@@ -177,9 +221,9 @@ impl ThreadStore {
             return Ok(false);
         }
         if let Some(v) = current.filter(|_| restore.is_some()) {
-            self.record_clear_locked(key, now, &v.bookmark, true, None)?;
+            self.record_clear_locked(key, now, &v.bookmark, true, None, None)?;
         } else {
-            self.reset_bookmark_locked(key, now)?;
+            self.reset_bookmark_locked(key, now, Some(run))?;
         }
         Ok(true)
     }
@@ -205,16 +249,22 @@ impl ThreadStore {
         if !bookmark_restore_state(&profile, bookmark.as_ref()).needs_restore {
             return Ok(false);
         }
-        self.reset_bookmark_locked(&key, now)?;
+        self.reset_bookmark_locked(&key, now, None)?;
         Ok(true)
     }
 
-    fn reset_bookmark_locked(&self, key: &ThreadKey, now: DateTime<Utc>) -> Result<(), StoreError> {
+    fn reset_bookmark_locked(
+        &self,
+        key: &ThreadKey,
+        now: DateTime<Utc>,
+        t3_run: Option<&str>,
+    ) -> Result<(), StoreError> {
         let marker = crate::threads::ThreadRecord::reset_marker();
         let input = BookmarkInput::summary(BookmarkSource::Manual, &marker);
         let tx = self.stage_clear_bookmark(key, 0, input, now, default_bookmark_writer)?;
+        let warning = tx.warning.clone();
         if let Err(err) =
-            self.record_clear_locked(key, now, &tx.verified.bookmark, false, tx.warning.clone())
+            self.record_clear_locked(key, now, &tx.verified.bookmark, false, warning, t3_run)
         {
             tx.rollback()?;
             return Err(err);
@@ -229,9 +279,11 @@ impl ThreadStore {
         bookmark: &ThreadBookmark,
         restored: bool,
         warning: Option<String>,
+        t3_run: Option<&str>,
     ) -> Result<(), StoreError> {
         self.edit_profile_locked(key, now, |p| {
             p.pending_t3_context = None;
+            p.t3_reset_run = t3_run.map(str::to_owned);
             p.runtime.generation = bookmark.generation;
             p.runtime.hysteresis_armed = true;
             p.runtime.prior_compactions = 0;
@@ -309,8 +361,9 @@ impl BookmarkTransaction {
         now: DateTime<Utc>,
         restored: bool,
     ) -> VerifiedBookmark {
+        let bookmark = &self.verified.bookmark;
         if let Err(err) =
-            store.record_clear_locked(key, now, &self.verified.bookmark, restored, self.warning)
+            store.record_clear_locked(key, now, bookmark, restored, self.warning, None)
         {
             eprintln!("warning: committed clear with stale thread profile: {err}");
         }

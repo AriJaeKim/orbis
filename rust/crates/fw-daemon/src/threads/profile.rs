@@ -32,14 +32,34 @@ pub(crate) struct CompactSnapshotRequest {
 
 pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A dropped run or lost receipt must not hold a thread forever.
+const PENDING_T3_EXPIRY_SECS: i64 = 15 * 60;
+
+/// A T3 submission whose start is not yet proven. Without `run_id`, no receipt
+/// arrived for the clean reset sent after `lost_after`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingT3Context {
-    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub bookmark_sha256: Option<String>,
     // A clean turn stages no snapshot. Bind it to the bookmark it may replace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_bookmark_sha256: Option<String>,
+    /// Newest message before a clean reset with no receipt. A later queued
+    /// retry keeps it, because the earlier turn may still have started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_after: Option<String>,
+    #[serde(default)]
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl PendingT3Context {
+    /// A clock that moved backwards also expires, so it cannot extend the hold.
+    pub(crate) fn expired(&self, now: DateTime<Utc>) -> bool {
+        !(0..PENDING_T3_EXPIRY_SECS)
+            .contains(&now.signed_duration_since(self.recorded_at).num_seconds())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -54,6 +74,9 @@ pub struct ThreadProfile {
     pub runtime: ThreadRuntime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_t3_context: Option<PendingT3Context>,
+    /// Run that began the current clean T3 context. Later replies are exportable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) t3_reset_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) projection: Option<Projection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,9 +94,17 @@ impl ThreadProfile {
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
             pending_t3_context: None,
+            t3_reset_run: None,
             projection: None,
             projection_user: None,
         }
+    }
+
+    /// The context saved in this bookmark may already have been cleared.
+    pub(crate) fn may_have_reset(&self, sha: Option<&str>) -> bool {
+        self.pending_t3_context.as_ref().is_some_and(|p| {
+            p.lost_after.is_some() && p.prior_bookmark_sha256.as_deref() == sha
+        })
     }
 
     fn has_threshold_overrides(&self) -> bool {

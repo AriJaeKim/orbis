@@ -363,7 +363,7 @@ fn context_actions_watchdog_treats_a_fresh_reset_as_missing_and_steers() {
     fix.threads
         .lock()
         .unwrap()
-        .confirm_t3_clear(&key, None, None, saved)
+        .confirm_t3_clear(&key, None, None, "r:1", saved)
         .unwrap();
     let report = run_pass_with(
         &fix.live,

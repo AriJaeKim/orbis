@@ -39,24 +39,54 @@ fn origin(path: &Path) -> Option<String> {
     )?)
 }
 
+/// Limits which replies can describe the thread's current context.
+enum Since<'a> {
+    Any,
+    /// The run that began a clean context, and those after it.
+    Run(&'a str),
+    /// A message sent just before a reset that may have started.
+    Message(&'a str),
+}
+
+/// Newest completed reply as portable text, and whether its source was ML-marked.
+/// Unfinished turns are skipped, so they cannot hide an earlier completed one.
+fn latest_reply(db: &rusqlite::Connection, id: &str, since: Since<'_>) -> Option<Option<(String, bool)>> {
+    use crate::threads::MAX_MESSAGE_CONTENT_BYTES;
+    use rusqlite::OptionalExtension;
+    let (filter, bound) = match since {
+        Since::Any => ("?3=''", ""),
+        Since::Run(run) => ("run_id IN (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id=?1
+            AND ordinal>=(SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?3))", run),
+        Since::Message(after) => ("created_at>(SELECT created_at FROM orchestration_v2_projection_messages
+            WHERE thread_id=?1 AND message_id=?3)", after),
+    };
+    let sql = format!("SELECT substr(json_extract(payload_json,'$.text'),1,?2)
+        FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant'
+        AND {filter} AND {} AND trim(json_extract(payload_json,'$.text'))!=''
+        ORDER BY created_at DESC,message_id DESC LIMIT 1", super::context::COMPLETE_REPLY);
+    let text: Option<String> = db.query_row(
+        &sql, rusqlite::params![id, MAX_MESSAGE_CONTENT_BYTES as i64, bound], |r| r.get(0),
+    ).optional().ok()?;
+    Some(text.and_then(|text| {
+        let text = crate::dynamic_rag::truncate_utf8_bytes(&text, MAX_MESSAGE_CONTENT_BYTES);
+        let marked = crate::dispatch_eval::ml_isolation::marker(text);
+        let summary = crate::portable_handoff::peer_text(text, MAX_MESSAGE_CONTENT_BYTES)?;
+        Some((crate::dynamic_rag::truncate_utf8_bytes(&summary, SUMMARY_BYTES).trim_end().to_owned(), marked))
+    }))
+}
+
 pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> Option<Checkpoint> {
     if !identifier(id) {
         return None;
     }
     let db = open(dir).ok()?;
     let sql = format!("SELECT substr(t.title,1,160),
-        coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root),
-        (SELECT CASE WHEN {} THEN substr(json_extract(payload_json,'$.text'),1,?2) END
-         FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id
-         AND role='assistant'
-         ORDER BY created_at DESC,message_id DESC LIMIT 1)
-        {ACTIVE} AND t.thread_id=?1 AND json_extract(t.payload_json,'$.lineage.parentThreadId') IS NULL",
-        super::context::COMPLETE_REPLY);
-    let (title, path, summary): (String, String, Option<String>) = db
-        .query_row(&sql, rusqlite::params![id, SUMMARY_BYTES as i64 + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .ok()?;
+        coalesce(json_extract(t.payload_json,'$.worktreePath'),p.workspace_root)
+        {ACTIVE} AND t.thread_id=?1 AND json_extract(t.payload_json,'$.lineage.parentThreadId') IS NULL");
+    let (title, path): (String, String) =
+        db.query_row(&sql, [id], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    let (summary, ml_tainted) =
+        latest_reply(&db, id, Since::Any)?.unwrap_or_else(|| (title.clone(), false));
     drop(db);
     let root = Path::new(&path);
     let mut c = Checkpoint {
@@ -64,10 +94,8 @@ pub(crate) fn checkpoint(root_dir: &Path, dir: &Path, node: &str, id: &str) -> O
         source_thread_id: id.into(),
         bookmark_sha256: None,
         generation: None,
-        ml_tainted: false,
-        handoff_summary: summary
-            .filter(|s| !s.trim().is_empty() && s.len() <= SUMMARY_BYTES)
-            .unwrap_or_else(|| title.clone()),
+        ml_tainted,
+        handoff_summary: summary,
         title,
         repo_remote_url: origin(root)?,
         branch: handoff_git(root, &["symbolic-ref", "--short", "HEAD"])?,
@@ -96,15 +124,34 @@ pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Op
     }
     super::context::reconcile(dir, &c.source_thread_id, &store, &key, chrono::Utc::now()).ok()?;
     let (profile, verified) = store.load_bookmark_with_profile(&key).ok()?;
-    if profile.pending_t3_context.is_some() {
-        return None;
-    }
     c.ml_tainted |= profile.bindings.ml_claude_excluded == Some(true) || excluded(c);
+    let replies = |c: &mut Checkpoint, since, fallback: &str| {
+        let reply = latest_reply(&open(dir).ok()?, &c.source_thread_id, since)?;
+        let (summary, marked) = reply.unwrap_or_else(|| (fallback.into(), false));
+        c.handoff_summary = summary;
+        c.ml_tainted |= marked;
+        Some(())
+    };
+    if let Some(pending) = &profile.pending_t3_context {
+        // Wait for a lost reset to appear. If it never does, stop blocking but
+        // keep the prior bookmark and replies out of a context it may have cleared.
+        if pending.run_id.is_some() || !pending.expired(chrono::Utc::now()) {
+            return None;
+        }
+        replies(c, Since::Message(pending.lost_after.as_deref()?), "Context reset unconfirmed.")?;
+        c.bookmark_sha256 = None;
+        c.generation = None;
+        return Some(());
+    }
     if let Some(v) = verified {
-        // A reset supersedes both the last projected answer and any cached
-        // checkpoint. Preserve its generation without exporting old text.
+        // A reset supersedes earlier replies and any cached checkpoint, but not
+        // work completed since. Preserve its generation without exporting old text.
         if v.is_context_reset() {
-            c.handoff_summary = "Context cleared.".into();
+            const CLEARED: &str = "Context cleared.";
+            match profile.t3_reset_run.as_deref() {
+                Some(run) => replies(c, Since::Run(run), CLEARED)?,
+                None => c.handoff_summary = CLEARED.into(),
+            }
             c.bookmark_sha256 = Some(v.bookmark.content_sha256);
             c.generation = Some(v.bookmark.generation);
             return Some(());
