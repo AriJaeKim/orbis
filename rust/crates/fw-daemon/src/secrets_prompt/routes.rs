@@ -1,10 +1,86 @@
-/// Handle `POST /v1/secrets/request`.
+/// Dispatch from an owning HTTP buffer after preflight. Wipe headers and
+/// body even on malformed input, authorization failure or early return.
+/// The legacy borrowed Head interface cannot clear its caller's allocation.
+#[allow(dead_code)] // HTTP connection integration.
+pub(crate) fn with_secret_head(
+    raw: &mut Vec<u8>,
+    respond: impl FnOnce(&Head<'_>) -> Response,
+) -> Response {
+    let bytes = Zeroizing::new(std::mem::take(raw));
+    match fw_http_proto::parse_head(&bytes) {
+        Ok(head) => respond(&head),
+        Err(response) => response,
+    }
+}
+
+// The existing router authenticates before dispatch. The HTTP connection
+// integration additionally supplies socket/proxy and caller-policy verdicts.
+fn machine_headers(head: &Head<'_>) -> bool {
+    fw_http_proto::is_strict_loopback_host(head.host)
+        && head.cookie.is_none()
+        && head.origin.is_none()
+        && !head.secure_cookie
+        && head.authorization.is_some_and(|header| {
+            header.split_once(' ').is_some_and(|(scheme, value)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && crate::bearer::is_token68(value)
+                    && !value.starts_with(fw_contract::capabilities::SCOPED_TOKEN_PREFIX)
+            })
+        })
+}
+
+#[allow(dead_code)] // HTTP connection integration, before request or consume.
+pub(crate) fn authorize_requester(
+    head: &Head<'_>,
+    token: Option<&crate::bearer::BearerToken>,
+    remote_or_forwarded: bool,
+    caller_allowed: bool,
+) -> Result<(), Response> {
+    use fw_auth::browser::Browser;
+    if !remote_or_forwarded
+        && caller_allowed
+        && machine_headers(head)
+        && token.is_some_and(|t| {
+            !matches!(
+                t.browser,
+                Browser::Peer(..) | Browser::Paired(_) | Browser::Session(_)
+            ) && t.authorizes(head.authorization)
+        })
+    {
+        Ok(())
+    } else {
+        Err(error(403, "local_bearer_required"))
+    }
+}
+
 pub(crate) fn respond_request(
     head: &Head<'_>,
     store: &SecretPromptStore,
     shutdown: Option<&AtomicBool>,
     now: DateTime<Utc>,
 ) -> Response {
+    respond_request_guarded(
+        head,
+        store,
+        shutdown,
+        now,
+        RequestContext {
+            verified_run: None,
+            active: Arc::new(|| true),
+        },
+    )
+}
+
+pub(crate) fn respond_request_guarded(
+    head: &Head<'_>,
+    store: &SecretPromptStore,
+    shutdown: Option<&AtomicBool>,
+    now: DateTime<Utc>,
+    context: RequestContext,
+) -> Response {
+    if !machine_headers(head) {
+        return error(403, "local_bearer_required");
+    }
     if head.query.is_some() {
         return error(400, "unexpected_query");
     }
@@ -16,31 +92,60 @@ pub(crate) fn respond_request(
         return error(500, "nonce_unavailable");
     };
     let request_id = format!("sec_{rand_hex}");
-    let created_at = now.to_rfc3339();
-    let expires_at = (now + ChronoDuration::seconds(parsed.timeout_secs as i64)).to_rfc3339();
-    let now_mono = Instant::now();
-    let deadline = now_mono + Duration::from_secs(parsed.timeout_secs);
+    let mut claim = Zeroizing::new(String::new());
+    let owner = if parsed.wait {
+        DeliveryOwner::WaitingConnection
+    } else {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if getrandom::fill(bytes.as_mut()).is_err() {
+            return error(500, "nonce_unavailable");
+        }
+        *claim = hex::encode(bytes.as_slice());
+        DeliveryOwner::Polling {
+            claim_digest: Sha256::digest(claim.as_bytes()).into(),
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(parsed.timeout_secs);
     let meta = PendingSecretMetadata {
         request_id: request_id.clone(),
         label: parsed.label,
         hint: parsed.hint,
         delivery: parsed.delivery,
-        created_at,
-        expires_at,
+        created_at: now.to_rfc3339(),
+        expires_at: (now + ChronoDuration::seconds(parsed.timeout_secs as i64)).to_rfc3339(),
+        thread_id: None,
+        run_id: None,
     };
-
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
-    let pending_count = guard
-        .entries
-        .values()
-        .filter(|e| matches!(e.state, EntryState::Pending))
-        .count();
-    if pending_count >= MAX_PENDING_SECRET_REQUESTS {
+    let wake = Arc::new(Condvar::new());
+    let stopped = || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let expired = store.lock().sweep(Instant::now());
+    drop(expired);
+    let mut guard = store.lock();
+    if guard.stopped || stopped() || !(context.active)() {
+        return error(503, "secret_request_stopped");
+    }
+    if guard.entries.len() >= MAX_SECRET_ENTRIES
+        || guard
+            .entries
+            .values()
+            .filter(|e| e.state.unresolved())
+            .count()
+            >= MAX_PENDING_SECRET_REQUESTS
+    {
         return error(429, "too_many_pending_secrets");
+    }
+    if parsed.wait
+        && guard
+            .entries
+            .values()
+            .filter(|e| matches!(e.owner, DeliveryOwner::WaitingConnection))
+            .count()
+            >= MAX_CONCURRENT_SECRET_WAITS
+    {
+        return error(429, "secret_wait_busy");
+    }
+    if guard.entries.contains_key(&request_id) || store.ensure_timer(&mut guard).is_err() {
+        return error(503, "secret_request_unavailable");
     }
     guard.entries.insert(
         request_id.clone(),
@@ -48,136 +153,130 @@ pub(crate) fn respond_request(
             meta: meta.clone(),
             deadline,
             state: EntryState::Pending,
+            owner,
+            binding: context
+                .verified_run
+                .map(|(thread_id, run_id)| PromptBinding { thread_id, run_id }),
+            active: context.active,
+            wake: wake.clone(),
         },
     );
-
     if !parsed.wait {
         drop(guard);
-        return json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": meta.request_id,
-                "label": meta.label,
-                "hint": meta.hint,
-                "delivery": meta.delivery,
-                "created_at": meta.created_at,
-                "expires_at": meta.expires_at,
-            }),
-        );
+        #[derive(Serialize)]
+        struct Created<'a> {
+            schema_version: u8,
+            ok: bool,
+            status: &'static str,
+            claim: &'a str,
+            #[serde(flatten)]
+            meta: PendingSecretMetadata,
+        }
+        return private_json(&Created {
+            schema_version: SCHEMA_VERSION,
+            ok: true,
+            status: "pending",
+            claim: &claim,
+            meta,
+        });
     }
-
     loop {
-        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            if let Some(removed) = guard.entries.remove(&request_id)
-                && let EntryState::FulfilledFile { file_path, .. } = removed.state
-            {
-                let _ = std::fs::remove_file(file_path);
-            }
+        if guard.stopped || stopped() {
+            let removed = guard.entries.remove(&request_id);
+            drop(guard);
+            drop(removed);
             return error(503, "daemon_shutting_down");
         }
-        let resolved = match guard.entries.get(&request_id).map(|e| &e.state) {
-            Some(EntryState::Pending) => None,
-            Some(_) => guard.entries.remove(&request_id),
-            None => {
-                // Any other request can sweep the expired entry before this waiter wakes.
-                let expired = Instant::now() >= deadline;
-                return json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": false,
-                        "status": if expired { "timed_out" } else { "cancelled" },
-                        "request_id": request_id,
-                    }),
+        let now = Instant::now();
+        match guard.entries.get(&request_id) {
+            Some(entry) if (entry.active)() && !entry.expired(now) => {
+                if !entry.state.unresolved() {
+                    let resolved = guard.entries.remove(&request_id).unwrap();
+                    drop(guard);
+                    return entry_to_response(&request_id, resolved);
+                }
+            }
+            _ => {
+                let removed = guard.entries.remove(&request_id);
+                drop(guard);
+                drop(removed);
+                return status_response(
+                    &request_id,
+                    if now >= deadline {
+                        "timed_out"
+                    } else {
+                        "cancelled"
+                    },
                 );
             }
-        };
-        if let Some(entry) = resolved {
-            drop(guard);
-            return entry_to_response(&request_id, entry);
         }
-        let now_loop = Instant::now();
-        if now_loop >= deadline {
-            guard.entries.remove(&request_id);
-            return json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": false,
-                    "status": "timed_out",
-                    "request_id": request_id,
-                }),
-            );
-        }
-        let wait_for = deadline.saturating_duration_since(now_loop).min(WAIT_TICK);
-        let (next_guard, _) = store
-            .cv
-            .wait_timeout(guard, wait_for)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
+        guard = wake
+            .wait_timeout(
+                guard,
+                deadline.saturating_duration_since(now).min(WAIT_TICK),
+            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
     }
 }
 
-fn entry_to_response(request_id: &str, entry: SecretEntry) -> Response {
+// Serialize straight to the transport buffer, without a second plaintext Value.
+fn private_json(value: &impl Serialize) -> Response {
+    let mut body = Vec::with_capacity(MAX_SECRET_SUBMIT_BODY_BYTES + 1024);
+    if serde_json::to_writer(&mut body, value).is_err() {
+        body.zeroize();
+        return error(500, "secret_encoding_failed");
+    }
+    fw_http_proto::json_bytes_response(200, body)
+}
+
+fn status_response(id: &str, status: &str) -> Response {
+    json_response(
+        200,
+        &json!({"schema_version": SCHEMA_VERSION, "ok": status == "pending",
+        "status": status, "request_id": id}),
+    )
+}
+
+fn entry_to_response(id: &str, entry: SecretEntry) -> Response {
+    #[derive(Serialize)]
+    struct Delivery<'a> {
+        schema_version: u8,
+        ok: bool,
+        status: &'static str,
+        request_id: &'a str,
+        delivery: DeliveryMode,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_path: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<&'a str>,
+    }
+    let mut result = Delivery {
+        schema_version: SCHEMA_VERSION,
+        ok: true,
+        status: "fulfilled",
+        request_id: id,
+        delivery: entry.meta.delivery,
+        file_path: None,
+        value: None,
+    };
     match entry.state {
-        EntryState::FulfilledFile { file_path, .. } => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "fulfilled",
-                "request_id": request_id,
-                "delivery": DeliveryMode::File.as_str(),
-                "file_path": file_path,
-            }),
-        ),
-        EntryState::FulfilledToken { mut secret, .. } => {
-            let Some(buf) = secret.take() else {
-                return error(410, "secret_already_consumed");
+        EntryState::FulfilledFile { file, .. } => {
+            let Ok(path) = file.claim() else {
+                return error(500, "secret_file_delivery_failed");
             };
-            match buf.take_string() {
-                Ok(mut value) => {
-                    let resp = json_response(
-                        200,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": true,
-                            "status": "fulfilled",
-                            "request_id": request_id,
-                            "delivery": DeliveryMode::Token.as_str(),
-                            "value": value,
-                        }),
-                    );
-                    // Best-effort scrub of local owned string immediately after serialization.
-                    let mut bytes = std::mem::take(&mut value).into_bytes();
-                    bytes.fill(0);
-                    std::hint::black_box(&bytes);
-                    resp
-                }
-                Err(code) => error(500, code),
-            }
+            result.file_path = Some(&path);
+            private_json(&result)
         }
-        EntryState::Cancelled { .. } => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": false,
-                "status": "cancelled",
-                "request_id": request_id,
-            }),
-        ),
-        EntryState::Pending => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": request_id,
-            }),
-        ),
+        EntryState::FulfilledToken { secret, .. } => {
+            let Ok(text) = std::str::from_utf8(&secret.0) else {
+                return error(500, "invalid_utf8_secret");
+            };
+            result.value = Some(text);
+            private_json(&result)
+        }
+        EntryState::Cancelled { .. } => status_response(id, "cancelled"),
+        _ => status_response(id, "pending"),
     }
 }
 
@@ -198,190 +297,185 @@ pub(crate) fn respond_pending(head: &Head<'_>, store: &SecretPromptStore) -> Res
     )
 }
 
-/// Handle `POST /v1/secrets/{id}/submit`.
-pub(crate) fn respond_submit(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
+fn check_action(head: &Head<'_>, id: &str) -> Result<(), Response> {
     if head.query.is_some() {
-        return error(400, "unexpected_query");
+        return Err(error(400, "unexpected_query"));
     }
     if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
+        return Err(error(400, "invalid_request_id"));
     }
-    if head.body.is_empty() {
-        return error(400, "invalid_json");
-    }
-    let val = match parse_strict(
-        head.body,
-        Limits {
-            max_bytes: MAX_SECRET_SUBMIT_BODY_BYTES,
-            ..Limits::default()
-        },
-    ) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_json"),
-    };
-    let raw: RawSecretSubmit = match serde_json::from_value(val) {
-        Ok(r) => r,
-        Err(_) => return error(400, "invalid_payload"),
-    };
-    if raw.value.is_empty() {
-        return error(400, "empty_secret");
-    }
-    let secret = SecretBuf::new(raw.value.into_bytes());
+    Ok(())
+}
 
-    let now_mono = Instant::now();
+pub(crate) fn respond_submit(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
+    respond_submit_guarded(head, id, store, &|| true)
+}
+
+pub(crate) fn respond_submit_guarded(
+    head: &Head<'_>,
+    id: &str,
+    store: &SecretPromptStore,
+    still_authorized: &dyn Fn() -> bool,
+) -> Response {
+    submit_with_writer(head, id, store, still_authorized, write_private_secret_file)
+}
+
+fn submit_with_writer(
+    head: &Head<'_>,
+    id: &str,
+    store: &SecretPromptStore,
+    still_authorized: &dyn Fn() -> bool,
+    write_file: impl FnOnce(&std::path::Path, &SecretBuf) -> std::io::Result<UnclaimedFile>,
+) -> Response {
+    if let Err(resp) = check_action(head, id) {
+        return resp;
+    }
+    let secret = match action::<RawSecretSubmit>(head.body, MAX_SECRET_SUBMIT_BODY_BYTES) {
+        Ok(raw) if !raw.value.0.is_empty() => raw.value,
+        Ok(_) => return error(400, "empty_secret"),
+        Err(resp) => return resp,
+    };
+    let mut reservation = [0u8; 16];
+    if getrandom::fill(&mut reservation).is_err() {
+        return error(500, "nonce_unavailable");
+    }
     let delivery = {
-        let mut guard = store
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SecretPromptStore::sweep_locked(&mut guard, now_mono);
-        let Some(entry) = guard.entries.get(id) else {
+        let mut guard = store.lock();
+        let Some(entry) = guard.entries.get_mut(id) else {
             return error(404, "secret_request_not_found");
         };
-        if !matches!(entry.state, EntryState::Pending) {
+        if !matches!(entry.state, EntryState::Pending) || entry.expired(Instant::now()) {
             return error(409, "secret_request_not_pending");
         }
+        if !still_authorized() || !(entry.active)() {
+            return error(403, "secret_request_denied");
+        }
+        entry.state = EntryState::Submitting { reservation };
         entry.meta.delivery
     };
 
-    match delivery {
+    let written = match delivery {
         DeliveryMode::File => {
-            let dir = store.resolved_temp_dir();
-            let path = match write_private_secret_file(&dir, &secret) {
-                Ok(p) => p,
-                Err(_) => return error(500, "secret_file_write_failed"),
-            };
-            // Drop & zeroize plaintext immediately after flushing to the private file.
+            let result = write_file(&store.temp_dir, &secret);
             drop(secret);
-            let mut guard = store
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.entries.get_mut(id) else {
-                let _ = fs::remove_file(&path);
-                return error(404, "secret_request_not_found");
-            };
-            if !matches!(entry.state, EntryState::Pending) {
-                let _ = fs::remove_file(&path);
-                return error(409, "secret_request_not_pending");
-            }
-            entry.state = EntryState::FulfilledFile {
-                file_path: path.to_string_lossy().into_owned(),
+            result.map(|file| EntryState::FulfilledFile {
+                file,
                 resolved_at: Instant::now(),
-            };
-            store.cv.notify_all();
-            json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": true,
-                    "status": "submitted",
-                    "request_id": id,
-                    "delivery": DeliveryMode::File.as_str(),
-                }),
-            )
+            })
         }
-        DeliveryMode::Token => {
-            let mut guard = store
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            SecretPromptStore::sweep_locked(&mut guard, Instant::now());
-            let Some(entry) = guard.entries.get_mut(id) else {
-                return error(404, "secret_request_not_found");
-            };
-            if !matches!(entry.state, EntryState::Pending) {
-                return error(409, "secret_request_not_pending");
-            }
-            entry.state = EntryState::FulfilledToken {
-                secret: Some(secret),
-                resolved_at: Instant::now(),
-            };
-            store.cv.notify_all();
-            json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": true,
-                    "status": "submitted",
-                    "request_id": id,
-                    "delivery": DeliveryMode::Token.as_str(),
-                }),
-            )
-        }
+        DeliveryMode::Token => Ok(EntryState::FulfilledToken {
+            secret,
+            resolved_at: Instant::now(),
+        }),
+    };
+    // A cancelled, expired, or stopped reservation can never be resurrected.
+    // The unclaimed file drops after the guard on every failed commit.
+    let mut guard = store.lock();
+    if guard.stopped {
+        return error(503, "daemon_shutting_down");
     }
-}
-
-/// Handle `POST /v1/secrets/{id}/cancel`.
-pub(crate) fn respond_cancel(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
-    }
-    if let Err(code) = parse_optional_empty_body(head.body) {
-        return error(400, code);
-    }
-    let now_mono = Instant::now();
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
     let Some(entry) = guard.entries.get_mut(id) else {
         return error(404, "secret_request_not_found");
     };
-    if !matches!(entry.state, EntryState::Pending) {
+    if !matches!(entry.state, EntryState::Submitting { reservation: current } if current == reservation)
+    {
         return error(409, "secret_request_not_pending");
     }
-    entry.state = EntryState::Cancelled {
-        resolved_at: Instant::now(),
+    if !still_authorized() || !(entry.active)() || Instant::now() >= entry.deadline {
+        entry.wake.notify_one();
+        guard.entries.remove(id);
+        return error(403, "secret_request_denied");
+    }
+    entry.state = match written {
+        Ok(state) => state,
+        Err(_) => {
+            entry.state = EntryState::Pending;
+            return error(500, "secret_file_write_failed");
+        }
     };
-    store.cv.notify_all();
+    entry.wake.notify_one();
+    drop(guard);
     json_response(
         200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "status": "cancelled",
-            "request_id": id,
-        }),
+        &json!({"schema_version": SCHEMA_VERSION, "ok": true,
+        "status": "submitted", "request_id": id, "delivery": delivery}),
     )
 }
 
-/// Handle `POST /v1/secrets/{id}/consume` for non-blocking (`wait: false`) callers.
+pub(crate) fn respond_cancel(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
+    respond_cancel_guarded(head, id, store, &|| true)
+}
+
+pub(crate) fn respond_cancel_guarded(
+    head: &Head<'_>,
+    id: &str,
+    store: &SecretPromptStore,
+    still_authorized: &dyn Fn() -> bool,
+) -> Response {
+    if let Err(resp) = check_action(head, id) {
+        return resp;
+    }
+    if let Err(resp) = action::<EmptyActionBody>(head.body, MAX_SECRET_ACTION_BODY_BYTES) {
+        return resp;
+    }
+    let mut guard = store.lock();
+    if !still_authorized() {
+        return error(403, "secret_request_denied");
+    }
+    let Some(entry) = guard.entries.get_mut(id) else {
+        return error(404, "secret_request_not_found");
+    };
+    if entry.expired(Instant::now()) || matches!(entry.state, EntryState::Cancelled { .. }) {
+        return error(409, "secret_request_not_pending");
+    }
+    let old = std::mem::replace(
+        &mut entry.state,
+        EntryState::Cancelled {
+            resolved_at: Instant::now(),
+        },
+    );
+    entry.wake.notify_one();
+    drop(guard);
+    drop(old);
+    json_response(
+        200,
+        &json!({"schema_version": SCHEMA_VERSION, "ok": true,
+        "status": "cancelled", "request_id": id}),
+    )
+}
+
 pub(crate) fn respond_consume(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
+    if !machine_headers(head) {
+        return error(403, "local_bearer_required");
     }
-    if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
+    if let Err(resp) = check_action(head, id) {
+        return resp;
     }
-    if let Err(code) = parse_optional_empty_body(head.body) {
-        return error(400, code);
-    }
-    let now_mono = Instant::now();
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
+    let claim = match action::<RawClaim>(head.body, MAX_SECRET_ACTION_BODY_BYTES) {
+        Ok(raw) => raw.claim,
+        Err(resp) => return resp,
+    };
+    let mut guard = store.lock();
     let Some(entry) = guard.entries.get(id) else {
         return error(404, "secret_request_not_found");
     };
-    if matches!(entry.state, EntryState::Pending) {
-        return json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": id,
-            }),
-        );
+    let DeliveryOwner::Polling { claim_digest } = &entry.owner else {
+        return error(403, "secret_claim_denied");
+    };
+    if !crate::bearer::digest_eq(claim_digest, &claim.0) {
+        return error(403, "secret_claim_denied");
     }
-    let removed = guard.entries.remove(id).expect("checked entry exists");
+    drop(claim);
+    if !(entry.active)() || entry.expired(Instant::now()) {
+        let expired = guard.entries.remove(id);
+        drop(guard);
+        drop(expired);
+        return error(404, "secret_request_not_found");
+    }
+    if entry.state.unresolved() {
+        return status_response(id, "pending");
+    }
+    let entry = guard.entries.remove(id).unwrap();
     drop(guard);
-    entry_to_response(id, removed)
+    entry_to_response(id, entry)
 }

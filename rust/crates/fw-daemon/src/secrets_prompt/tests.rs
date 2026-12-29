@@ -4,6 +4,7 @@ use crate::{
     storage::tests::temp_root,
 };
 use serde_json::Value;
+use std::fs;
 use std::sync::Arc;
 
 const TEST_TOKEN: &str = "secrets-prompt-test-token-1234567890abcdef";
@@ -46,6 +47,7 @@ fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
     assert_eq!(create_resp.status, 200);
     let created: Value = serde_json::from_slice(&create_resp.body).unwrap();
     assert_eq!(created["status"], "pending");
+    let claim = json!({"claim":created["claim"]}).to_string();
     let req_id = created["request_id"].as_str().unwrap().to_owned();
     assert!(is_valid_request_id(&req_id));
 
@@ -95,7 +97,7 @@ fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
 
     // 5. Consume delivers file_path and removes entry (one-shot)
     let consume_resp = route_with_secrets_prompt(
-        &auth_post(&format!("/v1/secrets/{req_id}/consume"), ""),
+        &auth_post(&format!("/v1/secrets/{req_id}/consume"), &claim),
         &snap,
         &store,
         Some(&token),
@@ -117,7 +119,7 @@ fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
 
     // Second consume fails with 404
     let second = route_with_secrets_prompt(
-        &auth_post(&format!("/v1/secrets/{req_id}/consume"), ""),
+        &auth_post(&format!("/v1/secrets/{req_id}/consume"), &claim),
         &snap,
         &store,
         Some(&token),
@@ -198,10 +200,8 @@ fn token_delivery_is_one_shot_and_cancel_wakes_waiter() {
         Some(&token),
         Utc::now(),
     );
-    let cancel_id = serde_json::from_slice::<Value>(&create_cancel.body).unwrap()["request_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let created: Value = serde_json::from_slice(&create_cancel.body).unwrap();
+    let cancel_id = created["request_id"].as_str().unwrap().to_owned();
     let cancel_resp = route_with_secrets_prompt(
         &auth_post(&format!("/v1/secrets/{cancel_id}/cancel"), "{}"),
         &snap,
@@ -211,7 +211,10 @@ fn token_delivery_is_one_shot_and_cancel_wakes_waiter() {
     );
     assert_eq!(cancel_resp.status, 200);
     let consumed_cancel = route_with_secrets_prompt(
-        &auth_post(&format!("/v1/secrets/{cancel_id}/consume"), ""),
+        &auth_post(
+            &format!("/v1/secrets/{cancel_id}/consume"),
+            &json!({"claim":created["claim"]}).to_string(),
+        ),
         &snap,
         &store,
         Some(&token),
@@ -334,3 +337,5 @@ fn enforces_auth_validation_and_redacts_secret_in_metadata() {
     let raw_text = String::from_utf8(req_resp.body).unwrap();
     assert!(!raw_text.contains(&leaked));
 }
+
+mod hardening;

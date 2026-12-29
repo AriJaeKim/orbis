@@ -6,9 +6,9 @@
 //! echoes secret values in errors.
 #![forbid(unsafe_code)]
 
-use crate::strict_json::{parse_strict_bytes, MAX_FILE_JSON_DEPTH};
 use crate::tools::rag_search::{load_local_api, LocalApiEndpoint, CONNECT_TIMEOUT_MS};
 use crate::tools::{append_only_annotations, BadArguments, ToolOutput};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -31,8 +31,6 @@ pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Extra socket grace period beyond `timeout_secs` so daemon timeout returns cleanly.
 const SOCKET_GRACE_SECS: u64 = 5;
-/// Non-blocking request timeout budget in seconds.
-const NON_BLOCKING_TIMEOUT_SECS: u64 = 5;
 /// Maximum HTTP response header section size in bytes.
 const MAX_HTTP_HEADERS_BYTES: usize = 16_384;
 /// Maximum HTTP response body size in bytes (128 KiB).
@@ -97,7 +95,7 @@ impl DaemonError {
 pub fn descriptor() -> Value {
     json!({
         "name": TOOL_NAME,
-        "description": "Prompt the user via the Fleet Watch UI modal for a sensitive value (password, token, PIN, pairing code) without logging or persisting it in chat history. Supports user-only temp file or one-shot token delivery.",
+        "description": "Wait for sensitive input in the Fleet Watch UI. Returns a user-only file path. Never copy the file contents into chat.",
         "annotations": append_only_annotations(),
         "inputSchema": {
             "type": "object",
@@ -128,7 +126,8 @@ pub fn descriptor() -> Value {
                 },
                 "wait": {
                     "type": "boolean",
-                    "description": "Wait for user response before returning (default true)."
+                    "enum": [true],
+                    "description": "MCP supports blocking file delivery only."
                 }
             }
         }
@@ -213,9 +212,8 @@ pub fn parse_args(args: &Map<String, Value>) -> Result<RequestSecretArgs, BadArg
 
     let wait = match args.get("wait") {
         None => true,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| BadArguments("wait must be a boolean".to_owned()))?,
+        Some(Value::Bool(true)) => true,
+        _ => return Err(BadArguments("wait must be true for MCP".to_owned())),
     };
 
     Ok(RequestSecretArgs {
@@ -228,9 +226,12 @@ pub fn parse_args(args: &Map<String, Value>) -> Result<RequestSecretArgs, BadArg
 }
 
 /// Handle one `tools/call` for `request_secret`.
-pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
+pub fn handle_call(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, BadArguments> {
     let parsed = parse_args(args)?;
-    let endpoint = match load_local_api(skill_dir) {
+    let mut endpoint = match load_local_api(skill_dir) {
         Ok(ep) => ep,
         Err(reason) => {
             return Ok(ToolOutput {
@@ -243,12 +244,39 @@ pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOu
             });
         }
     };
-    let budget = if parsed.wait {
-        Duration::from_secs(parsed.timeout_secs.saturating_add(SOCKET_GRACE_SECS))
-    } else {
-        Duration::from_secs(NON_BLOCKING_TIMEOUT_SECS)
-    };
-    Ok(execute_request_secret(&endpoint, &parsed, budget))
+    let budget = Duration::from_secs(parsed.timeout_secs.saturating_add(SOCKET_GRACE_SECS));
+    let output = execute_request_secret(&endpoint, &parsed, budget);
+    drop(Sensitive(std::mem::take(&mut endpoint.token).into_bytes()));
+    Ok(output)
+}
+
+// Neither claims nor token values are part of the MCP wire contract. Reject
+// them at the field name without deserializing their content into a Value.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileReply {
+    schema_version: u8,
+    ok: bool,
+    status: String,
+    request_id: String,
+    delivery: Option<String>,
+    file_path: Option<String>,
+}
+
+struct Sensitive(Vec<u8>);
+
+impl Drop for Sensitive {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+fn failure(reason: &str) -> ToolOutput {
+    ToolOutput {
+        payload: json!({"available":false, "status":"error", "reason":reason}),
+        is_error: true,
+    }
 }
 
 /// Execute `request_secret` against a validated loopback endpoint.
@@ -258,14 +286,10 @@ pub fn execute_request_secret(
     timeout: Duration,
 ) -> ToolOutput {
     if !endpoint.addr.ip().is_loopback() {
-        return ToolOutput {
-            payload: json!({
-                "available": false,
-                "status": "error",
-                "reason": "non_loopback_endpoint",
-            }),
-            is_error: true,
-        };
+        return failure("non_loopback_endpoint");
+    }
+    if !args.wait {
+        return failure("blocking_file_required");
     }
 
     let mut body_map = Map::new();
@@ -283,104 +307,35 @@ pub fn execute_request_secret(
 
     let deadline = Instant::now() + timeout;
     let resp = match loopback_post(endpoint, SECRETS_REQUEST_PATH, &body, deadline) {
-        Ok(v) => v,
-        Err(err) => {
-            return ToolOutput {
-                payload: json!({
-                    "available": false,
-                    "status": "error",
-                    "reason": err.reason(),
-                }),
-                is_error: true,
-            };
-        }
+        Ok(reply) => reply,
+        Err(err) => return failure(err.reason()),
     };
-
-    let status = resp
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let request_id = resp
-        .get("request_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
-    match status {
-        "fulfilled" => {
-            let delivery = resp
-                .get("delivery")
-                .and_then(Value::as_str)
-                .unwrap_or(args.delivery.as_str());
-            let mut out = Map::new();
-            out.insert("available".to_owned(), Value::Bool(true));
-            out.insert("status".to_owned(), Value::String("fulfilled".to_owned()));
-            if let Some(id) = request_id {
-                out.insert("request_id".to_owned(), Value::String(id));
-            }
-            out.insert("delivery".to_owned(), Value::String(delivery.to_owned()));
-            if delivery == "file" {
-                let Some(path) = resp.get("file_path").and_then(Value::as_str) else {
-                    return ToolOutput {
-                        payload: json!({
-                            "available": false,
-                            "status": "error",
-                            "reason": "missing_file_path",
-                        }),
-                        is_error: true,
-                    };
-                };
-                out.insert("file_path".to_owned(), Value::String(path.to_owned()));
-            } else {
-                return ToolOutput {
-                    payload: json!({
-                        "available": false,
-                        "status": "error",
-                        "reason": "unsupported_plaintext_delivery",
-                    }),
-                    is_error: true,
-                };
-            }
+    let valid_id = resp.request_id.strip_prefix("sec_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if resp.schema_version != 1 || !valid_id {
+        return failure("invalid_daemon_response");
+    }
+    match (
+        resp.status.as_str(),
+        resp.ok,
+        resp.delivery.as_deref(),
+        resp.file_path,
+    ) {
+        ("fulfilled", true, Some("file"), Some(path))
+            if Path::new(&path).is_absolute() && !path.chars().any(char::is_control) =>
+        {
             ToolOutput {
-                payload: Value::Object(out),
+                payload: json!({"available":true, "status":"fulfilled", "request_id":resp.request_id,
+                    "delivery":"file", "file_path":path}),
                 is_error: false,
             }
         }
-        "pending" => {
-            let mut out = Map::new();
-            out.insert("available".to_owned(), Value::Bool(true));
-            out.insert("status".to_owned(), Value::String("pending".to_owned()));
-            if let Some(id) = request_id {
-                out.insert("request_id".to_owned(), Value::String(id));
-            }
-            out.insert(
-                "delivery".to_owned(),
-                Value::String(args.delivery.as_str().to_owned()),
-            );
-            if let Some(exp) = resp.get("expires_at").and_then(Value::as_str) {
-                out.insert("expires_at".to_owned(), Value::String(exp.to_owned()));
-            }
-            ToolOutput {
-                payload: Value::Object(out),
-                is_error: false,
-            }
-        }
-        "cancelled" | "timed_out" => ToolOutput {
-            payload: json!({
-                "available": true,
-                "status": status,
-                "request_id": request_id,
-                "reason": status,
-            }),
+        (status @ ("cancelled" | "timed_out"), false, None, None) => ToolOutput {
+            payload: json!({"available":true, "status":status, "request_id":resp.request_id, "reason":status}),
             is_error: true,
         },
-        _ => ToolOutput {
-            payload: json!({
-                "available": false,
-                "status": "error",
-                "reason": "invalid_daemon_response",
-            }),
-            is_error: true,
-        },
+        _ => failure("invalid_daemon_response"),
     }
 }
 
@@ -389,7 +344,7 @@ fn loopback_post(
     route: &str,
     body: &str,
     deadline: Instant,
-) -> Result<Value, DaemonError> {
+) -> Result<FileReply, DaemonError> {
     if !endpoint.addr.ip().is_loopback() {
         return Err(DaemonError::Unreachable);
     }
@@ -409,8 +364,8 @@ fn loopback_post(
         .map_err(|_| DaemonError::Timeout)?;
 
     let run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
-    let run_id =
-        super::delegate_lineage::run_id_header(run_id.as_deref()).ok_or(DaemonError::InvalidRunId)?;
+    let run_id = super::delegate_lineage::run_id_header(run_id.as_deref())
+        .ok_or(DaemonError::InvalidRunId)?;
     let trace_headers = fw_core::trace_context::mcp_headers();
     let request = format!(
         "POST {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\n\
@@ -420,16 +375,24 @@ fn loopback_post(
         body.len(),
         body
     );
+    let request = Sensitive(request.into_bytes());
     stream
-        .write_all(request.as_bytes())
+        .write_all(&request.0)
         .and_then(|()| stream.flush())
         .map_err(|_| DaemonError::Timeout)?;
 
+    drop(request);
     read_http_json_response(&mut stream, deadline)
 }
 
-fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, DaemonError> {
-    let mut received = Vec::new();
+fn read_http_json_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<FileReply, DaemonError> {
+    let mut buffer = Sensitive(Vec::with_capacity(
+        MAX_HTTP_HEADERS_BYTES + MAX_HTTP_RESPONSE_BYTES + 2 * HTTP_READ_CHUNK_BYTES,
+    ));
+    let received = &mut buffer.0;
     let header_end = loop {
         if let Some(pos) = received
             .windows(HTTP_HEADER_TERMINATOR.len())
@@ -440,7 +403,7 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
         if received.len() >= MAX_HTTP_HEADERS_BYTES {
             return Err(DaemonError::InvalidResponse);
         }
-        if !read_more(stream, deadline, &mut received, HTTP_READ_CHUNK_BYTES)? {
+        if !read_more(stream, deadline, received, HTTP_READ_CHUNK_BYTES)? {
             return Err(DaemonError::InvalidResponse);
         }
     };
@@ -501,7 +464,7 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
             }
             while received.len() < end {
                 let remaining = end - received.len();
-                if !read_more(stream, deadline, &mut received, remaining)? {
+                if !read_more(stream, deadline, received, remaining)? {
                     return Err(DaemonError::InvalidResponse);
                 }
             }
@@ -510,7 +473,7 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
         None => {
             let max_total = header_end + MAX_HTTP_RESPONSE_BYTES;
             while received.len() <= max_total {
-                if !read_more(stream, deadline, &mut received, HTTP_READ_CHUNK_BYTES)? {
+                if !read_more(stream, deadline, received, HTTP_READ_CHUNK_BYTES)? {
                     break;
                 }
             }
@@ -521,7 +484,10 @@ fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Result<
         }
     };
 
-    parse_strict_bytes(body_slice, MAX_FILE_JSON_DEPTH).map_err(|_| DaemonError::InvalidResponse)
+    if body_slice.trim_ascii_start().first() != Some(&b'{') {
+        return Err(DaemonError::InvalidResponse);
+    }
+    serde_json::from_slice(body_slice).map_err(|_| DaemonError::InvalidResponse)
 }
 
 fn read_more(
@@ -537,164 +503,14 @@ fn read_more(
     stream
         .set_read_timeout(Some(remaining))
         .map_err(|_| DaemonError::Timeout)?;
-    let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
-    let cap = limit.min(chunk.len());
+    let start = bytes.len();
+    bytes.resize(start + limit.min(HTTP_READ_CHUNK_BYTES), 0);
     let count = stream
-        .read(&mut chunk[..cap])
+        .read(&mut bytes[start..])
         .map_err(|_| DaemonError::Timeout)?;
-    if count == 0 {
-        return Ok(false);
-    }
-    bytes.extend_from_slice(&chunk[..count]);
-    Ok(true)
+    bytes.truncate(start + count);
+    Ok(count > 0)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-
-    fn spawn_stub_daemon(status_line: &'static str, body: String) -> SocketAddr {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(n) = stream.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    req_buf.extend_from_slice(&chunk[..n]);
-                    if let Some(hdr_end) = req_buf
-                        .windows(4)
-                        .position(|w| w == b"\r\n\r\n")
-                        .map(|p| p + 4)
-                    {
-                        let hdr_str = std::str::from_utf8(&req_buf[..hdr_end]).unwrap_or("");
-                        let cl = hdr_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if req_buf.len() >= hdr_end + cl {
-                            break;
-                        }
-                    }
-                }
-                let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-            }
-        });
-        addr
-    }
-
-    #[test]
-    fn descriptor_and_arg_validation() {
-        let desc = descriptor();
-        assert_eq!(desc["name"], TOOL_NAME);
-        assert_eq!(desc["annotations"]["readOnlyHint"], false);
-        assert_eq!(desc["annotations"]["destructiveHint"], false);
-        assert_eq!(desc["inputSchema"]["additionalProperties"], false);
-
-        // Missing label
-        assert!(parse_args(&Map::new()).is_err());
-
-        // Unknown argument
-        let mut unknown = Map::new();
-        unknown.insert("label".into(), json!("Token"));
-        unknown.insert("extra".into(), json!(true));
-        assert!(parse_args(&unknown).is_err());
-
-        // Bad delivery
-        let mut bad_del = Map::new();
-        bad_del.insert("label".into(), json!("Token"));
-        bad_del.insert("delivery".into(), json!("env"));
-        assert!(parse_args(&bad_del).is_err());
-
-        // Bad timeout
-        let mut bad_to = Map::new();
-        bad_to.insert("label".into(), json!("Token"));
-        bad_to.insert("timeout_secs".into(), json!(0));
-        assert!(parse_args(&bad_to).is_err());
-
-        // Valid minimal args
-        let mut ok_map = Map::new();
-        ok_map.insert("label".into(), json!("Sudo password"));
-        let parsed = parse_args(&ok_map).unwrap();
-        assert_eq!(parsed.label, "Sudo password");
-        assert_eq!(parsed.delivery, DeliveryMode::File);
-        assert_eq!(parsed.timeout_secs, DEFAULT_TIMEOUT_SECS);
-        assert!(parsed.wait);
-    }
-
-    #[test]
-    fn loopback_roundtrip_handles_file_token_cancelled_and_non_loopback() {
-        // Non-loopback rejected fail-closed
-        let bad_ep = LocalApiEndpoint {
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080),
-            token: "a".repeat(40),
-        };
-        let args = RequestSecretArgs {
-            label: "API key".into(),
-            hint: None,
-            delivery: DeliveryMode::File,
-            timeout_secs: 30,
-            wait: true,
-        };
-        let rejected = execute_request_secret(&bad_ep, &args, Duration::from_secs(2));
-        assert!(rejected.is_error);
-        assert_eq!(rejected.payload["reason"], "non_loopback_endpoint");
-
-        // File delivery fulfilled
-        let addr_file = spawn_stub_daemon(
-            "200 OK",
-            json!({
-                "schema_version": 1,
-                "ok": true,
-                "status": "fulfilled",
-                "request_id": "sec_0123456789abcdef0123456789abcdef",
-                "delivery": "file",
-                "file_path": "/tmp/fw-secret-test.tmp"
-            })
-            .to_string(),
-        );
-        let ep_file = LocalApiEndpoint {
-            addr: addr_file,
-            token: "b".repeat(40),
-        };
-        let out_file = execute_request_secret(&ep_file, &args, Duration::from_secs(2));
-        assert!(!out_file.is_error);
-        assert_eq!(out_file.payload["status"], "fulfilled");
-        assert_eq!(out_file.payload["file_path"], "/tmp/fw-secret-test.tmp");
-
-        // Cancelled status
-        let addr_cancel = spawn_stub_daemon(
-            "200 OK",
-            json!({
-                "schema_version": 1,
-                "ok": false,
-                "status": "cancelled",
-                "request_id": "sec_0123456789abcdef0123456789abcdef"
-            })
-            .to_string(),
-        );
-        let ep_cancel = LocalApiEndpoint {
-            addr: addr_cancel,
-            token: "c".repeat(40),
-        };
-        let out_cancel = execute_request_secret(&ep_cancel, &args, Duration::from_secs(2));
-        assert!(out_cancel.is_error);
-        assert_eq!(out_cancel.payload["status"], "cancelled");
-    }
-}
+mod tests;

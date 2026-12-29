@@ -122,6 +122,7 @@ impl Daemon {
         let (head, body) = self.send("POST", "/v1/secrets/request", "", &body.to_string());
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["claim"].as_str().unwrap().len(), 64);
         body["request_id"].as_str().unwrap().to_owned()
     }
 
@@ -521,7 +522,7 @@ fn o6_a_closed_secret_request_leaves_the_set() {
     let second = daemon.secret("second");
     let mut frames = daemon.open("", None);
     assert_eq!(ids(&frames.open_requests()["secrets"], "request_id"), [&first, &second].map(String::from));
-    let (head, _) = daemon.send("POST", &format!("/v1/secrets/{first}/cancel"), "", "");
+    let (head, _) = daemon.send("POST", &format!("/v1/secrets/{first}/cancel"), "", "{}");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(ids(&frames.open_requests()["secrets"], "request_id"), [second]);
 }
