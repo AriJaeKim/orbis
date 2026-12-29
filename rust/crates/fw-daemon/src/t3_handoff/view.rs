@@ -53,8 +53,8 @@ impl ViewCache {
     pub(crate) fn selected(
         query: Option<&str>,
         snapshot: impl FnOnce() -> Option<Value>,
-    ) -> std::result::Result<Option<Value>, crate::http::Response> {
-        use crate::http::schedule_dispatch::ReadView;
+    ) -> std::result::Result<Option<Value>, fw_http_proto::Response> {
+        use crate::read_view::ReadView;
         let mode = ReadView::parse(query, &["local_node", "checkpoints", "threads"])?;
         Ok(snapshot().map(|mut value| {
             if matches!(mode, ReadView::Summary) {

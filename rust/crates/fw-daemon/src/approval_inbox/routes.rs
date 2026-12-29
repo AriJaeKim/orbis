@@ -1,6 +1,6 @@
 //! `/v1/approvals` HTTP handlers over [`ApprovalInboxStore`], ready for route hookup.
 use super::*;
-use crate::http::schedule_dispatch::ReadView;
+use crate::read_view::ReadView;
 use fw_http_proto::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 
 pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
