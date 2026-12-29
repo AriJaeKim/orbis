@@ -105,6 +105,7 @@ impl ThreadStore {
                 bookmark_sha256: None,
                 prior_bookmark_sha256: prior.map(str::to_owned),
                 lost_after: Some(earliest.unwrap_or_else(|| source.to_owned())),
+                reset_attempts: previous.as_ref().map_or(1, |p| p.attempts().saturating_add(1)),
                 recorded_at: now,
             });
             Ok(())
@@ -132,7 +133,7 @@ impl ThreadStore {
         &self,
         key: &ThreadKey,
         digest: Option<&str>,
-        pending: Option<PendingT3Context>,
+        queued_run: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
@@ -140,7 +141,7 @@ impl ThreadStore {
             Some(sha) => match self.verify_t3_snapshot(key, sha) {
                 Ok(_) => Some(sha),
                 // A concurrent save already superseded this queued snapshot.
-                Err(StoreError::HistoryChanged) if pending.is_some() => None,
+                Err(StoreError::HistoryChanged) if queued_run.is_some() => None,
                 Err(err) => return Err(err),
             },
             None => None,
@@ -151,19 +152,34 @@ impl ThreadStore {
                 p.runtime.last_bookmark_sha = Some(sha.to_owned());
                 p.runtime.last_bookmark_warning = None;
             }
-            p.pending_t3_context = pending;
+            if let Some(sha) = digest {
+                p.pending_t3_context = queued_run.map(|run| PendingT3Context {
+                    run_id: Some(run.to_owned()),
+                    bookmark_sha256: Some(sha.to_owned()),
+                    prior_bookmark_sha256: None,
+                    lost_after: None,
+                    reset_attempts: 0,
+                    recorded_at: now,
+                });
+            } else {
+                // Attach the receipt to the exact boundary persisted before send.
+                let pending = p.pending_t3_context.as_mut()
+                    .filter(|p| p.run_id.is_none() && p.bookmark_sha256.is_none() && p.recorded_at == now)
+                    .ok_or(StoreError::HistoryChanged)?;
+                pending.run_id = queued_run.map(str::to_owned);
+            }
             Ok(())
         })?;
         Ok(())
     }
 
     /// A manual save may have superseded either action since submission. Settle
-    /// only the inspected receipt. `started` names the run that began the context.
+    /// only the inspected receipt. `started` identifies the run and its boundary.
     pub(crate) fn reconcile_t3_submission(
         &self,
         key: &ThreadKey,
         pending: &PendingT3Context,
-        started: Option<&str>,
+        started: Option<(&str, DateTime<Utc>)>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
@@ -182,12 +198,14 @@ impl ThreadStore {
             return Ok(());
         }
         self.edit_profile_locked(key, now, |p| {
-            // Dropping a queued retry says nothing about an earlier lost reset.
-            p.pending_t3_context = p
-                .pending_t3_context
-                .take()
-                .filter(|p| started.is_none() && p.run_id.is_some() && p.lost_after.is_some())
-                .map(|p| PendingT3Context { run_id: None, ..p });
+            // Only a first-attempt cancellation settles the whole reset.
+            p.pending_t3_context = (started.is_none() && pending.run_id.is_some()
+                && pending.attempts() > 1)
+                .then(|| PendingT3Context {
+                    run_id: None,
+                    reset_attempts: pending.attempts(),
+                    ..pending.clone()
+                });
             Ok(())
         })?;
         Ok(())
@@ -202,7 +220,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        self.confirm_t3_clear_locked(key, restore, prior, run, now)?
+        self.confirm_t3_clear_locked(key, restore, prior, (run, now), now)?
             .then_some(())
             .ok_or(StoreError::HistoryChanged)
     }
@@ -213,7 +231,7 @@ impl ThreadStore {
         key: &ThreadKey,
         restore: Option<&str>,
         prior: Option<&str>,
-        run: &str,
+        run: (&str, DateTime<Utc>),
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
         let current = self.load_bookmark_locked(key)?;
@@ -257,14 +275,16 @@ impl ThreadStore {
         &self,
         key: &ThreadKey,
         now: DateTime<Utc>,
-        t3_run: Option<&str>,
+        t3_run: Option<(&str, DateTime<Utc>)>,
     ) -> Result<(), StoreError> {
         let marker = crate::threads::ThreadRecord::reset_marker();
         let input = BookmarkInput::summary(BookmarkSource::Manual, &marker);
-        let tx = self.stage_clear_bookmark(key, 0, input, now, default_bookmark_writer)?;
+        let saved_at = t3_run.map_or(now, |(_, boundary)| boundary);
+        let tx = self.stage_clear_bookmark(key, 0, input, saved_at, default_bookmark_writer)?;
         let warning = tx.warning.clone();
+        let run_id = t3_run.map(|(id, _)| id);
         if let Err(err) =
-            self.record_clear_locked(key, now, &tx.verified.bookmark, false, warning, t3_run)
+            self.record_clear_locked(key, now, &tx.verified.bookmark, false, warning, run_id)
         {
             tx.rollback()?;
             return Err(err);

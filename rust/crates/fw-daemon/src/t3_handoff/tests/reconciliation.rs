@@ -306,9 +306,9 @@ fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text()
     let dir = TempDir::new("transfer-queued-reset");
     let root = dir.path();
     let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
-    db.execute_batch(r#"CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,status,ordinal,payload_json);
+    db.execute_batch(r#"CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,status,ordinal,payload_json,completed_at);
         CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json,run_id);
-        INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','before','completed',1,'{}');
+        INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','before','completed',1,'{}',NULL);
         INSERT INTO orchestration_v2_projection_messages VALUES
             ('m1','mcp:launch:example','assistant',1,'{"text":"old reply"}','before'),
             ('m2','mcp:launch:example','assistant',2,'{"text":"unattributed reply"}',NULL);"#).unwrap();
@@ -318,15 +318,12 @@ fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text()
     let input: ThreadBookmarkSaveRequest =
         serde_json::from_value(serde_json::json!({"summary":"old notes"})).unwrap();
     let old = store.save_bookmark(&key, input.into(), now).unwrap();
-    let pending = crate::threads::profile::PendingT3Context {
-        run_id: Some("queued".into()), bookmark_sha256: None,
-        prior_bookmark_sha256: Some(old.bookmark.content_sha256), lost_after: None, recorded_at: now,
-    };
-    store.retain_t3_submission(&key, None, Some(pending), now).unwrap();
+    store.begin_t3_reset(&key, Some(&old.bookmark.content_sha256), "m2", now).unwrap();
+    store.retain_t3_submission(&key, None, Some("queued"), now).unwrap();
     let mut checkpoint = release().checkpoint;
     assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
     db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES
-        ('mcp:launch:example','queued','completed',2,'{}')").unwrap();
+        ('mcp:launch:example','queued','completed',2,'{}',NULL)").unwrap();
     let prompt = store.try_lock_thread_prompt(key.as_str()).unwrap().unwrap();
     assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
     assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_some());
@@ -352,7 +349,7 @@ fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text()
     ] {
         db.execute_batch(&format!("INSERT INTO orchestration_v2_projection_messages VALUES {rows};
             DELETE FROM orchestration_v2_projection_runs WHERE run_id='after';
-            INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','after','completed',3,'{{}}')")).unwrap();
+            INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','after','completed',3,'{{}}',NULL)")).unwrap();
         let mut later = release().checkpoint;
         prefer_bookmark(root, root, &mut later).unwrap();
         assert_eq!(later.handoff_summary, expected);

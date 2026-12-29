@@ -1,8 +1,7 @@
 //! Read-only SQLite scanner for T3 threads with queued `freshContext=true` restores.
 use super::{CandidateTurn, WatchdogConfig, elapsed_secs};
-use crate::t3_chat::{sendable, valid};
+use crate::t3_chat::{parse_json_timestamp_ms, parse_sql_timestamp_ms, sendable, valid};
 use crate::t3_pending::{Interaction, interaction};
-use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
@@ -10,10 +9,6 @@ use std::{collections::HashSet, path::Path};
 const MAX_CANDIDATE_THREADS_PER_TICK: usize = 32;
 const MAX_QUEUED_ROWS_PER_SCAN: i64 = 256;
 const MAX_CHECKPOINT_ID_BYTES: usize = 256;
-/// Minimum accepted integer epoch-millisecond timestamp (`1e11` ms, ~1973-03-03).
-/// Rejects smaller integers (such as Unix seconds) fail-closed so seconds are
-/// never misread as milliseconds.
-const MIN_EPOCH_MS: i64 = 100_000_000_000;
 
 // Keep the full sort key between ticks. An offset would skip restores when
 // earlier rows finish, and a timestamp alone would skip ties.
@@ -380,38 +375,10 @@ fn extract_checkpoint_id(payload: &Value) -> Option<String> {
     .map(str::to_owned)
 }
 
-fn parse_json_timestamp_ms(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        return epoch_ms(n);
-    }
-    parse_str_timestamp_ms(val.as_str()?.trim())
-}
-
-fn parse_sql_timestamp_ms(val: &SqlValue) -> Option<i64> {
-    match val {
-        SqlValue::Integer(n) => epoch_ms(*n),
-        SqlValue::Text(s) => parse_str_timestamp_ms(s.trim()),
-        _ => None,
-    }
-}
-
-fn parse_str_timestamp_ms(raw: &str) -> Option<i64> {
-    if raw.is_empty() {
-        return None;
-    }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-        .or_else(|| raw.parse::<i64>().ok().and_then(epoch_ms))
-}
-
-fn epoch_ms(n: i64) -> Option<i64> {
-    (n >= MIN_EPOCH_MS).then_some(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::t3_chat::MIN_EPOCH_MS;
     use crate::t3_chat::stuck_turn_watchdog::{
         MS_PER_SEC, run_pass_with,
         tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},

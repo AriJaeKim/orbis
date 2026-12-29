@@ -135,7 +135,7 @@ fn lost_runs(
     after: &str,
 ) -> rusqlite::Result<Vec<(Option<String>, RunState)>> {
     db.prepare(
-        &format!("SELECT {RUN_EVIDENCE},m.run_id FROM orchestration_v2_projection_messages s
+        &format!("SELECT DISTINCT {RUN_EVIDENCE},m.run_id FROM orchestration_v2_projection_messages s
          JOIN orchestration_v2_projection_messages m ON m.thread_id=s.thread_id
              AND m.created_at>=s.created_at AND m.message_id!=s.message_id
          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id AND r.thread_id=m.thread_id
@@ -145,6 +145,32 @@ fn lost_runs(
     )?
     .query_map(params![id, after, CLEAN_PROMPT], |row| Ok((row.get(2)?, run_state(row)?)))?
     .collect()
+}
+
+// Use the same projection snapshot that proved the run started. Reconciliation
+// can happen long after the first reply in the new context.
+fn reset_time(db: &Connection, id: &str, run: &str) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    db.query_row(
+        "SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.startedAt') END,
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.workStartedAt') END,
+                (SELECT min(m.created_at) FROM orchestration_v2_projection_messages m
+                 WHERE m.thread_id=?1 AND m.run_id=?2 AND m.role='user'),
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.createdAt') END,
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.completedAt') END,
+                completed_at
+         FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND run_id=?2",
+        params![id, run],
+        |row| {
+            for index in 0..row.as_ref().column_count() {
+                if let Some(time) = parse_sql_timestamp_ms(&row.get(index)?)
+                    .and_then(DateTime::from_timestamp_millis)
+                {
+                    return Ok(Some(time));
+                }
+            }
+            Ok(None)
+        },
+    )
 }
 
 // Reconcile on the next operator action or checkpoint, including after a daemon
@@ -159,11 +185,6 @@ pub(super) fn reconcile(
 ) -> Result<(), Response> {
     let uncertain = || error(502, "t3_context_unconfirmed");
     let queued = || error(409, "t3_context_queued");
-    let settle = |pending: &PendingT3Context, started: Option<&str>| {
-        store
-            .reconcile_t3_submission(key, pending, started, now)
-            .map_err(|_| uncertain())
-    };
     let load = || {
         store
             .load_bookmark_with_profile(key)
@@ -174,6 +195,17 @@ pub(super) fn reconcile(
         return Ok(());
     };
     let db = open(dir).map_err(unavailable)?;
+    let settle = |pending: &PendingT3Context, started: Option<&str>| {
+        let boundary = match started {
+            Some(run) if pending.bookmark_sha256.is_none() => reset_time(&db, id, run)
+                .map_err(unavailable)?
+                .unwrap_or(pending.recorded_at),
+            _ => now,
+        };
+        store
+            .reconcile_t3_submission(key, pending, started.map(|run| (run, boundary)), now)
+            .map_err(|_| uncertain())
+    };
     if let Some(run) = &pending.run_id {
         let state = db
             .query_row(
@@ -222,7 +254,10 @@ pub(super) fn reconcile(
     }) {
         return Err(queued());
     }
-    if !runs.is_empty() && runs.iter().all(|(_, state)| *state == RunState::NeverStarted) {
+    // A pruned prompt must not let one cancelled retry speak for earlier runs.
+    if runs.len() >= pending.attempts()
+        && runs.iter().all(|(_, state)| *state == RunState::NeverStarted)
+    {
         return settle(pending, None);
     }
     Ok(())
@@ -354,15 +389,8 @@ fn start_with(
             Ok(())
         }
         Ok(Submission::Queued(run)) => {
-            let pending = PendingT3Context {
-                run_id: Some(run),
-                bookmark_sha256: digest.map(str::to_owned),
-                prior_bookmark_sha256: prior,
-                lost_after: previous.and_then(|p| p.lost_after),
-                recorded_at: now,
-            };
             store
-                .retain_t3_submission(key, digest, Some(pending), now)
+                .retain_t3_submission(key, digest, Some(&run), now)
                 .map_err(|_| uncertain())?;
             Err(error(409, "t3_context_queued"))
         }

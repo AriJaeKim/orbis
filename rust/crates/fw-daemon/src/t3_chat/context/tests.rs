@@ -690,3 +690,96 @@ fn pruned_reset_uses_its_message_then_the_persisted_clear_time() {
         CASE WHEN message_id='m4' THEN 4070908800000 ELSE 978307200000 END").unwrap();
     assert_eq!(export(&dir).unwrap().handoff_summary, "new work");
 }
+
+fn interrupted_reset() -> (TempDir, Connection, Mutex<ThreadStore>) {
+    let (dir, db, threads) = projected_reset(false, stale());
+    db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='interrupted',
+        completed_at=4,payload_json=json_object('startedAt','2026-12-27T01:00:00Z')").unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_messages VALUES
+        ('m3','mcp:1','user',3,json_object('text',?1),'r:1')", [CLEAN_PROMPT]).unwrap();
+    (dir, db, threads)
+}
+
+#[test]
+fn cancelled_retry_cannot_revive_notes_after_an_interrupted_reset() {
+    for lost in [false, true] {
+        for prune_first_prompt in [false, true] {
+            let (dir, db, threads) = interrupted_reset();
+            let key = ThreadKey::parse("t3:mcp:1").unwrap();
+            let mut result = response(ThreadContextAction::ClearContext);
+            let retry_at = stale() + chrono::Duration::minutes(16);
+            let retry = start_with(dir.path(), &threads, &key, &mut result, retry_at, |_, _| {
+                if lost {
+                    return Err(DeliveryError::Unconfirmed);
+                }
+                let mut data = started();
+                data["delivery"] = json!("queued");
+                data["runId"] = json!("r:2");
+                Ok(data)
+            });
+            assert_eq!(retry.unwrap_err().status, if lost { 502 } else { 409 });
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES
+                ('m4','mcp:1','user',5,json_object('text',?1),'r:2')", [CLEAN_PROMPT]).unwrap();
+            db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES
+                ('mcp:1','cancelled',6,'r:2','{}',3)").unwrap();
+            if prune_first_prompt {
+                db.execute_batch("DELETE FROM orchestration_v2_projection_messages WHERE run_id='r:1'").unwrap();
+            }
+            assert_unconfirmed(&dir, &threads);
+            // The next checkpoint has only the durable receipt-free record.
+            let profile = threads.lock().unwrap().thread_profile(&key).unwrap();
+            let pending = profile.pending_t3_context.unwrap();
+            assert!(pending.run_id.is_none());
+            assert_eq!(pending.lost_after.as_deref(), Some("m2"));
+            assert_unconfirmed(&dir, &threads);
+        }
+    }
+}
+
+#[test]
+fn interrupted_queued_reset_exports_later_completed_work() {
+    let (dir, db, threads) = interrupted_reset();
+    assert_unconfirmed(&dir, &threads);
+    db.execute_batch("INSERT INTO orchestration_v2_projection_messages VALUES
+        ('m4','mcp:1','assistant',5,json_object('text','later work'),'r:2')").unwrap();
+    let sent = export(&dir).unwrap();
+    assert_eq!(sent.handoff_summary, "later work");
+    assert!(sent.bookmark_sha256.is_none() && sent.generation.is_none());
+}
+
+#[test]
+fn delayed_reconciliation_keeps_replies_after_a_pruned_reset() {
+    let submitted = "2026-12-27T00:55:00Z".parse::<DateTime<Utc>>().unwrap();
+    let reset = "2026-12-27T01:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    for lost in [false, true] {
+        let (dir, db, threads) = projected_reset(lost, submitted);
+        if !lost {
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES
+                ('m3','mcp:1','user',3,json_object('text',?1),'r:1')", [CLEAN_PROMPT]).unwrap();
+        }
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='completed',
+            completed_at='2026-12-27T01:01:00Z',payload_json=json_object('startedAt','2026-12-27T01:00:00Z');
+            UPDATE orchestration_v2_projection_messages SET created_at='2026-12-27T01:00:00Z' WHERE run_id='r:1';
+            INSERT INTO orchestration_v2_projection_messages VALUES
+            ('m4','mcp:1','assistant','2026-12-27T01:05:00Z',json_object('text','new work'),'r:2')").unwrap();
+        let store = threads.lock().unwrap();
+        assert!(reconcile(dir.path(), "mcp:1", &store, &key, reset + chrono::Duration::minutes(10)).is_ok());
+        let marker = store.load_bookmark(&key).unwrap().unwrap().bookmark;
+        assert_eq!(marker.saved_at.parse::<DateTime<Utc>>().unwrap(), reset);
+        db.execute_batch("DELETE FROM orchestration_v2_projection_runs WHERE run_id='r:1';
+            DELETE FROM orchestration_v2_projection_messages WHERE run_id='r:1'").unwrap();
+        assert_eq!(export(&dir).unwrap().handoff_summary, "new work");
+    }
+}
+
+#[test]
+fn reset_without_projection_timestamps_uses_submission_time() {
+    let submitted = stale();
+    let (dir, db, threads) = projected_reset(false, submitted);
+    db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='completed'").unwrap();
+    assert_eq!(export(&dir).unwrap().handoff_summary, "Context cleared.");
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let marker = threads.lock().unwrap().load_bookmark(&key).unwrap().unwrap().bookmark;
+    assert_eq!(marker.saved_at.parse::<DateTime<Utc>>().unwrap(), submitted);
+}
