@@ -465,7 +465,7 @@ fn verify_tuf(opts: &TufOptions, now: DateTime<Utc>) -> Result<Value, Refusal> {
 
 // ----- status -----
 
-fn read_json_object(path: &Path) -> Option<Map<String, Value>> {
+fn read_update_state(path: &Path) -> Option<Map<String, Value>> {
     let raw = path_safety::read_bytes_safe(path, None, MAX_MANIFEST_BYTES).ok()?;
     json_strict::parse_object_strict(&raw).ok()
 }
@@ -484,11 +484,8 @@ fn read_version_file(dir: &Path) -> Option<(String, PathBuf)> {
 
 fn run_status(dir: &Path, state_path: Option<&Path>) -> Value {
     let version = read_version_file(dir);
-    let config = read_json_object(&dir.join("config.json"));
-    let updates = config
-        .as_ref()
-        .and_then(|c| c.get("updates"))
-        .and_then(Value::as_object);
+    let config = crate::skill_config::load(dir, None, MAX_MANIFEST_BYTES);
+    let updates = config.get("updates").and_then(Value::as_object);
     let channel = updates
         .and_then(|u| u.get("channel"))
         .and_then(Value::as_str)
@@ -500,7 +497,7 @@ fn run_status(dir: &Path, state_path: Option<&Path>) -> Value {
         .and_then(Value::as_str)
         .is_some_and(|u| u.trim_start().starts_with("https://"));
     let state_file = state_path.map_or_else(|| dir.join("daemon").join("update_state.json"), Path::to_path_buf);
-    let state = read_json_object(&state_file);
+    let state = read_update_state(&state_file);
     let pick = |key: &str| -> Value {
         state
             .as_ref()

@@ -2,7 +2,7 @@
 //!
 //! The in-memory prompt trace stays the live buffer. This keeps a redacted,
 //! bounded copy that survives a restart. The file is created by the first
-//! recorded trace, and `ORBIS_TRACE_HISTORY=0` stops recording.
+//! recorded trace, and setting `ORBIS_TRACE_HISTORY` to a falsey value (`0`, `false`, `no`, `off`) stops recording.
 #![forbid(unsafe_code)]
 
 mod retention;
@@ -149,10 +149,15 @@ impl TraceHistory {
         history
     }
 
-    /// The policy in force. `ORBIS_TRACE_HISTORY=0` overrides a saved one.
+    /// The policy in force. Setting `ORBIS_TRACE_HISTORY` to a falsey value (`0`, `false`, `no`, `off`) overrides a saved one.
     pub fn policy(&self) -> TraceRetentionPolicy {
+        self.policy_with_env(std::env::var("ORBIS_TRACE_HISTORY").ok().as_deref())
+    }
+
+    fn policy_with_env(&self, value: Option<&str>) -> TraceRetentionPolicy {
         let mut policy = *lock(&self.policy);
-        policy.enabled &= std::env::var_os("ORBIS_TRACE_HISTORY").is_none_or(|v| v != "0");
+        // Only an explicit opt-out can override the stored preference.
+        policy.enabled &= value.and_then(fw_core::env_bool::parse) != Some(false);
         policy
     }
 

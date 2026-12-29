@@ -19,6 +19,12 @@ Set `"meter_poll": true` in the skill's `config.json` and include Claude in `met
 
 Use `live_status` for live, read-only JSON access. For other languages, read `local-api.json` from the user's private state directory. Connect to its port on IPv4 loopback and send a single line of UTF-8 JSON `{"status":"<token>"}` with a newline. Verify the response's `instance` matches the local endpoint record and use its `status` object. Keep the endpoint file private.
 
+## Local configuration
+
+Save `config.json` as a UTF-8 JSON object. A single leading byte order mark is accepted and counts toward the file size limit. Missing optional settings use defaults quietly. If a file cannot be read or parsed, the daemon and the pace and update status commands warn on stderr before using defaults. An explicit `--config` still requires a valid file.
+
+Environment switches accept 1, true, yes or on and 0, false, no or off, ignoring surrounding whitespace and ASCII case. Setting `ORBIS_TRACE_HISTORY=off` stops recording. An affirmative value leaves a saved opt-out in force.
+
 ## Loopback HTTP v1 read API
 
 `fw_daemon::http` serves read-only JSON over HTTP/1.1 for Tauri and headless clients. It is off by default; set `"daemon_http": {"enabled": true, "port": 0}` in the skill's `config.json` to have the runtime serve it (only the JSON value `true` enables it; `port` 0 picks a free port). Embedders call `LoopbackServer::bind(port, Some(token))`, which binds only `127.0.0.1`. `http::route` is a pure function of the request bytes and a `Snapshot`, so it is testable without sockets.

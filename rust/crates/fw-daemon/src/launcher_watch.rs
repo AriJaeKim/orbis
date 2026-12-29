@@ -89,9 +89,7 @@ pub fn resolve_watch_mode(
         return None;
     }
 
-    let enabled = flag_env
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let enabled = flag_env.and_then(fw_core::env_bool::parse) == Some(true);
     if !enabled || is_windows {
         return None;
     }

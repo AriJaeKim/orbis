@@ -146,9 +146,14 @@ pub(super) fn build_coach_loop_projection(
         .or_else(|| fw_dir.map(Path::to_path_buf));
 
     if let Some(sdir) = effective_skill_dir.as_deref()
-        && verify_dir_no_reparse(sdir).is_ok()
-        && let Some(cfg) =
-            read_bounded_json_object(&sdir.join("config.json"), MAX_COACH_CONFIG_FILE_BYTES, 16)
+        && !has_parent_dir(sdir)
+        && let Ok(Some(cfg)) = crate::storage::read_skill_config(
+            sdir,
+            fw_core::json::Limits {
+                max_bytes: MAX_COACH_CONFIG_FILE_BYTES,
+                max_depth: 16,
+            },
+        )
         && let Some(wr) = cfg.get("workflow_rules").and_then(Value::as_object)
     {
         if let Some(coach) = wr.get("coach").and_then(Value::as_object) {

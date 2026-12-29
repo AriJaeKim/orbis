@@ -231,7 +231,7 @@ pub(super) fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTog
         return Ok(None);
     }
     let bytes = storage_read(path, MAX_HOOKS_TOGGLES_FILE_BYTES)?;
-    let parsed = parse_strict(
+    let parsed = fw_core::json::parse_config(
         &bytes,
         Limits {
             max_bytes: MAX_HOOKS_TOGGLES_FILE_BYTES,

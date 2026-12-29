@@ -57,27 +57,11 @@ fn may_block(ctx: &Context<'_>) -> bool {
         event_window,
         ctx.options.context_window_tokens as u64,
         sample.model.as_deref(),
-        disable_1m_context(),
+        fw_core::env_bool::enabled(DISABLE_1M_CONTEXT_ENV),
     ) else {
         return false;
     };
     has_headroom(&sample, window)
-}
-
-/// True when Claude Code's 1M context opt-out env var is active.
-fn disable_1m_context() -> bool {
-    let Some(raw) = std::env::var_os(DISABLE_1M_CONTEXT_ENV) else {
-        return false;
-    };
-    match raw.to_str() {
-        Some(value) => is_env_flag_enabled(value),
-        None => !raw.is_empty(),
-    }
-}
-
-fn is_env_flag_enabled(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
 }
 
 /// Resolve the context window to test headroom against.
@@ -273,15 +257,5 @@ mod tests {
             );
         }
         assert_eq!(effective_window(None, 1_000_000, Some("model"), true), None);
-    }
-
-    #[test]
-    fn disable_1m_env_flag_treats_blank_zero_and_false_as_inactive() {
-        for off in ["", "   ", "0", " 0 ", "false", "FALSE", "False"] {
-            assert!(!is_env_flag_enabled(off), "{off:?}");
-        }
-        for on in ["1", "true", "TRUE", "yes"] {
-            assert!(is_env_flag_enabled(on), "{on:?}");
-        }
     }
 }

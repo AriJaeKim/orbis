@@ -110,7 +110,7 @@ impl SubprocessRunnerConfig {
         let limits = fw_core::json::Limits::default();
         verify_dir_no_reparse(dir).ok()?;
         let bytes = read(&dir.join("hooks-config.json"), limits.max_bytes).ok()?;
-        let config = fw_core::json::parse_strict(&bytes, limits).ok()?;
+        let config = fw_core::json::parse_config(&bytes, limits).ok()?;
         fw_core::child_checkpoint::hook_threshold(&config)
     }
 

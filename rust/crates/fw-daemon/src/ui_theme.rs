@@ -260,8 +260,8 @@ impl UiThemeStore {
             Err(_) => return Err(UiThemeError::Unavailable),
         }
         let bytes = storage::read(&path, MAX_STORE_BYTES).map_err(|_| UiThemeError::Unavailable)?;
-        let value =
-            parse_strict(&bytes, limits(MAX_STORE_BYTES)).map_err(|_| UiThemeError::Corrupt)?;
+        let value = fw_core::json::parse_config(&bytes, limits(MAX_STORE_BYTES))
+            .map_err(|_| UiThemeError::Corrupt)?;
         if !value.is_object() {
             return Err(UiThemeError::Corrupt);
         }

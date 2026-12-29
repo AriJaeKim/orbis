@@ -294,7 +294,7 @@ fn load(fw_dir: &Path) -> Result<Option<Config>, &'static str> {
         Err(_) => return Err("x_watch_config_unsafe"),
     }
     let bytes = read(&path, MAX_CONFIG_BYTES).map_err(|_| "x_watch_unavailable")?;
-    serde_json::from_slice(&bytes)
+    serde_json::from_slice(fw_core::json::strip_utf8_bom(&bytes))
         .map(Some)
         .map_err(|_| "x_watch_config_invalid")
 }

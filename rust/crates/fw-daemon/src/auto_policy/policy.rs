@@ -364,7 +364,8 @@ impl AutoPolicyStore {
             max_bytes: MAX_AUTO_POLICY_FILE_BYTES,
             ..Limits::default()
         };
-        let value = parse_strict(&bytes, limits).map_err(|_| AutoPolicyError::StoreUnavailable)?;
+        let value = fw_core::json::parse_config(&bytes, limits)
+            .map_err(|_| AutoPolicyError::StoreUnavailable)?;
         let policy: AutoPolicy =
             serde_json::from_value(value).map_err(|_| AutoPolicyError::StoreUnavailable)?;
         policy

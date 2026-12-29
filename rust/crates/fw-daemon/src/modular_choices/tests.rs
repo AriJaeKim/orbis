@@ -744,3 +744,31 @@ fn http_rag_engine_switching_all_engines_and_config_validation() {
 
 
 mod loops;
+
+#[test]
+fn editable_stores_accept_a_single_utf8_bom() {
+    let dir = crate::storage::tests::TempDir::new("modular-bom");
+    let store = ModularChoicesStore::new(dir.path());
+    let rag = RagEngineConfig {
+        updated_at_ms: 123,
+        ..Default::default()
+    };
+    let loops = LoopsConfig {
+        updated_at_ms: 456,
+        ..Default::default()
+    };
+    fs::write(
+        store.rag_engine_path(),
+        format!("\u{feff}{}", serde_json::to_string(&rag).unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        store.loops_config_path(),
+        format!("\u{feff}{}", serde_json::to_string(&loops).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(store.load_rag_engine().unwrap(), rag);
+    assert_eq!(store.load_loops_config().unwrap(), loops);
+    fs::write(store.loops_config_path(), "\u{feff}\u{feff}{}").unwrap();
+    assert!(store.load_loops_config().is_err());
+}

@@ -391,3 +391,31 @@ fn oversize_and_invalid_manifest_fail_closed() {
     assert_eq!(code(&out), 1);
     assert_eq!(json_of(&out)["error"]["code"], "manifest_invalid");
 }
+
+#[test]
+fn status_distinguishes_missing_corrupt_and_unreadable_config() {
+    let dir = TempDir::new();
+    let args = [
+        "update",
+        "--status",
+        "--json",
+        "--skill-dir",
+        dir.path().to_str().unwrap(),
+    ];
+    let missing = run(&args);
+    assert!(missing.status.success());
+    assert!(missing.stderr.is_empty());
+    let path = dir.file("config.json", b"{\"private-setting\":");
+    let invalid = run(&args);
+    assert_eq!(invalid.stdout, missing.stdout);
+    assert!(stderr(&invalid).contains("file=config.json reason=parse"));
+    assert!(!stderr(&invalid).contains("private-setting"));
+    fs::write(&path, vec![b' '; (1 << 20) + 1]).unwrap();
+    let oversized = run(&args);
+    assert_eq!(oversized.stdout, missing.stdout);
+    assert!(stderr(&oversized).contains("reason=read kind=too_large"));
+    fs::write(&path, "\u{feff}{\"updates\":{\"channel\":\"beta\"}}").unwrap();
+    let valid = run(&args);
+    assert!(valid.stderr.is_empty());
+    assert_eq!(json_of(&valid)["channel"], "beta");
+}

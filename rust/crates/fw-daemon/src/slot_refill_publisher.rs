@@ -7,7 +7,7 @@
 pub(crate) mod live;
 use crate::{
     clock::epoch_now,
-    storage::{atomic, read, regular, remove_if_present, verify_dir_no_reparse},
+    storage::{atomic, read, regular, remove_if_present},
 };
 use fw_core::{
     resource_scaling::valid_utilization_pct,
@@ -45,12 +45,7 @@ pub(crate) fn enabled_in_config(config: &Value) -> bool {
 }
 
 pub(crate) fn load_enabled(skill_dir: &Path) -> bool {
-    let limits = fw_core::json::Limits::default();
-    verify_dir_no_reparse(skill_dir)
-        .and_then(|()| read(&skill_dir.join("config.json"), limits.max_bytes))
-        .ok()
-        .and_then(|b| fw_core::json::parse_strict(&b, limits).ok())
-        .is_some_and(|config| enabled_in_config(&config))
+    enabled_in_config(&crate::storage::load_skill_config(skill_dir))
 }
 
 #[derive(Deserialize)]
@@ -345,6 +340,12 @@ mod tests {
         fs::write(
             skill.join("config.json"),
             r#"{"slot_refill":{"enabled":true}}"#,
+        )
+        .unwrap();
+        assert!(load_enabled(&skill));
+        fs::write(
+            skill.join("config.json"),
+            "\u{feff}{\"slot_refill\":{\"enabled\":true}}",
         )
         .unwrap();
         assert!(load_enabled(&skill));

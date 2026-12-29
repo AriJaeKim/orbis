@@ -313,10 +313,7 @@ pub fn withheld(child: Child, env: &[(OsString, OsString)]) -> Vec<OsString> {
             .map(|(_, value)| value.to_string_lossy())
     };
     let enabled = |key: &str| {
-        value_of(key).is_some_and(|v| {
-            let v = v.trim();
-            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
-        })
+        value_of(key).as_deref().and_then(crate::env_bool::parse) == Some(true)
     };
     let passthrough = value_of(PASSTHROUGH_ENV).filter(|_| child.accepts_passthrough());
     let opted_in = |name: &str| {
@@ -404,6 +401,18 @@ mod passthrough_tests {
             for name in names {
                 assert!(denied.contains(&OsString::from(name)), "{child:?} inherited {name}");
             }
+        }
+    }
+
+    #[test]
+    fn claude_backend_requires_an_explicit_opt_in() {
+        let key = OsString::from("AWS_SECRET_ACCESS_KEY");
+        for flag in ["0", "NO", " off ", "invalid", " On "] {
+            let env = [
+                (key.clone(), OsString::from("fixture")),
+                (OsString::from("CLAUDE_CODE_USE_BEDROCK"), OsString::from(flag)),
+            ];
+            assert_eq!(withheld(Child::Claude, &env).contains(&key), flag != " On ");
         }
     }
 

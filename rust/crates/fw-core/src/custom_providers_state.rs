@@ -9,7 +9,7 @@
 
 use crate::{
     direct_cli_runner::is_valid_effort_slug,
-    json::{Limits, parse_strict},
+    json::{Limits, parse_config},
     provider_capabilities::MAX_EFFORT_LEVELS,
     secrets::{has_url_credentials, is_forbidden_secret_field, looks_like_raw_secret},
 };
@@ -669,7 +669,7 @@ pub fn parse_custom_providers_document(bytes: &[u8]) -> Result<CustomProvidersDo
         max_bytes: MAX_CUSTOM_PROVIDERS_FILE_BYTES,
         ..Limits::default()
     };
-    let value = parse_strict(bytes, limits).map_err(|_| "invalid_json")?;
+    let value = parse_config(bytes, limits).map_err(|_| "invalid_json")?;
     if !value.is_object() {
         return Err("invalid_document_shape");
     }

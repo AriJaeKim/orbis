@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::json_strict::{self, finite_f64};
 use crate::pace::{fmt_age_short, fmt_one_decimal_trimmed, fmt_span};
 
-/// Environment switch; only the exact value `1` (surrounding whitespace ignored) opts in.
+/// Environment switch; 1, true, yes or on opts in.
 pub const COMPACT_ENV: &str = "FW_COMPACT_CLI";
 /// CLI flag accepted by `status` and `pace`.
 pub const COMPACT_FLAG: &str = "--compact";
@@ -21,11 +21,7 @@ const FIELD_SEP: &str = " | ";
 
 /// True when compact output was requested by flag or by `FW_COMPACT_CLI=1`.
 pub fn requested(flag: bool) -> bool {
-    flag || env_enabled()
-}
-
-fn env_enabled() -> bool {
-    std::env::var(COMPACT_ENV).is_ok_and(|v| v.trim() == "1")
+    flag || fw_core::env_bool::enabled(COMPACT_ENV)
 }
 
 /// Single-line pure-ASCII JSON with sorted keys; parses to exactly the default document.

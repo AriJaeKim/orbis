@@ -31,7 +31,7 @@ use crate::{
     },
     runner::{ServiceError, SessionService},
     sse::{EventBus, LiveEvent},
-    storage::{invalid, nonce, read, verify_dir_no_reparse},
+    storage::{invalid, nonce},
     threads::{ThreadRecord, validate_id, validate_model},
 };
 use fw_core::json::{Limits, parse_strict};
