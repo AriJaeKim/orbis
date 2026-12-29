@@ -263,6 +263,15 @@ mod tests {
     }
 
     #[test]
+    fn onboard_resume_with_missing_model_exits_partial() {
+        let refusal = json!({
+            "stage": "shared_projects",
+            "blockers": [{"code": "model_not_advertised"}]
+        });
+        assert_eq!(refusal_exit("apply", 422, &refusal), 4);
+    }
+
+    #[test]
     fn onboard_exit_codes_separate_ready_from_blocked_answers() {
         for (action, value, code) in [
             ("discover", json!({}), 0),

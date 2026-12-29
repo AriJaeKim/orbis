@@ -245,7 +245,7 @@ pub(super) enum Resource<'a> {
     ProviderEval,
     ProviderOutcome,
     ModelDrift(crate::model_drift::routes::DriftRoute),
-    Onboarding(crate::onboarding::OnboardingRoute),
+    Onboarding(crate::http::onboarding::OnboardingRoute),
     ExportConfigsMd,
     ExportInfo,
     ImportService,

@@ -10,7 +10,7 @@ mod thread_proxy;
 pub(crate) mod reconciliation;
 use crate::live_routes::LiveServices;
 use crate::model_catalog_routes::ModelCatalogProbe;
-use crate::onboarding::policy::Access;
+use crate::http::onboarding::policy::Access;
 use crate::resource_telemetry::ResourceTelemetry;
 use crate::workspace_routes::WorkspaceRoots;
 use crate::workload_balancer::{
@@ -240,7 +240,7 @@ fn report(
         })
     });
     let mut models = std::collections::BTreeMap::new();
-    let probe = crate::onboarding::facts::probe(Some(b.state_dir()));
+    let probe = crate::http::onboarding::facts::probe(Some(b.state_dir()));
     for capability in &snapshot.local.capabilities {
         let Some(provider) = capability.strip_prefix("provider:") else {
             continue;

@@ -555,7 +555,7 @@ impl WorkloadBalancer {
         let mut endpoints = BTreeMap::new();
         let mut observed_peers = BTreeMap::new();
         let mut derp_peers = BTreeMap::new();
-        let may_send = scope == PlacementScope::Local || crate::onboarding::policy::may_send(&self.state_dir);
+        let may_send = scope == PlacementScope::Local || crate::http::onboarding::policy::may_send(&self.state_dir);
         if scope != PlacementScope::Local {
             if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
                 for peer in backend

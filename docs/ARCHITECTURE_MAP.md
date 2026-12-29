@@ -700,8 +700,8 @@ Registered daemon stores from `rust/crates/fw-daemon/src/store_registry.rs` (121
 | `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
 | `peer_identity/replay_cache.json` | state_dir | CanonicalJson | `peer_identity::replay` |
 | `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
-| `onboarding/policy.json` | state_dir | CanonicalJson | `onboarding::policy` |
-| `onboarding.lock` | state_dir | LockOrLog | `onboarding::apply` |
+| `onboarding/policy.json` | state_dir | CanonicalJson | `http::onboarding::policy` |
+| `onboarding.lock` | state_dir | LockOrLog | `http::onboarding::apply` |
 | `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |

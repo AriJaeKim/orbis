@@ -4,7 +4,7 @@
 //! claims and stores nothing on either side.
 use super::*;
 use crate::{
-    onboarding::{self, Context, OnboardingRoute, desired, policy, repo},
+    http::onboarding::{self, Context, OnboardingRoute, desired, policy, repo},
     workload_balancer::{PeerEndpoint, WorkloadBalancer, linked::SharedProject},
     workspace_routes::WorkspaceRoots,
 };

@@ -25,11 +25,14 @@ static APPLY: Mutex<()> = Mutex::new(());
 fn refuse(response: Response, stage: &str, blockers: &[OnboardingNotice]) -> Response {
     let mut body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
     body["stage"] = json!(stage);
-    body["blockers"] = json!(blockers);
+    // A refusal from revalidation already carries the specific blocker codes.
+    if body["blockers"].is_null() || !blockers.is_empty() {
+        body["blockers"] = json!(blockers);
+    }
     json_response(response.status, &body)
 }
 
-fn blocked(plan: &fw_contract::onboarding::OnboardingPlan) -> Option<Response> {
+fn blocked(plan: &fw_contract::onboarding::OnboardingPlan, stage: &str) -> Option<Response> {
     let first = plan.blockers.first()?;
     let status = match first.code.as_str() {
         "managed_provider_denied" => 403,
@@ -38,7 +41,7 @@ fn blocked(plan: &fw_contract::onboarding::OnboardingPlan) -> Option<Response> {
     };
     // Error codes are static, so the specific one travels in `blockers`.
     let code = if status == 403 { "managed_provider_denied" } else { "onboarding_blocked" };
-    Some(refuse(error(status, code), "review", &plan.blockers))
+    Some(refuse(error(status, code), stage, &plan.blockers))
 }
 
 pub(super) fn apply(ctx: &Context<'_>, request: OnboardingApply) -> Result<Response, Response> {
@@ -93,7 +96,8 @@ pub(super) fn apply(ctx: &Context<'_>, request: OnboardingApply) -> Result<Respo
         None if reviewed.plan.plan_hash == plan_hash => {}
         None => return Err(refuse(error(409, "onboarding_plan_changed"), "review", &[])),
     }
-    if let Some(refusal) = blocked(&reviewed.plan) {
+    let stage = resume.map_or("review", |j| j.stage.as_str());
+    if let Some(refusal) = blocked(&reviewed.plan, stage) {
         return Err(refusal);
     }
     let mut policy = reviewed.stored.policy().cloned().unwrap_or_else(Policy::new);
@@ -208,7 +212,7 @@ impl Run<'_, '_> {
         let mut settled = None;
         self.step(Stage::Revalidate, |ctx| {
             let now = plan::build(ctx, &reviewed.plan.desired)?;
-            if let Some(refusal) = blocked(&now.plan) {
+            if let Some(refusal) = blocked(&now.plan, Stage::Revalidate.as_str()) {
                 return Err(refusal);
             }
             let merged = |m: &plan::Merge| m.add.is_empty() && m.remove.is_empty();

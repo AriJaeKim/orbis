@@ -393,8 +393,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postOnboardingVerify); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing); },
-  async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
-    return request("GET", V1_ROUTES.getPeers); },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
     return request("POST", V1_ROUTES.postPeers); },
   async postPeersPairingCode<T>(request: Request<"POST", typeof V1_ROUTES.postPeersPairingCode, T>) {

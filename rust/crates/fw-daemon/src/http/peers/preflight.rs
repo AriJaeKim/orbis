@@ -167,8 +167,8 @@ fn placeable(
     let model = input.model.as_deref().ok_or_else(|| error(400, "missing_model"))?;
     crate::managed::check(provider).map_err(|(status, code)| error(status, code))?;
     svc.check_delegate_transport(provider).map_err(map_service_error)?;
-    let catalog = crate::onboarding::facts::probe(Some(b.state_dir()))
-        .and_then(|p| p.discover(crate::onboarding::desired::catalog_id(provider), false))
+    let catalog = crate::http::onboarding::facts::probe(Some(b.state_dir()))
+        .and_then(|p| p.discover(crate::http::onboarding::desired::catalog_id(provider), false))
         .ok_or_else(|| error(503, "catalog_missing"))?;
     if crate::model_catalog_routes::is_denied_model(model)
         || !catalog.models.iter().any(|m| m.id == model && !m.sundowned)

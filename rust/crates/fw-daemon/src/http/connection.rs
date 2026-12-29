@@ -625,7 +625,7 @@ impl LoopbackServer {
                 self.serve_peer_change(&mut stream, conn_slot, raw);
                 return;
             }
-            if res == Resource::Onboarding(crate::onboarding::OnboardingRoute::Verify) {
+            if res == Resource::Onboarding(crate::http::onboarding::OnboardingRoute::Verify) {
                 match onboarding_routes::prepare(
                     &head, sessions, snap, self.toggles.as_ref(), self.auto_policy.as_ref(), self.workload_balancer.as_deref(),
                     self.live_services.as_ref(), self.resource_telemetry.as_deref(), Utc::now(),

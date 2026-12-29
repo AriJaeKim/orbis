@@ -397,7 +397,7 @@ def contract_operations(root, http):
     """Browser pairing, readiness and onboarding paths are declared once, in fw-contract."""
     if "OnboardingRoute::lookup(path)" in http and "Resource::Onboarding(" in http:
         paths = rust(root.parent.parent / "fw-contract/src/onboarding.rs")
-        source = rust(root / "onboarding.rs").split("fn lookup(", 1)[1]
+        source = rust(root / "http/onboarding.rs").split("fn lookup(", 1)[1]
         reads = re.search(r'fn allow\(.*?Self::(\w+) => "GET, HEAD",\s*_ => "POST"', source, re.S)[1]
         for key, variant in re.findall(r"(ONBOARDING_\w+) => Some\(Self::(\w+)\)", source):
             yield ("GET" if variant == reads else "POST"), re.search(rf'const {key}: &str = "([^"]+)"', paths)[1]

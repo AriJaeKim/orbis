@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
-    if let Some(route) = crate::onboarding::OnboardingRoute::lookup(path) {
+    if let Some(route) = crate::http::onboarding::OnboardingRoute::lookup(path) {
         return Some(Resource::Onboarding(route));
     }
     if let Some(route) = crate::updater_restart_routes::RestartRoute::from_path(path) {

@@ -212,11 +212,11 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
+    ("GET", "/v1/peers"),
     ("GET", "/v1/analytics/fleet-scorecard"),
     ("GET", "/v1/analytics/export"),
     ("GET", "/v1/analytics/digest/weekly"),
-    ("GET", "/v1/messages"),
-    ("GET", "/v1/messages/deliveries"),
+    ("GET", "/v1/messages"), ("GET", "/v1/messages/deliveries"),
     ("GET", "/v1/threads"),
     ("GET", "/v1/threads/{id}"),
     ("GET", "/v1/integrations/t3/threads"),

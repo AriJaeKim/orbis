@@ -104,12 +104,17 @@ send messages to threads on this one. Settings sync still works. Computers witho
 keep their current behavior.
 
 For outbound work, the sender's `may_send` check governs remote placement. A saved setup
-must be active and its role must allow sending. Revoking a peer stops new work and placement
-with that peer. Existing T3 auto-failover checkpoints keep their own opt-in settings. Use
+must be active and its role must allow sending. Choose **Unlink** to stop outbound placement
+to that peer. Under a saved onboarding policy, revoking a peer stops new inbound work from
+that peer. Existing T3 auto-failover checkpoints keep their own opt-in settings. Use
 **Cancel mirror** on the source to withdraw that opt-in.
 
 Only GitHub repositories can be matched between computers. The repository of the folder has to match
 `repo`. Forks are different repositories.
+
+Daemons use the multiplexed `POST /v1/peers` endpoint with `scope=handoff_preflight` to
+exchange an internal `HandoffPreflight` response. The UI receives `OnboardingVerifyResponse`
+from `POST /v1/onboarding/verify`. Its schema appears in `docs/openapi.v1.json` and the generated clients.
 
 The local API is `GET /v1/onboarding/discover` and `POST /v1/onboarding/plan`, `/apply` and
 `/verify`. `GET /v1/peers?view=readiness` lists available runners under `agents` and earlier workers

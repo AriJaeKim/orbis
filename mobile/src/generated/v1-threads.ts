@@ -371,6 +371,7 @@ export type V1Queries = {
   };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
   getMessagesDeliveries: { state?: string; target?: string; limit?: number; before?: number; };
+  getPeers: { view?: "readiness"; };
   deleteSchedulesIdNotepad: { key?: string; all?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; subthreads_limit?: number; subthreads_cursor?: string; };
@@ -454,6 +455,10 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
     async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
       return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
+    async getPeers<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getPeers, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getPeers"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getPeers);
+      return args[0]("GET", withQuery(V1_ROUTES.getPeers, args[1])); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |

@@ -315,8 +315,8 @@ class StoreRegistry(unittest.TestCase):
             ("peer_identity_replay_cache", "peer_identity/replay_cache.json", "CanonicalJson", "peer_identity::replay"),
             ("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", "LockOrLog", "peer_identity::replay"),
             # Written on the first applied onboarding plan only.
-            ("onboarding_policy", "onboarding/policy.json", "CanonicalJson", "onboarding::policy"),
-            ("onboarding_lock", "onboarding.lock", "LockOrLog", "onboarding::apply"),
+            ("onboarding_policy", "onboarding/policy.json", "CanonicalJson", "http::onboarding::policy"),
+            ("onboarding_lock", "onboarding.lock", "LockOrLog", "http::onboarding::apply"),
             # Written on first observed PR head or CI heal budget mutation only.
             ("ci_heal_budget", "ci_heal_budget.json", "CanonicalJson", "ci_heal::budget"),
             ("ci_heal_budget_lock", "ci_heal_budget.lock", "LockOrLog", "ci_heal::budget"),

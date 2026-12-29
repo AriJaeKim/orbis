@@ -1,6 +1,6 @@
 // Included in `http::tests`, after `peer_verify_tests.rs`.
 
-use crate::onboarding::policy::Stage;
+use crate::http::onboarding::policy::Stage;
 use crate::peer_identity::trust::PeerTrustStore;
 
 const MODEL: &str = "gpt-6.1-terra";
@@ -343,9 +343,9 @@ fn onboarding_apply_stopped_at_any_step_stays_closed_and_resumes() {
         let mut pc = NewComputer::new();
         let desired = wanted();
         let hash = pc.plan(&desired)["plan_hash"].clone();
-        crate::onboarding::FAIL_AT.set(Some(stage));
+        crate::http::onboarding::FAIL_AT.set(Some(stage));
         let (status, failed) = pc.apply(&desired, &hash, "first");
-        crate::onboarding::FAIL_AT.set(None);
+        crate::http::onboarding::FAIL_AT.set(None);
         assert_eq!((status, &failed["stage"]), (503, &json!(name)), "{failed}");
         pc.restart();
         assert_eq!(pc.offer(), (json!({}), json!([])), "{name}");
@@ -366,13 +366,30 @@ fn onboarding_apply_stopped_at_any_step_stays_closed_and_resumes() {
 }
 
 #[test]
+fn onboarding_resume_reports_pending_stage_when_model_disappears() {
+    let pc = NewComputer::new();
+    let desired = wanted();
+    let hash = pc.plan(&desired)["plan_hash"].clone();
+    crate::http::onboarding::FAIL_AT.set(Some(Stage::SharedProjects));
+    let interrupted = pc.apply(&desired, &hash, "first");
+    crate::http::onboarding::FAIL_AT.set(None);
+    assert_eq!(interrupted.0, 503);
+
+    codex_catalog_at(&pc.mesh.root, &["gpt-6.2-sol"]);
+    let (status, failed) = pc.apply(&desired, &hash, "first");
+    assert_eq!(status, 422, "{failed}");
+    assert_eq!(failed["stage"], "shared_projects");
+    assert_eq!(failed["blockers"][0]["code"], "model_not_advertised");
+}
+
+#[test]
 fn onboarding_resume_keeps_a_concurrent_edit() {
     let pc = NewComputer::new();
     let desired = wanted();
     let hash = pc.plan(&desired)["plan_hash"].clone();
-    crate::onboarding::FAIL_AT.set(Some(Stage::SharedProjects));
+    crate::http::onboarding::FAIL_AT.set(Some(Stage::SharedProjects));
     assert_eq!(pc.apply(&desired, &hash, "first").0, 503);
-    crate::onboarding::FAIL_AT.set(None);
+    crate::http::onboarding::FAIL_AT.set(None);
     git(&pc.repo, &["remote", "set-url", "origin", "https://github.com/fork/library"]);
     let (status, refused) = pc.apply(&desired, &hash, "first");
     assert_eq!((status, &refused["error"]["code"]), (409, &json!("onboarding_changed_during_apply")), "{refused}");
