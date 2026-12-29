@@ -84,7 +84,41 @@ test("Peer goes offline during inspection without disabling local chat", async t
   assert.match(doc.body.textContent, /History unavailable/);
   peer.status = "unreachable";
   await win.tick();
-  assert.match(doc.body.textContent, /Offline or access denied/);
+  assert.match(doc.querySelector("dialog").textContent, /History unavailable\. Check peer access\./);
+  assert.equal(doc.querySelector("textarea").disabled, true);
   assert.equal(button("Send to").disabled, true);
   assert.equal(button("Local").disabled, false);
+});
+
+test("a denied history read shows the access copy and keeps draft and send disabled", async t => {
+  const { doc, button, deny } = await setup(t);
+  deny(true);
+  button("Build").click();
+  await flush();
+  assert.match(doc.querySelector("dialog.fw-peer-chat-dialog").textContent, /History unavailable\. Check peer access\./);
+  assert.equal(doc.querySelector("textarea").disabled, true);
+  assert.equal(button("Send to").disabled, true);
+});
+
+test("linked computer chat counts are singular for one and plural otherwise", async t => {
+  const { win, doc, peer } = await setup(t);
+  const summary = () => doc.querySelector("summary").textContent;
+  for (const [threads, expected] of [[[], "0 chats"], [peer.threads, "1 chat"], [[...peer.threads, ...peer.threads], "2 chats"]]) {
+    Object.assign(peer, { threads, recent: [] });
+    await win.tick();
+    assert.equal(summary(), "Ariels-PC " + expected);
+  }
+});
+
+test("drawer and peer modal scrims are dimmed and mobile filter pills wrap without clipping", () => {
+  const css = asset("styles/visual-consistency-sweep.css").replaceAll("\r\n", "\n");
+  for (const selector of [".fw-chats-backdrop", "dialog.fw-peer-chat-dialog::backdrop"]) {
+    const rule = css.slice(css.indexOf("\n" + selector + " {") + 1).split("}")[0];
+    assert.match(rule, /background: rgba\(0, 0, 0, 0\.72\) !important/, selector);
+  }
+  assert.doesNotMatch(asset("bundles/fleet-threads.js"), /var\(--panel\)/);
+  const chips = css.slice(css.indexOf("@media (max-width: 1023px) {\n  html body #chatsFilterChips"));
+  for (const rule of [/flex-wrap: wrap !important/, /overflow: visible !important/, /mask-image: none !important/, /flex: 1 0 auto !important/]) {
+    assert.match(chips, rule);
+  }
 });
