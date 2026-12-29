@@ -127,10 +127,8 @@ def scheduler(daemon):
         catalog = daemon("schedules/service/catalog")
         prompt = ("prompt: dispatch_prompt(store, entry)" in fn(catalog, "catalog_run")
                   and "entry.prompt.as_str()" in fn(catalog, "dispatch_prompt"))
-    iterates_catalog = ("for entry in catalog.loops {" in due
-                        or "for (index, entry) in catalog.loops.into_iter().enumerate() {" in due)
-    collected = (prompt and iterates_catalog
-                 and has(due, "modular_choices.resolved_catalog(None)",
+    iterates_catalog = ("for entry in catalog.loops {" in due or "for (index, entry) in catalog.loops.into_iter().enumerate() {" in due)
+    collected = (prompt and iterates_catalog and has(due, "modular_choices.resolved_catalog(None)",
                          "if !entry.opted_in || !entry.enabled {", "states.remove(&entry.id); continue;",
                          "if state.next_run_at_ms > now_ms { continue;", "Ok(due)")
                  and has(tick, "self.collect_due_catalog_loops( modular_choices,",
