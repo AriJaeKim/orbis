@@ -735,9 +735,6 @@
     "0c7fa30363e52478616e",
     "419f2495e835db4e96a9"
   ],
-  "crates/fw-daemon/src/secrets_prompt.rs": [
-    "463d6159e74f1d4a99e7"
-  ],
   "crates/fw-daemon/src/service.rs": [
     "25fc32f25e3217cad31c",
     "687831d93f3a865fd93b",

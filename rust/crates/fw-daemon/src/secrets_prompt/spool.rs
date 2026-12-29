@@ -160,6 +160,8 @@ pub(super) fn write_private_secret_file(
     Ok(staged)
 }
 
+const MAX_STARTUP_SWEEP_ENTRIES: usize = 256;
+
 pub(super) fn sweep_startup(root: &Path) {
     let dir = directory(root);
     if verify_directory(&dir).is_err() {
@@ -168,7 +170,12 @@ pub(super) fn sweep_startup(root: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    sweep_entries(entries);
+}
+
+fn sweep_entries(entries: impl Iterator<Item = io::Result<fs::DirEntry>>) {
+    // Errors and unrelated names also count against the startup budget.
+    for entry in entries.take(MAX_STARTUP_SWEEP_ENTRIES).flatten() {
         let name = entry.file_name();
         let Some(hex) = name
             .to_str()
@@ -194,4 +201,11 @@ pub(super) fn sweep_startup(root: &Path) {
             drop(UnclaimedFile { path, handle });
         }
     }
+}
+
+#[test]
+fn startup_sweep_bounds_directory_reads_even_on_errors() {
+    let mut entries = (0..MAX_STARTUP_SWEEP_ENTRIES + 1).map(|_| Err(denied()));
+    sweep_entries(&mut entries);
+    assert_eq!(entries.len(), 1);
 }
