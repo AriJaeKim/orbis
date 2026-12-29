@@ -206,7 +206,7 @@ test("delegated thread keys keep literal %3A through one layer of path encoding"
   assert.deepEqual(ui.calls, [["POST", "/v1/threads/t3%3Athread%3Adelegated-task%3Acommand%253A1/context",
     {action: "clear_context"}]]);
   assert.match(ui.status.textContent, /Fresh turn started/);
-  ui.window.__fwActiveChatThreadId = child.replace("%3A", "%253A");
+  ui.window.__fwActiveChatThreadId = child.replaceAll("%3A", "%253A");
   ui.window["fw:active-thread-changed"]();
   assert.equal(ui.group.hidden, true);
 });
