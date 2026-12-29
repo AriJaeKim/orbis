@@ -263,6 +263,72 @@ class ArchitectureMapTests(unittest.TestCase):
             self.assertEqual(mirror.read_bytes(), MAP.read_bytes())
             self.assertEqual(list(mirror_dir.iterdir()), [mirror])
 
+    def test_complete_custom_sources_include_both_embedded_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "static").mkdir()
+            for name in atlas.AUTHORED:
+                (root / name).write_text(f"override {name}\n", encoding="utf-8")
+            out = root / "map.md"
+            result = generate("--out", out, "--fragments-dir", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body = out.read_text(encoding="utf-8")
+            for name in atlas.AUTHORED:
+                self.assertEqual(body.count(f"override {name}"), 1)
+            for name, target in zip(atlas.EMBEDDED_FRAGMENTS, ("03-http-api.md", "07-rag-storage.md")):
+                self.assertIn(f"override {name}", (root / target).read_text(encoding="utf-8"))
+            result = generate("--check", "--out", out, "--fragments-dir", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_incomplete_custom_sources_leave_all_outputs_untouched(self):
+        for names in (atlas.STATIC_FRAGMENTS, atlas.EMBEDDED_FRAGMENTS, atlas.AUTHORED[1:]):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "static").mkdir()
+                for name in (*names, "map.md", "02-workspace.md"):
+                    (root / name).write_bytes(b"original")
+                before = {p: p.read_bytes() for p in root.rglob("*.md")}
+                result = generate("--out", root / "map.md", "--fragments-dir", root)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Incomplete architecture map sources", result.stderr)
+                self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*.md")})
+
+    def test_interrupted_publication_restores_previous_batch_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new, out = (root / name for name in ("old.md", "new.md", "map.md"))
+            old.write_bytes(b"original")
+            out.write_bytes(b"previous")
+            replace = atlas.atlas_output.os.replace
+
+            def interrupt(source, destination):
+                self.assertEqual(Path(source).parent, destination.parent)
+                if destination == out:
+                    self.assertEqual(old.read_bytes(), b"changed")
+                    self.assertTrue(new.is_file())
+                    raise KeyboardInterrupt
+                replace(source, destination)
+
+            with mock.patch.object(atlas.atlas_output.os, "replace", side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    atlas.atlas_output.publish({old: b"changed", new: b"created", out: b"map"})
+            self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, {old: b"original", out: b"previous"})
+
+    def test_second_writer_waits_for_publication_lock(self):
+        script = ("from tools.atlas_output import output_lock\n"
+                  "print('ready', flush=True)\n"
+                  "with output_lock(): print('acquired', flush=True)")
+        with atlas.atlas_output.output_lock():
+            child = subprocess.Popen([sys.executable, "-B", "-c", script], cwd=ROOT,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(child.kill)
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=0.25)
+        stdout, stderr = child.communicate(timeout=15)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertEqual(stdout.strip(), "acquired")
+
     def test_zero_conflict_structure_invariants(self):
         doc = MAP.read_text(encoding="utf-8")
         # Volatile counts removed from workspace, settings, stores, and hook-shim.

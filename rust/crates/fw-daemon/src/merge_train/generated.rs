@@ -93,6 +93,37 @@ mod tests {
     }
 
     #[test]
+    fn architecture_map_and_its_six_outputs_share_one_step() {
+        let expected = [
+            "docs/ARCHITECTURE_MAP.md",
+            "docs/fragments/architecture_map/02-workspace.md",
+            "docs/fragments/architecture_map/03-http-api.md",
+            "docs/fragments/architecture_map/04-cli-mcp.md",
+            "docs/fragments/architecture_map/05-web-ui.md",
+            "docs/fragments/architecture_map/06-desktop-mobile.md",
+            "docs/fragments/architecture_map/07-rag-storage.md",
+        ];
+        let mut conflicts = BTreeSet::from(expected.map(str::to_owned));
+        for name in [
+            "01-topology.md",
+            "08-test-suites.md",
+            "09-continuous-updates.md",
+            "static/03-typed-v1-payloads.md",
+            "static/07-rag-notes.md",
+            "README.md",
+            "02-workspace.md.bak",
+        ] {
+            let path = format!("docs/fragments/architecture_map/{name}");
+            assert!(!is_generated(&path), "{path}");
+            conflicts.insert(path);
+        }
+        let steps = regeneration_steps(&conflicts);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].command, "python -I -B -X utf8 tools/generate_architecture_map.py");
+        assert_eq!(steps[0].paths, expected);
+    }
+
+    #[test]
     fn regeneration_runs_each_command_once_in_policy_order() {
         let paths = [
             "web/assets/generated/v1-routes.js",
