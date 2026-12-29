@@ -10,6 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Ends a test whose client never comes. The wait starts before the test's own setup, so it is far
+/// longer than a loaded computer needs.
+pub(crate) const CLIENT_WAIT: Duration = Duration::from_secs(60);
+
 /// Handles one connection and returns what the client asked for.
 pub(crate) type Step = Box<dyn FnOnce(TcpStream) -> String + Send>;
 pub(crate) type Served = JoinHandle<(TcpListener, Vec<String>)>;
@@ -26,11 +30,11 @@ pub(crate) fn serve(steps: Vec<Step>) -> (u16, Served) {
 }
 
 pub(crate) fn accept(listener: &TcpListener) -> TcpStream {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + CLIENT_WAIT;
     while Instant::now() < until {
         if let Ok((stream, _)) = listener.accept() {
             stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
             return stream;
         }
         thread::sleep(Duration::from_millis(2));

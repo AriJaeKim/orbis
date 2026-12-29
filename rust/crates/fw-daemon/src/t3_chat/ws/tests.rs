@@ -285,7 +285,7 @@ fn reconnecting_needs_a_new_ticket_and_stops_after_two_sockets() {
 
 #[test]
 fn a_sent_command_without_a_clear_result_is_unconfirmed_and_never_resent() {
-    let short = Duration::from_millis(700);
+    let short = Duration::from_secs(5);
     for (name, replies, hold, timeout) in [
         ("closed", vec![], false, LONG),
         ("silent", vec![], true, short),

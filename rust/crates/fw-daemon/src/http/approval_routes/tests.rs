@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     approval_inbox::{ApprovalCategory, ApprovalRisk, NewApproval},
     storage::tests::TempDir,
-    t3_chat::ws::loopback_tests::{finish, serve, write_runtime},
+    t3_chat::ws::loopback_tests::{CLIENT_WAIT, finish, serve, write_runtime},
     t3_pending::tests as t3,
     test_owner,
 };
@@ -109,7 +109,7 @@ impl Site {
             Via::Socket => {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-                client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                client.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
                 let stream = crate::tls::HttpStream::from(listener.accept().unwrap().0);
                 let conn_slot = try_acquire_slot(&self.server.active_connections, 16).unwrap();
                 let request = dispatch_pool::Request { stream, peer, secure: tls, raw: raw.to_vec(), conn_slot };
