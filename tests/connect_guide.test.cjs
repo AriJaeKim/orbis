@@ -122,7 +122,7 @@ test("a remote 401 leaves setup as the only message even if project sync starts 
   const gate = Promise.withResolvers();
   const reads = [];
   const context = {
-    connected: true, fwPairingReady: gate.promise,
+    isConnected: () => true, fwPairingReady: gate.promise,
     serialize: job => Promise.resolve().then(job),
     requestProject: method => { reads.push(method); throw new Error("Project sync failed (401)"); },
   };

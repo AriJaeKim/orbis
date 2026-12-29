@@ -286,3 +286,28 @@ test("peer settings entry opens setup and a successful apply refreshes visible m
   await click("Apply reviewed changes");
   assert.equal(refreshes, before + 1);
 });
+
+test("only a connected local experience completion offers the wizard automatically", async t => {
+  const {env, calls, routes} = await mount(t);
+  const {window, document, fetch} = env;
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const filename = require.resolve("../web/assets/onboarding_cards.js");
+  window.fwPairing = {state:{status:"connected"}, crossOrigin: () => false};
+  window.fwWhenShown = () => {};
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver:window.MutationObserver},
+    {filename, importModuleDynamically:vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 0);
+  const tour = document.createElement("dialog");
+  tour.id = "fwTourDialog";
+  document.body.append(tour);
+  window.localStorage.setItem("fw_live_onboarded_v13", "1");
+  tour.dispatchEvent(new window.Event("close"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(c => c.url === routes.getOnboardingDiscover).length, 1);
+  assert.equal(calls.some(c => c.body), false);
+  assert.ok(document.querySelector("dialog[open]"));
+  assert.deepEqual(cards.readinessRows({findings:[{code:"onboarding_incomplete"}]}, "connected")
+    .find(row => row.id === "peer-setup"), {id:"peer-setup", label:"Peer setup", value:"onboarding_incomplete"});
+});
