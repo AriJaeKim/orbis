@@ -7,9 +7,9 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 11 |
-| API route families | 71 |
-| API paths | 302 |
-| API operations (excluding HEAD) | 389 |
+| API route families | 72 |
+| API paths | 306 |
+| API operations (excluding HEAD) | 393 |
 | MCP tools | 74 |
 | CLI commands | 18 |
 | Web tabs | 5 |
