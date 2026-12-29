@@ -7,9 +7,9 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Surface | Count |
 | --- | --- |
 | Workspace crates | 11 |
-| API route families | 72 |
-| API paths | 304 |
-| API operations (excluding HEAD) | 391 |
+| API route families | 71 |
+| API paths | 302 |
+| API operations (excluding HEAD) | 389 |
 | MCP tools | 74 |
 | CLI commands | 18 |
 | Web tabs | 5 |
@@ -132,7 +132,7 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Workspace files & Git | `/v1/workspace/file`, `/v1/workspace/git`, `/v1/workspace/tree` |
 | Worktrees | `/v1/worktrees`, `/v1/worktrees/prune`, `/v1/worktrees/{id}`, `/v1/worktrees/{id}/diff` |
 
-**Authentication, browser pairing & secrets** · Live & Wired. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane.
+**Authentication, browser pairing & secrets** · Partially Wired / Drifted. Local sessions, origin-bound browser pairing, Tailscale Serve proxy status, and operator secret prompts share the authenticated daemon control plane. Only a browser session whose owner was confirmed on this computer can view, answer or cancel a secret prompt. No operating-system confirmation ships yet, so prompts expire unanswered. `fleet-watch auth init` turns on login without that confirmation.
 
 **Restart when idle** · Live & Wired. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.
 
@@ -243,7 +243,9 @@ Interactive Codex turns send queued text through `turn/steer`. Only a matching t
 
 **Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.
 
-**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.
+**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Sends go only through T3's MCP `send`, because the T3 CLI can answer an open question with an ordinary message. A thread whose runtime mode exceeds the Orbis grant refuses every send with `403 t3_runtime_restricted`. A thread with an open request refuses with `409 t3_interaction_required`. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.
+
+**T3 approvals and questions** — Partially wired. `GET /v1/approvals` adds the requests T3 is waiting on for a signed-in browser whose owner was confirmed on this computer. `POST /v1/approvals/{id}/respond` and `/check` are the only reply routes. No operating-system confirmation and no T3 session issuer ship yet, so nobody can become a confirmed owner in this build, and a reply returns `503 t3_rpc_unavailable`. Answer in T3.
 
 **Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can supply the same summary. Auto routing can replace older conversation with a verified summary. It preserves system instructions, pinned turns and handoffs, and stops if required context exceeds the model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the full bookmark digest and generation. After launch, the receiving node retries pending profile writes on reopen and during recovery without relaunching. The profile retains inherited ML restrictions even without a bookmark.
 
@@ -322,7 +324,7 @@ Source · [rag_indexer](../rust/crates/fw-daemon/src/rag_indexer.rs), [rag_sqlit
 | Capability | API entry points |
 | --- | --- |
 | Agent rules | `/v1/agent-rules` |
-| Approval inbox | `/v1/approvals`, `/v1/approvals/{id}/decide` |
+| Approval inbox | `/v1/approvals`, `/v1/approvals/{id}/check`, `/v1/approvals/{id}/decide`, `/v1/approvals/{id}/respond` |
 | File visibility policy | `/v1/file-policy`, `/v1/file-policy/check`, `/v1/file-policy/session` |
 | Grants | `/v1/grants` |
 | Hooks, timers & scripts | `/v1/custom-scripts`, `/v1/custom-scripts/config`, `/v1/custom-scripts/{id}`, `/v1/custom-scripts/{id}/run`, `/v1/hook-modules/toggle`, `/v1/hook-timers`, `/v1/hook-timers/{id}`, `/v1/hook-timers/{id}/logs`, `/v1/hook-timers/{id}/run`, `/v1/hooks/config`, `/v1/hooks/custom`, `/v1/hooks/guard-preview`, `/v1/hooks/guard-rules`, `/v1/hooks/health`, `/v1/hooks/pretool-rules`, `/v1/hooks/repair`, `/v1/hooks/safety`, `/v1/hooks/write-scan` |

@@ -71,9 +71,12 @@
         instructions.push("If stopped, start Orbis 0.5 or newer on the host with " + start + " and keep that terminal open.");
       }
       instructions.push(
-        "2. Only if Login is off and I want remote access, have me use fleet-watch auth --help on " + host + " itself.",
+        "2. Only if Login is off and I want remote access, "
+          + "have me use fleet-watch auth --help on " + host + " itself.",
         "I use the auth init command it shows and type the password only at its hidden prompt.",
-        "Enable Login at " + setupLink(origin) + " needs a code from fleet-watch auth confirm-init. If that is unavailable, use auth init.",
+        "Enable Login at " + setupLink(origin)
+          + " needs a code from fleet-watch auth confirm-init. "
+          + "If that is unavailable, use auth init.",
         "Remind me to save the single-use recovery codes privately.",
       );
     }

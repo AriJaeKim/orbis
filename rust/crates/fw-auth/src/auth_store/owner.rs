@@ -190,7 +190,7 @@ impl LocalOwnerGate {
             return Err(InitError::AlreadyEnabled);
         }
         let disabled_generation = refresh_marker(&dir)?;
-        let code = Zeroizing::new(hex::encode(&*Zeroizing::new(random::<CONFIRMATION_BYTES>()?)));
+        let code = Zeroizing::new(hex::encode(*Zeroizing::new(random::<CONFIRMATION_BYTES>()?)));
         let message = self.message(&owner.principal, &disabled_generation, &InitBinding {
             root,
             environment,

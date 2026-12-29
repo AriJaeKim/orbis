@@ -59,8 +59,8 @@
     },
     {
       "id": "t3-approvals",
-      "status": "Partial",
-      "summary": "**T3 approvals and questions** — Partial. `GET /v1/approvals` adds the requests T3 is waiting on for a signed-in browser whose owner was confirmed on this computer. `POST /v1/approvals/{id}/respond` and `/check` are the only reply routes. No operating-system confirmation and no T3 session issuer ship yet, so nobody can become a confirmed owner in this build, and a reply returns `503 t3_rpc_unavailable`. Answer in T3.",
+      "status": "Partially Wired / Drifted",
+      "summary": "**T3 approvals and questions** — Partially wired. `GET /v1/approvals` adds the requests T3 is waiting on for a signed-in browser whose owner was confirmed on this computer. `POST /v1/approvals/{id}/respond` and `/check` are the only reply routes. No operating-system confirmation and no T3 session issuer ship yet, so nobody can become a confirmed owner in this build, and a reply returns `503 t3_rpc_unavailable`. Answer in T3.",
       "title": "T3 approvals and questions"
     },
     {
