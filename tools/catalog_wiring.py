@@ -260,7 +260,7 @@ EVENTS = {
 
 
 def registrations(cli, registry, aliases):
-    install = fn(cli, "install")
+    install = fn(cli, "install_with") if "install_with(args," in fn(cli, "install") else fn(cli, "install")
     result = {}
     if not registry:
         arms = install.partition("match module {")[2].partition("_ =>")[0]
@@ -296,12 +296,12 @@ def registrations(cli, registry, aliases):
     )
     if not (shim and antigravity
             and has(fn(cli, "parse"), "registry::find(module.", "m.supports(client)")
-            and "write_private(&temp, &bytes)" in fn(cli, "commit")
+            and has(fn(cli, "commit"), 'write_unique_private(path, "tmp", &bytes)') and has(fn(cli, "write_unique_private"), "write_private(&sidecar, bytes)")
             and has(install, "parse(args)?", "req.mode.shim_target(&req.skill)",
                     '"--module {} {flag} {}", req.mode.name, quoted_path(&target)?',
                     '"{} {args}", shim_command(&req.skill)?', '"command":command',
                     "apply(&mut doc, &req, &entry, &managed)",
-                    "commit(&root, &path, exists, &original, &doc, &plan)")
+                    "commit(&path, exists, &original, &doc, &plan)")
             and has(registry, 'SHIM_BINARY: &str = "fw-hook-shim"',
                     'HOOK_MODES.iter().find(|m| m.name == name)')
             and "client.events().contains(e)" in supported_events
