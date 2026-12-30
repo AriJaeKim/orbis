@@ -33,7 +33,7 @@
 }
 .fw-lightbox-stage:active { cursor: grabbing; }
 .fw-media-zoom .fw-lightbox-stage img { max-width: 85vw; max-height: 72dvh; }
-.fw-full-preview, .fw-pdf { width: 94vw; height: 90dvh; }
+.fw-full-preview { width: 94vw; height: 90dvh; }
 .fw-full-preview .fw-visual-iframe { min-height: 70dvh; }
 .fw-rich-card .fw-visual-iframe { display: block; margin: auto; max-width: none; background: white; }
 .fw-rich-card [hidden] { display: none !important; }

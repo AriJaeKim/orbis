@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const reply = data => ({ ok: true, json: async () => data });
-function fixture(t) {
+function fixture(t, deferCards = false) {
   const { window: w } = new JSDOM("<article></article>", { url: "https://test.invalid", runScripts: "outside-only" });
   t.after(() => w.close());
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -17,6 +17,12 @@ function fixture(t) {
   for (const name of ["thread_documents", "media_lightbox", "media_players", "artifact_cards",
     "html_preview_card", "thread_media", "rich_text_markdown"]) {
     const js = readFileSync(new URL("../web/assets/" + name + ".js", import.meta.url), "utf8");
+    if (deferCards && name === "thread_documents") {
+      Object.defineProperty(w.document, "currentScript", { configurable: true, value: w.document.createElement("script") });
+      w.eval(js);
+      delete w.document.currentScript;
+      continue;
+    }
     w.eval(js.replaceAll('import("./generated/v1-routes.js")', "window.routes"));
   }
   const bundle = readFileSync(new URL("../web/assets/bundles/ux-polish-wave/01-is-safe-media-url.js", import.meta.url), "utf8");
@@ -148,6 +154,13 @@ test("workspace HTML accepts only prepared CSP, presets and fullscreen survive r
   };
   w.fwThreadMedia.standalone(root, "/repo/page.htm");
   await tick();
+  assert.equal(calls.length, 0);
+  const details = root.querySelector("details");
+  assert.equal(details.open, false);
+  details.open = true;
+  details.dispatchEvent(new w.Event("toggle"));
+  await tick();
+  assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], ["/v1/preview/html/prepare", { title: "page.htm", path: "/repo/page.htm" }]);
   const frame = root.querySelector("iframe");
   assert.equal(frame.srcdoc, srcdoc);
@@ -283,7 +296,7 @@ test("fences without the artifact module remain plain code", t => {
   assert.equal(root.querySelector("pre code").textContent, "<svg>");
 });
 
-test("document dialogs render structured cards and keep long line targets collapsed", async t => {
+test("document dialogs render structured cards and expand and center long line targets", async t => {
   const { w, root } = fixture(t);
   const ui = w.fwThreadDocuments;
   w.fwFetchWorkspaceFile = async path => reply({ ok: true, content:
@@ -291,9 +304,12 @@ test("document dialogs render structured cards and keep long line targets collap
   await ui.viewDocument(root, { path: "/repo/results.json" }, ui);
   assert.match(w.document.querySelector("dialog details pre").textContent, /"value": 42/);
   w.document.querySelector("dialog").close();
+  let centered;
+  w.HTMLElement.prototype.scrollIntoView = function (options) { centered = [this, options.block]; };
   await ui.viewDocument(root, { path: "/repo/a.js", line: 2 }, ui);
   const card = w.document.querySelector("dialog details");
-  assert.equal(card.open, false);
+  assert.equal(card.open, true);
+  assert.deepEqual(centered, [card.querySelector("mark"), "center"]);
   assert.equal(card.querySelector("mark").textContent, "second");
   w.document.querySelector("dialog").close();
 });
@@ -306,4 +322,17 @@ test("all supported upload suffixes reach the local media route", t => {
     assert.equal(w.fwThreadMedia.canRender(path), true);
     assert.equal(w.__fwMediaImageSource(path), w.fwThreadMedia.localMediaUrl(path));
   }
+});
+
+test("pending Markdown players deduplicate metadata and show probe refusals", async t => {
+  const { w, root } = fixture(t, true);
+  const id = "att-demo.mp4";
+  w.fwPrivateFetch = async () => reply({ ok: false, refusal_reason: "media_too_large" });
+  assert.equal(w.fwThreadMedia.withUploads("demo", [{ upload_id: id }]), "demo");
+  w.fwRenderRichText(root, "[demo](/v1/uploads/" + id + ")");
+  assert.equal(root.querySelectorAll("details").length, 0);
+  w.fwThreadMedia.appendMetadataUploads(root, { metadata: { upload_ids: [id] } });
+  await tick();
+  assert.equal(root.querySelectorAll("details").length, 1);
+  assert.match(root.textContent, /exceeds the preview size limit/);
 });

@@ -14,7 +14,8 @@
   const rich = window.fwThreadDocuments?.rich || window.fwLightbox;
   const PLAYER = /\.(?:mp4|mov|webm|wav|mp3|ogg|oga|opus|m4a|pdf)$/i;
   const IMAGE = rich ? /\.(?:png|jpe?g|gif|webp|svg)$/i : /\.(?:png|jpe?g|gif|webp)$/i;
-  const UPLOAD = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf)$/i;
+  const isUpload = id => /^att-[a-z0-9_-]{1,85}\.[a-z0-9]+$/i.test(id) &&
+    (IMAGE.test(id) || (rich && PLAYER.test(id)));
   const UPLOADS = API_VERSION + "/uploads/";
   const T3_ATTACHMENT_ID = /^[a-z0-9][a-z0-9_-]{0,255}$/i;
   const isT3Attachment = url => typeof url === "string" && url.startsWith(t3Prefix) && T3_ATTACHMENT_ID.test(url.slice(t3Prefix.length));
@@ -43,7 +44,7 @@
     if (!types.test(path) || /[\x00-\x1f]/.test(path) || path.startsWith("//")
         || path.split("/").includes("..")) return null;
     const upload = /^(?:\/(?:v1|api)\/uploads\/|uploads\/)([^/]+)$/.exec(path);
-    if (upload && UPLOAD.test(upload[1])) return UPLOADS + upload[1];
+    if (upload && isUpload(upload[1])) return UPLOADS + upload[1];
     if (/^\/(?:api|v1)\//.test(path) || path.replace(/^(?:[a-z]:\/|workspace:\/\/)/i, "").includes(":")) return null;
     return path;
   }
@@ -62,7 +63,7 @@
   function withUploads(text, attachments) {
     for (const item of attachments) {
       const id = item?.upload_id;
-      if (typeof id !== "string" || !UPLOAD.test(id)) continue;
+      if (typeof id !== "string" || !isUpload(id) || !IMAGE.test(id)) continue;
       const markdown = "![Attached image](" + UPLOADS + id + ")";
       if (!text.includes(markdown)) text += "\n\n" + markdown;
     }
@@ -73,7 +74,7 @@
     if (!parent || !Array.isArray(ids) || !ids.length) return;
     const seen = new Set(Array.from(parent.querySelectorAll("[data-fw-upload-id]"), node => node.dataset.fwUploadId));
     for (const id of ids.slice(0, 8)) {
-      if (typeof id !== "string" || !UPLOAD.test(id) || seen.has(id)) continue;
+      if (typeof id !== "string" || !isUpload(id) || seen.has(id)) continue;
       seen.add(id);
       append(parent, UPLOADS + id, "Attached image");
     }
@@ -102,10 +103,8 @@
       return thumbnail(parent, raw, alt, true, alt || "", null, t3Id);
     }
     const player = rich && localPath(raw, PLAYER);
-    if (player) return window.fwThreadDocuments.mountCard(parent, node => {
-      if (player.startsWith(UPLOADS)) node.dataset.fwUploadId = player.slice(UPLOADS.length);
-      window.fwPlayers.render(node, player);
-    });
+    if (player) return window.fwThreadDocuments.mountCard(parent, node => window.fwPlayers.render(node, player),
+      player.startsWith(UPLOADS) ? player.slice(UPLOADS.length) : null);
     const path = localPath(raw);
     if (!path) return false;
     return thumbnail(parent, localMediaUrl(path), alt, true, path, path.startsWith(UPLOADS) ? path.slice(UPLOADS.length) : null);

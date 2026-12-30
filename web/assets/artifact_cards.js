@@ -39,7 +39,8 @@
     meta.textContent = lines.length + " lines";
 
     const pre = el("pre");
-    body.replaceChildren(pre);
+    body.textContent = "";
+    body.append(pre);
     if (line) {
       if (line > lines.length) pre.textContent = "Line outside preview\n" + raw;
       else {
@@ -56,7 +57,8 @@
     } else if (/^(md|mdx|markdown)$/.test(type) && window.fwRichMarkdown) {
       // Keep workspace prose inert. Do not recursively fetch links or run preview fences.
       const rendered = el("div");
-      body.replaceChildren(rendered);
+      body.textContent = "";
+      body.append(rendered);
       const md = window.fwRichMarkdown;
       for (let i = 0; i < lines.length;) {
         if (md.isTableStart(lines, i)) {
@@ -107,7 +109,13 @@
     const bytes = new TextEncoder().encode(raw.slice(0, limit));
     const text = new TextDecoder().decode(bytes.subarray(0, limit), { stream: true });
     fill(ui, type, text, line);
-    if (!expanded) ui.card.open = text.split("\n").length <= 30;
+    ui.card.open = expanded || text.split("\n").length <= 30;
+    const mark = line && ui.body.querySelector("mark");
+    if (mark) {
+      const center = () => { if (ui.card.open) mark.scrollIntoView?.({ block: "center" }); };
+      if (ui.card.open) center();
+      else ui.card.addEventListener("toggle", center);
+    }
     const { miniButton } = window.fwThreadDocuments;
     const copy = miniButton("Copy"), save = miniButton("Download");
     copy.onclick = async () => {
@@ -123,7 +131,7 @@
     bounded(shell(parent, type, "Snippet"), type, raw);
   }
 
-  function documentCard(parent, path, line, data, label) {
+  function documentCard(parent, path, line, data, { label, expanded = false } = {}) {
     const name = path.split(/[\\/]/).pop(), type = name.split(".").pop().toLowerCase();
     const target = path + (line ? ":" + line : "");
     const title = label || name + (line ? ":" + line : "");
@@ -133,7 +141,7 @@
     }
     const ui = shell(parent, type, title);
     ui.header.title = target;
-    if (data) return bounded(ui, type, data.content, line, data.truncated, name);
+    if (data) return bounded(ui, type, data.content, line, data.truncated, name, expanded);
     let loaded = false, pending;
     ui.card.addEventListener("toggle", async () => {
       if (!ui.card.open) { pending?.abort(); return; }
@@ -164,7 +172,7 @@
     });
   }
   function workspace(parent, { path, line }, label) {
-    documentCard(parent, path, line, null, label === path ? null : label);
+    documentCard(parent, path, line, null, { label: label === path ? null : label });
   }
   function reason(data, status) {
     const messages = { __proto__: null,
@@ -178,7 +186,7 @@
     };
     const aliases = { __proto__: null, viewport_height_not_allowed: "viewport_height_unit",
       invalid_html_document: "not_html_document", payload_too_large: "media_too_large" };
-    const code = data?.error?.code || data?.error || data?.code || data?.reason;
+    const code = data?.error?.code || data?.error || data?.code || data?.refusal_reason || data?.reason;
     return Object.assign(Error(), { reason: messages[aliases[code] || code] || messages[status] });
   }
   async function refusal(response) {

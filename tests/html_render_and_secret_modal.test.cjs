@@ -24,7 +24,7 @@ function loadVisualHelpers(w) {
     .replace('import("./assets/generated/v1-routes.js")', "window.routes")
     .replace("window.__fwIsSafeMediaUrl = isSafeMediaUrl;", "")
     .replace("window.__fwIsValidThreadLinkId = isValidThreadLinkId;", "");
-  w.eval(slice);
+  w.eval(slice + "\nwindow.loadStaticPreview = loadSandboxedVisual;");
   w.routes = { V1_ROUTES: { postPreviewHtmlPrepare: "/v1/preview/html/prepare" } };
   w.eval(read("assets/html_preview_card.js").replace('import("./generated/v1-routes.js")', "window.routes"));
 }
@@ -136,6 +136,30 @@ test("dashboard uses prepared HTML only under the fixed sandbox", async (t) => {
   const refused = w.__fwCreateSandboxedVisualCardEl(spec);
   await tick();
   assert.equal(refused.querySelector("iframe").hasAttribute("srcdoc"), false);
+});
+
+test("static cards use locked daemon output and sanitize validation-only HTML", async t => {
+  const w = dom(t);
+  loadVisualHelpers(w);
+  const card = w.document.createElement("div");
+  card.innerHTML = '<iframe hidden></iframe><span class="fw-visual-title">demo</span>' +
+    '<p class="fw-visual-status"></p><pre class="fw-visual-source" hidden><code></code></pre>';
+  const frame = card.querySelector("iframe");
+  frame.className = "fw-visual-iframe";
+  card.querySelector("code").textContent = '<html><base href="/"><p>original</p></html>';
+  const srcdoc = w.__fwBuildSandboxedSrcdoc("<p>prepared</p>");
+  const prepared = { ok: true, sandbox: "allow-scripts", srcdoc };
+  for (const result of [{ ...prepared, sandbox: "allow-same-origin" }, { ...prepared, srcdoc: "<p>unlocked</p>" }]) {
+    w.fwPrivateFetch = async () => reply(result);
+    await w.loadStaticPreview(card);
+    assert.equal(frame.hasAttribute("srcdoc"), false);
+  }
+  w.fwPrivateFetch = async () => reply(prepared);
+  await w.loadStaticPreview(card);
+  assert.equal(frame.srcdoc, srcdoc);
+  w.fwPrivateFetch = async url => url.endsWith("/prepare") ? reply({}, 404) : reply({ ok: true });
+  await w.loadStaticPreview(card);
+  assert.equal(frame.srcdoc, w.__fwBuildSandboxedSrcdoc("<html><p>original</p></html>"));
 });
 
 test("zoom probes local image dimensions once, leaving T3 sources alone", async (t) => {

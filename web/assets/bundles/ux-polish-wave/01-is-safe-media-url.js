@@ -103,7 +103,7 @@
     if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
       if (typeof DOMParser === "function") {
         const doc = new DOMParser().parseFromString(cleaned, "text/html");
-        doc.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
+        doc.querySelectorAll('base,meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
         const meta = doc.createElement("meta");
         meta.setAttribute("http-equiv", "Content-Security-Policy");
         meta.setAttribute("content", sandboxCsp);
@@ -112,7 +112,7 @@
       }
       return "<!doctype html><html><head>" + cspMeta + "</head><body></body></html>";
     }
-    const safeFragment = cleaned.replace(PREVIEW_CSP_META_RE, "");
+    const safeFragment = cleaned.replace(PREVIEW_CSP_META_RE, "").replace(/<base\b[^>]*>/gi, "");
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
       cspMeta +
@@ -151,13 +151,15 @@
     try {
       let response;
       if (window.fwPrivateFetch) {
+        if (!window.fwHtmlPreview) await import("/assets/html_preview_card.js");
         const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
         response = await window.fwPrivateFetch(V1_ROUTES.postPreviewHtmlPrepare, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ html: candidateHtml, title: card.querySelector(".fw-visual-title").textContent })
         });
       }
-      if (!response || response.status === 404 || response.status === 501) {
+      const validateOnly = !response || response.status === 404 || response.status === 501;
+      if (validateOnly) {
         const path = "/v1/preview/html/validate";
         const init = {
           method: "POST", credentials: "same-origin",
@@ -167,7 +169,16 @@
       }
       const result = await response.json();
       if (response.ok && result.ok === true) {
-        iframe.srcdoc = buildSandboxedSrcdoc(rawHtml);
+        if (validateOnly) {
+          iframe.srcdoc = window.fwHtmlPreview
+            ? window.fwHtmlPreview.buildSandboxedSrcdoc(candidateHtml)
+            : buildSandboxedSrcdoc(rawHtml);
+        } else if (result.sandbox === "allow-scripts" && window.fwHtmlPreview.locked(result)) {
+          iframe.srcdoc = result.srcdoc;
+        } else {
+          status.textContent = "HTML preview could not be validated.";
+          return;
+        }
         iframe.hidden = !source.parentElement.hidden;
         status.hidden = true;
         return;

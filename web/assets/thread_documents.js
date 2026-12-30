@@ -9,9 +9,10 @@
     rel: "stylesheet", href: "/assets/styles/rich_media_cards.css"
   }));
 
-  function mountCard(parent, render) {
+  function mountCard(parent, render, uploadId) {
     const slot = document.createElement("span");
     slot.textContent = "Loading preview…";
+    if (uploadId) slot.dataset.fwUploadId = uploadId;
     parent.appendChild(slot);
     const mount = () => {
       try { slot.textContent = ""; render(slot); }
@@ -49,7 +50,7 @@
   async function viewDocument(button, { path, line }, { previewDialog, showPreview }) {
     const dialog = previewDialog(path);
     const controller = new AbortController();
-    const body = document.createElement("div");
+    let body = document.createElement("pre");
     body.className = "fw-document-preview";
     body.textContent = "Loading…";
     dialog.append(document.createTextNode(path), body);
@@ -63,19 +64,23 @@
       if (!data.ok || data.binary || typeof data.content !== "string") throw new Error();
       if (ready) await ready;
       if (controller.signal.aborted) return;
-      body.replaceChildren();
+      body.textContent = "";
       if (window.fwArtifacts) {
-        window.fwArtifacts.documentCard(body, path, line, data);
+        const container = document.createElement("div");
+        container.className = body.className;
+        body.replaceWith(container);
+        body = container;
+        window.fwArtifacts.documentCard(body, path, line, data, { expanded: true });
         return;
       }
-      const pre = document.createElement("pre");
-      body.append(pre);
+      const pre = body;
       const lines = data.content.split("\n");
       if (line && line <= lines.length) {
         const mark = document.createElement("mark");
         mark.textContent = lines[line - 1] || " ";
         pre.append(lines.slice(0, line - 1).join("\n") + (line > 1 ? "\n" : ""),
           mark, "\n" + lines.slice(line).join("\n"));
+        mark.scrollIntoView({ block: "center" });
       } else {
         pre.textContent = (line ? "Line outside preview\n" : "") + data.content;
       }

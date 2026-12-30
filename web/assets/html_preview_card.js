@@ -25,7 +25,7 @@
     card.replaceChildren();
     card.className = "fw-visual-card";
     const details = document.createElement("details");
-    details.open = true;
+    details.open = !spec.path;
     details.className = "fw-rich-card";
     const header = document.createElement("summary");
     const title = document.createElement("strong");
@@ -152,8 +152,12 @@
         if (current === revision) status.textContent = error.reason || "HTML preview could not be validated.";
       }
     }
-    load();
+    if (spec.path) {
+      details.addEventListener("toggle", () => {
+        if (details.open && !revision) load();
+      });
+    } else load();
   }
   window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
-  window.fwHtmlPreview = { render };
+  window.fwHtmlPreview = { render, locked, buildSandboxedSrcdoc };
 })();
