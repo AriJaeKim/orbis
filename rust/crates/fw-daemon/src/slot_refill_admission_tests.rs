@@ -29,7 +29,7 @@ fn check_meter_bypass(mode: &str) {
     assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
 }
 
-fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
+pub(super) fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
     let id = ledger
         .upsert(&crate::backlog::Entry {
@@ -150,28 +150,6 @@ fn slot_refill_preserves_persisted_parent_when_launch_query_fails() {
         svc.get_thread(&run.parent_thread_id).unwrap().title,
         format!("Backlog {id}")
     );
-}
-
-#[test]
-fn slot_refill_new_meter_hold_during_planning_prevents_launch() {
-    let root = crate::storage::tests::TempDir::new("refill-meter-update");
-    let dir = root.path().join("daemon");
-    let _queue = queued(&dir);
-    set(&dir, true);
-    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
-    let runner = Arc::new(StubAgentRunner::new());
-    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
-    let mut held = normal();
-    held["meters"]["codex"]["hold"] = json!(true);
-    let updates = runtime.meters.clone();
-    let mut samples = 0;
-    super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || {
-        samples += 1;
-        if samples == 2 { updates.publish(&held, Some(epoch_now())); }
-        Some(0)
-    }, Some(&svc), || Some(40.)).unwrap();
-    assert!(runner.recorded_runs().is_empty());
-    assert_eq!(summary(&dir)["dispatch_status"], "provider_held");
 }
 
 #[test]

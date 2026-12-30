@@ -77,11 +77,18 @@ impl Classifications {
         }
         *left = left.checked_sub(1)?;
         let result = policy.classify_for_auto(Some(store), prompt, &[]);
+        self.remember(id, revision, digest, &result);
+        Some(result)
+    }
+
+    fn remember(&mut self, id: &str, revision: &str, digest: blake3::Hash, result: &crate::auto_policy::AutoClassification) {
+        if result.fallback_reason == Some("prediction_unavailable") {
+            return;
+        }
         if self.entries.len() >= MAX_POOL_ROWS {
             self.entries.clear();
         }
         self.entries.insert(id.to_owned(), (revision.to_owned(), digest, result.clone()));
-        Some(result)
     }
 }
 
@@ -92,6 +99,23 @@ pub(super) struct Selection {
     pub revision: String,
     pub position: (String, i64),
     pub refill_mode: fw_core::elastic_pools::RefillMode,
+}
+
+impl Selection {
+    pub(super) fn admitted_modes(
+        &self, status: &Value, config: &Value, settings: &ToggleState, providers: &Value, provider: &str,
+    ) -> Result<Value, &'static str> {
+        let modes = pacing_modes(status, config, settings);
+        if pacing_gate_with_toggles(status, &modes, Some(settings), provider) != ProviderGateDecision::Allow
+            || (self.refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace
+                && !pacing::provider_burn_until_on_pace_eligible(
+                    status, &modes, providers, Some(settings), provider, chrono::Utc::now(),
+                ))
+        {
+            return Err("provider_held");
+        }
+        Ok(modes)
+    }
 }
 
 pub(super) struct Routes<'a> {
@@ -458,6 +482,20 @@ mod tests {
         assert_eq!(check("r2", "new notes", &policy), 2);
         policy.high_risk_rules[0].patterns.push("new notes".into());
         assert_eq!(check("r2", "new notes", &policy), 3);
+    }
+
+    #[test]
+    fn slot_refill_retries_unavailable_prediction_on_next_tick() {
+        let root = crate::storage::tests::TempDir::new("refill-retry");
+        let store = AutoPolicyStore::new(root.path());
+        let policy = AutoPolicy::default();
+        let mut cache = Classifications { policy: Some(policy.clone()), ..Default::default() };
+        let mut fallback = policy.classify_for_auto(None, "docs", &[]);
+        fallback.fallback_reason = Some("prediction_unavailable");
+        cache.remember("id", "rev", blake3::hash(b"docs"), &fallback);
+        let mut left = 1;
+        assert!(cache.classify(&mut left, ("id", "rev", "docs"), &policy, &store).is_some());
+        assert_eq!(left, 0, "a transient fallback must spend a fresh classification");
     }
 
     #[test]

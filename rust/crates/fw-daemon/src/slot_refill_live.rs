@@ -548,6 +548,7 @@ pub(crate) fn tick(
     let planned = active.map(|n| assignments.len().min(cap.saturating_sub(n)).min(batch.available(&candidates)));
     let mut current = active;
     let mut launched = 0;
+    let mut invalidate_plan = false;
     let dispatch_status = match (automatic, sessions, active, planned) {
         _ if stopped => crate::estop::BLOCKED,
         (false, _, _, _) => "advisory",
@@ -566,6 +567,11 @@ pub(crate) fn tick(
                 let mut stopped_early = false;
                 let mut approvals = 0;
                 for candidate in &all_candidates {
+                    if !svc.admission.allows_refill() {
+                        outcome = "draining";
+                        invalidate_plan = true;
+                        break;
+                    }
                     if checks.exhausted() || launched >= planned || approvals >= routing::CLASSIFICATIONS_PER_PHASE {
                         break;
                     }
@@ -594,7 +600,7 @@ pub(crate) fn tick(
                     } else { None };
                     let mut approval_held = false;
                     outcome = db
-                        .refill_planned(
+                        .refill_guarded(
                             &mut checks,
                             &candidate.task_id,
                             |delegates, locked_settings| {
@@ -612,19 +618,9 @@ pub(crate) fn tick(
                                     // The heartbeat may have reported a hold or failed during planning.
                                     let latest = runtime.meters.current()?;
                                     let status = latest.as_deref().unwrap_or(status);
-                                    let modes = pacing_modes(status, &config, settings);
-                                    if pacing_gate_with_toggles(status, &modes, Some(settings), &candidate.provider)
-                                        != ProviderGateDecision::Allow
-                                    {
-                                        return Err("provider_held");
-                                    }
-                                    if route.refill_mode == fw_core::elastic_pools::RefillMode::BurnUntilOnPace
-                                        && !pacing::provider_burn_until_on_pace_eligible(
-                                            status, &modes, routes.providers, Some(settings), &candidate.provider, chrono::Utc::now(),
-                                        )
-                                    {
-                                        return Err("provider_held");
-                                    }
+                                    let modes = route.admitted_modes(
+                                        status, &config, settings, routes.providers, &candidate.provider,
+                                    )?;
                                     fresh = effective_policy(dir, settings, &config)
                                         .filter(|p| p.enabled)
                                         .ok_or("refill_disabled")?;
@@ -678,8 +674,15 @@ pub(crate) fn tick(
                                 });
                                 !approval_held
                             },
+                            || {
+                                // batch.recheck already matched locked provider settings to t.
+                                let latest = runtime.meters.current()?;
+                                route.admitted_modes(latest.as_deref().unwrap_or(status), &config, &t,
+                                    routes.providers, &candidate.provider).map(|_| ())
+                            },
                         )
                         .unwrap_or("ledger_error");
+                    invalidate_plan |= matches!(outcome, "provider_held" | "draining");
                     if candidate.remote_eligible && outcome != "launched"
                         && let Some(local) = batch.local_alternatives.remove(&candidate.provider)
                     {
@@ -724,7 +727,7 @@ pub(crate) fn tick(
         (_, Some(_), Some(_), Some(0)) if routes.empty_backlog => "empty_backlog_paused",
         _ => "idle",
     };
-    let refresh = automatic
+    let refresh = automatic && !invalidate_plan
         && (launched > 0
             || current != active
             || ram != snapshot.current_ram_pct
@@ -732,7 +735,7 @@ pub(crate) fn tick(
     let active = current;
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
-    let (snapshot, candidates) = if refresh {
+    let (mut snapshot, candidates) = if refresh {
         routes.burn_queued = false;
         let Some(updated) = local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
@@ -749,12 +752,15 @@ pub(crate) fn tick(
     runtime.classifications = routes.classifications;
     // A stop can also be observed during a claim or the post-claim refresh.
     let estop_blocked = dispatch_status == crate::estop::BLOCKED || crate::estop::active(dir);
-    let (dispatch_status, candidates, planned) = if estop_blocked {
-        (crate::estop::BLOCKED, Vec::new(), Some(0))
+    // Preserve dispatch telemetry, but never republish a rejected plan to the hook.
+    let invalid = invalidate_plan || estop_blocked;
+    let (dispatch_status, candidates, planned) = if invalid {
+        snapshot.provider_gates.clear();
+        (if estop_blocked { crate::estop::BLOCKED } else { dispatch_status }, Vec::new(), Some(0))
     } else {
         (dispatch_status, candidates, planned)
     };
-    let burn_active = !estop_blocked && automatic
+    let burn_active = !invalid && automatic
         && (routes.burn_queued || candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
     let final_scaling = crate::engine_limits_gate::refill_capacity_details(
         &t, &policy, burn_active, snapshot.current_ram_pct, snapshot.current_cpu_pct,
@@ -766,7 +772,7 @@ pub(crate) fn tick(
         "effective_slots":effective_slots,"effective_target_slots":effective_slots,"resource_headroom_slots":headroom_slots,
         "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
-    if !estop_blocked && automatic {
+    if !invalid && automatic {
         summary["burn_plan"] = json!(batch.plans);
     }
     summary["burn_active"] = json!(burn_active);

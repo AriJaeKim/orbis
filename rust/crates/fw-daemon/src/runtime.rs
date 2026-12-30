@@ -236,11 +236,14 @@ mod slot_refill_worker {
             mut tick: impl FnMut(&Value, Option<f64>) + Send + 'static,
         ) -> io::Result<Self> {
             let (sender, receiver) = mpsc::sync_channel::<Poll>(1);
+            let worker_gate = gate.clone();
             let handle = thread::Builder::new()
                 .name("slot-refill".into())
                 .spawn(move || {
                     for poll in receiver {
-                        tick(&poll.status, poll.observed);
+                        if worker_gate.allows_refill() {
+                            tick(&poll.status, poll.observed);
+                        }
                     }
                 })?;
             Ok(Self {
