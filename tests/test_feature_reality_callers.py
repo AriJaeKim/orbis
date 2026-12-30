@@ -251,16 +251,17 @@ class NativeCallers(unittest.TestCase):
         source = read(ROOT / "desktop/src-tauri/src/daemon_client/media.rs")
         local = "/v1/media/local"
         attachment = "/v1/integrations/t3/attachments/"
-        self.assertEqual(deadline_callers(source), {local, attachment})
+        workspace = "/v1/workspace/file"
+        self.assertEqual(deadline_callers(source), {local, attachment, workspace})
         for old, new, expected in (
             ("&target,", "&other,", set()),
-            ("let target = image_target(", "let target = unused(", set()),
+            ("let target = image_target(", "let target = unused(", {workspace}),
             ("exchange_with_stage_deadline(", "debug(", set()),
             ("Ok(target)", "Ok(other)", {attachment}),
-            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local}),
-            ('/attachments/{id}"', '/attachments/old"', {local}),
-            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment}),
-            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", set()),
+            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local, workspace}),
+            ('/attachments/{id}"', '/attachments/old"', {local, workspace}),
+            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment, workspace}),
+            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", {workspace}),
         ):
             with self.subTest(old=old):
                 self.assertIn(old, source)

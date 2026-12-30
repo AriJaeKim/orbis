@@ -4,7 +4,7 @@ use super::{
     DaemonErrorCode, LocalApi, HTTP_OK,
 };
 use fw_contract::media::ROUTE_PREVIEW_HTML_PREPARE;
-use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse};
+use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse, ROUTE_MEDIA_PROBE};
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -14,8 +14,6 @@ pub(crate) mod stream;
 
 const ROUTE_ATTACHMENTS: &str = "/v1/attachments";
 const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
-// Spelled here so the wiring scan can trace the call; a test pins it to the contract.
-const ROUTE_MEDIA_PROBE: &str = "/v1/media/probe";
 const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 const MEDIA_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
@@ -283,12 +281,8 @@ fn bounded(target: &str) -> Result<(), DaemonClientError> {
     Ok(())
 }
 
-fn probe_target(value: &str) -> Result<String, DaemonClientError> {
-    if !valid_reference(value) {
-        return Err(invalid());
-    }
-    let query = path_query(value)?;
-    let target = format!("{ROUTE_MEDIA_PROBE}?{query}");
+fn query_target(route: &str, value: &str) -> Result<String, DaemonClientError> {
+    let target = format!("{route}?{}", path_query(value)?);
     bounded(&target)?;
     Ok(target)
 }
@@ -296,12 +290,7 @@ fn probe_target(value: &str) -> Result<String, DaemonClientError> {
 /// Any media reference, not only rasters. Used for downloads.
 pub(crate) fn media_target(kind: &str, value: &str) -> Result<String, DaemonClientError> {
     match kind {
-        "local" if valid_reference(value) => {
-            let query = path_query(value)?;
-            let target = format!("{ROUTE_MEDIA_LOCAL}?{query}");
-            bounded(&target)?;
-            Ok(target)
-        }
+        "local" if valid_reference(value) => query_target(ROUTE_MEDIA_LOCAL, value),
         "local" => Err(invalid()),
         _ => image_target(kind, value),
     }
@@ -370,7 +359,10 @@ pub(crate) fn probe_media(
     api: &LocalApi,
     value: &str,
 ) -> Result<MediaProbeResponse, DaemonClientError> {
-    let target = probe_target(value)?;
+    if !valid_reference(value) {
+        return Err(invalid());
+    }
+    let target = query_target(ROUTE_MEDIA_PROBE, value)?;
     let exchange =
         exchange_with_stage_deadline(api, "GET", &target, None, MEDIA_DEADLINE, MAX_RECEIPT_BYTES);
     let reply = parse_object_exchange(exchange, "GET", true)?;

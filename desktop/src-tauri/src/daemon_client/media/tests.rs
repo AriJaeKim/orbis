@@ -208,11 +208,3 @@ fn workspace_reads_split_the_root_and_refuse_traversal() {
         assert!(workspace_target(bad).is_err(), "{bad}");
     }
 }
-
-#[test]
-fn probe_route_matches_the_contract() {
-    assert_eq!(
-        super::ROUTE_MEDIA_PROBE,
-        fw_contract::media::ROUTE_MEDIA_PROBE
-    );
-}
