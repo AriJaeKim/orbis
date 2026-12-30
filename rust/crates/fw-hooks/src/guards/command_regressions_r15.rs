@@ -416,6 +416,36 @@ fn a_test_that_matches_everything_selects_nothing() {
 }
 
 #[test]
+fn repeated_git_commands_are_inspected_by_command_guards() {
+    coded(
+        REPO,
+        &[
+            "git for-each-repo --config=r.p rm -rf .collab",
+            "git for-each-repo --config=r.p clean -fd .collab",
+            "git -C .collab for-each-repo --config=r.p -- -C ref rm grants.md",
+            "git for-each-repo --config=r.p ls-files .collab | xargs git rm -f",
+        ],
+        false,
+    );
+    coded(
+        ROOT,
+        &[
+            "git for-each-repo --config=r.p submodule foreach 'rm -rf /'",
+            "git for-each-repo --config=r.p rebase --exec 'rm -rf /' HEAD~2",
+            "git for-each-repo --config=r.p bisect run rm -rf /",
+        ],
+        false,
+    );
+    allowed(
+        &[
+            "git for-each-repo --config=r.p status",
+            "git for-each-repo --config=r.p rm --dry-run .collab",
+        ],
+        false,
+    );
+}
+
+#[test]
 fn git_does_not_remove_the_grants() {
     coded(
         REPO,

@@ -74,20 +74,30 @@ pub(super) fn takes_exclusion(arg: &str) -> bool {
         || matches!(short_value(arg, "e"), Some((_, "")))
 }
 
-/// Read the options before the verb of `git`. `exe` can also be a dashed name such as `git-rm`.
+/// Read the options before the inner Git verb, including those passed through `for-each-repo`.
+/// `exe` can also be a dashed name such as `git-rm`.
 pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Invocation<'a>> {
     let mut dirs = Vec::new();
     if let Some(verb) = exe.strip_prefix("git-") {
-        return Some(Invocation {
-            verb,
-            rest: args,
-            dirs,
-        });
-    }
-    if exe != "git" {
+        if !verb.eq_ignore_ascii_case("for-each-repo") {
+            return Some(Invocation {
+                verb,
+                rest: args,
+                dirs,
+            });
+        }
+        args = repeated(args);
+    } else if exe != "git" {
         return None;
     }
-    while let Some((option, tail)) = args.split_first() {
+    // Every step consumes at least one word. Inspect all layers without recursing or
+    // dropping the innermost verb after a fixed number of wrappers.
+    for _ in 0..args.len() {
+        let (option, tail) = args.split_first()?;
+        if option.eq_ignore_ascii_case("for-each-repo") {
+            args = repeated(tail);
+            continue;
+        }
         if !option.is_empty() && !option.starts_with('-') {
             return Some(Invocation {
                 verb: option,
@@ -380,5 +390,54 @@ pub(super) fn sets_alias_variable(words: &[String]) -> bool {
     named && {
         let alias = |word: &String| word.to_ascii_lowercase().contains("alias.");
         words.iter().any(alias)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invocation;
+
+    #[test]
+    fn repeated_git_commands_keep_global_options_in_order() {
+        let args = [
+            "-C",
+            "outer",
+            "For-Each-Repo",
+            "--config=r.p",
+            "--",
+            "-C",
+            "middle",
+            "-c",
+            "key=value",
+            "for-each-repo",
+            "--config",
+            "r.q",
+            "--keep-going",
+            "--",
+            "-C",
+            "../inner",
+            "rm",
+            "--dry-run",
+            "example",
+        ]
+        .map(str::to_owned);
+        let git = invocation("git", &args).unwrap();
+        assert_eq!(git.dir(Some("/src")).as_deref(), Some("/src/outer/inner"));
+        assert_eq!(git.verb, "rm");
+        assert_eq!(git.rest, &args[17..]);
+        assert!(!git.removes());
+    }
+
+    #[test]
+    fn ten_thousand_wrappers_still_reach_the_inner_verb() {
+        let mut args = ["for-each-repo", "--config=r.p"]
+            .repeat(10_000)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        args.extend(["clean", "-fd"].map(str::to_owned));
+        let git = invocation("git", &args).unwrap();
+        assert_eq!(git.verb, "clean");
+        assert!(git.removes());
     }
 }
