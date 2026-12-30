@@ -73,9 +73,7 @@ pub(super) fn resolve_write_store_path(
 }
 
 pub(super) fn is_sqlite_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("sqlite3"))
+    fw_core::coach_sqlite::is_database(path)
 }
 
 fn ensure_writable_json_path(path: &Path) -> Result<(), CoachWriteError> {
@@ -316,6 +314,17 @@ fn load_stored_store(path: &Path) -> io::Result<StoredLessonStore> {
             op,
             extra,
         });
+    }
+    let mut by_id = std::collections::HashMap::with_capacity(out.len());
+    for (idx, record) in out.iter().enumerate() {
+        by_id.insert(record.id.clone(), idx);
+    }
+    for pending in &pending_l2 {
+        if let Some(&idx) = by_id.get(&pending.id)
+            && out[idx].to_view() != *pending
+        {
+            return Err(invalid("conflicting lesson entry in pending_l2"));
+        }
     }
     Ok(StoredLessonStore {
         top_level,

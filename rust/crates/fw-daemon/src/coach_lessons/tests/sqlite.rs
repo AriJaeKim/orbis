@@ -424,3 +424,63 @@ fn sqlite_missing_events_table_fails_closed_with_503() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn db_extension_matches_sqlite_read_and_write_guards() {
+    let root = temp_root("fw-coach-db-ext");
+    let db_path = root.join("lessons.db");
+    let sql = r#"
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lesson_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE (lesson_id, seq)
+);
+INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
+('L000001', 1, 'proposed', 'N', '{"category":"engineering","claim":"Use db parity check","nodes":["n1"]}', 1.0);
+"#;
+    if create_sqlite_fixture(&db_path, sql) {
+        let snap = load_snapshot_from_path(&db_path, None).unwrap();
+        assert!(snap.available);
+        assert_eq!(snap.lessons.len(), 1);
+        assert_eq!(snap.lessons[0].id, "L000001");
+
+        let before = fs::read(&db_path).unwrap();
+        assert_eq!(
+            propose_lesson_in_path(
+                &db_path,
+                &ProposeLessonRequest {
+                    proposer: "worker_a".to_owned(),
+                    claim: "Never overwrite .db sqlite store with JSON".to_owned(),
+                    category: "security".to_owned(),
+                    title: None,
+                    op: None,
+                    nodes: vec![],
+                    note: None,
+                    expected_seq: None,
+                },
+            ),
+            Err(CoachWriteError::UnsupportedStoreFormat)
+        );
+        assert_eq!(
+            verify_lesson_in_path(
+                &db_path,
+                &VerifyLessonRequest {
+                    lesson_id: "L000001".to_owned(),
+                    verifier: "worker_b".to_owned(),
+                    supported: true,
+                    activate: Some(true),
+                    tier: None,
+                    note: None,
+                },
+            ),
+            Err(CoachWriteError::UnsupportedStoreFormat)
+        );
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+    }
+    let _ = fs::remove_dir_all(&root);
+}

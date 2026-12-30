@@ -560,3 +560,93 @@ fn write_preserves_pending_l2_and_extra_fields_and_requires_string_proposer_on_v
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflicts_fail_closed() {
+    let root = temp_root("fw-coach-dedup-cf");
+    let path = root.join("coach-lessons.json");
+
+    let p1 = propose_lesson_in_path(
+        &path,
+        &ProposeLessonRequest {
+            proposer: "agent_a".to_owned(),
+            claim: "Run cargo tests, before opening PR!".to_owned(),
+            category: "engineering".to_owned(),
+            title: None,
+            op: None,
+            nodes: vec![
+                "gate-core".to_owned(),
+                "gate-core".to_owned(),
+                "review".to_owned(),
+            ],
+            note: None,
+            expected_seq: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(p1.lesson.nodes, vec!["gate-core", "review"]);
+
+    // Same claim differing only in punctuation, invisible Cf chars, and casing is a duplicate.
+    for variant in [
+        "run cargo tests before opening pr",
+        "Run\u{200B} cargo-tests: before\u{FEFF} opening (PR).",
+        "RUN  CARGO  TESTS!!!  before opening PR??",
+    ] {
+        let dup = propose_lesson_in_path(
+            &path,
+            &ProposeLessonRequest {
+                proposer: "agent_b".to_owned(),
+                claim: variant.to_owned(),
+                category: "ENGINEERING".to_owned(),
+                title: None,
+                op: None,
+                nodes: vec![],
+                note: None,
+                expected_seq: None,
+            },
+        );
+        assert_eq!(dup, Err(CoachWriteError::DuplicateLesson), "variant={variant:?}");
+    }
+
+    // Conflicting pending_l2 entry with same id as lessons entry fails closed on write.
+    let conflict_path = root.join("conflict.json");
+    let conflict_store = json!({
+        "schema_version": SCHEMA_VERSION,
+        "available": true,
+        "lessons": [{
+            "id": "L000010",
+            "title": "First",
+            "claim": "First claim",
+            "category": "policy",
+            "tier": "L2",
+            "state": "l2_pending",
+            "nodes": []
+        }],
+        "pending_l2": [{
+            "id": "L000010",
+            "title": "Different",
+            "claim": "Different claim",
+            "category": "policy",
+            "tier": "L2",
+            "state": "l2_pending",
+            "nodes": []
+        }]
+    });
+    fs::write(&conflict_path, serde_json::to_vec(&conflict_store).unwrap()).unwrap();
+    let err = propose_lesson_in_path(
+        &conflict_path,
+        &ProposeLessonRequest {
+            proposer: "agent_c".to_owned(),
+            claim: "Should fail closed on conflicting pending_l2".to_owned(),
+            category: "engineering".to_owned(),
+            title: None,
+            op: None,
+            nodes: vec![],
+            note: None,
+            expected_seq: None,
+        },
+    );
+    assert_eq!(err, Err(CoachWriteError::Unavailable));
+
+    let _ = fs::remove_dir_all(&root);
+}

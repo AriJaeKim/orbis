@@ -3,10 +3,25 @@ use crate::ports::redaction::redact_text;
 use crate::storage::invalid;
 use std::io;
 
+pub(super) fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 pub(super) fn validate_id(raw: &str) -> io::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_ID_CHARS
+        || matches!(trimmed, "." | "..")
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -41,6 +56,7 @@ pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let redacted = redact_text(raw);
     let collapsed = redacted
         .chars()
+        .filter(|c| !is_invisible_format(*c))
         .map(|c| {
             if c.is_control() || c.is_whitespace() {
                 ' '
@@ -57,6 +73,7 @@ pub(super) fn sanitize_multiline(raw: &str, max_chars: usize) -> String {
     let redacted = redact_text(raw);
     let cleaned: String = redacted
         .chars()
+        .filter(|c| !is_invisible_format(*c))
         .map(|c| {
             if c == '\n' || c == '\t' {
                 c
