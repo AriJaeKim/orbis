@@ -5,17 +5,25 @@ import { isT3ImageId, t3ImageIds, type ThreadMessage } from './contracts';
 // The authenticated daemon resolves both managed uploads and workspace files.
 // Never pass a message URL or a host filesystem path to React Native Image.
 const API_VERSION = '/v1';
-const MANAGED_UPLOAD_PREFIX = API_VERSION + '/uploads/';
+export const MANAGED_UPLOAD_PREFIX = API_VERSION + '/uploads/';
 const UPLOAD_ID = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i;
-const LOCAL_MEDIA = V1_ROUTES.getMediaLocal + '?path=';
+export const LOCAL_MEDIA_PREFIX = V1_ROUTES.getMediaLocal + '?path=';
+const LOCAL_MEDIA = LOCAL_MEDIA_PREFIX;
 const T3_PREFIX = V1_ROUTES.getIntegrationsT3AttachmentsId.replace('{id}', '');
-const ABSOLUTE_FILE = /^(?:(?:[a-z]:|%userprofile%)[\\/]|\/(?!(?:v1|api)\/))/i;
+export const ABSOLUTE_FILE_PATH = /^(?:(?:[a-z]:|%userprofile%)[\\/]|\/(?!(?:v1|api)\/))/i;
+const ABSOLUTE_FILE = ABSOLUTE_FILE_PATH;
 const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
-const STANDALONE = /^(?:file:\/\/\/|workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
-const MAX_PATH_LENGTH = 4096;
+export const STANDALONE_PATH = /^(?:file:\/\/\/|workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
+const STANDALONE = STANDALONE_PATH;
+export const MAX_MEDIA_PATH_LENGTH = 4096;
+const MAX_PATH_LENGTH = MAX_MEDIA_PATH_LENGTH;
 export const IMAGE_BATCH_SIZE = 8;
 
-function localImagePath(reference: string, markdown = false): string | null {
+export function normalizeLocalMediaPath(
+  reference: string,
+  options: { markdown?: boolean; extensionRe: RegExp; uploadIdRe?: RegExp },
+): string | null {
+  const { markdown = false, extensionRe, uploadIdRe } = options;
   if (!reference || reference.length > MAX_PATH_LENGTH) return null;
   let path = reference.trim();
   // Absolute paths in text are filenames. Only URL destinations have escapes
@@ -29,9 +37,9 @@ function localImagePath(reference: string, markdown = false): string | null {
     path = path.replace(/^%userprofile%[\\/]/i, '%USERPROFILE%/');
   }
   path = path.replace(/\\/g, '/').replace(/^\/(?=[a-z]:\/)/i, '').replace(/^\.\//, '');
-  if (!RASTER.test(path) || /[\x00-\x1f\x7f?#]/.test(path) || path.split('/').includes('..')) return null;
+  if (!extensionRe.test(path) || /[\x00-\x1f\x7f?#]/.test(path) || path.split('/').includes('..')) return null;
   const upload = /^(?:\/(?:v1|api)\/)?uploads\/(.+)$/.exec(path);
-  if (upload && UPLOAD_ID.test(upload[1])) path = MANAGED_UPLOAD_PREFIX + upload[1];
+  if (upload && uploadIdRe?.test(upload[1])) path = MANAGED_UPLOAD_PREFIX + upload[1];
   else {
     if (/^(?:\/(?:api|v1)\/|uploads\/)/i.test(path)) return null;
     const rest = path.replace(/^(?:[a-zA-Z]:\/|workspace:\/\/[^/:]+\/|%USERPROFILE%\/|\/)/, '');
@@ -39,6 +47,23 @@ function localImagePath(reference: string, markdown = false): string | null {
     if (!rest || rest.startsWith('/') || /:|%[a-f0-9]{2}/i.test(rest)) return null;
   }
   return path;
+}
+
+export function mediaBasename(reference: string): string {
+  let clean = reference.trim();
+  if (clean.startsWith(LOCAL_MEDIA)) {
+    try { clean = decodeURIComponent(clean.slice(LOCAL_MEDIA.length).replace(/\+/g, ' ')); }
+    catch { clean = clean.slice(LOCAL_MEDIA.length); }
+  } else if (clean.startsWith(T3_PREFIX)) {
+    clean = clean.slice(T3_PREFIX.length);
+  }
+  clean = clean.replace(/\\/g, '/').replace(/[?#].*$/, '').replace(/\/+$/, '');
+  const parts = clean.split('/').filter(Boolean);
+  return parts.at(-1) || 'media';
+}
+
+function localImagePath(reference: string, markdown = false): string | null {
+  return normalizeLocalMediaPath(reference, { markdown, extensionRe: RASTER, uploadIdRe: UPLOAD_ID });
 }
 
 export function managedUpload(reference: string) {

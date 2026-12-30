@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Image, View } from 'react-native';
+import { Image, Linking, Pressable, Share, Text, View } from 'react-native';
 import { boundCards, type ApprovalController } from '../api/approvalController';
 import { InteractionCard } from './InteractionCard';
 import { messages as approvalMessages } from '../api/humanApprovals';
@@ -7,12 +7,20 @@ import type { ThreadPage, ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { scoped, type DestinationReads } from '../routeRegistry';
 import { formatListTruncation, formatPercent, formatReset, UNKNOWN } from '../api/formatters';
-import { imageGroups } from '../api/threadImages';
+import { imageGroups, mediaBasename } from '../api/threadImages';
+import {
+  extractMessageRichMedia, type ExternalLinkRef, isSafeExternalUrl, type MediaProbeResult,
+  type ThreadLinkRef,
+} from '../api/threadMedia';
+import { ArtifactCard } from '../components/ArtifactCard';
 import { DeliveryList, UnlistedDeliveries } from '../components/DeliveryList';
+import { HtmlPreviewCard } from '../components/HtmlPreviewCard';
+import { ImageLightboxModal } from '../components/ImageLightboxModal';
+import { MediaAttachmentCard } from '../components/MediaAttachmentCard';
 import type { HostController, HostView } from '../components/hostController';
 import { ThreadHistory } from './threadHistory';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
-import { Button, Card, Copy, Field, Metric, Page, errorText, styles, useReading } from '../ui';
+import { Button, Card, Copy, Field, Metric, Page, errorText, styles, usePalette, useReading } from '../ui';
 import type { ThreadOutbox } from './threadOutbox';
 
 const SCHEDULER_LABELS: Record<string, string> = {
@@ -70,13 +78,16 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
     </Card>}
     {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
       approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
-      previews={previews} refreshThread={refreshThread} outbox={outbox} />}
+      previews={previews} refreshThread={refreshThread} outbox={outbox}
+      onSelectThread={id => void controller.select(id)} />}
     {boxes.filter(box => !threads.some(thread => thread.id === box.threadId))
       .map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
   </Page>;
 }
 
-function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: string; count: number }) {
+function ImageGroup({ previews, id, count, onOpen }: {
+  previews: ThreadPreviews; id: string; count: number; onOpen: (index: number) => void;
+}) {
   const rows = useSyncExternalStore(previews.subscribe, () => previews.snapshot(id));
   return <View style={{ height: count * PREVIEW_HEIGHT }}
     onLayout={event => previews.layout(id, 'images', event.nativeEvent.layout.y)}>
@@ -85,9 +96,62 @@ function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: str
         width: '100%', height: PREVIEW_HEIGHT, justifyContent: 'center' }}>
         {!result ? <Copy tone="muted">Loading image…</Copy>
           : 'failed' in result ? <Button label="Image unavailable. Retry" onPress={() => previews.retry(reference)} />
-          : <Image source={{ uri: result.uri }} resizeMode="contain" resizeMethod="resize" style={styles.fill}
-            accessible accessibilityLabel={reference} onError={() => previews.decodeFailed(reference, result)} />}
+          : <Pressable accessibilityRole="button" accessibilityLabel={'Open image ' + mediaBasename(reference)}
+              style={styles.fill} onPress={() => onOpen(index)}>
+              <Image source={{ uri: result.uri }} resizeMode="contain" resizeMethod="resize" style={styles.fill}
+                accessible accessibilityLabel={mediaBasename(reference)}
+                onError={() => previews.decodeFailed(reference, result)} />
+            </Pressable>}
       </View>)}
+  </View>;
+}
+
+function LightboxHost({ client, previews, images, index, onIndexChange, onClose }: {
+  client: DaemonClient; previews: ThreadPreviews; images: readonly string[];
+  index: number; onIndexChange: (next: number) => void; onClose: () => void;
+}) {
+  const activeRef = images[index] ?? images[0] ?? '';
+  const activeUri = useSyncExternalStore(previews.subscribe, () => activeRef ? previews.cachedUri(activeRef) : undefined);
+  const [probe, setProbe] = useState<MediaProbeResult | null>(null);
+  useEffect(() => {
+    previews.focus(activeRef || undefined);
+    return () => previews.focus(undefined);
+  }, [previews, activeRef]);
+  useEffect(() => {
+    if (!activeRef) return;
+    setProbe(null);
+    const controller = new AbortController();
+    void client.probeMedia(activeRef, controller.signal).then(
+      result => { if (!controller.signal.aborted) setProbe(result); },
+      () => { /* Optional metadata never blocks viewing. */ },
+    );
+    return () => controller.abort();
+  }, [client, activeRef]);
+  const items = useMemo(() => images.map((reference, idx) => ({
+    reference, label: reference, uri: idx === index ? activeUri : previews.cachedUri(reference),
+  })), [images, index, activeUri, previews]);
+  return <ImageLightboxModal visible items={items} index={index} onIndexChange={onIndexChange}
+    onClose={onClose} probe={probe} />;
+}
+
+function MessageLinks({ externalLinks, threadLinks, onSelectThread }: {
+  externalLinks: readonly ExternalLinkRef[]; threadLinks: readonly ThreadLinkRef[];
+  onSelectThread: (id: string) => void;
+}) {
+  const colors = usePalette();
+  if (!externalLinks.length && !threadLinks.length) return null;
+  return <View style={styles.row}>
+    {threadLinks.map(link => (
+      <Button key={'t:' + link.threadId} label={link.label} onPress={() => onSelectThread(link.threadId)} />
+    ))}
+    {externalLinks.map(link => (
+      <Pressable key={'u:' + link.url} accessibilityRole="link" hitSlop={6}
+        onPress={() => { const safe = isSafeExternalUrl(link.url); if (safe) void Linking.openURL(safe); }}
+        onLongPress={() => { void Share.share({ message: link.url }); }}
+        style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
+        <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>{link.label}</Text>
+      </Pressable>
+    ))}
   </View>;
 }
 
@@ -103,14 +167,16 @@ function ThreadApprovals({ controller, thread }: { controller: ApprovalControlle
   </>;
 }
 
-function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals }: {
+function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, onSelectThread }: {
   approvals?: ApprovalController;
   shiftScroll: (delta: number) => void;
   active: boolean; live: boolean; tail: ThreadPage | null;
   previews: ThreadPreviews;
   client: DaemonClient; thread: ThreadSummary; refreshThread: React.RefObject<(() => void) | undefined>;
-  outbox: ThreadOutbox;
+  outbox: ThreadOutbox; onSelectThread: (id: string) => void;
 }) {
+  const [lightbox, setLightbox] = useState<{ images: readonly string[]; index: number } | null>(null);
+  useEffect(() => { if (!active) setLightbox(null); }, [active, thread.id]);
   // The saved tail is the first frame. Later tails merge in as the host syncs.
   const [history] = useState(() => new ThreadHistory(client.fetchThreadPage, thread.id, tail));
   useEffect(() => history.receive(tail), [history, tail]);
@@ -142,6 +208,10 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
     ...group, id: data?.[index] ? 'message:' + data[index].id : 'latest',
     content: data?.[index]?.content ?? latest,
   })), [data, latest]);
+  const richGroups = useMemo(() => [
+    ...(data ?? []).map(message => extractMessageRichMedia(message.content, message.metadata?.upload_ids)),
+    ...(latest !== undefined ? [extractMessageRichMedia(latest)] : []),
+  ], [data, latest]);
   useLayoutEffect(() => () => previews.pause(), [previews]);
   useLayoutEffect(() => {
     if (active) previews.show(groups);
@@ -149,6 +219,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
   }, [active, groups, previews]);
   function messageCard(index: number, title: string, content: string) {
     const { id, images } = groups[index];
+    const rich = richGroups[index];
     return <Card key={id} title={title} onLayout={event => {
       const y = event.nativeEvent.layout.y;
       if (images.length) previews.layout(id, 'card', y);
@@ -156,10 +227,21 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
       if (delta) shiftScroll(delta);
     }}>
       <Copy>{content}</Copy>
-      {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length} />}
+      {rich && <MessageLinks externalLinks={rich.externalLinks} threadLinks={rich.threadLinks}
+        onSelectThread={onSelectThread} />}
+      {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length}
+        onOpen={imgIndex => setLightbox({ images, index: imgIndex })} />}
+      {rich?.attachments.map(item => <MediaAttachmentCard key={item.path} item={item} client={client}
+        threadId={thread.id} />)}
+      {rich?.htmlPreviews.map(item => <HtmlPreviewCard key={item.id} item={item} client={client}
+        threadId={thread.id} />)}
+      {rich?.artifacts.map(item => <ArtifactCard key={item.id} item={item} client={client} />)}
     </Card>;
   }
   return <Card title="Conversation" onLayout={event => previews.conversation(event.nativeEvent.layout.y)}>
+    {lightbox && <LightboxHost client={client} previews={previews} images={lightbox.images}
+      index={lightbox.index} onIndexChange={next => setLightbox(prev => prev ? { ...prev, index: next } : null)}
+      onClose={() => setLightbox(null)} />}
     {!!messages.error && <Copy tone="error">{messages.error}</Copy>}
     {messages.busy && !data && <Copy tone="muted">Loading messages…</Copy>}
     {messages.page?.olderCursor && <Button label={messages.busy ? 'Loading…' : 'Load older messages'}

@@ -31,6 +31,7 @@ export class ThreadPreviews {
   private results = new Map<string, Result>();
   private deferred = new Map<string, number>();
   private preferred?: string;
+  private focused?: string;
   private retries = new Map<string, ReturnType<typeof setTimeout> | null>();
   private running = new Map<string, AbortController>();
   private rows = new Map<string, Row[]>();
@@ -45,8 +46,22 @@ export class ThreadPreviews {
     return () => { this.listeners.delete(listener); };
   };
   snapshot = (id: string) => this.rows.get(id);
+  cachedUri = (reference: string): string | undefined => {
+    const key = managedUpload(reference) ?? reference;
+    const result = this.results.get(key);
+    return result && 'uri' in result ? result.uri : undefined;
+  };
+
+  focus(reference?: string) {
+    const next = reference ? (managedUpload(reference) ?? reference) : undefined;
+    if (this.focused === next) return;
+    this.focused = next;
+    if (next) this.preferred = next;
+    this.update();
+  }
 
   pause() {
+    this.focused = undefined;
     this.groups = [];
     this.update();
   }
@@ -148,6 +163,7 @@ export class ThreadPreviews {
   private update() {
     const wanted = new Set<string>();
     const nearby = new Set<string>();
+    if (this.focused) wanted.add(this.focused);
     this.rows.clear();
     for (let i = this.groups.length - 1; i >= 0; i--) {
       const { id, images } = this.groups[i];

@@ -1,6 +1,12 @@
 import { V1_CLIENT, V1_ROUTES } from '../generated/v1-client';
+import type { MediaKind } from '../generated/v1-lifecycle';
 import { type Connection, validateConnection } from './connection';
-import { threadImageRoute } from './threadImages';
+import { mediaBasename, threadImageRoute } from './threadImages';
+import {
+  buildWebThreadUrl, type HtmlPreviewPrepared, MAX_INLINE_HTML_BYTES, type MediaProbeResult,
+  normalizeAttachmentPath, normalizeHtmlPath, normalizeProbePath, prepareInlineHtmlCandidate,
+  type WorkspaceFileResult,
+} from './threadMedia';
 import {
   daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants, parsePeers,
   isPromptReplay, parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
@@ -56,6 +62,91 @@ export type DaemonFetch = (url: string, init: {
 
 const IMAGE_ACCEPT = 'image/png, image/jpeg, image/gif, image/webp';
 const MAX_LOCAL_MEDIA_BYTES = 15 * 1024 * 1024;
+const MAX_DOWNLOAD_MEDIA_BYTES = 25 * 1024 * 1024;
+const WORKSPACE_FILE_ROUTE = '/v1/workspace/file';
+const MEDIA_KINDS = new Set<MediaKind>(['image', 'svg', 'video', 'audio', 'pdf', 'html', 'document']);
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function parseMediaProbe(value: unknown): MediaProbeResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidDaemonResponse();
+  const data = value as Record<string, unknown>;
+  if (data.schema_version !== 1 || data.ok !== true
+    || typeof data.kind !== 'string' || !MEDIA_KINDS.has(data.kind as MediaKind)
+    || typeof data.mime !== 'string' || typeof data.filename !== 'string'
+    || typeof data.bytes !== 'number' || !Number.isFinite(data.bytes) || data.bytes < 0
+    || typeof data.range_supported !== 'boolean' || typeof data.previewable !== 'boolean') {
+    throw new InvalidDaemonResponse();
+  }
+  return {
+    kind: data.kind as MediaKind,
+    mime: data.mime,
+    bytes: data.bytes,
+    filename: data.filename,
+    rangeSupported: data.range_supported,
+    previewable: data.previewable,
+    width: positiveInt(data.width),
+    height: positiveInt(data.height),
+    durationMs: positiveInt(data.duration_ms),
+    pageCount: positiveInt(data.page_count),
+    etag: typeof data.etag === 'string' ? data.etag : null,
+    refusalReason: typeof data.refusal_reason === 'string' ? data.refusal_reason : null,
+  };
+}
+
+function parseHtmlPreviewPrepare(value: unknown): HtmlPreviewPrepared {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidDaemonResponse();
+  const data = value as Record<string, unknown>;
+  if (data.schema_version !== 1 || data.ok !== true || data.sandbox !== 'allow-scripts'
+    || typeof data.srcdoc !== 'string' || !data.srcdoc || typeof data.source !== 'string'
+    || typeof data.csp !== 'string' || typeof data.title !== 'string'
+    || typeof data.byte_len !== 'number' || !Number.isFinite(data.byte_len) || data.byte_len < 0) {
+    throw new InvalidDaemonResponse();
+  }
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.filter((w): w is string => typeof w === 'string') : [];
+  return {
+    title: data.title,
+    byteLen: data.byte_len,
+    srcdoc: data.srcdoc,
+    source: data.source,
+    csp: data.csp,
+    sandbox: data.sandbox,
+    warnings,
+  };
+}
+
+function parseWorkspaceFile(value: unknown): WorkspaceFileResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidDaemonResponse();
+  const data = value as Record<string, unknown>;
+  const size = typeof data.size_bytes === 'number' ? data.size_bytes : data.size;
+  if (data.schema_version !== 1 || data.ok !== true
+    || typeof data.root !== 'string' || typeof data.path !== 'string'
+    || typeof size !== 'number' || !Number.isFinite(size) || size < 0
+    || typeof data.binary !== 'boolean' || typeof data.truncated !== 'boolean'
+    || typeof data.content !== 'string') {
+    throw new InvalidDaemonResponse();
+  }
+  return {
+    root: data.root,
+    path: data.path,
+    size,
+    binary: data.binary,
+    truncated: data.truncated,
+    content: data.content,
+    mime: typeof data.mime === 'string' ? data.mime : null,
+  };
+}
+
+function parseDownloadFilename(disposition: string | null | undefined, fallbackRef: string): string {
+  if (disposition) {
+    const quoted = /filename="([^"]+)"/i.exec(disposition)?.[1];
+    if (quoted && !/[\\/\x00-\x1f]/.test(quoted)) return quoted;
+  }
+  return mediaBasename(fallbackRef);
+}
 
 async function imageDataUri(response: DaemonResponse, signal: AbortSignal) {
   const mime = response.headers?.get('Content-Type')?.split(';')[0].trim().toLowerCase();
@@ -214,6 +305,60 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       if (!path) throw new DaemonError('Invalid image reference.');
       return read(path, IMAGE_ACCEPT, imageDataUri, { signal });
     },
+    probeMedia: async (reference: string, signal?: AbortSignal) => {
+      const path = normalizeProbePath(reference);
+      if (!path) throw new DaemonError('Invalid media path.');
+      return V1_CLIENT.getMediaProbe((_, route) => request(route, parseMediaProbe, { signal }), path);
+    },
+    downloadMedia: async (reference: string, options: { signal?: AbortSignal; maxBytes?: number } = {}) => {
+      const path = normalizeAttachmentPath(reference) ?? normalizeProbePath(reference);
+      if (!path) throw new DaemonError('Invalid media path.');
+      const cap = options.maxBytes ?? MAX_DOWNLOAD_MEDIA_BYTES;
+      return V1_CLIENT.getMediaLocal((_, route) => read(route, '*/*', async (response, signal) => {
+        const declared = Number(response.headers?.get('Content-Length'));
+        if (!response.arrayBuffer || (Number.isFinite(declared) && declared > cap)) {
+          throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (signal.aborted) throw new DaemonError('Download cancelled.');
+        if (bytes.length > cap) throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+        const mime = response.headers?.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+          || 'application/octet-stream';
+        const filename = parseDownloadFilename(response.headers?.get('Content-Disposition'), path);
+        return { filename, mime, bytes, byteLength: bytes.length };
+      }, { signal: options.signal }), path, 1);
+    },
+    prepareHtmlPreview: async (input: { html?: string; path?: string; title?: string }, signal?: AbortSignal) => {
+      const hasHtml = typeof input.html === 'string';
+      const hasPath = typeof input.path === 'string';
+      if (hasHtml === hasPath) throw new DaemonError('Specify either HTML source or a workspace HTML path.');
+      const body: { html?: string; path?: string; title?: string } = {};
+      if (input.title) body.title = input.title;
+      if (hasHtml) {
+        const candidate = prepareInlineHtmlCandidate(input.html!);
+        const byteLen = new TextEncoder().encode(candidate).length;
+        if (byteLen > MAX_INLINE_HTML_BYTES) {
+          throw new DaemonError('HTML preview exceeds the size limit.', 413, 'payload_too_large');
+        }
+        body.html = candidate;
+      } else {
+        const path = normalizeHtmlPath(input.path!);
+        if (!path) throw new DaemonError('Invalid HTML preview path.', 403, 'blocked_path');
+        body.path = path;
+      }
+      return V1_CLIENT.postPreviewHtmlPrepare((method, route) =>
+        request(route, parseHtmlPreviewPrepare, { method, body, signal }));
+    },
+    fetchWorkspaceFile: async (path: string, root?: string, signal?: AbortSignal) => {
+      const clean = path.trim();
+      if (!clean || /[\x00-\x1f\x7f]/.test(clean) || clean.replace(/\\/g, '/').split('/').includes('..')) {
+        throw new DaemonError('Invalid workspace file path.', 403, 'blocked_path');
+      }
+      const query = 'path=' + encodeURIComponent(clean)
+        + (root ? '&root=' + encodeURIComponent(root) : '');
+      return request(WORKSPACE_FILE_ROUTE + '?' + query, parseWorkspaceFile, { signal });
+    },
+    webThreadUrl: (threadId?: string) => buildWebThreadUrl(serverUrl, threadId),
     fetchStatus: (signal?: AbortSignal) => V1_CLIENT.getStatus((_, path) => request(path, parseStatus, { signal })),
     fetchPeers: (signal?: AbortSignal) => V1_CLIENT.getPeers((_: 'GET', path: string) => request(path, parsePeers, { signal })),
     fetchCompleteThreads: (signal?: AbortSignal) => fetchThreads(signal, undefined, true),
