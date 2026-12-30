@@ -70,6 +70,9 @@ pub(super) fn terminal(
     status: OccurrenceStatus,
     text: &str,
 ) {
+    if !matches!(record.status, ScheduleStatus::Active | ScheduleStatus::Paused) {
+        return;
+    }
     if record.category == ScheduleCategory::CustomLoopAutopilot
         && record.execution_mode == ExecutionMode::Direct
         && number == record.run_count && status == OccurrenceStatus::Failed
