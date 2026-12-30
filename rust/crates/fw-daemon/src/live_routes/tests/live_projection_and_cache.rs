@@ -43,12 +43,13 @@ fn live_route_projects_fleet_usage_daemon_team_gate_coach_loop_rag_and_scheduled
         .execute_batch(
             r#"CREATE TABLE events(id INTEGER PRIMARY KEY, lesson_id, seq, kind, actor, payload, created_at);
                INSERT INTO events VALUES
-               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust"}',1.0),
-               (2,'L000001',2,'verified','TC','{}',2.0),
-               (3,'L000001',3,'active','coach','{}',3.0),
-               (4,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
-               (5,'L000002',2,'verified','TC','{}',5.0),
-               (6,'L000002',3,'l2_pending','coach','{}',6.0);"#,
+               (1,'L000001',1,'proposed','N','{"claim":"Always run cargo clippy","category":"rust","pinned":true}',1.0),
+               (2,'L000001',2,'verified','TC','{"pinned":true}',2.0),
+               (3,'L000001',3,'classified','coach','{"level":"L3"}',2.5),
+               (4,'L000001',4,'active','coach','{}',3.0),
+               (5,'L000002',1,'proposed','N','{"claim":"Pin dependency versions","category":"security"}',4.0),
+               (6,'L000002',2,'verified','TC','{}',5.0),
+               (7,'L000002',3,'l2_pending','coach','{}',6.0);"#,
         )
         .unwrap();
     std::fs::write(

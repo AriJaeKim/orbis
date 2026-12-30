@@ -179,7 +179,7 @@ pub fn propose_lesson_in_path(
     let mut nodes = Vec::with_capacity(req.nodes.len().min(MAX_NODES));
     for raw_node in req.nodes.iter().take(MAX_NODES) {
         let cleaned = sanitize_single_line(raw_node, MAX_NODE_CHARS);
-        if !cleaned.is_empty() {
+        if !cleaned.is_empty() && !nodes.contains(&cleaned) {
             nodes.push(cleaned);
         }
     }
@@ -340,11 +340,12 @@ fn validate_actor(raw: &str, err_code: &'static str) -> Result<String, CoachWrit
 }
 
 fn normalize_dedup_key(claim: &str) -> String {
-    claim
+    let stripped = super::validation::strip_invisible(claim);
+    stripped
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn next_lesson_id(
