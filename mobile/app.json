@@ -2,10 +2,10 @@
   "expo": {
     "name": "Orbis",
     "slug": "orbis-mobile",
-    "version": "0.8.1",
+    "version": "0.8.2",
     "backgroundColor": "#0d0f14",
     "splash": { "backgroundColor": "#0d0f14" },
-    "android": { "package": "com.orbis.mobile", "versionCode": 17, "allowBackup": false },
+    "android": { "package": "com.orbis.mobile", "versionCode": 18, "allowBackup": false },
     "ios": {
       "bundleIdentifier": "com.orbis.mobile",
       "infoPlist": {

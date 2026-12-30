@@ -2,13 +2,51 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
-## [Unreleased]
+## [0.8.2] - 2026-12-29
+
+**Before you upgrade:** `0.8.2` reads `0.8.1` state without a migration. This build cannot confirm an owner on the computer, so secret prompts (`request_secret`) fail at once with `503 owner_confirmation_unavailable`, and T3 approvals and questions must still be answered in T3. The command guards block or ask about more commands. Before going back to `0.8.1`, follow the [rollback steps](docs/RELEASE_CHECKLIST.md#5-rollback-procedure): `0.8.1` ignores the limits saved by Set up this computer.
+
+### Approvals, replies & secrets
+
+- **T3 approvals and questions:** Web, Desktop and Mobile have cards for the requests T3 is waiting on. Replies need a signed-in browser whose owner was confirmed on that computer. No build can confirm an owner yet, so replies are refused and the mobile inbox is read-only.
+- **Secret prompts:** Requests nobody can answer are refused at once instead of waiting up to 10 minutes. Collecting a secret needs a one-time claim, and secret files are written only after their owner-only permissions are checked.
+- **Browser login setup:** The login card shows the terminal command, `fleet-watch auth init`.
+- **Send as Queue:** Chats and Orbit offer Send as Queue when a full-access T3 thread cannot be steered.
+
+### Linked computers
+
+- **Set up this computer:** The CLI (`fleet-watch onboard`), Web and Desktop show a plan of what this computer will share, apply it after review, and check whether a handoff would be accepted. A saved setup limits which computers may send work, and for which projects, providers and models. An unfinished setup refuses linked work.
+- **Fleet refresh:** Peers refresh independently and skip resending unchanged agent history.
+
+### Routing & pacing
+
+- **Catch Up:** A provider behind weekly pace gets priority and parallel streams until it reaches pace. Saved caps and five-hour reserves still apply and can now hold workers that previously started.
+- **Model ranking:** Automatic routing ranks all enabled models by tier, capability, quota, burn settings and supported effort. Tier rules can pin models found by discovery.
+- **Model drift alerts:** Orbis reports new models and changes to effort levels or option names. Webhook delivery is opt-in through the API.
+- **Account Watch triage:** Auto threads with `always_delegate` on can send posts to a read-only research worker.
+
+### Chat & media
+
+- **Media in chat:** Web chat adds an image gallery, audio and video players, a PDF viewer, sandboxed HTML previews and artifact cards. Mobile adds an image lightbox, attachment, HTML preview and artifact cards. Mobile opens Orbis Web for audio and video playback.
+- **Local media streaming:** The daemon streams local audio and video with seeking and checks file signatures. Files whose contents do not match their type may be refused. Direct uploads accept up to 64 MiB of video and 32 MiB of audio.
+- **Thread list:** `/v1/threads` polls share one scan, and refill planning no longer runs on the heartbeat. The web drawer shows threads before child summaries and keeps its rows when a refresh fails.
+
+### Safety & recovery
 
 - **Stricter command guards:** The shell and protected-branch guards find dangerous commands behind more Bash and PowerShell syntax, such as aliases, here-documents, `eval`, `xargs`, computed scripts, Git settings, and command options of `tar`, `ssh`, `sed`, `awk`, `perl` and `vim`. When a guard cannot read a command to the end, it asks. It also asks when `awk`, `perl`, `vim`, or a computed PowerShell type or alias path runs a command that is only known at run time. The guards read text and are not a sandbox.
+- **Colab and search settings:** Clear Lock limits how long it waits for a stalled probe and keeps the lock until the provider confirms zero sessions. Fleet and Settings keep edits made while search settings are applied or refreshed.
+- **Install and local files:** A failed macOS or Linux install restores the previous files. Editable JSON settings accept a UTF-8 byte order mark. Daemon logs rotate at 1 MiB with one backup.
+- **Build cleanup:** Orbis can remove idle Cargo outputs and clean, merged worktrees in folders you list. It is off by default.
+
+### Tooling
+
+- **Smaller agent payloads:** `orchestrator_capabilities` has a `summary` view, live, fleet, schedule, handoff, approval and doctor reads have compact views, and review briefs group callers by file.
+- **Release patches:** The patch builder streams files from the previous release ZIP instead of holding them in memory.
+- **Architecture map:** The map is generated from separate fragments to reduce merge conflicts.
 
 ## [0.8.1] - 2026-12-29
 
-**Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire formats (upgrade linked computers together before saving `0.8.1` routing tiers, model pins, or efforts, as `0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field` and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Two behavioral changes take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires restoring built-in `light`/`standard`/`complex` rules with `0.8.0`-compatible models/efforts and removing any saved `classifier_label` policy fields first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
+**Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire formats (upgrade linked computers together before saving `0.8.1` routing tiers, model pins, or efforts, as `0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field` and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Two behavioral changes take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires restoring built-in `light`/`standard`/`complex` rules with `0.8.0`-compatible models/efforts and removing any saved `classifier_label` policy fields first; see the [v0.8.1 release checklist](https://github.com/AriJaeKim/orbis/blob/v0.8.1/docs/RELEASE_CHECKLIST.md#5-rollback-procedure).
 
 ### Routing, model catalog & pacing
 
