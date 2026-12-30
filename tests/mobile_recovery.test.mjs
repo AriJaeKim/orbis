@@ -241,7 +241,7 @@ function progressiveChats(t) {
     bareSubagentId: String, mergeSubagents: rows => rows, firstScheduledTimestampMs: () => 0,
     primary: response(200, { threads: [{ id: "root", title: "Primary", permission_ceiling: "supervised" }],
       has_more: true, total: 87 }),
-    poll: () => ctx.pollChatList("active", "/v1/threads?archived=false"),
+    poll: force => ctx.pollChatList("active", "/v1/threads?archived=false", force),
     summaries, child: response(200, { threads: [{ id: "kid", title: "Child", parent_thread_id: "root" }] })
   });
 }
@@ -289,6 +289,62 @@ test("failed background refresh leaves the rendered drawer alone", async t => {
   ctx.primary = response(503);
   await ctx.poll();
   assert.equal(ctx.renderedThreads.get("root"), previous);
+  assert.equal(ctx.banner.hidden, true);
+});
+
+test("failed Load more keeps rows, restores the button and offers Retry", async t => {
+  const ctx = progressiveChats(t);
+  let more;
+  ctx.listEl.querySelector = selector => {
+    if (selector === "[data-chat-tid]") return ctx.renderedThreads.get("root");
+    if (selector === "[data-chat-threads-more]" && ctx.listEl.innerHTML.includes("data-chat-threads-more")) {
+      more = Object.assign(new EventTarget(), { disabled: false });
+      return more;
+    }
+    return null;
+  };
+  await ctx.poll();
+  ctx.summaries[0].resolve(ctx.child);
+  await tick();
+  ctx.primary = response(503);
+  more.dispatchEvent(new Event("click"));
+  assert.equal(more.disabled, true);
+  assert.match(more.textContent, /Loading threads/);
+  await tick();
+  assert.match(ctx.listEl.innerHTML, /Primary[\s\S]*Child/);
+  assert.equal(more.disabled, false);
+  assert.equal(ctx.banner.hidden, false);
+  ctx.primary = response(200, [{ id: "root", title: "Recovered" }]);
+  ctx.retry.dispatchEvent(new Event("click"));
+  await tick();
+  assert.equal(ctx.banner.hidden, true);
+  assert.match(ctx.listEl.innerHTML, /Recovered/);
+});
+
+for (const force of [false, true]) {
+  test("interaction retains child data during a " + (force ? "forced" : "background") + " poll", async t => {
+    const ctx = progressiveChats(t);
+    ctx.__fwLivePollEpoch = 0;
+    await ctx.poll(force);
+    ctx.__fwLivePollEpoch++;
+    ctx.summaries[0].resolve(ctx.child);
+    await tick();
+    assert.ok(ctx.__fwAllThreads.some(row => row.id === "kid"));
+    assert.equal(ctx.renderedThreads.has("kid"), force);
+    if (!force) {
+      await ctx.poll();
+      assert.equal(ctx.renderedThreads.get("kid").title, "Child");
+    }
+  });
+}
+
+test("failed child summaries leave a successful empty primary list error-free", async t => {
+  const ctx = progressiveChats(t);
+  ctx.primary = response(200, { threads: [] });
+  await ctx.poll(true);
+  assert.equal(ctx.banner.hidden, true);
+  ctx.summaries[0].resolve(response(503));
+  await tick();
   assert.equal(ctx.banner.hidden, true);
 });
 

@@ -374,11 +374,12 @@
     const graceMs = window.__fwPollInteractionGraceMs || THREAD_POLL_GRACE_MS;
     return !poll.force && (poll.epoch !== window.__fwLivePollEpoch || Date.now() - (window.__fwLastUserInteractionMs || 0) < graceMs);
   }
-  function reportEmptyChatList(key) {
-    if (key === "delegates" || (key === "archived" ? archivedThreads.length : allThreads.some(t => !isMainConsoleThread(t)))) return;
+  function reportChatListFailure(key, force) {
+    if (key === "delegates") return;
+    // A forced read must repaint the disabled Load more button even with cached rows.
+    if (!force && (key === "archived" ? archivedThreads.length : allThreads.some(t => !isMainConsoleThread(t)))) return;
     threadErrors.add(key);
     if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
-    syncThreadError();
   }
   async function syncChildSummaries(poll, pending) {
     // Keep summary-only rows until replaced. Edits clear threadPolls and new primaries replace this token.
@@ -388,9 +389,9 @@
     threadPolls.set("children", poll);
     allThreads = allThreads.concat(poll.children);
     const summary = await pending;
-    if (threadPolls.get("children") !== poll || poll.epoch !== window.__fwLivePollEpoch) return;
+    if (threadPolls.get("children") !== poll) return;
     const rows = summary?.threads ?? summary;
-    if (!Array.isArray(rows)) return reportEmptyChatList("active");
+    if (!Array.isArray(rows)) return; // Only the primary read controls the error banner.
     // Merge into live rows so local additions and hydrated messages survive the wait.
     const oldIds = new Set(poll.children.map(idOf));
     const base = allThreads.filter(t => !oldIds.has(idOf(t)));
@@ -481,7 +482,7 @@
       }
     } catch (error) {
       if (resync) throw error;
-      if (threadPolls.get(key) === poll) reportEmptyChatList(key);
+      if (threadPolls.get(key) === poll) reportChatListFailure(key, poll.force);
     } finally {
       if (threadPolls.get(key) === poll) {
         threadPolls.delete(key);
