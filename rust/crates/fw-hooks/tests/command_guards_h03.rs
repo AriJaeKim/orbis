@@ -668,23 +668,69 @@ fn for_each_repo_preserves_explicit_branch_prompts() {
             "protected-push",
         ),
     ] {
-        let cfg = guards::config(
-            &json!({"enabled": true, "modules": {(BRANCHES): {
-                "enabled": true, "branches": ["main"], "action": action
-            }}}),
-            BRANCHES,
-        )
-        .unwrap();
-        let event = json!({
-            "hook_event_name": "PreToolUse", "tool_name": "Bash",
-            "tool_input": { "command": cmd }
-        });
-        let raw = guards::evaluate(BRANCHES, &cfg, &event).unwrap();
+        let raw = branch_decision(cmd, action);
         let out: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["permissionDecision"], "ask",
             "{cmd}: {raw}"
         );
         assert!(raw.contains(rule), "{cmd}: {raw}");
+    }
+}
+
+fn branch_decision(cmd: &str, action: &str) -> String {
+    let cfg = guards::config(
+        &json!({"enabled": true, "modules": {(BRANCHES): {
+            "enabled": true, "branches": ["main"], "action": action
+        }}}),
+        BRANCHES,
+    )
+    .unwrap();
+    let event = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": { "command": cmd }
+    });
+    guards::evaluate(BRANCHES, &cfg, &event).unwrap()
+}
+
+#[test]
+fn literal_deny_survives_custom_rule_scan_budget() {
+    let cmd = format!(
+        "echo '{}'; echo k >> ~/.ssh/authorized_keys",
+        "a".repeat(20_000)
+    );
+    let rules = json!([
+        {"id":"first", "action":"deny", "pattern":"never-first"},
+        {"id":"second", "action":"deny", "pattern":"never-second"},
+        {"id":"third", "action":"deny", "pattern":"never-third"}
+    ]);
+    let out = eval_commands("Bash", &cmd, rules);
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{out}"
+    );
+}
+
+#[test]
+fn brace_expansion_preserves_for_each_repo_decisions() {
+    for action in ["deny", "ask"] {
+        for (cmd, expected) in [
+            ("git for-each-repo --config=r.p push {origin,main}", action),
+            ("git for-each-repo --config=r.p {push,origin}", "ask"),
+            ("git for-each-repo --config=r.p {push,origin,main}", action),
+            ("git for-each-repo --config={r.p,x} push", "ask"),
+            ("git for-each-repo --config=r.p push | echo {a,b}", "ask"),
+        ] {
+            let raw = branch_decision(cmd, action);
+            let out: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                out["hookSpecificOutput"]["permissionDecision"], expected,
+                "{cmd} ({action}): {raw}"
+            );
+        }
+        assert_eq!(
+            branch_decision("git push origin {feat-a,feat-b}", action),
+            ALLOW
+        );
     }
 }

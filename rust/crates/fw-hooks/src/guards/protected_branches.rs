@@ -461,16 +461,26 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     if !matches!(&found, Ok(raw) if raw == ALLOW) {
         return found;
     }
-    // The literal reader can mistake an opening brace for the end of a push.
-    // Only a real brace expansion can override that specific rule.
-    match &literal {
-        Ok(raw)
-            if raw != ALLOW
-                && raw.ends_with(":unqualified-push]\"}}\n")
-                && resolved_brace_args(&joined) =>
-        {
-            found
+    // A brace can look like the end of a push. Recheck the expanded words
+    // because only the literal reader follows git for-each-repo subcommands.
+    if let Some(expanded) = expanded_brace_args(&joined) {
+        let resolved = super::literal::protected_branches::evaluate(&expanded, opts);
+        // Keep the policy verdict for a static pipeline the literal reader
+        // cannot parse in either form.
+        if matches!(
+            (&literal, &resolved),
+            (Err(Failure::Invalid), Err(Failure::Invalid))
+        ) {
+            return found;
         }
+        if matches!(&literal, Ok(raw) if raw == ALLOW || raw.ends_with(":unqualified-push]\"}}\n"))
+            || matches!(literal, Err(Failure::Invalid))
+            || denies(&resolved)
+        {
+            return resolved;
+        }
+    }
+    match &literal {
         Err(Failure::Invalid) if resolved_static_args(&joined) || inert_substitution(&joined) => {
             found
         }
@@ -498,21 +508,33 @@ fn resolved_static_args(text: &str) -> bool {
             }
         }
     }
-    resolved_brace_args(text)
+    false
 }
 
-fn resolved_brace_args(text: &str) -> bool {
+fn expanded_brace_args(text: &str) -> Option<String> {
     if !text.contains('{')
         || !text
             .chars()
             .all(|c| plain_arg_char(c) || "{,}|".contains(c))
     {
-        return false;
+        return None;
     }
+    // Keep enclosing script quotes out of the final brace word. Otherwise
+    // expansion duplicates the closing quote on every alternative.
+    let (prefix, text, suffix) = match text.split_once('\'') {
+        Some((before, rest)) if before.ends_with(' ') && rest.contains(' ') => {
+            let (script, after) = rest.split_once('\'')?;
+            if !script.contains('{') || after.contains('\'') {
+                return None;
+            }
+            (format!("{before}'"), script, format!("'{after}"))
+        }
+        _ => (String::new(), text, String::new()),
+    };
     let words: Vec<_> = text.split_whitespace().map(String::from).collect();
-    super::brace_expand::expand(&words).is_ok_and(|expanded| {
-        expanded != words && expanded.iter().all(|w| !w.contains(['{', '}', ',']))
-    })
+    let expanded = super::brace_expand::expand(&words).ok()?;
+    (expanded != words && expanded.iter().all(|w| !w.contains(['{', '}', ','])))
+        .then(|| format!("{prefix}{}{suffix}", expanded.join(" ")))
 }
 
 // In Bash a closing parenthesis may immediately follow a quoted delimiter.

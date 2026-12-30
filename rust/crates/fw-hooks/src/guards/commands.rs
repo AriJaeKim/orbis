@@ -284,6 +284,9 @@ pub(super) fn evaluate(
                     if let Some(reason) = finding.filter(|f| f.is_deny()) {
                         return Ok(reason.response());
                     }
+                    if let Some(reason) = extra.filter(|f| f.is_deny()) {
+                        return Ok(reason.response());
+                    }
                     return Ok(ask(COMMANDS));
                 };
                 budget = remaining;
