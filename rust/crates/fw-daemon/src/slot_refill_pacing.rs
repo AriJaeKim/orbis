@@ -124,6 +124,11 @@ impl ProviderStreams {
             let deadline = burn_deadline(status, Some(t), provider, now)
                 .is_some_and(|at| at > now);
             let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
+            // A saved burn toggle is an opt-in, not proof of a live window.
+            if burn::enabled(t, provider) && !catch_up_burn && pace.reset_burn != Some(true) {
+                parallel.remove(provider);
+                continue;
+            }
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
                 && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)
                 && (deadline || pace.weekly_posture == Some(GlidePathPosture::CatchUp)

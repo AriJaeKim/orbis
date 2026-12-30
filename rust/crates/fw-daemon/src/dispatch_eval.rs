@@ -32,7 +32,7 @@ mod quota_tests;
 mod request;
 pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier, TERRA_MODEL};
 pub(crate) use models::{
-    canonical_id, capability_id, catalog_allows, schedule_default, select_tier, tier_models,
+    canonical_id, capability_id, catalog_allows, model_burn_override, schedule_default, select_tier, tier_models,
     valid_catalog_id,
 };
 use models::{RankedChoice, Selector};
@@ -58,7 +58,7 @@ use serde_json::Value;
 pub const MAX_DISPATCH_EVAL_BODY_BYTES: usize = 16 * 1024;
 
 /// Worker quota is independent of the requesting session.
-pub const WORKER_CAP_PCT: f64 = 85.0;
+pub use fw_core::pacing::burn_plan::WORKER_CAP_PCT;
 
 /// Hard session/weekly utilization cap matching Fleet Watch's 99% hold ceiling.
 pub const HARD_CAP_PCT: f64 = 99.0;
@@ -849,19 +849,36 @@ pub(crate) fn pre_reset_burn_active_with_toggles(
     Some(active)
 }
 
+/// Burn slots are reserved for substantive worker models, including when
+/// a legacy settings file explicitly enables a lightweight model.
+pub(crate) fn burn_model_allowed(id: &str) -> bool {
+    !id.trim().is_empty() && !id.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+        ["haiku", "luna", "terra", "carbon", "hydrogen"]
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+    })
+}
+
+pub(crate) fn model_burn_modes(toggles: &ToggleState) -> Value {
+    let mut modes = serde_json::json!(toggles.burn_mode_models);
+    for key in toggles.burn_mode_models.keys() {
+        let legacy = key.trim().to_ascii_lowercase();
+        let current = effort_matrix::successor(&legacy);
+        if current != legacy {
+            // Resolve explicit current choices and conflicting legacy keys in one place.
+            modes[current] = toggles.is_model_burn_enabled("", current).into();
+        }
+    }
+    if let Some(entries) = modes.as_object_mut() {
+        entries.retain(|model, _| burn_model_allowed(model));
+    }
+    modes
+}
+
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
         usage::overlay_pacing_caps(obj, toggles);
-        let mut modes = serde_json::json!(toggles.burn_mode_models);
-        for key in toggles.burn_mode_models.keys() {
-            let legacy = key.trim().to_ascii_lowercase();
-            let current = effort_matrix::successor(&legacy);
-            if current != legacy {
-                // Resolve explicit current choices and conflicting legacy keys in one place.
-                modes[current] = toggles.is_model_burn_enabled("", current).into();
-            }
-        }
-        obj.insert("model_burn_modes".into(), modes);
+        obj.insert("model_burn_modes".into(), model_burn_modes(toggles));
         obj.insert(
             "provider_burn_modes".into(),
             Value::Object(ProviderKind::ALL.into_iter().map(|provider| {

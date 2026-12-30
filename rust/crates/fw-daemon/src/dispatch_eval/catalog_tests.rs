@@ -253,6 +253,7 @@ fn every_tier_burn_and_isolation_combination_is_order_independent() {
                 let baseline = evaluate(&catalogs[0]);
                 let expected = match (ml, burn) {
                     (true, _) => ASTRA_MODEL,
+                    (false, true) if matches!(rule.tier, TaskTier::Trivial | TaskTier::Light | TaskTier::Standard) => ordinary,
                     (false, true) => burned,
                     (false, false) => ordinary,
                 };
@@ -467,4 +468,17 @@ fn catch_up_precedes_capability_ranking_but_respects_the_minimum() {
         );
         assert_eq!(decision.provider, Some(expected));
     }
+}
+
+#[test]
+fn burn_overlay_excludes_lightweight_models_even_if_explicitly_enabled() {
+    let mut state = ToggleState::default();
+    for model in ["claude-haiku-4-5", "gpt-6-luna", "gpt-6-TERRA", "gemini-carbon", "gemini-hydrogen"] {
+        state.burn_mode_models.insert(model.into(), true);
+        assert!(!burn_model_allowed(model));
+    }
+    state.burn_mode_models.insert("gpt-6.2-sol".into(), true);
+    let mut status = json!({});
+    overlay_pre_reset_burn_windows(&mut status, &state);
+    assert_eq!(status["model_burn_modes"], json!({"gpt-6.2-sol":true}));
 }

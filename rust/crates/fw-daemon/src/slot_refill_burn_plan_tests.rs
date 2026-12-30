@@ -4,6 +4,19 @@ use crate::dispatch_eval::ProviderKind;
 use chrono::{Duration, Utc};
 use fw_core::pacing::burn_plan::{BurnPlan, State};
 
+fn enable_burn(dir: &Path) {
+    ToggleStore::new(dir).apply_patch(&serde_json::from_value(json!({
+        "provider_pacing":{"codex":{"pre_reset_burn_window_mins":60}},
+        "burn_mode":{"codex":true}
+    })).unwrap(), 124).unwrap();
+}
+
+fn burning_meter(now: chrono::DateTime<Utc>) -> Value {
+    let mut meter = meter_at_weekly_pct(now, 15., 4, "weekly");
+    meter["five_hour"]["resets_at"] = json!(now + Duration::minutes(30));
+    meter
+}
+
 #[test]
 fn slot_refill_auto_probe_is_read_only_and_consumes_one_sample() {
     let (dir, svc, runner, mut rt) = setup_env(4, json!([]));
@@ -12,9 +25,14 @@ fn slot_refill_auto_probe_is_read_only_and_consumes_one_sample() {
     }
     let now = Utc::now() - Duration::seconds(1);
     let mut status = json!({"provider_pacing_modes":{"codex":"auto"},
-        "meters":{"codex":meter_at_weekly_pct(now,15.0,4,"weekly")}});
+        "meters":{"codex":burning_meter(now)}});
+    enable_burn(&dir);
     let first = run_tick(&mut rt, &dir, &status, &svc);
     assert_eq!(first["launched"], 1, "{first}");
+    assert_eq!(first["burn_plan"]["codex"]["new_admissions"], 1);
+    let t = ToggleStore::new(&dir).load().unwrap();
+    let view = burn::published(&dir, &status, &rt.providers, &t, Utc::now());
+    assert_eq!(view["codex"]["new_admissions"], 1, "{view}");
     let second = run_tick(&mut rt, &dir, &status, &svc);
     assert_eq!(second["launched"], 0, "{second}");
     let runs = runner.recorded_runs();
@@ -222,7 +240,8 @@ fn slot_refill_peer_export_refusal_backs_off_and_starts_the_next_local_task() {
         }
         let now = Utc::now() - Duration::seconds(1);
         let status = json!({"snapshot_at":now, "provider_pacing_modes":{"codex":"auto"},
-            "meters":{"codex":meter_at_weekly_pct(now,15.0,4,"weekly")}});
+            "meters":{"codex":burning_meter(now)}});
+        enable_burn(&dir);
         let result = run_tick(&mut rt, &dir, &status, &svc);
         let failures: i64 = db.query_row(
             "SELECT count(*) FROM backlog_events WHERE item_id=? AND event_kind='auto_refill_failed'",
@@ -237,5 +256,67 @@ fn slot_refill_peer_export_refusal_backs_off_and_starts_the_next_local_task() {
         let runs = runner.recorded_runs();
         assert_eq!(runs.len(), 1);
         assert!(!runs[0].run_id.starts_with(&format!("refill-{first}-")));
+    }
+}
+
+#[test]
+fn slot_refill_auto_burn_requires_opt_in_window_and_both_fresh_budgets() {
+    let (dir, svc, runner, mut rt) = setup_env(2, json!([]));
+    queue_item(&dir, "orbis", 1);
+    let now = Utc::now() - Duration::seconds(1);
+    let check = |rt: &mut SlotRefillRuntime, meter: Value| {
+        let status = json!({"provider_pacing_modes":{"codex":"auto"}, "meters":{"codex":meter}});
+        let s = run_tick(rt, &dir, &status, &svc);
+        assert_eq!(s["launched"], 0, "{s}");
+        let t = ToggleStore::new(&dir).load().unwrap();
+        let view = burn::published(&dir, &status, &rt.providers, &t, Utc::now());
+        assert_eq!(view["codex"]["state"], "hold", "{view}");
+        assert_eq!(view["codex"]["new_admissions"], 0);
+    };
+    check(&mut rt, burning_meter(now));
+    enable_burn(&dir);
+    check(&mut rt, meter_at_weekly_pct(now, 15., 4, "weekly"));
+    for (field, value) in [
+        ("/as_of", json!(now - Duration::hours(1))),
+        ("/weekly/pct", json!(85.0)),
+        ("/five_hour/pct", json!(85.0)),
+        ("/weekly", Value::Null),
+        ("/five_hour", Value::Null),
+    ] {
+        let mut meter = burning_meter(now);
+        *meter.pointer_mut(field).unwrap() = value;
+        check(&mut rt, meter);
+    }
+    ToggleStore::new(&dir).apply_patch(&serde_json::from_value(json!({
+        "provider_pacing":{"codex":{"reserve_5h_pct":30.0}}
+    })).unwrap(), 125).unwrap();
+    let mut meter = burning_meter(now);
+    meter["five_hour"]["pct"] = json!(70.);
+    check(&mut rt, meter);
+    assert!(runner.recorded_runs().is_empty());
+}
+
+#[test]
+fn slot_refill_burn_rejects_light_and_disabled_pins_before_spending_sample() {
+    let (dir, svc, runner, mut rt) = setup_env(2, json!([]));
+    queue_item(&dir, "orbis", 1);
+    enable_burn(&dir);
+    let now = Utc::now() - Duration::seconds(1);
+    let status = json!({"provider_pacing_modes":{"codex":"auto"},
+        "meters":{"codex":burning_meter(now)}});
+    for (model, enabled, expected) in [
+        ("gpt-6-luna", true, 0),
+        ("gpt-6.2-sol", false, 0),
+        ("gpt-6.2-sol", true, 1),
+    ] {
+        let patch = serde_json::from_value(json!({
+            "default_schedule_provider":"codex", "default_schedule_model":model,
+            "burn_mode_models":{(model):enabled}
+        })).unwrap();
+        ToggleStore::new(&dir).apply_patch(&patch, 126).unwrap();
+        let summary = run_tick(&mut rt, &dir, &status, &svc);
+        assert_eq!(summary["launched"], expected, "{model}: {summary}");
+        assert_eq!(summary["burn_plan"]["codex"]["new_admissions"], expected);
+        assert_eq!(runner.recorded_runs().len(), expected);
     }
 }

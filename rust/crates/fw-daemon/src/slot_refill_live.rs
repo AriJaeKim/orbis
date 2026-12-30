@@ -368,6 +368,7 @@ fn local(
         routes.budget = Some(budget);
     }
     backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
+    if automatic_refill(t) { burn::filter_models(&mut input.candidates, routes, t, status, config); }
     Some(input)
 }
 
@@ -589,9 +590,7 @@ pub(crate) fn tick(
                     {
                         continue;
                     }
-                    let Some(route) = routes.selected.get(&candidate.task_id) else {
-                        continue;
-                    };
+                    let Some(route) = routes.selected.get(&candidate.task_id) else { continue };
                     if !batch.permits(candidate) || !routes.available(&candidate.provider) {
                         continue;
                     }
@@ -617,7 +616,7 @@ pub(crate) fn tick(
                                     }
                                     // The heartbeat may have reported a hold or failed during planning.
                                     let latest = runtime.meters.current()?;
-                                    let status = latest.as_deref().unwrap_or(status);
+                                    let status = batch.checked_status(&candidate.provider, status, latest.as_deref())?;
                                     let modes = route.admitted_modes(
                                         status, &config, settings, routes.providers, &candidate.provider,
                                     )?;
@@ -773,7 +772,7 @@ pub(crate) fn tick(
         "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
     if !invalid && automatic {
-        summary["burn_plan"] = json!(batch.plans);
+        summary["burn_plan"] = json!(batch.published_plans());
     }
     summary["burn_active"] = json!(burn_active);
     summary["empty_backlog_paused"] = json!(dispatch_status == "empty_backlog_paused");
