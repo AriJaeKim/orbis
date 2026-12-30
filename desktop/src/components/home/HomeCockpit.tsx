@@ -1,5 +1,5 @@
 import type { OrbisFlowSnapshot } from "../orbis-flowchart/orbisFlowchartState";
-import { barWidth, UNAVAILABLE, UNKNOWN } from "../../format";
+import { barWidth, UNAVAILABLE } from "../../format";
 import type { DashboardSnapshot, ProviderConfig } from "../../types";
 import {
   deriveMeterPulses,
@@ -269,7 +269,7 @@ export function HomeCockpit({
               className="home-pulse__primary"
               data-state={runningWorkers === null ? "unknown" : "known"}
             >
-              {runningWorkers !== null ? `${runningWorkers} active` : UNKNOWN}
+              {runningWorkers !== null ? `${runningWorkers} active` : UNAVAILABLE}
             </div>
             <ul className="home-pulse__rows">
               <li className="home-pulse__row">

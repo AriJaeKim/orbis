@@ -241,6 +241,22 @@ describe("HomeCockpit rendering and interactions", () => {
     expect(html).toContain("Unavailable");
     expect(html).toContain("?");
     expect(html).not.toMatch(ZERO_METRIC);
+
+    const { container } = render(
+      <HomeCockpit
+        snapshot={null}
+        providers={null}
+        nowMs={0}
+        live={false}
+        signals={null}
+        runningWorkers={null}
+        totalDelegates={null}
+        orbisSnapshot={null}
+      />,
+    );
+    const workersPrimary = container.querySelector('[data-testid="home-pulse-workers"] .home-pulse__primary');
+    expect(workersPrimary?.textContent).toBe("Unavailable");
+    expect(workersPrimary?.getAttribute("data-state")).toBe("unknown");
   });
 
   it("wires every 1-click quick-access launcher button and card jump button", () => {

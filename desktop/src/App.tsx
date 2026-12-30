@@ -1427,8 +1427,9 @@ export function App(
             <PanelErrorBoundary name="Panels">
               <Suspense fallback={null}>
                 <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
-                  <PanelWorkbench key={panelNav.seq} sourceKind={source?.kind ?? null} live={connStatus?.live === true}
-                    visible={view === "panels" && !prompter.open} initialPanelId={panelNav.panelId} />
+                  <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
+                    visible={view === "panels" && !prompter.open}
+                    requestedPanel={{ id: panelNav.panelId, seq: panelNav.seq }} />
                 </WorkbenchChatContext.Provider>
               </Suspense>
             </PanelErrorBoundary>
@@ -1474,8 +1475,7 @@ export function App(
             <PanelErrorBoundary name="Fleet">
               <Suspense fallback={null}>
                 <FleetSettingsView
-                  key={fleetSectionNav.seq}
-                  initialSection={fleetSectionNav.section}
+                  requestedSection={{ section: fleetSectionNav.section, seq: fleetSectionNav.seq }}
                   envelope={onboarding.proEnvelope}
                   minimized={minimized}
                   onToggleMinimize={handleToggleMinimize}
