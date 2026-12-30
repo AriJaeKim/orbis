@@ -503,3 +503,38 @@ fn config_sync_status_shows_a_same_size_role_change_within_one_clock_tick() {
     assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
     assert_eq!(status(&node)["local_role"], "worker");
 }
+
+#[test]
+fn config_sync_failed_state_write_leaves_toggles_untouched() {
+    let c = Cluster::new();
+    let backup = &c[BACKUP];
+    set_model(&c[MAIN], "org-model");
+    c[MAIN].config_sync.publish(None).unwrap();
+    let next = snapshot(&c[MAIN]);
+    let path = backup.config_sync.root.join(FILE);
+    let before = backup.config_sync.toggles().load().unwrap();
+    let result = backup.config_sync.accept(next, |_| {
+        // Runs after the state is read. A directory here makes the save fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        true
+    });
+    assert_eq!(result, Err(UNAVAILABLE));
+    assert_eq!(backup.config_sync.toggles().load().unwrap(), before);
+}
+
+#[test]
+fn config_sync_failed_apply_restores_the_saved_state() {
+    let c = Cluster::new();
+    let backup = &c[BACKUP];
+    let saved = backup.config_sync.read().unwrap();
+    set_model(&c[MAIN], "org-model");
+    c[MAIN].config_sync.publish(None).unwrap();
+    let next = snapshot(&c[MAIN]);
+    let toggles = backup.config_sync.toggles().path();
+    std::fs::write(&toggles, b"{damaged").unwrap();
+    assert_eq!(backup.receive_config(MAIN, next).map(drop), Err("store_unavailable"));
+    assert_eq!(backup.config_sync.read().unwrap(), saved);
+    assert!(locked(&backup.config_sync.live).bases.is_empty());
+    assert_eq!(std::fs::read(&toggles).unwrap(), b"{damaged");
+}
