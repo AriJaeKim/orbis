@@ -36,15 +36,14 @@ export type {
   TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 import type {
-  MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewHtmlPrepareRequest,
-  PreviewHtmlPrepareResponse, PreviewSnapshotRequest, PreviewSnapshotResponse,
-  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
-  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse,
-  TurnSettlementResponse
+  HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse, MediaProbeResponse, PreviewFetchRequest,
+  PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadLifecycleEvaluation,
+  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
+  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse
 } from "./v1-lifecycle";
 export type {
-  DependencyKind, DependencyStatus, MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse,
-  PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse, PreviewSnapshotRequest,
+  DependencyKind, DependencyStatus, HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse,
+  MediaKind, MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest,
   PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadLifecycleCacheImpact,
   ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
   ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
@@ -330,7 +329,7 @@ export type V1Requests = {
   postPairingDisconnect: PairingDisconnectRequest;
   postPeersEstop: EstopRequest;
   postPreviewFetch: PreviewFetchRequest;
-  postPreviewHtmlPrepare: PreviewHtmlPrepareRequest;
+  postPreviewHtmlPrepare: HtmlPreviewPrepareRequest;
   postPreviewSnapshot: PreviewSnapshotRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
@@ -425,7 +424,7 @@ export type V1Responses = {
   getPeers: PeerReadinessView | Record<string, unknown>;
   postPeersEstop: EstopStatus;
   postPreviewFetch: PreviewFetchResponse;
-  postPreviewHtmlPrepare: PreviewHtmlPrepareResponse;
+  postPreviewHtmlPrepare: HtmlPreviewPrepareResponse;
   postPreviewSnapshot: PreviewSnapshotResponse;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;

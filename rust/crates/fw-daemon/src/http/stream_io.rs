@@ -372,6 +372,11 @@ pub(super) fn dispatch_prune(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEDIA_BLOCKS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Send the selected bytes in bounded blocks. A short read closes the response
 /// without sending a second status line after headers are committed.
 pub(super) fn write_media(
@@ -384,12 +389,13 @@ pub(super) fn write_media(
     let mut send = || -> io::Result<()> {
         stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))?;
         stream.write_all(&headers)?;
-        let mut block = vec![0; 64 * 1024];
+        let mut block = [0; 64 * 1024];
         while body.limit() != 0 {
-            let n = body.read(&mut block)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
+            let n = body.limit().min(block.len() as u64) as usize;
+            // read_exact retries Interrupted and reports premature EOF.
+            body.read_exact(&mut block[..n])?;
+            #[cfg(test)]
+            MEDIA_BLOCKS.with_borrow_mut(|sizes| sizes.push(n));
             if cfg!(windows) {
                 write_interruptible(stream, &[], &block[..n])?;
             } else {

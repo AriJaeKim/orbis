@@ -154,7 +154,7 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "MediaProbe", "Trace")):
+        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",

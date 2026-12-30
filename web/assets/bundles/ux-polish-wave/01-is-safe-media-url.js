@@ -149,15 +149,28 @@
     }
     const candidateHtml = preparePreviewHtmlForValidation(rawHtml);
     try {
-      const response = await fetch("/v1/preview/html/validate", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-        body: candidateHtml
-      });
+      // Standalone visual cards can also run outside the dashboard.
+      const prepare = typeof window.fwPrivateFetch === "function";
+      let response;
+      if (prepare) {
+        const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
+        response = await window.fwPrivateFetch(V1_ROUTES.postPreviewHtmlPrepare, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ html: candidateHtml, title: card.querySelector(".fw-visual-title").textContent })
+        });
+      } else {
+        response = await fetch("/v1/preview/html/validate", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+          body: candidateHtml
+        });
+      }
       const result = await response.json();
-      if (response.ok && result.ok === true) {
-        iframe.srcdoc = buildSandboxedSrcdoc(rawHtml);
+      if (response.ok && result.ok === true && (!prepare ||
+          (result.sandbox === "allow-scripts" && typeof result.srcdoc === "string" && result.srcdoc))) {
+        iframe.srcdoc = prepare ? result.srcdoc : buildSandboxedSrcdoc(rawHtml);
         iframe.hidden = !source.parentElement.hidden;
         status.hidden = true;
         return;

@@ -1,6 +1,6 @@
 //! Prepare a document for a sandboxed srcdoc iframe. Scripts remain untrusted.
 use crate::html_render_safety::{HtmlRenderRefusal, MAX_PAGE_BYTES, validate_html_document};
-use fw_contract::preview::{PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse};
+use fw_contract::media::{HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse};
 use fw_http_proto::{
     Response, SCHEMA_VERSION, error, json_bytes_response, parse_json_body_with_limit,
 };
@@ -10,11 +10,10 @@ use std::fs::File;
 const INLINE_LIMIT: usize = 2 * 1024 * 1024;
 // A single ASCII byte may be escaped as six JSON bytes.
 pub(crate) const MAX_BODY: usize = INLINE_LIMIT * 6 + 1024;
-const POLICY: &str = concat!(
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"",
+const CSP: &str = concat!(
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; ",
     "img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; ",
-    "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';\">"
+    "frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
 );
 
 pub(crate) fn respond(
@@ -32,14 +31,16 @@ fn prepare(
     body: &[u8],
     open: impl FnOnce(&str) -> Result<File, Response>,
 ) -> Result<Response, Response> {
-    let bytes = match parse_json_body_with_limit(body, MAX_BODY)? {
-        PreviewHtmlPrepareRequest::Inline { html } => {
+    let HtmlPreviewPrepareRequest { html, path, title } =
+        parse_json_body_with_limit(body, MAX_BODY)?;
+    let bytes = match (html, path) {
+        (Some(html), None) => {
             if html.len() > INLINE_LIMIT {
                 return Err(error(413, "payload_too_large"));
             }
             html.into_bytes()
         }
-        PreviewHtmlPrepareRequest::Workspace { path } => {
+        (None, Some(path)) => {
             let file = open(&path)?;
             if file
                 .metadata()
@@ -57,6 +58,7 @@ fn prepare(
                 }
             })?
         }
+        _ => return Err(error(400, "invalid_request")),
     };
     let html = validate_html_document(&bytes).map_err(|reason| match reason {
         HtmlRenderRefusal::NotHtmlDocument => error(400, "invalid_html_document"),
@@ -65,10 +67,15 @@ fn prepare(
     })?;
     let srcdoc = lock_document(html.trim_start_matches('\u{feff}'))
         .ok_or_else(|| error(400, "invalid_html_document"))?;
-    let prepared = PreviewHtmlPrepareResponse {
+    let prepared = HtmlPreviewPrepareResponse {
         ok: true,
         schema_version: SCHEMA_VERSION,
-        size_bytes: srcdoc.len(),
+        title: title.unwrap_or_else(|| "HTML preview".into()),
+        byte_len: bytes.len() as u64,
+        source: String::from_utf8(bytes).expect("validated UTF-8"),
+        csp: CSP.into(),
+        sandbox: "allow-scripts".into(),
+        warnings: Vec::new(),
         srcdoc,
     };
     Ok(json_bytes_response(
@@ -82,7 +89,8 @@ fn prepare(
 fn lock_document(html: &str) -> Option<String> {
     let mut emitter = DefaultEmitter::<usize>::new_with_span();
     emitter.naively_switch_states(true);
-    let mut out = String::with_capacity(html.len() + POLICY.len() + 13);
+    let policy = format!(r#"<meta http-equiv="Content-Security-Policy" content="{CSP}">"#);
+    let mut out = String::with_capacity(html.len() + policy.len() + 13);
     let mut cursor = 0;
     let mut prologue = true;
     let mut insertion = 0;
@@ -134,9 +142,9 @@ fn lock_document(html: &str) -> Option<String> {
         return None;
     }
     if explicit_head {
-        out.insert_str(insertion, POLICY);
+        out.insert_str(insertion, &policy);
     } else {
-        out.insert_str(insertion, &format!("<head>{POLICY}</head>"));
+        out.insert_str(insertion, &format!("<head>{policy}</head>"));
     }
     Some(out)
 }
@@ -151,6 +159,7 @@ mod tests {
 
     #[test]
     fn policy_is_first_and_author_tags_are_removed_without_rewriting_script_or_comments() {
+        let policy = format!(r#"<meta http-equiv="Content-Security-Policy" content="{CSP}">"#);
         let html = concat!(
             "<!DOCTYPE html>\r\n<html lang='en'><HEAD data-a='>'>",
             "<base href='x>y'><meta charset=utf-8><MeTa content='a>b' HTTP-EQUIV=Content-Security-Policy>",
@@ -160,10 +169,10 @@ mod tests {
         assert_eq!(
             lock_document(html).unwrap(),
             format!(
-                "<!DOCTYPE html>\r\n<html lang='en'><HEAD data-a='>'>{POLICY}<meta charset=utf-8></head><body><!-- <base> --><script>let s='<base>'</script>ok</body></html>"
+                "<!DOCTYPE html>\r\n<html lang='en'><HEAD data-a='>'>{policy}<meta charset=utf-8></head><body><!-- <base> --><script>let s='<base>'</script>ok</body></html>"
             )
         );
-        let expected = format!("<html><head>{POLICY}</head><body>ok");
+        let expected = format!("<html><head>{policy}</head><body>ok");
         assert_eq!(lock_document("<html><body>ok").unwrap(), expected);
         assert_eq!(lock_document(&expected).unwrap(), expected);
     }
@@ -176,7 +185,7 @@ mod tests {
         let _link = RedirectGuard::new(project.join("link"), dir.path());
         let mut roots = WorkspaceRoots::new();
         roots.insert("repo", project.clone());
-        let html = "<html><body>hello!</body></html>";
+        let html = "\u{feff}<html><head><base href='x'></head><body>caf\u{e9}!</body></html>";
         for name in ["demo.htm", "demo.txt", "token.html"] {
             std::fs::write(project.join(name), html).unwrap();
         }
@@ -213,16 +222,23 @@ mod tests {
         };
         assert_eq!(send(json!({"html":html}), false).status, 401);
         for input in [
-            json!({"html":html}),
-            json!({"path":"workspace://repo/demo.htm"}),
+            json!({"html":html, "title":"Demo"}),
+            json!({"path":"workspace://repo/demo.htm", "title":"Demo"}),
         ] {
             let resp = send(input, true);
             assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
             let value: Value = serde_json::from_slice(&resp.body).unwrap();
             let result = value["srcdoc"].as_str().unwrap();
-            assert_eq!(value["size_bytes"], result.len());
-            assert!(result.contains(POLICY));
+            assert_eq!(value["title"], "Demo");
+            assert_eq!(value["source"], html);
+            assert_eq!(value["byte_len"], html.len());
+            assert_eq!(value["sandbox"], "allow-scripts");
+            assert_eq!(value["csp"], CSP);
+            assert_eq!(value["warnings"], json!([]));
+            assert!(result.contains(CSP) && !result.contains("<base"));
+            assert!(value.get("size_bytes").is_none());
         }
+        assert_eq!(send(json!({"title":"Missing"}), true).status, 400);
         assert_eq!(send(json!({"path":"large.html"}), true).status, 413);
         for unit in ["vh", "dvh", "lvh", "svh"] {
             assert_eq!(

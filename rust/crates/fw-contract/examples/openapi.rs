@@ -311,10 +311,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<PreviewSnapshotRequest>(schemas),
             content::<PreviewSnapshotResponse>(schemas),
         ),
-        ("GET", MEDIA_PROBE) => read(content::<MediaProbeResponse>(schemas)),
-        ("POST", PREVIEW_HTML_PREPARE) => write(
-            content::<PreviewHtmlPrepareRequest>(schemas),
-            content::<PreviewHtmlPrepareResponse>(schemas),
+        ("GET", ROUTE_MEDIA_PROBE) => read(content::<MediaProbeResponse>(schemas)),
+        ("POST", ROUTE_PREVIEW_HTML_PREPARE) => write(
+            content::<HtmlPreviewPrepareRequest>(schemas),
+            content::<HtmlPreviewPrepareResponse>(schemas),
         ),
         ("POST", PREVIEW_FETCH) => write(
             content::<PreviewFetchRequest>(schemas),
@@ -406,7 +406,7 @@ fn main() {
             ]
         } else if matches!(
             route.path,
-            MEDIA_PROBE | PREVIEW_HTML_PREPARE
+            ROUTE_MEDIA_PROBE | ROUTE_PREVIEW_HTML_PREPARE
                 | "/v1/rag/threads/search"
                 | "/v1/rag/engine"
                 | "/v1/prompt"
@@ -630,7 +630,7 @@ fn main() {
                 "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string"), ("download", "integer")],
-                MEDIA_PROBE => &[("path", "string")],
+                ROUTE_MEDIA_PROBE => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
                     ("after_seq", "integer"),
@@ -692,7 +692,7 @@ fn main() {
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
-                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | MEDIA_PROBE)).into()),
+                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | ROUTE_MEDIA_PROBE)).into()),
                     ("schema", schema),
                 ]));
             }

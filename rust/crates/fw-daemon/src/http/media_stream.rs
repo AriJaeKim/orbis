@@ -13,8 +13,7 @@ fn number(s: &str) -> Option<u64> {
         .flatten()
 }
 
-/// Inclusive endpoints. Cap only open-ended requests so a client can resume
-/// from the returned Content-Range without losing explicit or suffix ranges.
+/// Inclusive endpoints. Clients resume at the end of the returned window.
 fn range(value: &str, total: u64) -> Option<(u64, u64)> {
     let last = total.checked_sub(1)?;
     let (unit, spec) = value.split_once('=')?;
@@ -22,20 +21,16 @@ fn range(value: &str, total: u64) -> Option<(u64, u64)> {
         return None;
     }
     let (from, to) = spec.split_once('-')?;
-    if from.is_empty() {
-        let suffix = number(to)?;
-        return (suffix > 0).then_some((total.saturating_sub(suffix), last));
-    }
-    let start = number(from)?;
-    if start > last {
-        return None;
-    }
-    let end = if to.is_empty() {
-        start.saturating_add(CHUNK - 1)
+    let (start, requested_end) = if from.is_empty() {
+        (total.saturating_sub(number(to)?), last)
     } else {
-        number(to)?
+        (
+            number(from)?,
+            if to.is_empty() { last } else { number(to)? },
+        )
     };
-    (start <= end).then_some((start, end.min(last)))
+    let end = requested_end.min(start.saturating_add(CHUNK - 1)).min(last);
+    (start <= end).then_some((start, end))
 }
 
 fn filename(name: &str) -> String {
@@ -55,34 +50,31 @@ type Body = Take<std::fs::File>;
 fn prepare(head: &Head<'_>, mut media: Media) -> Result<(Response, Body), Response> {
     let total = media.total;
     let modified = media
-        .file
-        .metadata()
-        .map_err(media_io)?
-        .modified()
-        .ok()
-        .map(|t| {
-            chrono::DateTime::<chrono::Utc>::from(t)
-                .format("%a, %d %b %Y %H:%M:%S GMT")
-                .to_string()
-        });
+        .modified
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
     let mut headers = base_headers(MEDIA_CACHE);
     headers.push(("Accept-Ranges", "bytes".into()));
     headers.push(("Content-Type", media.mime.into()));
     headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
-    // No strong entity-tag is available without hashing the entire file.
-    let requested = head
-        .range
-        .filter(|_| head.if_range.is_none() || head.if_range == modified.as_deref());
-    if let Some(date) = modified {
-        headers.push(("Last-Modified", date));
-    }
+    let requested = head.range.filter(|_| {
+        head.if_range
+            .is_none_or(|validator| validator == media.etag || validator == modified)
+    });
+    headers.push(("Last-Modified", modified));
+    headers.push(("ETag", media.etag));
     let (status, offset, length) = if let Some(value) = requested {
         let Some((first, last)) = range(value, total) else {
-            let mut response = error(416, "range_not_satisfiable");
+            let mut response = fw_http_proto::json_with_cache(
+                416,
+                br#"{"ok":false,"error":"range_not_satisfiable"}"#.to_vec(),
+                MEDIA_CACHE,
+            );
             response
                 .headers
                 .push(("Content-Range", format!("bytes */{total}")));
             response.headers.push(("Accept-Ranges", "bytes".into()));
+            response.headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
             return Err(response);
         };
         headers.push(("Content-Range", format!("bytes {first}-{last}/{total}")));
@@ -92,11 +84,7 @@ fn prepare(head: &Head<'_>, mut media: Media) -> Result<(Response, Body), Respon
     };
     headers.push(("Content-Length", length.to_string()));
     if media.download || media.mime == "application/pdf" {
-        let value = if media.download {
-            format!("attachment; filename=\"{}\"", filename(&media.name))
-        } else {
-            "attachment".into()
-        };
+        let value = format!("attachment; filename=\"{}\"", filename(&media.name));
         headers.push(("Content-Disposition", value));
     }
     if media.download || matches!(media.mime, "application/pdf" | "image/svg+xml") {
@@ -117,7 +105,7 @@ fn prepare(head: &Head<'_>, mut media: Media) -> Result<(Response, Body), Respon
     ))
 }
 
-// In-process callers and signed peer replies require an owned response body.
+// Only the in-process routing API requires an owned response body.
 pub(super) fn buffered(head: &Head<'_>, media: Media) -> Response {
     let (mut response, mut body) = match prepare(head, media) {
         Ok(parts) => parts,
@@ -221,6 +209,18 @@ mod tests {
         let (head, body) = request("GET", path, &headers);
         assert!(head.starts_with("HTTP/1.1 206 Partial Content"), "{head}");
         assert_eq!(body, song[3..=145000]);
+        for reply in [
+            &head,
+            &request("HEAD", path, &auth).0,
+            &request("GET", path, "").0,
+            &request("GET", path, &format!("{auth}Range: bytes=-0\r\n")).0,
+        ] {
+            assert_eq!(
+                reply.matches("Referrer-Policy: no-referrer").count(),
+                1,
+                "{reply}"
+            );
+        }
         assert!(request("HEAD", path, &headers).1.is_empty());
         assert_eq!(request("GET", path, &auth).1, song);
         let probe = "probe?path=song.mp3";
@@ -228,6 +228,13 @@ mod tests {
         let info: serde_json::Value =
             serde_json::from_slice(&request("GET", probe, &auth).1).unwrap();
         assert_eq!(info["mime"], "audio/mpeg");
+        assert_eq!(info["kind"], "audio");
+        assert_eq!(info["bytes"], song.len());
+        assert_eq!(info["filename"], "song.mp3");
+        assert_eq!(info["range_supported"], true);
+        assert_eq!(info["previewable"], true);
+        assert!(head.contains(&format!("ETag: {}", info["etag"].as_str().unwrap())));
+        assert!(request("HEAD", probe, &auth).1.is_empty());
         for ext in ["svg", "pdf"] {
             let (head, _) = request("GET", &format!("local?path=test.{ext}"), &auth);
             assert!(
@@ -236,7 +243,7 @@ mod tests {
             );
             assert!(head.contains("X-Content-Type-Options: nosniff"));
             assert_eq!(
-                head.contains("Content-Disposition: attachment"),
+                head.contains("Content-Disposition: attachment; filename=\"test.pdf\""),
                 ext == "pdf"
             );
         }
@@ -245,6 +252,9 @@ mod tests {
     #[test]
     fn range_boundaries_and_malformed_inputs() {
         assert_eq!(range("bytes=1-", CHUNK + 2), Some((1, CHUNK)));
+        assert_eq!(range("bytes=2-9999999", CHUNK + 50), Some((2, CHUNK + 1)));
+        assert_eq!(range("bytes=-4194305", CHUNK + 50), Some((49, CHUNK + 48)));
+        assert_eq!(range("bytes=-9999999", CHUNK + 50), Some((0, CHUNK - 1)));
         assert_eq!(range("bytes=-5", 12), Some((7, 11)));
         assert_eq!(range("bytes=2-999", 12), Some((2, 11)));
         for value in [
@@ -306,13 +316,38 @@ mod tests {
         }
         assert_eq!(request("GET", "Range: bytes=12-22").body, &data[12..23]);
         assert_eq!(request("GET", "Range: bytes=0-").body.len(), CHUNK as usize);
+        let set_time = |nanos| {
+            let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_750_000_000, nanos);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        set_time(123_456_000);
         let dated = request("HEAD", "Range: bytes=12-22");
+        let tag = dated.header("ETag").unwrap();
+        assert_eq!(request("HEAD", "").header("ETag"), Some(tag));
+        assert_eq!(
+            request("GET", &format!("Range: bytes=12-22\r\nIf-Range: {tag}")).body,
+            &data[12..23]
+        );
         let date = dated.header("Last-Modified").unwrap();
         assert_eq!(
             request("GET", &format!("Range: bytes=12-22\r\nIf-Range: {date}")).body,
             &data[12..23]
         );
+        set_time(123_457_000);
+        let changed = request("HEAD", &format!("Range: bytes=12-22\r\nIf-Range: {tag}"));
+        assert_eq!(changed.status, 200);
+        assert_eq!(changed.header("Last-Modified"), Some(date));
+        assert_ne!(changed.header("ETag"), Some(tag));
         let invalid = request("GET", "Range: bytes=9999999-");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&invalid.body).unwrap(),
+            serde_json::json!({"ok":false,"error":"range_not_satisfiable"})
+        );
         assert_eq!(invalid.status, 416);
         assert_eq!(invalid.header("Content-Range"), Some("bytes */4194404"));
         assert_eq!(

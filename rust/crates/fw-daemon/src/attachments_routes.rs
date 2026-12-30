@@ -181,9 +181,6 @@ fn respond_binary(
     if bytes.is_empty() {
         return error(400, "empty_body");
     }
-    if bytes.len() > MAX_PROMPT_ATTACHMENT_BYTES {
-        return error(413, "payload_too_large");
-    }
     let name = match query {
         None => None,
         Some(q) => {
@@ -222,6 +219,8 @@ fn respond_binary(
         if !crate::uploads::media_magic::matches_mime(mime, bytes) {
             return error(415, "unsupported_media_type");
         }
+    } else if bytes.len() > MAX_PROMPT_ATTACHMENT_BYTES {
+        return error(413, "payload_too_large");
     } else if !bytes_match_ext(ext, bytes) {
         return error(400, "invalid_attachment");
     }

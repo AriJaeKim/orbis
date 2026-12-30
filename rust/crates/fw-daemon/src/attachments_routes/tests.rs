@@ -55,7 +55,7 @@ fn attachments_raw_http_and_json_share_storage_and_validation() {
         send(
             "",
             "image/png",
-            &vec![0; crate::uploads::MAX_PROMPT_ATTACHMENT_BYTES + 1]
+            &vec![0; crate::uploads::media_magic::RASTER_LIMIT + 1]
         )
         .status,
         413
@@ -187,4 +187,31 @@ fn audio_allowlist_rejects_non_audio() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn attachments_raw_http_accepts_full_video_and_audio_limits() {
+    use crate::http::{BearerToken, Snapshot, route_with_web_host};
+    let dir = crate::storage::tests::TempDir::new("attachments-limits");
+    let web = crate::web_host_routes::WebHostConfig::new().with_uploads_dir(dir.path());
+    let token = "0123456789abcdef0123456789abcdef";
+    let key = BearerToken::new(token).unwrap();
+    let snap = Snapshot { status: &serde_json::Value::Null, providers: &serde_json::Value::Null };
+    for (mime, prefix, len) in [
+        ("video/mp4", b"\0\0\0\x10ftypisom".as_slice(), 64 << 20),
+        ("audio/ogg", b"OggS", 32 << 20),
+    ] {
+        let mut raw = format!("POST /v1/attachments HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+        let start = raw.len();
+        raw.reserve_exact(len + 1);
+        raw.extend_from_slice(prefix);
+        raw.resize(start + len, 0);
+        let response = route_with_web_host(&raw, &snap, &web, Some(&key), Utc::now());
+        assert_eq!(response.status, 200, "{mime}");
+        let json: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let file = resolve_upload_id(dir.path(), json["upload_id"].as_str().unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(file).unwrap().len(), len as u64);
+        raw.push(0);
+        assert_eq!(respond_binary(dir.path(), mime, None, &raw[start..], Utc::now()).status, 413);
+    }
 }

@@ -234,7 +234,7 @@ pub(super) fn respond(
     }
     if res == Resource::PreviewHtmlPrepare {
         return crate::preview_routes::html_prepare::respond(head.query, head.body, |path| {
-            local_media::open_html(path, workspace_roots, policy_dir)
+            local_media::open_html(path, workspace_roots, effective_daemon_dir, policy_dir)
         });
     }
     if matches!(res, Resource::LocalMedia | Resource::MediaProbe) {

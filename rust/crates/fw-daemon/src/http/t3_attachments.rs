@@ -40,6 +40,8 @@ pub(super) fn respond(
         },
     };
     let mut headers = base_headers(MEDIA_CACHE);
+    headers.push(("Accept-Ranges", "bytes".into()));
+    headers.push(("Referrer-Policy", "no-referrer".into()));
     headers.push(("Content-Type", mime.into()));
     headers.push(("Content-Length", body.len().to_string()));
     headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
@@ -188,6 +190,8 @@ mod tests {
         let ok = get(&url("thread-1-img"), Some(dir.path()));
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
+        assert_eq!(ok.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(ok.header("Referrer-Policy"), Some("no-referrer"));
         assert_eq!(ok.header("Content-Type"), Some(MIME_PNG));
         assert_eq!(ok.header("X-Content-Type-Options"), Some("nosniff"));
         assert_eq!(ok.header("Cache-Control"), Some(MEDIA_CACHE));

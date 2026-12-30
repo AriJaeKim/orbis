@@ -686,7 +686,7 @@ impl LoopbackServer {
                 }
                 return;
             }
-            if res == Resource::LocalMedia && verified.is_none() {
+            if res == Resource::LocalMedia {
                 return local_media::serve(self, &mut stream, &head);
             }
             if res == Resource::Status && head.method == "GET" && verified.is_none()

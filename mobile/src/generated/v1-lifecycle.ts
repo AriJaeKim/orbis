@@ -2,14 +2,37 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type HtmlPreviewPrepareRequest = {
+  html?: string | null;
+  path?: string | null;
+  title?: string | null;
+};
+export type HtmlPreviewPrepareResponse = {
+  byte_len: number;
+  csp: string;
+  ok: boolean;
+  sandbox: string;
+  schema_version: number;
+  source: string;
+  srcdoc: string;
+  title: string;
+  warnings?: Array<string>;
+};
+export type MediaKind = "image" | "svg" | "video" | "audio" | "pdf" | "html" | "document";
 export type MediaProbeResponse = {
+  bytes: number;
   duration_ms?: number | null;
+  etag?: string | null;
+  filename: string;
   height?: number | null;
+  kind: MediaKind;
   mime: string;
   ok: boolean;
-  pages?: number | null;
+  page_count?: number | null;
+  previewable: boolean;
+  range_supported: boolean;
+  refusal_reason?: string | null;
   schema_version: number;
-  size_bytes: number;
   width?: number | null;
 };
 export type PreviewFetchRequest = {
@@ -29,17 +52,6 @@ export type PreviewFetchResponse = {
   truncated: boolean;
   untrusted_external_content: boolean;
   url: string;
-};
-export type PreviewHtmlPrepareRequest = {
-  html: string;
-} | {
-  path: string;
-};
-export type PreviewHtmlPrepareResponse = {
-  ok: boolean;
-  schema_version: number;
-  size_bytes: number;
-  srcdoc: string;
 };
 export type PreviewSnapshotRequest = {
   height?: number | null;

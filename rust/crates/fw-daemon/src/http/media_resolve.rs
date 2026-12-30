@@ -300,10 +300,10 @@ pub(super) fn open_checked(
 pub(in crate::http) fn open_html(
     raw: &str,
     roots: Option<&WorkspaceRoots>,
+    daemon: Option<&Path>,
     policy_dir: Option<&Path>,
 ) -> Result<fs::File, Response> {
-    // No daemon artifacts, provider directories or managed uploads for HTML.
-    let (file, path) = resolve(raw, roots, None, None, policy_dir, None)?;
+    let (file, path) = resolve(raw, roots, None, daemon, policy_dir, None)?;
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
@@ -321,6 +321,26 @@ mod tests {
     };
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn html_prepare_opens_only_allowlisted_daemon_artifacts() {
+        let dir = TempDir::new("html-artifact");
+        fs::create_dir(dir.path().join("artifacts")).unwrap();
+        fs::write(dir.path().join("artifacts/demo.html"), "<html>artifact").unwrap();
+        fs::write(dir.path().join("private.html"), "<html>private").unwrap();
+        let send = |path: &str| {
+            let input = serde_json::json!({"path":path}).to_string();
+            crate::preview_routes::html_prepare::respond(None, input.as_bytes(), |raw| {
+                open_html(raw, None, Some(dir.path()), None)
+            })
+        };
+        let response = send("artifacts/demo.html");
+        assert_eq!(response.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["source"], "<html>artifact");
+        assert_eq!(send("private.html").status, 403);
+        assert_eq!(send("artifacts/../private.html").status, 403);
+    }
 
     #[test]
     fn reserved_names_and_controls_are_denied_before_file_lookup() {

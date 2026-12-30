@@ -396,7 +396,13 @@ pub(super) fn preflight_head<'a>(
         }
     }
     if method_carries_body(head.method) {
-        let max_body = max_body_bytes_for(res, web_host_uploads) as u64;
+        let max_body = if res == Resource::Attachments && head.query.is_none()
+            && head.content_type.is_none_or(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
+        {
+            MAX_PROMPT_WITH_IMAGES_BODY_BYTES
+        } else {
+            max_body_bytes_for(res, web_host_uploads)
+        } as u64;
         if let Some(n) = head.content_length {
             if n > max_body {
                 return Err(error(413, "payload_too_large"));

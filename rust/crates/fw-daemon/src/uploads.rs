@@ -168,6 +168,8 @@ pub(crate) const ATTACHMENT_MIME_ALLOWLIST: &[(&str, &str)] = &[
     ("audio/wav", "wav"),
     ("audio/x-wav", "wav"),
     ("audio/ogg", "ogg"),
+    ("audio/ogg", "oga"),
+    ("audio/ogg", "opus"),
     ("audio/mp4", "m4a"),
     ("audio/m4a", "m4a"),
     ("audio/x-m4a", "m4a"),

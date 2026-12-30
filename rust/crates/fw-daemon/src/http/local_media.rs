@@ -43,7 +43,7 @@ fn respond_with_home(
         Ok(media) => media,
         Err(resp) => return resp,
     };
-    if head.path == fw_contract::media::MEDIA_PROBE {
+    if head.path == fw_contract::media::ROUTE_MEDIA_PROBE {
         return media_probe::respond(&media);
     }
     media_stream::buffered(head, media)
@@ -74,7 +74,7 @@ fn inspect(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| error(400, "invalid_request"))?;
     let (file, path) = media_resolve::resolve(&raw, roots, web, daemon, policy_dir, home)?;
-    media_probe::inspect(file, &path, download)
+    media_probe::inspect(file, &path, download, head.path == fw_contract::media::ROUTE_MEDIA_PROBE)
 }
 
 #[cfg(test)]
