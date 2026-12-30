@@ -204,6 +204,23 @@ describe("preview link script", () => {
     expect(allowed).toEqual([false, false, false, false, false, false, true]);
   });
 
+  it("keeps fragments local and prefers an explicit top target to scrolling to the start", () => {
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = '<a href="#"></a><a href=" #TOP "></a><a href="#missing"></a><a href="#top"></a>'
+      + '<a href="https://"></a><h2 id="top"></h2>';
+    const target = page.getElementById("top")!;
+    target.scrollIntoView = vi.fn();
+    const postMessage = vi.fn();
+    const scrollTo = vi.fn();
+    run(page, { postMessage }, scrollTo);
+    for (const link of page.querySelectorAll("a")) {
+      expect(link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))).toBe(false);
+    }
+    expect(scrollTo.mock.calls).toEqual([[0, 0], [0, 0]]);
+    expect(target.scrollIntoView).toHaveBeenCalledOnce();
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
   it("scrolls to an in-page target instead of navigating", () => {
     const page = document.implementation.createHTMLDocument();
     page.body.innerHTML = `<a href="#section">1</a><a href="#old">2</a><a href="#a%20b">3</a><a href="#100%">4</a>

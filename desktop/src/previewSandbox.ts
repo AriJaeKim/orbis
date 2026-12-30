@@ -25,8 +25,8 @@ export const PREVIEW_LINK_SCRIPT = `addEventListener("click",function(e){`
   + `var h=a.getAttribute("href");if(h===null)h=a.getAttribute("xlink:href");if(h===null)return;`
   + `e.preventDefault();h=h.trim();if(h==="#"){scrollTo(0,0);return}`
   + `if(h.charAt(0)==="#"){var i=h.slice(1);try{i=decodeURIComponent(i)}catch(x){}`
-  + `var n=document.getElementById(i)||document.getElementsByName(i)[0];if(n)n.scrollIntoView();return}`
-  + `if(/^https?:\\/\\//i.test(h))parent.postMessage({type:"${PREVIEW_LINK_MESSAGE}",href:h},"*")},true);`;
+  + `var n=document.getElementById(i)||document.getElementsByName(i)[0];if(n)n.scrollIntoView();else if(i.toLowerCase()==="top")scrollTo(0,0);return}`
+  + `if(/^https?:\\/\\//i.test(h)){try{new URL(h)}catch(x){return}parent.postMessage({type:"${PREVIEW_LINK_MESSAGE}",href:h},"*")}},true);`;
 
 const MARKER_PREFIX = /^\s*(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
 const FULL_DOCUMENT = /^\s*(?:<!doctype\s+html\b|<html\b)/i;

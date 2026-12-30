@@ -296,9 +296,7 @@ mod tests {
 
     #[test]
     fn media_ipc_pins_the_windows_shell_binary() {
-        let root = std::env::temp_dir().join(format!("orbis-explorer-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::tests::temp_test_dir("media-explorer");
         let shell = root.join("explorer.exe");
         assert!(explorer_path(Some(root.clone().into())).is_err());
         std::fs::write(&shell, b"").unwrap();
@@ -347,9 +345,7 @@ mod tests {
         assert!(!openable_pdf("a.pdf", b"MZ"));
         assert!(!openable_pdf("a.png", b"%PDF-1.7"));
 
-        let dir = std::env::temp_dir().join(format!("orbis-media-ipc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::tests::temp_test_dir("media-save");
         assert_eq!(save_new(&dir, "a.png", b"one").unwrap(), "a.png");
         assert_eq!(save_new(&dir, "a.png", b"two").unwrap(), "a (1).png");
         assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"one");
