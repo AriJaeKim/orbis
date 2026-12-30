@@ -372,6 +372,36 @@ pub(super) fn dispatch_prune(
     }
 }
 
+/// Send the selected bytes in bounded blocks. A short read closes the response
+/// without sending a second status line after headers are committed.
+pub(super) fn write_media(
+    stream: &mut crate::tls::HttpStream,
+    response: Response,
+    mut body: io::Take<std::fs::File>,
+) {
+    fw_core::trace_context::response_status(response.status);
+    let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
+    let mut send = || -> io::Result<()> {
+        stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))?;
+        stream.write_all(&headers)?;
+        let mut block = vec![0; 64 * 1024];
+        while body.limit() != 0 {
+            let n = body.read(&mut block)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if cfg!(windows) {
+                write_interruptible(stream, &[], &block[..n])?;
+            } else {
+                stream.write_all(&block[..n])?;
+            }
+        }
+        stream.flush()
+    };
+    let _ = send();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: Response) {
     let body = Zeroizing::new(std::mem::take(&mut response.body));
     write_parts(stream, response, &body);

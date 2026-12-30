@@ -112,6 +112,8 @@ fn parse_body(query: Option<&str>, body: &[u8], cap: usize) -> Result<UploadRequ
 
 fn map_attachment_err(err: ImageAttachmentError) -> Response {
     match err {
+        ImageAttachmentError::UnsupportedMime(crate::uploads::MIME_MISMATCH) =>
+            error(415, "unsupported_media_type"),
         ImageAttachmentError::TooLarge => error(413, "payload_too_large"),
         ImageAttachmentError::UnsafePath(_) => error(403, "uploads_forbidden"),
         ImageAttachmentError::Io(_) => error(500, "upload_write_failed"),
@@ -213,7 +215,14 @@ fn respond_binary(
     }) else {
         return error(400, "invalid_attachment");
     };
-    if !bytes_match_ext(ext, bytes) {
+    if let Some((mime, limit)) = crate::uploads::media_magic::format(ext) {
+        if bytes.len() > limit {
+            return error(413, "payload_too_large");
+        }
+        if !crate::uploads::media_magic::matches_mime(mime, bytes) {
+            return error(415, "unsupported_media_type");
+        }
+    } else if !bytes_match_ext(ext, bytes) {
         return error(400, "invalid_attachment");
     }
     save_upload(dir, ext, bytes, name.as_deref(), now)
@@ -249,15 +258,10 @@ fn save_upload(
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
+    if let Some((mime, _)) = crate::uploads::media_magic::format(ext) {
+        return mime;
+    }
     match ext {
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "pdf" => "application/pdf",
         "txt" => "text/plain",
         "md" => "text/markdown",
         "json" => "application/json",

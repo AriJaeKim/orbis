@@ -37,6 +37,8 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/media/probe": {"get": ("Ui", None, "MediaProbeResponse")},
+    "/v1/preview/html/prepare": {"post": ("Ui", "PreviewHtmlPrepareRequest", "PreviewHtmlPrepareResponse")},
     "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},
     "/v1/backlog/claim-next": {"post": ("Operator", "ClaimNextBacklogRequest", "BacklogLeaseResponse")},
     "/v1/backlog/{id}/claim": {"post": ("Operator", "ClaimBacklogRequest", "BacklogLeaseResponse")},

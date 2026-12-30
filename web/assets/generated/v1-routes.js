@@ -101,6 +101,7 @@ export const V1_ROUTES = Object.freeze({
   deleteMcpServersId: "/v1/mcp/servers/{id}",
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
+  getMediaProbe: "/v1/media/probe",
   getMemoryFiles: "/v1/memory-files",
   postMergeTrainBuild: "/v1/merge-train/build",
   postMergeTrainPlan: "/v1/merge-train/plan",
@@ -145,6 +146,7 @@ export const V1_ROUTES = Object.freeze({
   postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
   postPreviewFetch: "/v1/preview/fetch",
+  postPreviewHtmlPrepare: "/v1/preview/html/prepare",
   postPreviewSnapshot: "/v1/preview/snapshot",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -303,9 +305,9 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal") {
+  if (operation === "getMediaLocal" || operation === "getMediaProbe") {
     if (!id) throw new Error("Missing media path");
-    return withQuery(path, { path: id });
+    return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore

@@ -207,6 +207,7 @@ pub(super) enum Resource<'a> {
     FileSession,
     WorkspaceTree,
     LocalMedia,
+    MediaProbe,
     T3Attachment(&'a str),
     WorkspaceFile,
     WorkspaceGit,
@@ -271,6 +272,7 @@ pub(super) enum Resource<'a> {
     PreviewSnapshot,
     PreviewFetch,
     PreviewHtmlValidate,
+    PreviewHtmlPrepare,
     /// `GET /v1/threads/{id}/tail`.
     ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).

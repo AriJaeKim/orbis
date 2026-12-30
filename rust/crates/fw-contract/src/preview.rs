@@ -66,3 +66,21 @@ pub struct PreviewFetchResponse {
     pub untrusted_external_content: bool,
     pub content_notice: String,
 }
+
+pub const PREVIEW_HTML_PREPARE: &str = "/v1/preview/html/prepare";
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PreviewHtmlPrepareRequest {
+    Inline { html: String },
+    Workspace { path: String },
+}
+
+/// Render only in a sandboxed iframe without allow-same-origin.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PreviewHtmlPrepareResponse {
+    pub ok: bool,
+    pub schema_version: u8,
+    pub srcdoc: String,
+    pub size_bytes: usize,
+}

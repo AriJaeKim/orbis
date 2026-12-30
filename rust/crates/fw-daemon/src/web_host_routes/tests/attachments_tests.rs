@@ -51,9 +51,10 @@ fn image_attachment_decode_and_safe_save_accepts_png_jpeg_and_rejects_unsafe_inp
     assert!(!sent.prompt.contains(&dir.display().to_string()));
     assert!(sent.attachments[0].get("data_url").is_none());
 
-    // Reject SVG, HTML, non-base64, empty, invalid base64, oversized (> 6 MiB), and traversal.
+    // The legacy image decoder remains raster-only. Reject spoofed SVG in both paths.
+    assert!(decode_image_data_url("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
     for bad_url in [
-        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "data:image/svg+xml;base64,R0lGODlh",
         "data:text/html;base64,PGgxPmgxPC9oMT4=",
         "data:image/png,raw-not-base64",
         "data:image/png;base64,",
@@ -317,7 +318,7 @@ fn upload_route_then_prompt_references_upload_id_and_transcribe_fails_closed() {
         "name": "spoof.png",
     })).unwrap();
     let raw = send_loopback_request(&server, &snap, &http_post("/v1/attachments", &spoof, &auth_hdr));
-    assert!(raw.starts_with("HTTP/1.1 400"), "resp={raw}");
+    assert!(raw.starts_with("HTTP/1.1 415"), "resp={raw}");
 
     // 3. Prompt references upload_id; empty data_url on a text file no longer 400s.
     let prompt = serde_json::to_vec(&json!({
@@ -417,7 +418,7 @@ fn media_and_document_attachments_decode_save_append_and_fail_closed() {
         ("photo.png", "image/png", "png", b"\x89PNG\r\n\x1a\np".as_slice()),
         ("photo.jpg", "image/jpeg", "jpg", b"\xff\xd8\xff\xe0j".as_slice()),
         ("clip.mp4", "video/mp4", "mp4", b"\x00\x00\x00\x18ftypmp42".as_slice()),
-        ("clip.webm", "video/webm", "webm", b"\x1a\x45\xdf\xa3w".as_slice()),
+        ("clip.webm", "video/webm", "webm", b"\x1a\x45\xdf\xa3webm".as_slice()),
         ("clip.mov", "video/quicktime", "mov", b"\x00\x00\x00\x14ftypqt  ".as_slice()),
         ("spec.pdf", "application/pdf", "pdf", b"%PDF-1.7".as_slice()),
         ("notes.txt", "text/plain;charset=utf-8", "txt", b"plain text".as_slice()),
@@ -487,7 +488,7 @@ fn media_and_document_attachments_decode_save_append_and_fail_closed() {
 
     // 4. Dangerous and unknown MIME types fail closed (400 invalid_attachment).
     for bad_url in [
-        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        "data:image/svg+xml;base64,R0lGODlh",
         "data:text/html;base64,PGgxPmgxPC9oMT4=",
         "data:application/javascript;base64,YWxlcnQoMSk=",
         "data:application/x-msdownload;base64,TVqQAAMAAAA=",

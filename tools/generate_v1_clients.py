@@ -189,7 +189,8 @@ def contract_types(spec, routes):
                 elif table is responses and set(content) == {"text/markdown"}:
                     table[name] = ts_type(content["text/markdown"]["schema"])
                 elif table is responses and content and all(
-                    mime.startswith("image/") and value["schema"].get("format") == "binary"
+                    (mime.startswith(("image/", "audio/", "video/")) or mime == "application/pdf")
+                    and value["schema"].get("format") == "binary"
                     for mime, value in content.items()
                 ):
                     table[name] = "Uint8Array"
@@ -304,7 +305,7 @@ def pacing_modes(spec):
     return web, typescript
 
 
-def generate(root):
+def generate(root, *, check=False):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
@@ -323,9 +324,9 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal") {
+  if (operation === "getMediaLocal" || operation === "getMediaProbe") {
     if (!id) throw new Error("Missing media path");
-    return withQuery(path, { path: id });
+    return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
@@ -429,10 +430,14 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             target += '.replace("{message_id}", t3Id(messageId, true))'
             parameters += ", messageId: string"
         guard = ""
-        if name == "getMediaLocal":
+        if name in {"getMediaLocal", "getMediaProbe"}:
             parameters += ", path: string"
             guard = '    if (!path) throw new Error("Missing media path");\n'
-            target = f"withQuery({target}, {{ path }})"
+            if name == "getMediaLocal":
+                parameters += ", download?: 1"
+                target = f"withQuery({target}, {{ path, download }})"
+            else:
+                target = f"withQuery({target}, {{ path }})"
         elif name == "getThreadOutput":
             parameters += ", id: string"
             target = f"threadOutputPath({target}, id)"
@@ -459,7 +464,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             schedules += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (profile or name in queries or path.startswith(
                     ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
-                or name in {"getMediaLocal", "getThreadOutput"}):
+                or name in {"getMediaLocal", "getMediaProbe", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (path.startswith(("/v1/auth/", "/v1/hygiene/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop", "/v1/peers/estop"}):
@@ -490,11 +495,18 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
     targets["web/assets/generated/v1-routes.js"] = web
     for target, content in targets.items():
         output = root / target
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(content.encode("utf-8"))
+        data = content.encode("utf-8")
+        if check:
+            if not output.is_file() or output.read_bytes() != data:
+                raise SystemExit(f"Generated client out of date: {target}")
+        else:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(data)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", type=Path, default=ROOT)
-    generate(parser.parse_args().output_root)
+    parser.add_argument("--check", action="store_true", help="Fail on missing or stale clients without writing files")
+    args = parser.parse_args()
+    generate(args.output_root, check=args.check)

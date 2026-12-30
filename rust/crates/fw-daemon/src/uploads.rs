@@ -1,9 +1,12 @@
 //! Base64 data-URL attachment decoding, validation and bounded upload storage.
 
+#[path = "media_magic.rs"]
+pub(crate) mod media_magic;
+
 pub(crate) use crate::ports::paths::has_parent_dir_component;
 use crate::{
     html_render_safety::{
-        MIME_GIF, MIME_JPEG, MIME_PDF, MIME_PNG, MIME_SQLITE, MIME_WEBP, MIME_ZIP,
+        MIME_PDF, MIME_SQLITE, MIME_ZIP,
         file_header_mime_type, image_mime_from_bytes,
     },
     storage::{atomic, ensure_dir_no_reparse, nonce, verify_parent_no_reparse},
@@ -159,7 +162,17 @@ pub(crate) const ATTACHMENT_MIME_ALLOWLIST: &[(&str, &str)] = &[
     ("image/jpg", "jpg"),
     ("image/webp", "webp"),
     ("image/gif", "gif"),
+    ("image/svg+xml", "svg"),
+    ("audio/mpeg", "mp3"),
+    ("audio/mp3", "mp3"),
+    ("audio/wav", "wav"),
+    ("audio/x-wav", "wav"),
+    ("audio/ogg", "ogg"),
+    ("audio/mp4", "m4a"),
+    ("audio/m4a", "m4a"),
+    ("audio/x-m4a", "m4a"),
     // Videos
+    ("video/x-m4v", "m4v"),
     ("video/mp4", "mp4"),
     ("video/webm", "webm"),
     ("video/quicktime", "mov"),
@@ -221,6 +234,8 @@ pub(crate) fn parse_base64_data_url_header(
         ))
 }
 
+pub(crate) const MIME_MISMATCH: &str = "attachment bytes do not match declared MIME type";
+
 pub(crate) fn decode_data_url_with_allowlist(
     data_url: &str,
     allowlist: &[(&'static str, &'static str)],
@@ -232,34 +247,20 @@ pub(crate) fn decode_data_url_with_allowlist(
         ));
     };
     let ext = parse_base64_data_url_header(header, allowlist)?;
-    let decoded = decode_base64_bounded(payload, max_bytes)?;
+    let limit = media_magic::format(ext).map_or(max_bytes, |(_, cap)| cap.min(max_bytes));
+    let decoded = decode_base64_bounded(payload, limit)?;
     if !bytes_match_ext(ext, &decoded) {
-        return Err(ImageAttachmentError::UnsupportedMime(
-            "attachment bytes do not match declared MIME type",
-        ));
+        return Err(ImageAttachmentError::UnsupportedMime(MIME_MISMATCH));
     }
     Ok((ext, decoded))
 }
 
 /// Content sniffing: confirm decoded bytes plausibly match the declared type (by extension).
 pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
+    if let Some((mime, limit)) = media_magic::format(ext) {
+        return b.len() <= limit && media_magic::matches_mime(mime, b);
+    }
     match ext {
-        "png" => image_mime_from_bytes(b) == Some(MIME_PNG),
-        "jpg" => image_mime_from_bytes(b) == Some(MIME_JPEG),
-        "gif" => image_mime_from_bytes(b) == Some(MIME_GIF),
-        "webp" => image_mime_from_bytes(b) == Some(MIME_WEBP),
-        "wav" => b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
-        "pdf" => file_header_mime_type(b) == Some(MIME_PDF),
-        "mov" => b.len() >= 12 && &b[4..8] == b"ftyp" && &b[8..12] == b"qt  ",
-        "m4a" => b.len() >= 12 && &b[4..8] == b"ftyp" && matches!(&b[8..12], b"M4A " | b"M4B "),
-        "mp4" => {
-            b.len() >= 12
-                && &b[4..8] == b"ftyp"
-                && !matches!(&b[8..12], b"qt  " | b"M4A " | b"M4B ")
-        }
-        "webm" => b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
-        "ogg" => b.starts_with(b"OggS"),
-        "mp3" => b.starts_with(b"ID3") || (b.len() >= 2 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0),
         "zip" => file_header_mime_type(b) == Some(MIME_ZIP),
         "txt" | "md" | "csv" | "json" => {
             std::str::from_utf8(b).is_ok()

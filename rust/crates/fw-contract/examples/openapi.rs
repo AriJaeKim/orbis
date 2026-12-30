@@ -4,7 +4,7 @@
 
 use fw_contract::{
     APPROVAL_CHECK, APPROVAL_RESPOND, AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, media::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, trace_history::*, work::*,
@@ -311,6 +311,11 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<PreviewSnapshotRequest>(schemas),
             content::<PreviewSnapshotResponse>(schemas),
         ),
+        ("GET", MEDIA_PROBE) => read(content::<MediaProbeResponse>(schemas)),
+        ("POST", PREVIEW_HTML_PREPARE) => write(
+            content::<PreviewHtmlPrepareRequest>(schemas),
+            content::<PreviewHtmlPrepareResponse>(schemas),
+        ),
         ("POST", PREVIEW_FETCH) => write(
             content::<PreviewFetchRequest>(schemas),
             content::<PreviewFetchResponse>(schemas),
@@ -401,7 +406,8 @@ fn main() {
             ]
         } else if matches!(
             route.path,
-            "/v1/rag/threads/search"
+            MEDIA_PROBE | PREVIEW_HTML_PREPARE
+                | "/v1/rag/threads/search"
                 | "/v1/rag/engine"
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
@@ -623,7 +629,8 @@ fn main() {
                 "/v1/peers" => &[("view", "string")],
                 "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
-                ROUTE_MEDIA_LOCAL => &[("path", "string")],
+                ROUTE_MEDIA_LOCAL => &[("path", "string"), ("download", "integer")],
+                MEDIA_PROBE => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
                     ("after_seq", "integer"),
@@ -677,7 +684,7 @@ fn main() {
                     json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
                 } else if name == "refresh" {
                     json!({"type": kind, "enum": [0, 1]})
-                } else if matches!(name, "full" | "preview" | "local_only") {
+                } else if matches!(name, "full" | "preview" | "local_only" | "download") {
                     json!({"type": kind, "enum": [1]})
                 } else {
                     json!({"type": kind})
@@ -685,7 +692,7 @@ fn main() {
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
-                    ("required", (route.path == ROUTE_MEDIA_LOCAL).into()),
+                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | MEDIA_PROBE)).into()),
                     ("schema", schema),
                 ]));
             }
@@ -697,6 +704,23 @@ fn main() {
             operation.insert("x-alias-of", target.into());
         }
         fw_contract::thread_api::describe(route, &mut operation, &mut schemas);
+        if route.path == ROUTE_MEDIA_LOCAL {
+            let parameters = operation.get_mut("parameters").unwrap().as_array_mut().unwrap();
+            for name in ["Range", "If-Range"] {
+                parameters.push(json!({"in":"header", "name":name, "required":false, "schema":{"type":"string"}}));
+            }
+            let responses = operation.get_mut("responses").unwrap();
+            for mime in ["image/svg+xml", "application/pdf", "video/mp4", "video/quicktime", "video/webm",
+                         "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4"] {
+                responses["2XX"]["content"][mime] = json!({"schema":{"type":"string","format":"binary"}});
+            }
+            responses["206"] = responses["2XX"].clone();
+            responses["206"]["description"] = json!("Single byte range. Open-ended requests return up to 4 MiB.");
+            responses["416"] = json!({"description":"Invalid or unsatisfiable byte range"});
+            for code in ["206", "416"] {
+                responses[code]["headers"]["Content-Range"] = json!({"schema":{"type":"string"}});
+            }
+        }
         let methods = paths.entry(route.path).or_insert_with(BTreeMap::new);
         let previous = methods.insert(route.method.to_ascii_lowercase(), operation);
         assert!(previous.is_none(), "duplicate operation: {route:?}");

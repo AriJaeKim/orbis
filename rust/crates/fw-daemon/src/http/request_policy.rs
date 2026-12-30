@@ -67,7 +67,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -193,7 +193,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch
-        | Resource::PreviewHtmlValidate => "POST",
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::ModelDrift(route) => route.allow(),
         Resource::Onboarding(route) => route.allow(),
@@ -381,6 +381,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewHtmlPrepare => crate::preview_routes::html_prepare::MAX_BODY,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
         Resource::PrWatchSettings
         | Resource::PrWatchCreate

@@ -296,7 +296,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(self.schemas["ThreadReceipt"]["required"]), {"thread_id", "updated_at", "message_count"})
         for path in MEDIA:
             content = self.paths[path]["get"]["responses"]["2XX"]["content"]
-            self.assertEqual(set(content), {"image/png", "image/jpeg", "image/gif", "image/webp"})
+            expected = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+            if path == "/v1/media/local":
+                expected.update({"image/svg+xml", "video/mp4", "video/webm", "video/quicktime",
+                                 "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "application/pdf"})
+            self.assertEqual(set(content), expected)
             self.assertTrue(all(part["schema"]["format"] == "binary" for part in content.values()))
 
     def test_core_payload_references(self):

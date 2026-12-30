@@ -36,18 +36,19 @@ export type {
   TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 import type {
-  PreviewFetchRequest, PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse,
-  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
-  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse,
-  TurnSettlementResponse
+  PreviewFetchRequest, PreviewFetchResponse, PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse,
+  PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadLifecycleEvaluation,
+  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
+  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse
 } from "./v1-lifecycle";
 export type {
   DependencyKind, DependencyStatus, PreviewFetchRequest, PreviewFetchResponse,
-  PreviewSnapshotRequest, PreviewSnapshotResponse, PreviewViewport, SettlementState,
-  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
-  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
-  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TraceSummaryRow, TurnDependency,
-  TurnEvent, TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse, PreviewSnapshotRequest,
+  PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadLifecycleCacheImpact,
+  ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
+  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
+  TracePolicyResponse, TraceRetentionPolicy, TraceSummaryRow, TurnDependency, TurnEvent,
+  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
 } from "./v1-lifecycle";
 import type {
   AckMessageRequest, AckMessageResponse, DeadTargetsClearRequest, DeadTargetsClearResponse,
@@ -216,6 +217,16 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
+export type MediaProbeResponse = {
+  duration_ms?: number | null;
+  height?: number | null;
+  mime: string;
+  ok: boolean;
+  pages?: number | null;
+  schema_version: number;
+  size_bytes: number;
+  width?: number | null;
+};
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -342,6 +353,7 @@ export type V1Requests = {
   postPairingDisconnect: PairingDisconnectRequest;
   postPeersEstop: EstopRequest;
   postPreviewFetch: PreviewFetchRequest;
+  postPreviewHtmlPrepare: PreviewHtmlPrepareRequest;
   postPreviewSnapshot: PreviewSnapshotRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
@@ -414,6 +426,7 @@ export type V1Responses = {
   getLoopsCatalog: LoopCatalogResponse;
   postLoopsToggle: LoopResponse;
   getMediaLocal: Uint8Array;
+  getMediaProbe: MediaProbeResponse;
   getMessages: PollMessagesResponse;
   postMessages: SendMessageResponse;
   getMessagesDeadTargets: DeadTargetsResponse;
@@ -435,6 +448,7 @@ export type V1Responses = {
   getPeers: PeerReadinessView | Record<string, unknown>;
   postPeersEstop: EstopStatus;
   postPreviewFetch: PreviewFetchResponse;
+  postPreviewHtmlPrepare: PreviewHtmlPrepareResponse;
   postPreviewSnapshot: PreviewSnapshotResponse;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;

@@ -37,7 +37,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         Resource::Backlog | Resource::BacklogSummary | Resource::Pacing | Resource::Projects
         | Resource::Providers | Resource::Status | Resource::UiTheme if read => &[UiRead, McpTool],
         Resource::Capabilities | Resource::DashboardSnapshot | Resource::Doctor
-        | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::Ready
+        | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::MediaProbe | Resource::Ready
         | Resource::RegressionSummary | Resource::T3Attachment(_) | Resource::T3Quota
         | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources | Resource::TokenEconomics if read => &[UiRead],
@@ -46,7 +46,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         | Resource::Worktrees if read => &[McpTool],
         Resource::Devices | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_)
         | Resource::Messages | Resource::MessageAck(_)
-        | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewOpen
+        | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare | Resource::PreviewOpen
         | Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewStatus
         | Resource::PrCiLogs(_) | Resource::PrCiRerun(_) | Resource::PrLinkCreate
         | Resource::PrUnlink(_) | Resource::PrUnwatch(_) | Resource::PrWatchCreate
@@ -260,7 +260,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
-                | Resource::LocalMedia
+                | Resource::LocalMedia | Resource::MediaProbe
                 | Resource::T3Attachment(_)
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
@@ -332,7 +332,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PreviewScreenshot
                 | Resource::PreviewSnapshot
                 | Resource::PreviewFetch
-                | Resource::PreviewHtmlValidate
+                | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare
                 | Resource::WakeInbox
                 | Resource::PrWatches
                 | Resource::PrWatchSettings

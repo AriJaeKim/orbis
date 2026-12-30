@@ -42,6 +42,8 @@ pub struct Head<'a> {
     pub method: &'a str,
     pub path: &'a str,
     pub query: Option<&'a str>,
+    pub range: Option<&'a str>,
+    pub if_range: Option<&'a str>,
     pub if_match: Option<&'a str>,
     pub if_none_match: Option<&'a str>,
     pub if_modified_since: Option<&'a str>,
@@ -94,6 +96,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
     }
     let mut host = None;
     let mut origin = None;
+    let mut range = None;
+    let mut if_range = None;
     let mut if_match = None;
     let mut if_none_match = None;
     let mut forwarded_proto = None;
@@ -136,6 +140,13 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             } else {
                 value
             });
+        } else if name.eq_ignore_ascii_case("range") {
+            // Repeated lines describe a multipart range, unsupported by the media route.
+            range = Some(if range.is_some() { "" } else { value });
+        } else if name.eq_ignore_ascii_case("if-range") {
+            if if_range.replace(value).is_some() {
+                return Err(error(400, "duplicate_if_range"));
+            }
         } else if name.eq_ignore_ascii_case("if-match") {
             if if_match.replace(value).is_some() {
                 return Err(error(400, "duplicate_if_match"));
@@ -219,6 +230,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         method,
         path,
         query,
+        range,
+        if_range,
         if_match,
         if_none_match,
         if_modified_since,
@@ -263,6 +276,18 @@ pub fn parse(raw: &[u8]) -> Result<Head<'_>, Response> {
 #[cfg(test)]
 mod tests {
     use super::parse_head;
+
+    #[test]
+    fn range_headers_preserve_single_values_and_reject_ambiguity() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nrAnGe: bytes=7-\r\nIf-Range: \"v1\"\r\n\r\n";
+        let head = parse_head(raw).unwrap();
+        assert_eq!(head.range, Some("bytes=7-"));
+        assert_eq!(head.if_range, Some("\"v1\""));
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n";
+        assert_eq!(parse_head(raw).unwrap().range, Some(""));
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nIf-Range: a\r\nIf-Range: b\r\n\r\n";
+        assert!(parse_head(raw).is_err());
+    }
 
     fn secure(host: &str, headers: &str) -> bool {
         let raw = format!("GET / HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n");

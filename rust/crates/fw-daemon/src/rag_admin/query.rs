@@ -394,7 +394,7 @@ mod stage_rrf_tests {
             method: "POST",
             path: "/v1/rag/query",
             query: None,
-            if_match: None,
+            range: None, if_range: None, if_match: None,
             if_none_match: None,
             if_modified_since: None,
             authorization: None,

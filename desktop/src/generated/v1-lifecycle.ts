@@ -20,6 +20,17 @@ export type PreviewFetchResponse = {
   untrusted_external_content: boolean;
   url: string;
 };
+export type PreviewHtmlPrepareRequest = {
+  html: string;
+} | {
+  path: string;
+};
+export type PreviewHtmlPrepareResponse = {
+  ok: boolean;
+  schema_version: number;
+  size_bytes: number;
+  srcdoc: string;
+};
 export type PreviewSnapshotRequest = {
   height?: number | null;
   max_chars?: number | null;

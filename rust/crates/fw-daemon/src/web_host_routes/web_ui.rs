@@ -256,7 +256,7 @@ pub(super) fn serve_web_ui_index_response(
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
     const WEB_UI_CSP: &str = concat!(
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; ",
-        "img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; ",
+        "img-src 'self' data: blob: https:; media-src 'self' blob:; frame-src 'self'; font-src 'self' data:; ",
         "connect-src 'self' https://*:*/v1/health http://localhost:*/v1/health ",
         "http://127.0.0.1:*/v1/health; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     );

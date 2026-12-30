@@ -208,7 +208,7 @@ def expected_routes():
 def bind_ids(path):
     if path == "/v1/thread-output":
         return path + "?id=apr-test"
-    if path == "/v1/media/local":
+    if path in {"/v1/media/local", "/v1/media/probe"}:
         return path + "?path=apr-test"
     if "{message_id}" in path:
         return path.replace("{id}", "apr-test").replace("{message_id}", "mem-test")
@@ -269,7 +269,11 @@ class GeneratedClients(unittest.TestCase):
         path = "/v1/media/local"
         self.assertEqual(expected_routes()["getMediaLocal"], ["GET", path])
         operation = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())["paths"][path]["get"]
-        self.assertEqual(operation["parameters"], [
+        self.assertEqual(operation["parameters"][1:], [
+            {"in": "query", "name": "download", "required": False, "schema": {"type": "integer", "enum": [1]}},
+            *[{"in": "header", "name": key, "required": False, "schema": {"type": "string"}} for key in ("Range", "If-Range")],
+        ])
+        self.assertEqual(operation["parameters"][:1], [
             {"in": "query", "name": "path", "required": True, "schema": {"type": "string"}},
         ])
 
@@ -282,6 +286,14 @@ class GeneratedClients(unittest.TestCase):
                          *SCHEDULE_TYPES, *POOL_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
+
+            stale = Path(tmp) / WEB
+            stale.write_bytes(b"stale")
+            result = subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--check", "--output-root", tmp],
+                                    cwd=ROOT, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(WEB, result.stderr.decode())
+            self.assertEqual(stale.read_bytes(), b"stale")
 
     def test_web_exports(self):
         subprocess.run(["node", "--check", WEB], cwd=ROOT, check=True)
@@ -309,6 +321,10 @@ class GeneratedClients(unittest.TestCase):
                 throw new Error("T3 IDs must be encoded exactly once");
             if (route("getMediaLocal", "a/b &?.png") !== "/v1/media/local?path=a%2Fb%20%26%3F.png")
                 throw new Error("media query");
+            if (route("getMediaProbe", "a/b &?.png") !== "/v1/media/probe?path=a%2Fb%20%26%3F.png")
+                throw new Error("probe query");
+            if (route("getMediaLocal", "a.pdf", undefined, {download:1}) !== "/v1/media/local?path=a.pdf&download=1")
+                throw new Error("media download");
             if (route("getThreadOutput", "a:b") !== "/v1/thread-output?id=a%3Ab")
                 throw new Error("thread output query");
             if (route("getThreads", undefined, undefined, {view:"summary", archived:false}) !==
@@ -511,7 +527,7 @@ class GeneratedClients(unittest.TestCase):
                     const calls = {};
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
                         const route = mod.V1_ROUTES[key];
-                        const args = route.includes("{") || ["getMediaLocal", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
+                        const args = route.includes("{") || ["getMediaLocal", "getMediaProbe", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
                         if (route.includes("{message_id}") || route.includes("{run}")
                                 || (route.includes("{project_id}") && route.includes("{id}")))
                             args.push("mem-test");
@@ -529,6 +545,10 @@ class GeneratedClients(unittest.TestCase):
                     }
                     const client = mod.V1_CLIENT;
                     const pathOnly = async (_, path) => path;
+                    if (await client.getMediaProbe(pathOnly, "a/b &?.wav") !== "/v1/media/probe?path=a%2Fb%20%26%3F.wav")
+                        throw new Error("probe path encoding");
+                    if (await client.getMediaLocal(pathOnly, "a.pdf", 1) !== "/v1/media/local?path=a.pdf&download=1")
+                        throw new Error("media download");
                     const profile = await client.patchThreadsIdProfile(pathOnly, "t3:thread:one");
                     if (profile !== "/v1/threads/t3%3Athread%3Aone/profile")
                         throw new Error("profile key encoding");
