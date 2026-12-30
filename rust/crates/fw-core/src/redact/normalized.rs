@@ -47,6 +47,64 @@ impl View {
         Self { text, source }
     }
 
+    fn collect_query_kv(
+        &self,
+        original: &str,
+        gate: RuleGate,
+        rule: &Regex,
+        record: &mut impl FnMut(Range<usize>, Range<usize>),
+    ) {
+        let s = &self.text;
+        // Bound greedy header matches to one parameter before running the regex.
+        // A decoded space or ampersand is data, never a wire delimiter.
+        let mut queries: Vec<Range<usize>> = Vec::new();
+        let mut start = None;
+        for (i, ch) in s.char_indices().chain([(s.len(), ' ')]) {
+            if let Some(from) = start {
+                if i == s.len()
+                    || ((ch == '&' || ch.is_whitespace())
+                        && original[self.source[i]..].starts_with(ch))
+                {
+                    let part = &s[from..i];
+                    for caps in rule.captures_iter(part) {
+                        if let Some(value) = credential_value(gate, &caps) {
+                            record(
+                                from + caps.get(0).unwrap().start()..i,
+                                from + value.start..i,
+                            );
+                            break;
+                        }
+                    }
+                    start = (ch == '&').then_some(i + 1);
+                    if start.is_none() {
+                        queries.last_mut().unwrap().end = i;
+                    }
+                }
+            } else if ch == '?' {
+                queries.push(i + 1..s.len());
+                start = Some(i + 1);
+            }
+        }
+        // Include the query when matching a preceding value containing '?'.
+        // A greedy match starting inside the query must not consume later text.
+        let mut offset = 0;
+        for query in queries.into_iter().chain(std::iter::once(s.len()..s.len())) {
+            for caps in rule.captures_iter(&s[offset..query.end]) {
+                let full = caps.get(0).unwrap();
+                if offset + full.start() >= query.start {
+                    break;
+                }
+                if let Some(value) = credential_value(gate, &caps) {
+                    record(
+                        offset + full.start()..offset + full.end(),
+                        offset + value.start..offset + value.end,
+                    );
+                }
+            }
+            offset = query.end;
+        }
+    }
+
     fn collect(&self, original: &str, ranges: &mut Vec<Range<usize>>) {
         let s = &self.text;
         let sig = scan_signals(s.as_bytes());
@@ -57,21 +115,13 @@ impl View {
         };
         for (gate, rule, _) in RULES.iter() {
             if !matches!(gate, RuleGate::Email | RuleGate::SessionKv) && gate.may_match(s, sig) {
-                for caps in rule.captures_iter(s) {
-                    if let Some(mut value) = credential_value(*gate, &caps) {
-                        let mut full = caps.get(0).unwrap().range();
-                        if matches!(gate, RuleGate::HeaderKv | RuleGate::CredentialKv)
-                            && s[..full.start]
-                                .rsplit(char::is_whitespace)
-                                .next()
-                                .is_some_and(|word| word.contains('?'))
-                            && let Some(n) =
-                                s[value.clone()].find(|c: char| c == '&' || c.is_whitespace())
-                        {
-                            value.end = value.start + n;
-                            full.end = value.end;
+                if matches!(gate, RuleGate::HeaderKv | RuleGate::CredentialKv) && s.contains('?') {
+                    self.collect_query_kv(original, *gate, rule, &mut record);
+                } else {
+                    for caps in rule.captures_iter(s) {
+                        if let Some(value) = credential_value(*gate, &caps) {
+                            record(caps.get(0).unwrap().range(), value);
                         }
-                        record(full, value);
                     }
                 }
             }
@@ -142,6 +192,61 @@ fn mask(out: &mut Cow<'_, str>, mut ranges: Vec<Range<usize>>) {
 mod tests {
     use super::*;
     #[test]
+    fn query_values_use_wire_boundaries() {
+        for (key, value) in [
+            ("password", "ab%26SECRETTAIL"),
+            ("password", "%22two%20SECRETWORDS%22"),
+            ("authorization", "Token%20SECRET123"),
+            ("cookie", "a%3D1%3B%20sid%3DSECRETSID"),
+        ] {
+            let input = format!("GET /cb?{key}%3D{value}&lang=en");
+            assert_eq!(
+                scrub_secrets_only_cow(&input),
+                format!("GET /cb?{key}%3D<redacted>&lang=en")
+            );
+        }
+        for (a, b) in [("cookie", "cookie"), ("set-cookie", "authorization")] {
+            let input = format!("GET /cb?{a}%3Da&{b}%3DSUPERSECRET&lang=en");
+            assert_eq!(
+                scrub_secrets_only_cow(&input),
+                format!("GET /cb?{a}%3D<redacted>&{b}%3D<redacted>&lang=en")
+            );
+        }
+        assert_eq!(scrub("password%3Dabc?SECRET"), "password%3D<redacted>");
+        assert_eq!(
+            scrub("?cookie%3Da cookie%3Db"),
+            "?cookie%3D<redacted> cookie%3D<redacted>"
+        );
+        let large = "?password%3Da%26".repeat(16384);
+        assert_eq!(scrub(&large), "?password%3D<redacted>");
+    }
+
+    #[test]
+    fn basic_prose_and_credentials_agree() {
+        for s in [
+            "Basic Plan",
+            "Basic%20Usage",
+            "basic setup",
+            "Use basic tests before merging",
+            "Run basic tests",
+            "a basic idea",
+            "basic example",
+            "Basic auth is used",
+            "basic understanding of rust",
+            "basic config",
+            r#"basic "foo bar" example"#,
+            "password: required",
+            "use a bearer token here",
+        ] {
+            assert!(
+                !secret(s, false) && !crate::secrets::looks_like_raw_secret(s, false),
+                "{s}"
+            );
+            assert_eq!(scrub_secrets_only_cow(s), s);
+        }
+    }
+
+    #[test]
     fn incomplete_and_encoded_credentials_are_masked_in_both_views() {
         for (input, leak) in [
             ("use Basic dXNlcjpwYXNzd29yZA==. then retry", "dXN"),
@@ -157,6 +262,12 @@ mod tests {
             ("Bear\u{200b}er\u{200b}abcdefSECRET", "SECRET"),
             ("Bea\u{fe0f}rer abc\u{034f}SECRET", "SECRET"),
         ] {
+            if input.contains("Basic dXN") {
+                assert!(
+                    crate::secrets::looks_like_raw_secret(input, false),
+                    "{input}"
+                );
+            }
             assert!(secret(input, false), "{input}");
             for out in [
                 scrub_secrets_only_cow(input),

@@ -331,7 +331,7 @@ fn may_match_unix_home(text: &str, sig: u16) -> bool {
 
 // Also applied at registry ingestion, before constructing any error containing a key.
 // `(?-u:\b)` is an ASCII word boundary: Unicode `\b` finds no boundary between CJK or accented
-// letters and a token glued to them (`å¯†é’¥æ˜¯sk-...`), which let such tokens through unredacted.
+// letters and a token glued to them (`密钥是sk-...`), which let such tokens through unredacted.
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"sk-ant-[A-Za-z0-9_-]{8,}|(?-u:\b)sk-[A-Za-z0-9_-]{12,}|(?-u:\b)(?:AIza|GOCSPX-)[A-Za-z0-9_-]{16,}|",

@@ -48,7 +48,7 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // Explicit authorization schemes can carry even very short opaque values.
-// Outside a header, "basic" is also ordinary prose and has a narrow prose exemption.
+// Outside a header, "basic" is also ordinary prose and needs credential evidence.
 static AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:authorization[ \t]*:[ \t]*(?:",
@@ -131,25 +131,48 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
 
 // Damaged padding, truncated tokens and non-UTF8 passwords still need masking.
 pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
-    let word = token.trim_end_matches('.').to_ascii_lowercase();
-    if basic {
-        matches!(
-            word.as_str(),
-            "plan"
-                | "usage"
-                | "setup"
-                | "checks"
-                | "javascript"
-                | "authentication"
-                | "validation"
-                | "\"hello world\""
-        )
-    } else {
-        matches!(
-            word.as_str(),
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    let word = token.trim_end_matches('.');
+    if !basic {
+        return matches!(
+            word.to_ascii_lowercase().as_str(),
             "token" | "tokens" | "auth" | "authentication" | "credentials"
-        )
+        );
     }
+    // Escaped or unfinished quotes remain suspect.
+    let word = if let Some(quote) = word.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let Some(inner) = word[1..].strip_suffix(quote) else {
+            return false;
+        };
+        if inner.contains('\\') {
+            return false;
+        }
+        inner
+    } else {
+        word
+    };
+    if word.ends_with('=')
+        || word
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b"+/_-".contains(&b))
+    {
+        return false;
+    }
+    // Both base64 alphabets coincide after the four variant symbols above.
+    if STANDARD_NO_PAD
+        .decode(word)
+        .is_ok_and(|bytes| bytes.contains(&b':'))
+    {
+        return false;
+    }
+    // A single capitalized word or pair of title-case words is common in prose.
+    static TITLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[A-Z][a-z]+){1,2}$").unwrap());
+    !(word.len() >= 10
+        && word.bytes().all(|b| b.is_ascii_alphabetic())
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+        && word.bytes().any(|b| b.is_ascii_lowercase())
+        && !TITLE.is_match(word))
 }
 
 fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
