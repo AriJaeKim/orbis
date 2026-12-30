@@ -41,7 +41,7 @@ fn layer_three(bytes: &[u8]) -> bool {
         && mode & 3 != 2
 }
 
-fn mp4_brand(brand: &[u8]) -> bool {
+fn mp4_brand(brand: &[u8; 4]) -> bool {
     matches!(
         brand,
         b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"dash"
@@ -63,10 +63,12 @@ fn mp4(b: &[u8]) -> bool {
     };
     let ftyp = &b[..end];
     // Skip the minor version. Only aligned brands in this box count.
-    ftyp.get(8..12).is_some_and(mp4_brand)
+    ftyp.get(8..)
+        .and_then(<[u8]>::first_chunk)
+        .is_some_and(mp4_brand)
         || ftyp
             .get(16..)
-            .is_some_and(|brands| brands.chunks_exact(4).any(mp4_brand))
+            .is_some_and(|brands| brands.as_chunks::<4>().0.iter().any(mp4_brand))
 }
 
 fn mov_atom(b: &[u8]) -> bool {
