@@ -5,7 +5,8 @@ const {createHash, webcrypto} = require("node:crypto");
 const {openPanel} = require("./operator_panel_fixture.cjs");
 
 const saved = {rule_id: "eval_injection", path: "/work/a.py", line: 2, line_sha256: "a".repeat(64), reason: "<b>Constant</b>"};
-const state = waivers => ({waivers, max_waivers: 256, rules: [{id: "eval_injection", advice: "Avoid eval."}]});
+const state = waivers => ({waivers, max_waivers: 256, rules: [{id: "eval_injection", advice: "Avoid eval."},
+  {id: "unsafe_install_command", advice: "Review the command."}]});
 
 async function open(t) {
   let waivers = [saved];
@@ -39,6 +40,23 @@ test("lists, adds and removes waivers without sending the line", async t => {
   await click("Remove");
   assert.equal(calls.at(-1)[2].waivers.length, 1);
   assert.equal(calls.at(-1)[2].waivers[0].path, "/work/b.py");
+});
+
+test("hashes every line of a continued install command locally", async t => {
+  const {root, calls, click, input} = await open(t);
+  assert.ok(root.querySelector('textarea[name="code"]'));
+  const code = "npm install \\\n  example-package";
+  input("rule_id", "unsafe_install_command");
+  input("path", "/work/skill.md");
+  input("line", "3");
+  input("code", code);
+  input("reason", "Reviewed");
+  await click("Add waiver");
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const waiver = calls.at(-1)[2].waivers.at(-1);
+  assert.equal(waiver.rule_id, "unsafe_install_command");
+  assert.equal(waiver.line_sha256, createHash("sha256").update(code).digest("hex"));
+  assert.doesNotMatch(JSON.stringify(calls), /example-package/);
 });
 
 test("adding a waiver needs a secure page", async t => {

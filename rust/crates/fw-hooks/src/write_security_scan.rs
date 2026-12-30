@@ -117,7 +117,7 @@ struct Finding {
     more: bool,
 }
 
-fn waivable_rules() -> impl Iterator<Item = &'static rules::Rule> {
+pub fn waivable_rules() -> impl Iterator<Item = &'static rules::Rule> {
     RULES.iter().chain([&rules::SUPPLY_CHAIN])
 }
 

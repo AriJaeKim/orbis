@@ -552,7 +552,7 @@ fn custom_create_validate_and_list_from_fresh_store() {
 }
 
 #[test]
-fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
+fn hooks_write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
     let root = TempDir::new("hooks-write-scan");
     let services = LiveServices::new().with_daemon_dir(root.path());
     let path = API_HOOKS_WRITE_SCAN_PATH;
@@ -564,7 +564,9 @@ fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
     let decode = |r: Response| serde_json::from_slice::<Value>(&r.body).unwrap();
     let empty = decode(list());
     assert_eq!((&empty["waivers"], &empty["max_waivers"]), (&json!([]), &json!(256)));
-    assert_eq!(empty["rules"].as_array().unwrap().len(), 24);
+    let rules = empty["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), fw_hooks::write_security_scan::RULE_COUNT + 1);
+    assert!(rules.iter().any(|rule| rule["id"] == "unsafe_install_command"));
     let file = if cfg!(windows) { "C:/work/a.py" } else { "/work/a.py" };
     let file = fw_hooks::write_security_scan::normalized_path(file, None).unwrap();
     let waiver = |line: usize| {

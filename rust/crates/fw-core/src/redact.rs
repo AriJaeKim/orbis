@@ -405,9 +405,15 @@ fn credential_value(gate: RuleGate, caps: &regex::Captures<'_>) -> Option<std::o
 }
 
 fn credential_rule(s: &str, sig: u16) -> bool {
+    // In a standalone image reference, a fused lowercase suffix has no
+    // token boundary. Keep /token:, accessToken and delimited key names.
+    static IMAGE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9._-]+/[a-z0-9]+token:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$").unwrap()
+    });
     RULES.iter().any(|(gate, rule, _)| {
         !matches!(gate, RuleGate::Email | RuleGate::SessionKv)
             && gate.may_match(s, sig)
+            && !(matches!(gate, RuleGate::CredentialKv) && IMAGE_TAG.is_match(s))
             && rule
                 .captures_iter(s)
                 .any(|caps| credential_value(*gate, &caps).is_some())

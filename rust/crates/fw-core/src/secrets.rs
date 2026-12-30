@@ -135,7 +135,7 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
         Engine as _,
         engine::{GeneralPurpose, GeneralPurposeConfig},
     };
-    let word = token.strip_suffix('.').unwrap_or(token);
+    let word = token.trim_end_matches('.');
     if !basic {
         return matches!(
             word.to_ascii_lowercase().as_str(),
@@ -435,6 +435,7 @@ mod tests {
     fn rule_prose_and_embedded_credentials() {
         for rule in [
             "Never log bearer tokens",
+            "use bearer token... here",
             "Use bearer authentication.",
             "Authorization: require review",
             "Authorization: always ask first",

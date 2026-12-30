@@ -120,15 +120,35 @@ impl View {
         let mut cursor = 0;
         quoted_end = 0;
         let mut pending = queries.iter().peekable();
-        for caps in rule.captures_iter(s) {
-            let pos = caps.get(0).unwrap().start();
-            while pending.peek().is_some_and(|q| q.end <= pos) {
+        // On a retry, matching the entire remaining line again would be quadratic.
+        // Match just the prefix and one value character, then reuse the line end.
+        static HEADER_START: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(concat!(header_prefix!(), r"[^\r\n]")).unwrap());
+        static COOKIE_PAIR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r";[ \t]*[^\s;=&]+=").unwrap());
+        let header = matches!(gate, RuleGate::HeaderKv);
+        let pass_rule = if header { &*HEADER_START } else { rule };
+        let mut pairs = COOKIE_PAIR.find_iter(s).peekable();
+        let mut line_end = 0;
+        let mut pos = 0;
+        while let Some(caps) = pass_rule.captures_at(s, pos) {
+            let m = caps.get(0).unwrap();
+            let start = m.start();
+            pos = m.end();
+            while pending.peek().is_some_and(|q| q.end <= start) {
                 pending.next();
             }
-            let Some(value) = credential_value(gate, &caps) else {
+            let Some(mut value) = credential_value(gate, &caps) else {
                 continue;
             };
-            if pending.peek().is_some_and(|q| pos >= q.start) {
+            if header {
+                if pos > line_end {
+                    line_end = s[pos..].find(['\r', '\n']).map_or(s.len(), |i| pos + i);
+                }
+                value.end = line_end;
+                pos = line_end;
+            }
+            if pending.peek().is_some_and(|q| start >= q.start) {
                 while cursor < parameters.len() && parameters[cursor].0.end <= value.start {
                     cursor += 1;
                 }
@@ -143,17 +163,27 @@ impl View {
                         let tail = &s[part.end..value.end];
                         // A repeated standalone assignment is scanned again by
                         // the post-query pass below (e.g. ?cookie=a cookie=b).
-                        let repeated = tail.trim_start().starts_with(&s[pos..value.start]);
+                        let repeated = tail.trim_start().starts_with(&s[start..value.start]);
+                        while pairs.peek().is_some_and(|pair| pair.start() < part.end) {
+                            pairs.next();
+                        }
+                        let cookie_tail = header
+                            && caps[1].eq_ignore_ascii_case("cookie")
+                            && pairs.peek().is_some_and(|pair| pair.start() < value.end);
                         if !field.starts_with(['"', '\'', '\\'])
                             && !field.ends_with(';')
                             && (tail.starts_with('&') || repeated)
+                            && !cookie_tail
                         {
+                            pos = part.end;
                             continue;
                         }
                     }
                 }
             }
-            record(value, &mut quoted_end);
+            if !header || s[value.clone()].trim() != "<redacted>" {
+                record(value, &mut quoted_end);
+            }
         }
         if queries.is_empty() {
             return;
@@ -348,6 +378,29 @@ mod tests {
     }
 
     #[test]
+    fn masks_later_headers_and_cookie_pairs_after_query_assignments() {
+        for input in [
+            "GET /cb?cookie=a&Authorization:Token SECRETVAL a%20b",
+            "GET /cb?cookie=a&Authorization: Token SECRETVAL a%20b",
+            "GET /cb?cookie%3Da&Authorization%3AToken SECRETVAL",
+            "GET /cb?cookie=a&authorization=Token SECRETVAL a%20b",
+            "GET /cb?x-api-key=a&Cookie=a=b; sid=SECRETSID a%20b",
+            "Why?Cookie=a&b; sid=SECRETSID a%20b",
+        ] {
+            for out in [
+                scrub_secrets_only_cow(input),
+                scrub_for_export_cow(input, None),
+            ] {
+                assert!(
+                    out.contains("<redacted>") && !out.contains("SECRET"),
+                    "{out}"
+                );
+                assert!(!out.contains("Authorization: Token"), "{out}");
+            }
+        }
+    }
+
+    #[test]
     fn query_prefix_cannot_shorten_a_header_or_quoted_value() {
         for (input, leak) in [
             (
@@ -431,6 +484,11 @@ mod tests {
             scrub("?cookie%3Da cookie%3Db"),
             "?cookie%3D<redacted> cookie%3D<redacted>"
         );
+        let chain = format!(
+            "?{}Authorization:Token SECRETVAL a%20b",
+            "cookie=\u{9b5a}&".repeat(16384)
+        );
+        assert!(!scrub_secrets_only_cow(&chain).contains("SECRETVAL"));
         let large = "?password%3Da%26".repeat(16384);
         assert_eq!(scrub(&large), "?password%3D<redacted>");
     }
@@ -589,6 +647,18 @@ mod tests {
     }
 
     #[test]
+    fn token_key_boundaries() {
+        for s in [
+            "token: SECRETVAL",
+            "/token:SECRETVAL",
+            "accessToken:SECRETVAL",
+            "api_token:SECRETVAL",
+        ] {
+            assert!(secret(s, false), "{s}");
+        }
+    }
+
+    #[test]
     fn benign_joiners_and_encoded_context_survive() {
         let prose = "\u{1f469}\u{200d}\u{1f4bb} \u{645}\u{6cc}\u{200c}\u{631}\u{648}\u{645}";
         for s in [
@@ -599,6 +669,8 @@ mod tests {
             "https://<redacted>@example.test/docs/a%20b",
             "Basic Plan",
             "byte-token:7b",
+            "org/longtoken:latest",
+            "use bearer token... here",
             "error: token: <redacted>",
             "session_id=abc123",
         ] {
