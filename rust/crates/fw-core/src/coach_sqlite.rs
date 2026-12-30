@@ -66,7 +66,7 @@ pub fn open(path: &Path, flags: OpenFlags) -> Result<Connection> {
     }
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;",
+        "PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA recursive_triggers=ON;",
     )?;
     Ok(db)
 }
@@ -251,17 +251,33 @@ pub fn append(
          BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
          CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
          BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
+         CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+         WHEN EXISTS (
+             SELECT 1 FROM events
+             WHERE id = NEW.id OR (lesson_id = NEW.lesson_id AND seq = NEW.seq)
+         )
+         BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
          CREATE TRIGGER IF NOT EXISTS store_generation_no_update BEFORE UPDATE ON store_generation
          BEGIN SELECT RAISE(ABORT, 'store_generation table is immutable'); END;
          CREATE TRIGGER IF NOT EXISTS store_generation_no_delete BEFORE DELETE ON store_generation
          BEGIN SELECT RAISE(ABORT, 'store_generation table is immutable'); END;
+         CREATE TRIGGER IF NOT EXISTS store_generation_no_replace BEFORE INSERT ON store_generation
+         WHEN EXISTS (SELECT 1 FROM store_generation WHERE id = NEW.id)
+         BEGIN SELECT RAISE(ABORT, 'store_generation table is immutable'); END;
          CREATE TRIGGER IF NOT EXISTS mcp_rubric_holds_no_update BEFORE UPDATE ON mcp_rubric_holds
          BEGIN SELECT RAISE(ABORT, 'mcp_rubric_holds table is immutable'); END;
          CREATE TRIGGER IF NOT EXISTS mcp_rubric_holds_no_delete BEFORE DELETE ON mcp_rubric_holds
+         BEGIN SELECT RAISE(ABORT, 'mcp_rubric_holds table is immutable'); END;
+         CREATE TRIGGER IF NOT EXISTS mcp_rubric_holds_no_replace BEFORE INSERT ON mcp_rubric_holds
+         WHEN EXISTS (
+             SELECT 1 FROM mcp_rubric_holds
+             WHERE lesson_id = NEW.lesson_id AND revision = NEW.revision
+         )
          BEGIN SELECT RAISE(ABORT, 'mcp_rubric_holds table is immutable'); END;",
     )?;
     tx.execute(
-        "INSERT OR IGNORE INTO store_generation VALUES(1,?)",
+        "INSERT INTO store_generation(id, nonce)
+         SELECT 1, ? WHERE NOT EXISTS (SELECT 1 FROM store_generation WHERE id = 1)",
         [generation],
     )?;
     let stored_generation: String =
@@ -326,7 +342,10 @@ pub fn append(
             .filter(|r| *r >= 1)
             .ok_or(Error::InvalidQuery)?;
         tx.execute(
-            "INSERT OR IGNORE INTO mcp_rubric_holds VALUES(?,?)",
+            "INSERT INTO mcp_rubric_holds(lesson_id, revision)
+             SELECT ?1, ?2 WHERE NOT EXISTS (
+                 SELECT 1 FROM mcp_rubric_holds WHERE lesson_id = ?1 AND revision = ?2
+             )",
             rusqlite::params![lesson_id, revision],
         )?;
     }
@@ -464,7 +483,48 @@ mod tests {
             db.execute("UPDATE mcp_rubric_holds SET revision=2", [])
                 .is_err()
         );
-        assert!(db.execute("DELETE FROM mcp_rubric_holds", []).is_err());
+        assert!(
+            db.execute("DELETE FROM mcp_rubric_holds", []).is_err()
+        );
+        // INSERT OR REPLACE is blocked both with recursive_triggers=ON and OFF.
+        for recursive in ["ON", "OFF"] {
+            db.execute_batch(&format!("PRAGMA recursive_triggers={recursive};"))
+                .unwrap();
+            assert!(
+                db.execute(
+                    "INSERT OR REPLACE INTO events(id,lesson_id,seq,kind,actor,payload,created_at)
+                     VALUES(1,'a',1,'tampered','t','{}',9.0)",
+                    [],
+                )
+                .is_err(),
+                "events replace succeeded with recursive_triggers={recursive}"
+            );
+            assert!(
+                db.execute(
+                    "INSERT OR REPLACE INTO events(id,lesson_id,seq,kind,actor,payload,created_at)
+                     VALUES(99,'a',1,'tampered','t','{}',9.0)",
+                    [],
+                )
+                .is_err(),
+                "events unique(lesson_id,seq) replace succeeded with recursive_triggers={recursive}"
+            );
+            assert!(
+                db.execute(
+                    "INSERT OR REPLACE INTO store_generation(id,nonce) VALUES(1,'other')",
+                    [],
+                )
+                .is_err(),
+                "store_generation replace succeeded with recursive_triggers={recursive}"
+            );
+            assert!(
+                db.execute(
+                    "INSERT OR REPLACE INTO mcp_rubric_holds(lesson_id,revision) VALUES('L000001',1)",
+                    [],
+                )
+                .is_err(),
+                "mcp_rubric_holds replace succeeded with recursive_triggers={recursive}"
+            );
+        }
         drop(db);
 
         // Empty generation and generation mismatch fail closed.

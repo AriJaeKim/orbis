@@ -52,9 +52,10 @@ CREATE TABLE events (
     UNIQUE (lesson_id, seq)
 );
 INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
-('L000001', 1, 'proposed', 'N', '{"category":"tool-op","claim":"Keep active lesson claim concise","nodes":["n1"]}', 1.0),
-('L000001', 2, 'verified', 'TC', '{"verdict":{"note":"verified"}}', 2.0),
-('L000001', 3, 'active', 'coach', '{"pruned":[]}', 3.0),
+('L000001', 1, 'proposed', 'N', '{"category":"tool-op","claim":"Keep active lesson claim concise","nodes":["n1"],"pinned":true}', 1.0),
+('L000001', 2, 'verified', 'TC', '{"verdict":{"note":"verified"},"pinned":true}', 2.0),
+('L000001', 3, 'classified', 'coach', '{"level":"L3","reasons":[]}', 2.5),
+('L000001', 4, 'active', 'coach', '{"pruned":[]}', 3.0),
 ('L000002', 1, 'proposed', 'N', '{"category":"safety","claim":"Require owner signoff for L2","nodes":["owner"]}', 4.0),
 ('L000002', 2, 'verified', 'TC', '{"verdict":{"note":"l2"}}', 5.0),
 ('L000002', 3, 'l2_pending', 'coach', '{"reasons":["policy"]}', 6.0),

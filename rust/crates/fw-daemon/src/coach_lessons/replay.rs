@@ -2,7 +2,7 @@ use super::parse::{parse_nodes_field, parse_note_field};
 use super::snapshot::project_snapshot;
 use super::validation::{
     default_tier_for_state, derive_title_from_claim, sanitize_multiline, sanitize_single_line,
-    validate_id,
+    strip_invisible, validate_id,
 };
 use super::*;
 use crate::storage::invalid;
@@ -41,16 +41,17 @@ struct EventLesson {
 fn non_empty_actor(obj: &Map<String, Value>) -> Option<String> {
     obj.get("actor")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(strip_invisible)
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn optional_provider(payload: &Map<String, Value>) -> io::Result<Option<String>> {
     match payload.get("provider") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
-            let trimmed = s.trim();
+            let cleaned = strip_invisible(s);
+            let trimmed = cleaned.trim();
             Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
         }
         Some(_) => Err(invalid("coach event provider must be a string or null")),
@@ -75,20 +76,19 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
         let obj = row
             .as_object()
             .ok_or_else(|| invalid("coach event must be a JSON object"))?;
-        if let Some(id_val) = obj.get("id") {
-            let eid = id_val
-                .as_i64()
-                .ok_or_else(|| invalid("coach event id must be an integer"))?;
-            if eid < 1 {
-                return Err(invalid("coach event id must be positive"));
-            }
-            if let Some(prev) = last_event_id
-                && eid <= prev
-            {
-                return Err(invalid("coach event ids are not strictly increasing"));
-            }
-            last_event_id = Some(eid);
+        let eid = obj
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| invalid("coach event id must be an integer"))?;
+        if eid < 1 {
+            return Err(invalid("coach event id must be positive"));
         }
+        if let Some(prev) = last_event_id
+            && eid <= prev
+        {
+            return Err(invalid("coach event ids are not strictly increasing"));
+        }
+        last_event_id = Some(eid);
         let lid = validate_id(
             obj.get("lesson_id")
                 .and_then(Value::as_str)
@@ -213,8 +213,10 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 if lesson.state != "proposed" {
                     return Err(invalid("illegal transition to verified"));
                 }
-                if let (Some(proposer), Some(verifier)) =
-                    (lesson.proposer.as_deref(), actor.as_deref())
+                let verifier = actor
+                    .as_deref()
+                    .ok_or_else(|| invalid("verified event missing actor"))?;
+                if let Some(proposer) = lesson.proposer.as_deref()
                     && proposer.eq_ignore_ascii_case(verifier)
                 {
                     return Err(invalid("self-verification in coach event log"));
@@ -243,6 +245,9 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                     .ok_or_else(|| invalid("classified event for unknown lesson"))?;
                 if lesson.state != "verified" {
                     return Err(invalid("classified event outside verified state"));
+                }
+                if lesson.classified_level.is_some() {
+                    return Err(invalid("duplicate classified event for lesson"));
                 }
                 let level = payload
                     .get("level")
@@ -296,13 +301,11 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                         if payload.contains_key("migrated_from") {
                             return Err(invalid("migrated_from only allowed on approved to active"));
                         }
-                        if let Some(level) = lesson.classified_level.as_deref()
-                            && level != "L3"
-                        {
+                        if lesson.classified_level.as_deref() != Some("L3") {
                             return Err(invalid("active event requires L3 classification"));
                         }
-                        if lesson.proposer_pinned == Some(false)
-                            || lesson.verifier_pinned == Some(false)
+                        if lesson.proposer_pinned != Some(true)
+                            || lesson.verifier_pinned != Some(true)
                         {
                             return Err(invalid("unpinned actor cannot activate L3 lesson"));
                         }
@@ -373,10 +376,13 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 if lesson.state != "verified" {
                     return Err(invalid("shadow_would_activate outside verified state"));
                 }
-                if let Some(level) = lesson.classified_level.as_deref()
-                    && level != "L3"
-                {
+                if lesson.classified_level.as_deref() != Some("L3") {
                     return Err(invalid("shadow_would_activate requires L3 classification"));
+                }
+                if lesson.proposer_pinned != Some(true)
+                    || lesson.verifier_pinned != Some(true)
+                {
+                    return Err(invalid("unpinned actor cannot shadow-activate L3 lesson"));
                 }
                 lesson.events += 1;
             }

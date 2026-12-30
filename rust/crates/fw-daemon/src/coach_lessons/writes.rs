@@ -340,11 +340,7 @@ fn validate_actor(raw: &str, err_code: &'static str) -> Result<String, CoachWrit
 }
 
 fn normalize_dedup_key(claim: &str) -> String {
-    let stripped: String = claim
-        .chars()
-        .filter(|c| !super::validation::is_invisible_format(*c))
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect();
+    let stripped = super::validation::strip_invisible(claim);
     stripped
         .split_whitespace()
         .collect::<Vec<_>>()

@@ -586,11 +586,11 @@ fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflict
     .unwrap();
     assert_eq!(p1.lesson.nodes, vec!["gate-core", "review"]);
 
-    // Same claim differing only in punctuation, invisible Cf chars, and casing is a duplicate.
+    // Same claim differing only in whitespace, invisible Cf chars, and casing is a duplicate.
     for variant in [
-        "run cargo tests before opening pr",
-        "Run\u{200B} cargo-tests: before\u{FEFF} opening (PR).",
-        "RUN  CARGO  TESTS!!!  before opening PR??",
+        "run cargo tests, before opening pr!",
+        "Run\u{200B} cargo tests, before\u{FEFF} opening PR!",
+        "RUN  cargo\n  tests, before\u{E0061} opening PR!",
     ] {
         let dup = propose_lesson_in_path(
             &path,
@@ -606,6 +606,24 @@ fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflict
             },
         );
         assert_eq!(dup, Err(CoachWriteError::DuplicateLesson), "variant={variant:?}");
+    }
+
+    // Meaningful operators and punctuation are preserved so distinct claims do NOT collide.
+    for claim in ["Allow x > 5", "Allow x < 5", "Use C++", "Use C#"] {
+        propose_lesson_in_path(
+            &path,
+            &ProposeLessonRequest {
+                proposer: "agent_b".to_owned(),
+                claim: claim.to_owned(),
+                category: "engineering".to_owned(),
+                title: None,
+                op: None,
+                nodes: vec![],
+                note: None,
+                expected_seq: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("distinct claim {claim:?} collided: {e:?}"));
     }
 
     // Conflicting pending_l2 entry with same id as lessons entry fails closed on write.
