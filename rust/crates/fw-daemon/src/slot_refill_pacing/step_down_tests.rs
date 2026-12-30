@@ -681,6 +681,46 @@ fn step_down_transient_read_failure_preserves_peer_band_until_reload() {
 }
 
 #[test]
+fn step_down_failed_first_read_cannot_replace_a_peer_hold() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-first-read");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut peer = Process::start(&path);
+    assert_eq!(peer.observe(86.0, 1), HardHold);
+    let saved = std::fs::read(&path).unwrap();
+    let mut local = Process::start(&path);
+    // Bind before injecting the error so path initialization cannot reset the hook.
+    local.0.path = Some(path.clone());
+    local.0.fail_read = true;
+    assert_eq!(local.observe(83.0, 2), ModelDowngrade);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 3), HardHold);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(peer.observe(83.0, 4), HardHold);
+}
+
+#[test]
+fn step_down_rebuild_keeps_steady_holds_across_peer_writes() {
+    for malformed in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("fw-step-down-rebuild");
+        let path = dir.path().join(store::FILE_NAME);
+        let mut local = Process::start(&path);
+        assert_eq!(local.observe(86.0, 1), HardHold);
+        if malformed {
+            std::fs::write(&path, "{").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(local.observe(83.0, 2), HardHold);
+        let mut peer = Process::start(&path);
+        peer.0.update(Some(path.clone()), Utc::now(), |ladder| {
+            ladder.observe(Codex, 86.0, None)
+        });
+        assert_eq!(local.observe(83.0, 4), HardHold);
+        assert_eq!(peer.observe(83.0, 5), HardHold);
+    }
+}
+
+#[test]
 fn step_down_newer_release_beats_an_unsaved_hold() {
     let dir = crate::storage::tests::TempDir::new("fw-step-down-release");
     let path = dir.path().join(store::FILE_NAME);
@@ -696,31 +736,5 @@ fn step_down_newer_release_beats_an_unsaved_hold() {
     assert_eq!(peer.observe(83.0, 6), ModelDowngrade);
 }
 
-#[test]
-fn step_down_disabled_holds_and_apply_skip_an_empty_store() {
-    let dir = crate::storage::tests::TempDir::new("fw-step-down-disabled");
-    let path = dir.path().join(store::FILE_NAME);
-    let now = Utc::now();
-    with_slot(|slot, _| slot.path = Some(path.clone()));
-    let toggles = ToggleState::default();
-    let status = claude_status(86.0);
-    assert!(!holds(&status, Some(&toggles), "claude", now));
-    let mut choice = decision(&[(Claude, OPUS, High), (Codex, SOL, High)]);
-    apply(
-        &mut choice,
-        &toggles,
-        &crate::http::Snapshot {
-            status: &status,
-            providers: &Value::Null,
-        },
-        &crate::auto_task_routing::default_rules()[0],
-        &AutoRoutePolicy::default(),
-        now,
-    );
-    assert!(!path.with_extension("lock").exists());
-    assert!(!path.exists());
-    // The same disabled gate must still clear a hold saved by another daemon.
-    assert_eq!(Process::start(&path).observe(86.0, 1), HardHold);
-    assert!(!holds(&status, Some(&toggles), "claude", now));
-    assert_eq!(Process::start(&path).observe(83.0, 2), ModelDowngrade);
-}
+#[path = "step_down_disabled_tests.rs"]
+mod disabled;

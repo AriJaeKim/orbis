@@ -31,6 +31,8 @@ struct Saved {
 pub(super) struct Slot {
     pub(super) path: Option<PathBuf>,
     ladder: Ladder,
+    /// Tentative readings never change a pending save or its transition timestamp.
+    during_outage: Option<Ladder>,
     /// Providers whose bands here are not in the file yet.
     unsaved: BTreeSet<&'static str>,
     /// The last logged problem, so a lasting one is not logged at every reading.
@@ -47,6 +49,7 @@ impl Slot {
         Self {
             path: None,
             ladder: Ladder(BTreeMap::new()),
+            during_outage: None,
             unsaved: BTreeSet::new(),
             warned: None,
             snapshot: None,
@@ -60,6 +63,11 @@ impl Slot {
         providers: impl IntoIterator<Item = ProviderKind> + Clone,
     ) {
         let current = self.path == path;
+        if current && let Some(local) = &mut self.during_outage {
+            for kind in providers.clone() {
+                local.forget(kind);
+            }
+        }
         let needs_release = |kind: ProviderKind| {
             current
                 && (self.unsaved.contains(kind.as_str())
@@ -70,11 +78,31 @@ impl Slot {
                         .is_some_and(|b| b.active() != Band::Normal))
         };
         if !providers.clone().into_iter().any(needs_release) {
-            match path.as_deref().map(snapshot) {
-                None => return,
-                Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => return,
-                Some(Ok(stamp)) if current && self.snapshot == Some(stamp) => return,
-                _ => {}
+            let Some(file) = path.as_deref() else { return };
+            let stamp = match snapshot(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Ok(stamp) if current && self.snapshot == Some(stamp) => return,
+                result => result.ok(),
+            };
+            // This read can only skip work. Re-read under lock before any write.
+            let saved = match load(file) {
+                Ok(saved) => saved,
+                Err(err) => {
+                    self.warn(format!("ignoring the saved ladder: {err}"));
+                    return;
+                }
+            };
+            if !providers.clone().into_iter().any(|kind| {
+                saved
+                    .providers
+                    .get(kind.as_str())
+                    .is_some_and(|b| b.active() != Band::Normal)
+            }) {
+                // The stamp is shared by all queries, including unrelated providers.
+                if current && saved.providers.values().all(|b| b.active() == Band::Normal) {
+                    self.snapshot = stamp;
+                }
+                return;
             }
         }
         self.update(path, now, |ladder| {
@@ -103,6 +131,7 @@ impl Slot {
             .as_deref()
             .map(|path| daemon_fs::store_lock(&path.with_extension("lock")));
         self.snapshot = None;
+        let baseline = self.during_outage.as_ref().map(|_| self.ladder.clone());
         let unknown = path.as_deref().and_then(|path| {
             #[cfg(test)]
             if self.fail_read {
@@ -114,7 +143,24 @@ impl Slot {
             }
             self.refresh(file)
         });
+        if path.is_some() && unknown.is_none() {
+            return f(self
+                .during_outage
+                .get_or_insert_with(|| self.ladder.clone()));
+        }
         let before = self.ladder.clone();
+        if let (Some(baseline), Some(tentative)) = (baseline, self.during_outage.take()) {
+            // Carry forward stricter hysteresis only for a previously known, unchanged
+            // record. A new peer record or release always supplies the starting band.
+            for (name, bands) in &mut self.ladder.0 {
+                if baseline.0.get(name) == Some(bands)
+                    && let Some(local) = tentative.0.get(name)
+                {
+                    bands.used = bands.used.max(local.used);
+                    bands.gap = bands.gap.max(local.gap);
+                }
+            }
+        }
         let out = f(&mut self.ladder);
         let changed = stamp(&before, &mut self.ladder, now.timestamp_millis());
         if let Some((path, lock)) = path.zip(lock)
@@ -146,11 +192,14 @@ impl Slot {
                 }
                 // Missing or malformed files can be rebuilt. I/O failures may hide
                 // another daemon's transitions, so never replace a file we couldn't read.
-                return matches!(
+                if matches!(
                     err.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                )
-                .then(BTreeMap::new);
+                ) {
+                    self.unsaved.extend(self.ladder.0.keys());
+                    return Some(BTreeMap::new());
+                }
+                return None;
             }
         };
         for name in ProviderKind::ALL.map(ProviderKind::as_str) {
