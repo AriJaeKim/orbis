@@ -235,11 +235,17 @@
     return "muted";
   }
 
+  let threadClock, threadDay;
+  function formatThreadClock(d) {
+    threadClock ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+    return threadClock.format(d);
+  }
+
   function fmtTime(iso) {
     if (!iso) return "";
     const d = new Date(iso);
     if (isNaN(d.getTime())) return "";
-    return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return formatThreadClock(d);
   }
 
   function fmtThreadTime(node) {
@@ -249,9 +255,10 @@
     if (isNaN(d.getTime())) return "";
     const now = new Date();
     const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    const clock = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const clock = formatThreadClock(d);
     if (sameDay) return clock;
-    const day = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    threadDay ??= new Intl.DateTimeFormat([], { month: "short", day: "numeric" });
+    const day = threadDay.format(d);
     return day + " · " + clock;
   }
 

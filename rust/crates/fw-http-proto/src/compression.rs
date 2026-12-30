@@ -1,6 +1,9 @@
 //! `Accept-Encoding` negotiation and gzip/zstd body compression.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
+use zstd::bulk::Compressor;
+
 pub const MIN_COMPRESS_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,11 +84,33 @@ pub fn negotiate(header: Option<&str>, len: usize) -> Option<Coding> {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    zstd_with_level(input, 3)
+    zstd_with_level(input, DEFAULT_ZSTD_LEVEL)
+}
+
+const DEFAULT_ZSTD_LEVEL: i32 = 3;
+const MAX_ZSTD_POOL_SIZE: usize = 4;
+static ZSTD_POOL: Mutex<Vec<Compressor<'static>>> = Mutex::new(Vec::new());
+
+fn recycle(pool: &Mutex<Vec<Compressor<'static>>>, compressor: Compressor<'static>) {
+    let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.len() < MAX_ZSTD_POOL_SIZE {
+        idle.push(compressor);
+    }
 }
 
 pub fn zstd_with_level(input: &[u8], level: i32) -> io::Result<Vec<u8>> {
-    zstd::bulk::compress(input, level)
+    // Keep large, one-off index compression contexts out of the response pool.
+    if level != DEFAULT_ZSTD_LEVEL {
+        return zstd::bulk::compress(input, level);
+    }
+    let idle = ZSTD_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut compressor = match idle {
+        Some(c) => c,
+        None => Compressor::new(level)?,
+    };
+    let bytes = compressor.compress(input)?;
+    recycle(&ZSTD_POOL, compressor);
+    Ok(bytes)
 }
 
 /// Exposed for the hot_paths benchmark.
@@ -98,4 +123,33 @@ pub fn gzip_with_level(input: &[u8], level: flate2::Compression) -> io::Result<V
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(input)?;
     encoder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_frames_are_independent_across_reuse_and_level_changes() {
+        let binary: Vec<u8> = (0..=255).cycle().take(65536).collect();
+        for (input, level) in [
+            (binary.as_slice(), 3),
+            (&[][..], 3),
+            (b"index", 11),
+            (b"next", 3),
+        ] {
+            let frame = zstd_with_level(input, level).unwrap();
+            assert_eq!(frame, zstd::bulk::compress(input, level).unwrap());
+            assert_eq!(zstd::bulk::decompress(&frame, input.len()).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn excess_idle_compressors_are_dropped() {
+        let pool = Mutex::new(Vec::new());
+        for _ in 0..MAX_ZSTD_POOL_SIZE + 2 {
+            recycle(&pool, Compressor::new(DEFAULT_ZSTD_LEVEL).unwrap());
+        }
+        assert_eq!(pool.into_inner().unwrap().len(), MAX_ZSTD_POOL_SIZE);
+    }
 }

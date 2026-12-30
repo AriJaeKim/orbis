@@ -381,7 +381,8 @@ pub(crate) fn vector_encoding(conn: &Connection) -> Option<&'static str> {
 pub(crate) fn vector_stats(db_path: &Path) -> Option<VectorStats> {
     const MAX_MODEL_BYTES: i64 = 256;
     let deadline = Instant::now() + Duration::from_millis(SQLITE_VECTOR_COUNT_DEADLINE_MS);
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
     let mut stats = VectorStats {
         quantization: vector_encoding(&conn),
@@ -458,7 +459,8 @@ pub(crate) fn probe_sqlite_stats_native_until(
     db_path: &Path,
     deadline: Instant,
 ) -> Option<RagSqliteStats> {
-    let conn = open_readonly_sqlite(db_path, deadline)?;
+    let mut db = open_readonly_sqlite(db_path, deadline)?;
+    let conn = db.transaction().ok()?;
     let tables = load_table_names(&conn)?;
 
     let mut stats = RagSqliteStats::default();
@@ -505,6 +507,10 @@ pub(crate) fn probe_sqlite_stats_native_until(
         None
     };
 
+    #[cfg(test)]
+    if let Some(change) = tests::AFTER_TOTALS.take() {
+        change();
+    }
     if has_chunks {
         stats.chunks = total_chunks;
         if has_col(&ccols, "embed_digest") {
@@ -2220,6 +2226,7 @@ fn probe_one_db(
 #[cfg(test)]
 pub(crate) mod tests {
     thread_local! {
+        pub(super) static AFTER_TOTALS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_FILE_SIZES: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     }
 
@@ -2661,6 +2668,37 @@ pub(crate) mod tests {
         // runners can preempt individual iterations without changing true latency.
         let budget = Duration::from_secs_f64(WARM_LATENCY_BUDGET_MS / 1000.0);
         assert!(probes[0] < budget && stages[0] < budget);
+    }
+
+    #[test]
+    fn stats_keep_one_wal_snapshot_across_counts() {
+        let path = crate::storage::tests::temp_root("rag-stats-wal").join("docs.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE files(path TEXT, language TEXT);
+             CREATE TABLE chunks(path TEXT, embed_digest TEXT);
+             INSERT INTO files VALUES ('a.md', 'markdown');
+             INSERT INTO chunks VALUES ('a.md', 'a'), ('a.md', '');",
+            )
+            .unwrap();
+        AFTER_TOTALS.set(Some(Box::new(move || {
+            writer
+                .execute_batch(
+                    "BEGIN;
+                 INSERT INTO files VALUES ('b.md', 'markdown');
+                 INSERT INTO chunks VALUES ('b.md', 'b');
+                 COMMIT;",
+                )
+                .unwrap();
+        })));
+        let counts = || {
+            let stats = NativeSqliteRagProber.probe_sqlite(&path).unwrap();
+            (stats.chunks, stats.vectors, stats.files_indexed)
+        };
+        assert_eq!(counts(), (Some(2), Some(1), Some(1)));
+        assert_eq!(counts(), (Some(3), Some(2), Some(2)));
     }
 
     #[test]
