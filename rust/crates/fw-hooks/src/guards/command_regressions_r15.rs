@@ -416,6 +416,22 @@ fn a_test_that_matches_everything_selects_nothing() {
 }
 
 #[test]
+fn chained_git_listings_fail_closed_within_the_expansion_budget() {
+    let invocation = format!(
+        "git -c r.p=a -c r.p=b {}ls-files old.txt | xargs git rm -f",
+        "for-each-repo --config=r.p ".repeat(16)
+    );
+    let chained = vec![invocation.as_str(); 20].join(" && ");
+    let started = std::time::Instant::now();
+    coded(REPO, &[&chained], false);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "chained Git listings took {elapsed:?}"
+    );
+}
+
+#[test]
 fn repeated_git_commands_are_inspected_by_command_guards() {
     branches(
         "deny",
