@@ -282,12 +282,7 @@
   }
   function buildThreadsListRequest(archived) {
     const base = threadsRouteBase();
-    if (archived) {
-      return {
-        url: base + "?limit=" + THREAD_LIST_LIMIT + "&archived=true",
-        fallbacks: []
-      };
-    }
+    if (archived) return { url: base + "?limit=" + THREAD_LIST_LIMIT + "&archived=true", fallbacks: [] };
     return {
       url: base + "?limit=" + THREAD_LIST_LIMIT + "&archived=false",
       fallbacks: [base + "?limit=" + THREAD_LIST_LIMIT],
@@ -375,6 +370,41 @@
     });
   }
 
+  function deferChatPoll(poll) {
+    const graceMs = window.__fwPollInteractionGraceMs || THREAD_POLL_GRACE_MS;
+    return !poll.force && (poll.epoch !== window.__fwLivePollEpoch || Date.now() - (window.__fwLastUserInteractionMs || 0) < graceMs);
+  }
+  function reportChatListFailure(key, force) {
+    if (key === "delegates") return;
+    // A forced read must repaint the disabled Load more button even with cached rows.
+    if (!force && (key === "archived" ? archivedThreads.length : allThreads.some(t => !isMainConsoleThread(t)))) return;
+    threadErrors.add(key);
+    if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
+  }
+  async function syncChildSummaries(poll, pending) {
+    // Keep summary-only rows until replaced. Edits clear threadPolls and new primaries replace this token.
+    const idOf = t => String(t.thread_id || t.id || "");
+    const primaryIds = new Set(allThreads.map(idOf));
+    poll.children = (threadPolls.get("children")?.children || []).filter(t => !primaryIds.has(idOf(t)));
+    threadPolls.set("children", poll);
+    allThreads = allThreads.concat(poll.children);
+    const summary = await pending;
+    if (threadPolls.get("children") !== poll) return;
+    const rows = summary?.threads ?? summary;
+    if (!Array.isArray(rows)) return; // Only the primary read controls the error banner.
+    // Merge into live rows so local additions and hydrated messages survive the wait.
+    const oldIds = new Set(poll.children.map(idOf));
+    const base = allThreads.filter(t => !oldIds.has(idOf(t)));
+    allThreads = mergeSummaryChildThreads(base, rows);
+    poll.children = allThreads.slice(base.length);
+    window.__fwAllThreads = allThreads;
+    window.fwHost?.learn(poll.children);
+    const child = poll.children.find(t => idOf(t) === activeThreadId);
+    if (child) window.chatContext?.refresh(child);
+    if (child?.status || child?.state) syncRemoteWork(child);
+    if (!deferChatPoll(poll)) renderChatPoll();
+  }
+
   // A gap replaces the poll token. Ordinary polls join the new canonical read.
   async function pollChatList(key, url, force, reason, fallbacks, childrenUrl) {
     const resync = key === "delegates" && reason === "resync";
@@ -407,14 +437,6 @@
         (window.__fwThreadListTotals ??= {})[key] = data?.has_more === true ? Number(data.total) || 0 : 0;
         items = window.fwThreadPages?.attach(items) ?? items;
       }
-      if (childrenPromise) {
-        const summaryData = await childrenPromise;
-        if (threadPolls.get(key) !== poll) return;
-        const summaryItems = summaryData?.threads ?? summaryData;
-        if (Array.isArray(summaryItems)) {
-          items = mergeSummaryChildThreads(items, summaryItems);
-        }
-      }
       if (key === "delegates") {
         if (!claim || claim()) {
           allDelegates = items;
@@ -439,6 +461,7 @@
         const serverIds = new Set(items.map(t => String(t.thread_id || t.id || "")));
         const localUnsynced = allThreads.filter(t => t && t.persisted === false && !isMainConsoleThread(t) && !serverIds.has(String(t.thread_id || t.id || "")));
         allThreads = withMainConsole(mergeAdhocThreads(localUnsynced.concat(items), allThreads));
+        if (childrenPromise) void syncChildSummaries(poll, childrenPromise).catch(console.error);
         window.__fwAllThreads = allThreads;
         window.fwHost?.learn(items);
         window.fwHost?.header(activeThreadId);
@@ -449,9 +472,7 @@
         if (current?.status || current?.state) syncRemoteWork(current);
       }
       const recovered = threadErrors.delete(key);
-      const graceMs = window.__fwPollInteractionGraceMs || THREAD_POLL_GRACE_MS;
-      const interacting = poll.epoch !== window.__fwLivePollEpoch || Date.now() - (window.__fwLastUserInteractionMs || 0) < graceMs;
-      if (!poll.force && !recovered && mainConsoleDefaultApplied && interacting) return;
+      if (!recovered && mainConsoleDefaultApplied && deferChatPoll(poll)) return;
       renderChatPoll();
       if (key === "active" && !mainConsoleDefaultApplied) {
         mainConsoleDefaultApplied = true;
@@ -461,10 +482,7 @@
       }
     } catch (error) {
       if (resync) throw error;
-      if (threadPolls.get(key) === poll) {
-        threadErrors.add(key);
-        if (!searchInput?.value.trim()) renderThreadList(allThreads, false);
-      }
+      if (threadPolls.get(key) === poll) reportChatListFailure(key, poll.force);
     } finally {
       if (threadPolls.get(key) === poll) {
         threadPolls.delete(key);
