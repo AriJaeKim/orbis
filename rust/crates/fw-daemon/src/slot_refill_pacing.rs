@@ -234,9 +234,8 @@ fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_se
             "primary" | "secondary" if window["window_min"].as_f64() == Some(300.0) => five_h_cap,
             _ => hard_cap,
         };
-        if !window["pct"]
-            .as_f64()
-            .is_some_and(|pct| (0.0..cap).contains(&pct))
+        if !fw_core::quant_risk::headroom_pct(window["pct"].as_f64(), cap)
+            .is_some_and(|remaining| remaining > 0.0)
         {
             return false;
         }
@@ -335,6 +334,19 @@ pub(crate) fn pacing_gate_with_toggles(
 #[cfg(test)]
 mod catch_up_burn_tests {
     use super::*;
+
+    #[test]
+    fn quant_risk_refill_respects_both_caps_and_unknown_usage() {
+        let within = |pct: Value| {
+            let meter = serde_json::json!({"weekly":{"pct":pct}});
+            meter_within_caps(&meter, 100.0, 100.0, 1_000_000.0)
+        };
+        assert!(within(Value::from(84.9)));
+        assert!(!within(Value::from(85.0)));
+        assert!(!within(Value::Null));
+        let short = serde_json::json!({"five_hour":{"pct":75.0}});
+        assert!(!meter_within_caps(&short, 85.0, 75.0, 1_000_000.0));
+    }
 
     #[test]
     fn refill_plan_and_locked_admission_follow_the_same_latch() {
