@@ -3,14 +3,15 @@
 //! Heavier use first moves light work to unmetered providers, then lowers effort, then
 //! changes family, and only then changes model. Workers stop at the hard cap. A band is
 //! left only [`HYSTERESIS_PCT`] points below the bound that entered it.
-//! Band state is per process: a daemon restart re-enters from the current reading.
+//! Bands are saved in the daemon state directory, so a restart keeps a band until its own
+//! release point. A missing or unusable file starts every provider at [`Band::Normal`].
 use super::WORKER_HARD_CAP_PCT;
 use crate::{
     auto_router::AutoRoutePolicy,
     auto_task_routing::{AutoRoutingRule, TaskTier},
     dispatch_eval::{
-        DispatchDecision, EffortLevel, FallbackRoute, MeterReading, ModelTier, ProviderKind,
-        RiskLevel, TaskKind, effort_matrix::served_effort, read_cloud_meter,
+        DispatchDecision, EffortLevel, FallbackRoute, MeterReading, ModelTier,
+        ProviderConsideration, ProviderKind, RiskLevel, TaskKind, effort_matrix::served_effort, read_cloud_meter,
         usage::provider_pace,
     },
     slot_refill_concurrency::burn_requests_parallel,
@@ -18,8 +19,13 @@ use crate::{
     web_host_routes::provider_name_aliases,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "step_down_store.rs"]
+mod store;
+use store::with_ladder;
 
 pub(crate) const HYSTERESIS_PCT: f64 = 3.0;
 
@@ -42,7 +48,10 @@ const FAILOVER_PREFERRED_MODEL: &str = "gemini-helium";
 /// Neon costs more than Helium, so a hot provider never fails over to it.
 const FAILOVER_EXCLUDED_MODEL: &str = "gemini-4-neon";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Band {
     #[default]
     Normal,
@@ -65,14 +74,25 @@ fn settle(bounds: &[(Band, f64)], prev: Band, value: f64, entered: fn(f64, f64) 
         .unwrap_or_default()
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Bands {
     used: Band,
     gap: Band,
+    /// When the higher of the two bands last changed.
+    entered_at_ms: i64,
+    /// When either band last changed.
+    last_transition_ms: i64,
+}
+
+impl Bands {
+    fn active(self) -> Band {
+        self.used.max(self.gap)
+    }
 }
 
 /// Current bands by canonical provider name.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Ladder(BTreeMap<&'static str, Bands>);
 
 impl Ladder {
@@ -86,32 +106,17 @@ impl Ladder {
 
     /// `gap_pct` is `None` when pace is unknown or an operator asked to burn.
     fn observe(&mut self, provider: ProviderKind, used_pct: f64, gap_pct: Option<f64>) -> Band {
-        let used = self.observe_used(provider, used_pct);
+        self.observe_used(provider, used_pct);
         let bands = self.0.entry(provider.as_str()).or_default();
         bands.gap = gap_pct.map_or(Band::Normal, |gap| {
             settle(&GAP_BOUNDS_PCT, bands.gap, gap, |v, bound| v > bound)
         });
-        used.max(bands.gap)
+        bands.active()
     }
 
     fn forget(&mut self, provider: ProviderKind) {
         self.0.remove(provider.as_str());
     }
-}
-
-#[cfg(not(test))]
-fn with_ladder<T>(f: impl FnOnce(&mut Ladder) -> T) -> T {
-    static LADDER: std::sync::Mutex<Ladder> = std::sync::Mutex::new(Ladder(BTreeMap::new()));
-    f(&mut LADDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))
-}
-
-/// Tests run in parallel in one process, so each thread keeps its own bands.
-#[cfg(test)]
-fn with_ladder<T>(f: impl FnOnce(&mut Ladder) -> T) -> T {
-    thread_local!(static LADDER: std::cell::RefCell<Ladder> = std::cell::RefCell::default());
-    LADDER.with_borrow_mut(f)
 }
 
 fn enabled(toggles: &ToggleState, provider: ProviderKind) -> bool {
@@ -141,7 +146,7 @@ pub(super) fn holds(
     else {
         return false;
     };
-    with_ladder(|ladder| {
+    with_ladder(now, |ladder| {
         if !enabled(toggles, kind) {
             ladder.forget(kind);
             return false;
@@ -343,7 +348,7 @@ pub(crate) fn apply(
     policy: &AutoRoutePolicy,
     now: DateTime<Utc>,
 ) {
-    let bands: BTreeMap<&str, Band> = with_ladder(|ladder| {
+    let bands: BTreeMap<&str, Band> = with_ladder(now, |ladder| {
         let mut bands = BTreeMap::new();
         for row in &decision.considered_providers {
             let name = row.provider.as_str();
@@ -381,6 +386,48 @@ pub(crate) fn apply(
     step_down(decision, work, &served, |kind| {
         bands.get(kind.as_str()).copied().unwrap_or_default()
     });
+}
+
+/// Ladder answer for one route the caller already chose, at its provider's current reading.
+/// `rule` says whether the model is pinned. High `risk` keeps the effort and the model.
+pub(crate) fn apply_to_route(
+    route: FallbackRoute,
+    risk: RiskLevel,
+    toggles: &ToggleState,
+    snap: &crate::http::Snapshot<'_>,
+    rule: &AutoRoutingRule,
+    policy: &AutoRoutePolicy,
+    now: DateTime<Utc>,
+) -> DispatchDecision {
+    let (session_pct, weekly_pct) = match read_cloud_meter(snap.status, route.provider, now) {
+        MeterReading::Known {
+            session, weekly, ..
+        } => (session.map(|w| w.pct), weekly.map(|w| w.pct)),
+        _ => (None, None),
+    };
+    let mut decision = DispatchDecision {
+        shadow: None,
+        allowed: true,
+        provider: Some(route.provider),
+        model: Some(route.model.clone()),
+        effort: Some(route.effort),
+        effective_risk: risk,
+        escalated_risk: false,
+        reason: "selected".into(),
+        considered_providers: vec![ProviderConsideration {
+            provider: route.provider,
+            eligible: true,
+            model: Some(route.model),
+            effort: Some(route.effort),
+            session_pct,
+            weekly_pct,
+            reason: "eligible".into(),
+        }],
+        fallback: None,
+        eligible_fallbacks: Vec::new(),
+    };
+    apply(&mut decision, toggles, snap, rule, policy, now);
+    decision
 }
 
 #[cfg(test)]

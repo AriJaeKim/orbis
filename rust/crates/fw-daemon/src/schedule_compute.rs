@@ -77,7 +77,7 @@ impl PromptExecutorScheduleDispatcher {
         if context.blind_review && context.author_provider.is_none() {
             return Err("missing_author_provider".into());
         }
-        let astra_effort = context.trigger().map(|reason| match reason {
+        let astra_trigger_effort = context.trigger().map(|reason| match reason {
             Trigger::PreStall => EffortLevel::Low,
             _ => EffortLevel::High,
         });
@@ -117,23 +117,39 @@ impl PromptExecutorScheduleDispatcher {
             let endpoint = local.as_ref().map(|(name, _, _)| *name);
             // Compute triggers request Astra at a specific effort, independently of
             // which models might serve an ordinary fast-cloud task.
-            let astra_ready = astra_effort.is_some_and(|effort| {
-                enabled("codex") && policy.allows_endpoint("codex")
-                    && admission::check_cloud_pin(
-                        &Snapshot { status: &status, providers: &providers },
-                        ProviderKind::Codex,
-                        Some(ASTRA_MODEL),
-                        Some(effort.as_str()),
-                        &policy,
-                        context,
-                        is_orchestrator,
-                        now,
-                    ).is_ok()
-            });
-            let (fast, alternatives) = if astra_effort.is_some() {
+            // The step-down ladder may lower that effort or hold Codex, never raise it.
+            let snap = Snapshot { status: &status, providers: &providers };
+            let astra_effort = astra_trigger_effort
+                .filter(|_| enabled("codex") && policy.allows_endpoint("codex"))
+                .and_then(|effort| admission::step_down_route(
+                    FallbackRoute {
+                        provider: ProviderKind::Codex,
+                        model: ASTRA_MODEL.into(),
+                        effort,
+                    },
+                    true,
+                    context.high_risk || context.blind_review,
+                    &snap,
+                    toggle_state.as_ref(),
+                    &policy,
+                    is_orchestrator,
+                    now,
+                ))
+                .map(|route| route.effort)
+                .filter(|effort| admission::check_cloud_pin(
+                    &snap,
+                    ProviderKind::Codex,
+                    Some(ASTRA_MODEL),
+                    Some(effort.as_str()),
+                    &policy,
+                    context,
+                    is_orchestrator,
+                    now,
+                ).is_ok());
+            let (fast, alternatives) = if astra_trigger_effort.is_some() {
                 (None, Vec::new())
             } else {
-                let cloud = evaluate_for_tier(
+                let mut cloud = evaluate_for_tier(
                     &admission::request(context, ProviderKind::Codex),
                     &status,
                     &providers,
@@ -151,6 +167,9 @@ impl PromptExecutorScheduleDispatcher {
                             && enabled(kind.as_str())
                     },
                 );
+                admission::step_down_auto(
+                    &mut cloud, &snap, toggle_state.as_ref(), &policy, is_orchestrator, now,
+                );
                 let fast = match (cloud.provider, cloud.model, cloud.effort) {
                     (Some(provider), Some(model), Some(effort)) if cloud.allowed => {
                         Some(FallbackRoute { provider, model, effort })
@@ -165,7 +184,7 @@ impl PromptExecutorScheduleDispatcher {
                 qwen_ready: endpoint == Some(LOCAL_PROVIDER_QWEN4),
                 colab_ready: endpoint == Some(COLAB_PROVIDER),
                 fast_cloud_ready: fast.is_some(),
-                astra_ready,
+                astra_ready: astra_effort.is_some(),
             });
             match decision {
                 ComputeDecision::LocalQwen | ComputeDecision::Colab => {
