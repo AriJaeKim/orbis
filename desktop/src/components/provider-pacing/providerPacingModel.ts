@@ -1,6 +1,8 @@
 import { PACING_MODE_CATALOG, type PacingMode } from "../../generated/pacing-modes";
 
 export const MAX_PARALLEL_STREAMS = 64;
+/** Same threshold as RESERVE_5H_WARN_PCT in toggles/providers.rs and the web dashboard. */
+export const RESERVE_5H_WARN_PCT = 50;
 
 export const providerNames = {
   claude: "Claude",
@@ -66,6 +68,15 @@ export function pacingProviderIds(...configs: Array<ProviderPacingConfig | undef
     }
   }
   return out;
+}
+
+/** Returns an inline warning when keeping more than 50% of the 5h window free. */
+export function reserve5hWarning(reserve5hPct: number): string | null {
+  if (!Number.isFinite(reserve5hPct) || reserve5hPct <= RESERVE_5H_WARN_PCT || reserve5hPct > 100) {
+    return null;
+  }
+  const stopAt = Number((100 - reserve5hPct).toFixed(4));
+  return `Keeps ${reserve5hPct}% of the 5h window free. Workers stop at ${stopAt}% used.`;
 }
 
 export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderPacing): string[] {

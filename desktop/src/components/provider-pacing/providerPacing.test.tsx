@@ -2,10 +2,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   ProviderPacingAndInstallPanel,
+  RESERVE_5H_WARN_PCT,
   buildProviderInstallScript,
   createDefaultProviderPacing,
   isProviderPacingDirty,
   providerIds,
+  reserve5hWarning,
   validateProviderPacing,
 } from "./index";
 import { ProviderInstallPreview } from "./ProviderPacingAndInstallPanel";
@@ -55,9 +57,41 @@ describe("provider pacing", () => {
     draft.ollama.maxParallelStreams = null;
     expect(isProviderPacingDirty(saved, draft)).toBe(false);
   });
+
+  it("warns only when Keep free (5h) % exceeds 50 and is at most 100", () => {
+    expect(RESERVE_5H_WARN_PCT).toBe(50);
+    for (const safe of [-1, 0, 12, 50, 101, NaN, Infinity]) {
+      expect(reserve5hWarning(safe), String(safe)).toBeNull();
+    }
+    expect(reserve5hWarning(50.1)).toBe("Keeps 50.1% of the 5h window free. Workers stop at 49.9% used.");
+    expect(reserve5hWarning(51)).toBe("Keeps 51% of the 5h window free. Workers stop at 49% used.");
+    expect(reserve5hWarning(80)).toBe("Keeps 80% of the 5h window free. Workers stop at 20% used.");
+    expect(reserve5hWarning(100)).toBe("Keeps 100% of the 5h window free. Workers stop at 0% used.");
+  });
 });
 
 describe("provider pacing panel SSR", () => {
+  it("renders Keep free (5h) % label and warns only above 50%", () => {
+    const config = createDefaultProviderPacing();
+    config.claude.reserve5hPct = 50;
+    config.codex.reserve5hPct = 51;
+    config.gemini.reserve5hPct = 12;
+    config.bonsai.reserve5hPct = 80;
+    config.ollama.reserve5hPct = 50;
+    const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={config} />);
+    expect(html.match(/Keep free \(5h\) %/g)).toHaveLength(providerIds.length);
+    expect(html).not.toContain("5h Reserve %");
+    expect(html).not.toContain('data-testid="reserve-5h-warn-claude"');
+    expect(html).not.toContain('data-testid="reserve-5h-warn-gemini"');
+    expect(html).not.toContain('data-testid="reserve-5h-warn-ollama"');
+    expect(html).toContain('data-testid="reserve-5h-warn-codex"');
+    expect(html).toContain("Keeps 51% of the 5h window free. Workers stop at 49% used.");
+    expect(html).toContain('data-testid="reserve-5h-warn-bonsai"');
+    expect(html).toContain("Keeps 80% of the 5h window free. Workers stop at 20% used.");
+    expect(html).toMatch(/aria-describedby="[^"]+-codex-reserve-warn"/);
+    expect(html).toMatch(/role="status"[^>]*data-testid="reserve-5h-warn-codex"/);
+  });
+
   it("renders unlimited for every provider with no apply or reset bar", () => {
     const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel />);
     expect(html.match(/∞ Unlimited/g)).toHaveLength(providerIds.length);
