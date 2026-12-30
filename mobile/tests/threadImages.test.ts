@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDaemonClient } from '../src/api/daemonClient';
-import { imageGroups, managedUpload, threadImages, threadImageRoute } from '../src/api/threadImages';
+import {
+  imageGroups, managedUpload, mediaBasename, normalizeLocalMediaPath, threadImages, threadImageRoute,
+} from '../src/api/threadImages';
 import { V1_ROUTES } from '../src/generated/v1-client';
 import type { T3Message } from '../src/generated/v1-threads';
 import { ThreadHistory } from '../src/screens/threadHistory';
 import { canSteer } from '../src/screens/threadOutbox';
+import { ThreadPreviews } from '../src/screens/threadPreviews';
 
 const connection = { serverUrl: 'https://orbis.example.org', token: 'a'.repeat(32), allowPrivateHttp: false };
 const t3 = (id: string) => V1_ROUTES.getIntegrationsT3AttachmentsId.replace('{id}', id);
@@ -122,4 +125,35 @@ test('absolute filenames are literal while image URLs are decoded once', async (
     assert.equal(threadImageRoute(bad), null, bad);
   }
   assert.deepEqual(threadImages('![x](C:/work/100% done.png)'), []);
+});
+
+test('shared media path helpers and lightbox focus cache prioritize tapped images', async () => {
+  assert.equal(normalizeLocalMediaPath('output/demo.mp4', { extensionRe: /\.mp4$/i }), 'output/demo.mp4');
+  assert.equal(normalizeLocalMediaPath('output/../demo.mp4', { extensionRe: /\.mp4$/i }), null);
+  assert.equal(normalizeLocalMediaPath('file:///C:/work/demo.mp4', { extensionRe: /\.mp4$/i }), null);
+  assert.equal(mediaBasename('/v1/media/local?path=output%2Fchart%201.png'), 'chart 1.png');
+  assert.equal(mediaBasename('C:\\work\\views\\shot.webp'), 'shot.webp');
+  assert.equal(mediaBasename(t3('pic_42')), 'pic_42');
+
+  const calls: string[] = [];
+  let shouldFail = false;
+  const previews = new ThreadPreviews(async ref => {
+    calls.push(ref);
+    if (shouldFail) throw new Error('boom');
+    return 'data:image/png;base64,' + Buffer.from(ref).toString('base64');
+  });
+  const refs = Array.from({ length: 12 }, (_, idx) => 'output/' + idx + '.png');
+  previews.show([{ id: 'm1', images: refs, eager: 1 }]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(previews.cachedUri(refs[11]), undefined);
+  previews.focus(refs[11]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(previews.cachedUri(refs[11])?.startsWith('data:image/png;base64,'));
+  assert.ok(calls.includes(refs[11]));
+  shouldFail = true;
+  previews.focus(refs[10]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(previews.cachedResult(refs[10]), { failed: true });
+  previews.focus(undefined);
+  previews.pause();
 });
