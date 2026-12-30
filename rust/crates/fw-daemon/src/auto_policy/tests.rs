@@ -1,3 +1,6 @@
+#[cfg(feature = "onnx-decision")]
+mod calibration;
+
     use super::*;
     use crate::{
         http::{BearerToken, LoopbackServer, Snapshot, route_with_auto_policy},
@@ -450,13 +453,18 @@
     #[test]
     fn builtin_ambiguous_words_match_whole_words_and_skip_engineering_contracts() {
         let policy = AutoPolicy::default();
+        for prompt in ["Inspect TokenStore.rs", "tokenCache", "APITokenStore"] {
+            let result = policy.classify_risk_text(prompt, prompt, &[]);
+            assert_eq!(result.risk_level, RiskLevel::High, "{prompt}");
+            assert!(result.matched_rules.iter().any(|id| id == "coder_secrets"));
+        }
         // Saved policies and defaults both still list the bare words.
         for word in ["ach", "contract", "patient"] {
             assert!(policy.high_risk_rules.iter().any(|r| r.patterns.iter().any(|p| p == word)));
         }
         let risk = |prompt: &str| policy.classify_risk_text(prompt, prompt, &[]).risk_level;
         for prompt in [
-            "achieve the goal", "Reach each cache", "Document the API contract",
+            "Train a tokenizer", "Inspect tokenization", "TokenizerCache", "contractor schedule", "achieve the goal", "Reach each cache", "Document the API contract",
             "contract tests for the parser", "impatient record player",
             "design contracts between modules", "document the type contract",
             "change the interface contract", "version the data contract",
@@ -472,7 +480,7 @@
             "Approve the service contract for signature", "cancel our service contract",
             "compare the API contract with the vendor contract",
             // Other rules keep prefix matching.
-            "rotate the tokens", "session handling", "update the updater", "install it", "release it",
+            "rotate access_token", "rotate the tokens", "session handling", "update the updater", "install it", "release it",
         ] {
             assert_eq!(risk(prompt), RiskLevel::High, "{prompt}");
         }
@@ -485,16 +493,45 @@
                 id: "custom_words".into(),
                 domain: RiskDomain::Custom,
                 label: "Custom words".into(),
-                patterns: vec!["ach".into(), "contract".into(), "patient".into()],
+                patterns: vec!["ach".into(), "contract".into(), "patient".into(), "token".into()],
                 enabled: true,
                 action: RiskAction::default(),
             }],
             ..AutoPolicy::default()
         };
-        for prompt in ["achieve the goal", "Document the API contract", "wait patiently"] {
+        for prompt in ["Train a tokenizer", "contractor schedule", "achieve the goal", "Document the API contract", "wait patiently"] {
             let risk = policy.classify_risk_text(prompt, prompt, &[]).risk_level;
             assert_eq!(risk, RiskLevel::High, "{prompt}");
         }
     }
+
+#[test]
+fn domain_matches_whole_segments_and_ignores_risk_context() {
+    let policy = AutoPolicy::default();
+    for (prompt, path, domain) in [
+        ("A fragment in the build score", "guides/mydocs.md5", "none"),
+        ("Inspect the daemon", r"src\ELNATH\engine.rs", "elnath_engine"),
+        ("Review this", "crates/fw-ml-onnx/src/lib.rs", "ml_rag"),
+        ("Read this", "docs/guide.md", "docs"),
+        ("Read this", ".github/workflows/check.yml", "infra_core"),
+        ("Fix it", "desktop/src/button.tsx", "ui"),
+    ] {
+        let c = policy.classify_for_dispatch(None, prompt, "secret RAG note", &[path.into()]);
+        assert_eq!(json!(c.response.domain), domain, "{prompt}");
+        assert_eq!(c.fallback_reason, Some("high_risk_policy"));
+    }
+}
+
+#[cfg(feature = "onnx-decision")]
+#[test]
+fn sensitive_category_fallback_never_loads_model() {
+    let root = RedirectFixture::new("sensitive-only");
+    let store = AutoPolicyStore::new(&root.target);
+    let mut policy = AutoPolicy::default();
+    policy.categories.retain(|c| c.id == CATEGORY_HIGH_RISK_SENSITIVE);
+    let c = policy.classify_for_auto(Some(&store), "hello", &[]);
+    assert_eq!(c.fallback_reason, Some("high_risk_policy"));
+    assert!(store.model.get().is_none());
+}
 
 include!("resource_guard_tests.rs");

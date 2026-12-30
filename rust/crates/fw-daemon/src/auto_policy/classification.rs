@@ -34,6 +34,7 @@ impl AutoPolicy {
         let response = self.classify_risk_text(prompt, risk_text, touched_paths);
         // A model can only suggest a category. Never load it for protected work.
         let prediction = match (response.risk_level, store) {
+            _ if response.suggested_category == super::CATEGORY_HIGH_RISK_SENSITIVE => Err("high_risk_policy"),
             (RiskLevel::High, _) => Err("high_risk_policy"),
             (_, None) => Err("policy_only"),
             (_, Some(store)) => self.predict_category(store, prompt),
@@ -84,7 +85,10 @@ impl AutoPolicy {
             allowed_labels: labels.iter().map(|(label, _)| label.clone()).collect(),
             escalate_label: super::CATEGORY_HIGH_RISK_SENSITIVE.into(),
         };
-        category_decision(classify_category(model, question)?, &labels)
+        let reason = std::cell::Cell::new(None);
+        let decision = classify_category(&(model, &reason), question)
+            .map_err(|fallback| reason.get().unwrap_or(fallback))?;
+        category_decision(decision, &labels)
     }
 
     /// Distinct `(model label, category ID)` pairs the model may choose from.

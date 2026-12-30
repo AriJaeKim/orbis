@@ -159,8 +159,8 @@ impl FrozenSecurityFlags {
             .as_deref()
             .ok_or((503, "launch_auto_policy_unavailable"))?;
         let lower = prompt.to_ascii_lowercase();
-        let paths: Vec<_> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
-        Ok(rules.iter().any(|rule| rule.matches(&lower, &paths)))
+        let paths_lower: Vec<_> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
+        Ok(rules.iter().any(|rule| rule.matches((prompt, &lower), paths, &paths_lower)))
     }
 
     pub const fn enforce_grants(&self) -> bool {
@@ -315,15 +315,17 @@ impl HighRiskRule {
         Ok(())
     }
 
-    fn matches(&self, prompt_lower: &str, paths_lower: &[String]) -> bool {
+    fn matches(&self, prompt: (&str, &str), paths: &[String], paths_lower: &[String]) -> bool {
         if !self.enabled {
             return false;
         }
         self.patterns.iter().any(|pattern| {
             let pat = pattern.trim().to_ascii_lowercase();
             !pat.is_empty()
-                && (rule_pattern_matches(self, &pat, prompt_lower)
-                    || paths_lower.iter().any(|p| rule_pattern_matches(self, &pat, p)))
+                && (rule_pattern_matches(self, &pat, prompt)
+                    || paths.iter().zip(paths_lower).any(|(raw, lower)| {
+                        rule_pattern_matches(self, &pat, (raw, lower))
+                    }))
         })
     }
 }

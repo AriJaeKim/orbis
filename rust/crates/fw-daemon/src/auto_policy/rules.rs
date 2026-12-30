@@ -1,3 +1,35 @@
+/// Descriptive only. Ordered by specificity so path order cannot change a tie.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDomain {
+    MlRag,
+    ElnathEngine,
+    Ui,
+    Docs,
+    InfraCore,
+    #[default]
+    None,
+}
+
+impl PromptDomain {
+    fn detect(prompt: &str, paths: &[String]) -> Self {
+        std::iter::once(prompt)
+            .chain(paths.iter().map(String::as_str))
+            .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()))
+            .map(|word| match word {
+                "ml" | "rag" | "onnx" | "gliclass" | "tokenizer" | "tokenizers" | "embedding"
+                | "embeddings" | "reranker" | "retrieval" | "llm" => Self::MlRag,
+                "elnath" => Self::ElnathEngine,
+                "ui" | "frontend" | "desktop" | "css" | "tsx" | "react" | "tauri" => Self::Ui,
+                "docs" | "documentation" | "readme" | "markdown" | "md" => Self::Docs,
+                "infra" | "infrastructure" | "core" | "daemon" | "ci" | "workflows" => Self::InfraCore,
+                _ => Self::None,
+            })
+            .min()
+            .unwrap_or_default()
+    }
+}
+
 /// Default deterministic coder and non-coder high-risk rules.
 #[must_use]
 pub fn default_high_risk_rules() -> Vec<HighRiskRule> {
@@ -384,7 +416,7 @@ fn mentions_agreement(words: &[&str]) -> bool {
     const LEGAL_WINDOW_WORDS: usize = 3;
     let listed = |word: &str, list: &[&str]| list.iter().any(|want| same_word(word, want));
     words.iter().enumerate().any(|(i, word)| {
-        if !word.starts_with("contract") {
+        if !same_word(word, "contract") {
             return false;
         }
         let engineering = i.checked_sub(1).is_some_and(|prev| listed(words[prev], &BEFORE))
@@ -395,10 +427,28 @@ fn mentions_agreement(words: &[&str]) -> bool {
     })
 }
 
+/// Split identifiers before folding case, including the acronym in `APITokenStore`.
+fn identifier_has_token(raw: &str) -> bool {
+    let mut split = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut prev = ' ';
+    while let Some(c) = chars.next() {
+        if c.is_uppercase()
+            && (prev.is_lowercase()
+                || (prev.is_uppercase() && chars.peek().is_some_and(|next| next.is_lowercase())))
+        {
+            split.push(' ');
+        }
+        split.push(c.to_ascii_lowercase());
+        prev = c;
+    }
+    split.split(|c: char| !c.is_alphanumeric()).any(|word| same_word(word, "token"))
+}
+
 /// Match one pattern of a high-risk rule. Saved policies contain the bare words `ach`,
-/// `patient` and `contract`, so the built-in rules that ship them narrow them here. Every
+/// `token`, `patient` and `contract`, so the built-in rules that ship them narrow them here. Every
 /// other pattern, and the same words in any other rule, use [`pattern_matches_text`].
-fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> bool {
+fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, (raw, haystack): (&str, &str)) -> bool {
     let words = || -> Vec<&str> {
         haystack
             .split(|c: char| !c.is_alphanumeric())
@@ -406,6 +456,9 @@ fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> b
             .collect()
     };
     match (rule.domain, rule.id.as_str(), pattern) {
+        (RiskDomain::Coder, "coder_secrets", "token") => {
+            words().iter().any(|word| same_word(word, pattern)) || identifier_has_token(raw)
+        }
         (RiskDomain::NonCoder, "non_coder_financial", "ach")
         | (RiskDomain::NonCoder, "non_coder_legal_medical_hr", "patient") => {
             words().iter().any(|word| same_word(word, pattern))
@@ -542,6 +595,7 @@ pub(crate) fn respond_auto_classify(head: &Head<'_>, store: Option<&AutoPolicySt
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION,
+                "domain": classified.response.domain,
                 "risk_level": classified.response.risk_level,
                 "matched_rules": classified.response.matched_rules,
                 "requires_action_confirmation": classified.response.requires_action_confirmation,

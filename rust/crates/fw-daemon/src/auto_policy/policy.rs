@@ -64,7 +64,7 @@ impl AutoPolicy {
         let mut matched_rules = Vec::new();
         let mut requires_action_confirmation = false;
         for rule in &self.high_risk_rules {
-            if rule.matches(risk_lower, &paths_lower) {
+            if rule.matches((risk_text, risk_lower), touched_paths, &paths_lower) {
                 matched_rules.push(rule.id.clone());
                 if rule.action == RiskAction::EscalateAndConfirm {
                     requires_action_confirmation = true;
@@ -81,6 +81,7 @@ impl AutoPolicy {
         let suggested_category = self.suggest_category(risk_level, &prompt_lower, &paths_lower);
 
         ClassifyPromptResponse {
+            domain: PromptDomain::detect(&prompt_lower, &paths_lower),
             risk_level,
             matched_rules,
             requires_action_confirmation,
@@ -234,6 +235,8 @@ impl ClassifyPromptRequest {
 /// Prompt classification with deterministic risk and an advisory category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifyPromptResponse {
+    #[serde(default)]
+    pub domain: PromptDomain,
     pub risk_level: RiskLevel,
     pub matched_rules: Vec<String>,
     pub requires_action_confirmation: bool,
