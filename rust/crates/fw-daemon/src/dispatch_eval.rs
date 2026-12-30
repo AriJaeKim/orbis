@@ -31,7 +31,10 @@ mod ml_isolation_tests;
 mod quota_tests;
 mod request;
 pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier, TERRA_MODEL};
-pub(crate) use models::{catalog_allows, schedule_default, select_tier, tier_models, valid_catalog_id};
+pub(crate) use models::{
+    canonical_id, capability_id, catalog_allows, schedule_default, select_tier, tier_models,
+    valid_catalog_id,
+};
 use models::{RankedChoice, Selector};
 
 use crate::{
@@ -849,10 +852,16 @@ fn pre_reset_burn_active_with_toggles(
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
         usage::overlay_pacing_caps(obj, toggles);
-        obj.insert(
-            "model_burn_modes".into(),
-            serde_json::json!(toggles.burn_mode_models),
-        );
+        let mut modes = serde_json::json!(toggles.burn_mode_models);
+        for key in toggles.burn_mode_models.keys() {
+            let legacy = key.trim().to_ascii_lowercase();
+            let current = effort_matrix::successor(&legacy);
+            if current != legacy {
+                // Resolve explicit current choices and conflicting legacy keys in one place.
+                modes[current] = toggles.is_model_burn_enabled("", current).into();
+            }
+        }
+        obj.insert("model_burn_modes".into(), modes);
         obj.insert(
             "provider_burn_modes".into(),
             Value::Object(ProviderKind::ALL.into_iter().map(|provider| {

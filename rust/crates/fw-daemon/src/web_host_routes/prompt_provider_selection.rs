@@ -194,7 +194,6 @@ pub(super) fn allows_saved_route(
     model: &str,
     policy: &AutoRoutePolicy,
     config: Option<&WebHostConfig>,
-    task: Option<&(TaskRoute, AutoRoutingRule)>,
 ) -> bool {
     let endpoint = match schedule_runner::admission::cloud_kind(provider) {
         Some(ProviderKind::Antigravity) => "gemini",
@@ -216,13 +215,40 @@ pub(super) fn allows_saved_route(
                             || exec.vision_provider_available("gemini")))
             });
     }
-    task.is_none_or(|(route, rule)| {
-        // Auto supplies a default model per eligible provider. Explicit pins and
-        // the Complex tier still require the model admitted for that route.
-        task_target(route, provider).is_some_and(|(id, _)| {
-            id == model || (!rule.is_pro() && !matches!(rule.tier,TaskTier::Complex|TaskTier::Deep|TaskTier::Critical) && rule.model == "auto")
-        })
-    })
+    true
+}
+
+/// A provider's winning model cannot lend its offer or effort to a saved sibling.
+pub(super) fn saved_task_effort(
+    (route, rule): &(TaskRoute, AutoRoutingRule),
+    provider: &str,
+    model: &str,
+    policy: &AutoRoutePolicy,
+    providers: &Value,
+) -> Option<EffortLevel> {
+    use crate::dispatch_eval::{canonical_id, capability_id, effort_matrix};
+
+    let (selected, effort) = task_target(route, provider)?;
+    if selected == model {
+        return Some(effort);
+    }
+    if rule.is_pro() || rule.is_pinned()
+        || matches!(rule.tier, TaskTier::Complex | TaskTier::Deep | TaskTier::Critical)
+    {
+        return None;
+    }
+    if prompt_thread_admission::auto_field(Some(model)) {
+        return Some(effort);
+    }
+    let kind = schedule_runner::admission::cloud_kind(provider)?;
+    let canonical = canonical_id(model);
+    let score_id = capability_id(policy, kind.as_str(), model, canonical);
+    if !policy.is_candidate_capable(kind.as_str(), score_id) {
+        return None;
+    }
+    let target = effort_matrix::target(canonical, rule.tier)?;
+    let wanted = if rule.effort == rule.tier.default_effort() { target } else { rule.effort };
+    effort_matrix::saved_effort(providers, kind, canonical, wanted)
 }
 
 /// Only the primary and admitted alternatives can satisfy a configured task rule.

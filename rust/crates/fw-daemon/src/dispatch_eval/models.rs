@@ -44,6 +44,24 @@ pub(crate) fn valid_catalog_id(id: &str) -> bool {
         && !id.eq_ignore_ascii_case("unknown")
 }
 
+pub(crate) fn canonical_id(id: &str) -> &str {
+    CATALOG.iter().find(|m| m.id.eq_ignore_ascii_case(id)).map_or(id, |m| m.id)
+}
+
+/// Prefer the catalog score but retain profiles recorded under the offered spelling.
+pub(crate) fn capability_id<'a>(
+    policy: &crate::auto_router::AutoRoutePolicy,
+    provider: &str,
+    offered: &'a str,
+    canonical: &'a str,
+) -> &'a str {
+    if offered != canonical && policy.capability_score(provider, canonical).is_none() {
+        offered
+    } else {
+        canonical
+    }
+}
+
 fn row_id(row: &Value) -> Option<&str> {
     row.as_str().or_else(|| row["id"].as_str())
 }
@@ -182,6 +200,7 @@ pub(crate) fn tier_models(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Rank {
     tier_fit: (bool, bool),
+    catch_up: Reverse<bool>,
     capability_fit: Reverse<u32>,
     ml_secondary: bool,
     burn: Reverse<u8>,
@@ -258,9 +277,11 @@ impl<'a> Selector<'a> {
         let provider_burn = self.status["provider_burn_modes"][name] == true
             || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider);
         let bps = |pct: f64| (pct.clamp(0.0, 100.0) * 100.0).round() as u32;
-        let auto_burn = meter.is_some_and(|(reading, now)| {
+        let catch_up = meter.is_some_and(|(_, now)| {
             usage::catch_up_burn_active(self.status, self.status, self.providers, None, name, now)
-                || pre_reset_burn_active(self.status, provider, reading, now) == Some(true)
+        });
+        let auto_burn = catch_up || meter.is_some_and(|(reading, now)| {
+            pre_reset_burn_active(self.status, provider, reading, now) == Some(true)
         });
         let (session, week) = match meter.map(|(reading, _)| reading) {
             Some(MeterReading::Known {
@@ -281,17 +302,8 @@ impl<'a> Selector<'a> {
             .filter_map(|candidate| {
                 let model = candidate.model;
                 let id = model.id;
-                let canonical = CATALOG
-                    .iter()
-                    .find(|m| m.id.eq_ignore_ascii_case(id))
-                    .map_or(id, |m| m.id);
-                let score_id = if id != canonical
-                    && self.policy.is_some_and(|p| p.capability_score(name, canonical).is_none())
-                {
-                    id
-                } else {
-                    canonical
-                };
+                let canonical = canonical_id(id);
+                let score_id = self.policy.map_or(canonical, |p| capability_id(p, name, id, canonical));
                 if forced.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(id))
                     || pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
                     || self.ml && !crate::runner::targets::ml_target(name, canonical)
@@ -345,6 +357,7 @@ impl<'a> Selector<'a> {
                         self.pin.is_some() && pin.is_none(),
                         target.is_some_and(|preferred| preferred != canonical),
                     ),
+                    catch_up: Reverse(catch_up),
                     capability_fit: Reverse(bps(capability * 100.0)),
                     ml_secondary: ml_default.is_some_and(|preferred| preferred != canonical),
                     burn: Reverse(self.burn(id, auto_burn, provider_burn)),

@@ -352,3 +352,47 @@ fn prompt_provider_selection_light_menu_executes_cloud_pin_and_rejects_unsupport
     assert_eq!(request.model.as_deref(), Some("claude-haiku-5-5"));
     assert_eq!(request.effort.as_deref(), Some("low"));
 }
+
+#[test]
+fn prompt_provider_selection_saved_terra_requires_its_own_discovery_and_effort() {
+    use crate::dispatch_eval::{ProviderKind, TERRA_MODEL, effort_matrix};
+    const SOL: &str = "gpt-6.2-sol";
+    for include_terra in [false, true] {
+        let root = temp_dir("saved-auto-discovery");
+        let store = ThreadStore::open(&root).unwrap();
+        store.create_thread(NewThread {
+            id: Some("chat".into()), title: "Chat".into(), project_id: None,
+            provider: "codex".into(), model: TERRA_MODEL.into(),
+        }, fixed_now()).unwrap();
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::new(Mutex::new(store)))
+            .with_prompt_executor(exec.clone());
+        cfg.task_routing_toggles = Some(ToggleStore::new(&root));
+        let (status, _) = cloud_snapshot_for_test()().unwrap();
+        let providers = json!({
+            "codex":{"enabled":true}, "claude":{"enabled":false}, "antigravity":{"enabled":false}
+        });
+        let body = json!({"thread_id":"chat", "log_in_thread":true,
+            "provider":"auto", "prompt":"Implement a new menu layout"});
+        let mut catalog = effort_matrix::fixture_catalog(ProviderKind::Codex).unwrap();
+        catalog.models.retain(|m| m.id == SOL || (include_terra && m.id == TERRA_MODEL));
+        for model in &mut catalog.models {
+            if model.id == TERRA_MODEL {
+                model.supported_effort_levels = vec!["low".into()];
+            }
+        }
+        effort_matrix::with_catalog(ProviderKind::Codex, catalog, || {
+            let response = route_with_web_host(
+                &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+                &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now(),
+            );
+            assert_eq!(response.status, 200, "{}", parse_json_body(&response));
+        });
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let expected = if include_terra { (TERRA_MODEL, "low") } else { (SOL, "medium") };
+        assert_eq!(calls[0].model.as_deref(), Some(expected.0));
+        assert_eq!(calls[0].effort.as_deref(), Some(expected.1));
+    }
+}

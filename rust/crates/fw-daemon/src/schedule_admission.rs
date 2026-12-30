@@ -219,11 +219,18 @@ pub(super) fn check_cloud_pin(
     {
         return Err("provider_disabled");
     }
-    if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto"))
-        && (!dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
-            || !policy.is_candidate_capable(name, id))
-    {
-        return Err("scheduled_model_unavailable");
+    if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto")) {
+        let base = if kind == ProviderKind::Antigravity {
+            crate::web_host_routes::agy_cli_target(id, effort).0
+        } else {
+            id
+        };
+        let score_id = dispatch_eval::capability_id(policy, name, id, dispatch_eval::canonical_id(base));
+        if !dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
+            || !policy.is_candidate_capable(name, score_id)
+        {
+            return Err("scheduled_model_unavailable");
+        }
     }
     let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
     let worker_status = (!is_orchestrator).then_some(snap.status);

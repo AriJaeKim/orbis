@@ -353,3 +353,53 @@ fn mixed_case_builtin_keeps_offered_id_and_canonical_ownership_and_tier() {
     );
     assert_eq!(d.model.as_deref(), Some("GpT-6-LuNa"));
 }
+
+#[test]
+fn legacy_burn_overrides_reach_successors_during_tier_selection() {
+    for (legacy, current, competitor, risk, enabled) in [
+        ("claude-opus-5-5", "claude-opus-5-6", ASTRA_MODEL, RiskLevel::High, true),
+        ("claude-sonnet-5-5", "claude-sonnet-5-6", "gpt-6.2-sol", RiskLevel::Medium, false),
+    ] {
+        let providers = json!({
+            "claude":{"models":[current], "burn_mode": !enabled},
+            "codex":{"models":[competitor]}, "antigravity":{"enabled":false}
+        });
+        let decide = |state: &ToggleState| {
+            let mut status = healthy_meters(70., 10., 40.);
+            overlay_pre_reset_burn_windows(&mut status, state);
+            evaluate_for_tier(
+                &req(TaskKind::Implementation, risk), &status, &providers, None, now(),
+                TierSelection::default(), |_| true,
+            ).model.unwrap()
+        };
+        let mut state = ToggleState::default();
+        assert_eq!(decide(&state), if enabled { competitor } else { current });
+        state.burn_mode_models.insert(legacy.into(), enabled);
+        assert_eq!(decide(&state), if enabled { current } else { competitor });
+        if !enabled {
+            state.burn_mode_models.insert("claude-fable-5-2".into(), true);
+            assert_eq!(decide(&state), competitor);
+            state.burn_mode_models.insert(current.into(), true);
+            assert_eq!(decide(&state), current);
+        }
+    }
+}
+
+#[test]
+fn catch_up_precedes_capability_ranking_but_respects_the_minimum() {
+    let status = usage::catch_up_burn_tests::snapshot(now(), 45.);
+    let providers = json!({
+        "claude":{"models":["claude-sonnet-5-6"]},
+        "codex":{"models":["gpt-6.2-sol"]}
+    });
+    let mut policy = crate::auto_router::AutoRoutePolicy::default();
+    policy.capability_scores.insert(("codex".into(), "gpt-6.2-sol".into()), 0.95);
+    for (score, expected) in [(0.50, ProviderKind::Claude), (0.10, ProviderKind::Codex)] {
+        policy.capability_scores.insert(("claude".into(), "claude-sonnet-5-6".into()), score);
+        let decision = evaluate_for_tier(
+            &req(TaskKind::Implementation, RiskLevel::Medium), &status, &providers, None, now(),
+            TierSelection { policy: Some(&policy), ..Default::default() }, |_| true,
+        );
+        assert_eq!(decision.provider, Some(expected));
+    }
+}

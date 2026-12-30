@@ -310,6 +310,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         )
     });
     let mut saved_task = None;
+    let mut saved_level = None;
     if let (Some((provider, model)), Some(policy)) = (&admission.saved_route, &saved_policy)
         && prompt_thread_admission::auto_field(req.provider.as_deref())
         && prompt_thread_admission::auto_field(req.model.as_deref())
@@ -341,13 +342,18 @@ pub(super) fn respond_api_prompt_inner<'a>(
             || !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
             || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
             || crate::runner::targets::ml_target(provider, model);
+        let level = saved_task.as_ref().and_then(|task| {
+            prompt_provider_selection::saved_task_effort(task, provider, model, policy, snap.providers)
+        });
         if ml_ok
+            && (saved_task.is_none() || level.is_some())
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), provider)
             && (native_pin || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, provider, now))
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, provider)
             && (native_pin
-                || prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config, saved_task.as_ref()))
+                || prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config))
         {
+            saved_level = level.map(|level| (model.as_str(), level));
             turn.interactive_pin = interactive_pin;
             req.provider = Some(provider.clone());
             if !model.is_empty() && !model.eq_ignore_ascii_case("auto") {
@@ -401,7 +407,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = Some(model.to_owned());
         }
         // select_provider ranks this below the thread's level once the final model is known.
-        task_effort = effort_open.then_some(effort);
+        let level = saved_level
+            .filter(|(id, _)| req.model.as_deref() == Some(*id))
+            .map_or(effort, |(_, level)| level);
+        task_effort = effort_open.then_some(level);
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,

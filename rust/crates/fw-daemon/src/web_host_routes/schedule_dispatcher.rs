@@ -213,7 +213,7 @@ impl PromptExecutorScheduleDispatcher {
             }
         }
         let attempts = SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() + usize::from(preferred.is_some());
-        for _ in 0..attempts {
+        for attempt in 0..attempts {
             let cloud_req = if let Some(preferred) = preferred.take() {
                 preferred
             } else {
@@ -221,10 +221,18 @@ impl PromptExecutorScheduleDispatcher {
                     &status, &providers, state.as_ref(), toggle_unavailable,
                     memory, is_orchestrator, (self.now_fn)(), &policy,
                 ) else { break };
+                let provider = route.provider.as_str();
+                // Retries use their own admitted effort, including quota failover.
+                let requested = req.effort.as_deref().filter(|level| {
+                    attempt == 0 && exclude_provider.is_none() && *level != "auto"
+                });
+                let effort = prompt_provider_selection::supported_thread_effort(
+                    requested, Some(&route.model), provider, &providers,
+                );
                 ResolvedPromptRequest {
-                    provider: route.provider.as_str().into(),
+                    provider: provider.into(),
                     model: Some(route.model),
-                    effort: Some(route.effort.as_str().into()),
+                    effort: Some(effort.unwrap_or_else(|| route.effort.as_str().into())),
                     ..req.clone()
                 }
             };

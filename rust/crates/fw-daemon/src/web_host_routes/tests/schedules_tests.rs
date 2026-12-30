@@ -601,3 +601,39 @@ fn assert_auto_retries_cloud_cli(primary: fn() -> Result<String, PromptError>) {
     assert_eq!(trace.events.iter().filter(|event| matches!(event.kind.as_str(), "done" | "error")).count(), 1);
     assert_eq!(trace.events.last().unwrap().detail, "local reply");
 }
+
+#[test]
+fn schedule_dispatcher_direct_auto_preserves_supported_effort_on_first_attempt() {
+    use crate::schedules::ScheduleDispatcher;
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let (status, _) = cloud_snapshot_for_test()().unwrap();
+    let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+        .with_schedule_test_memory()
+        .with_now_fn(fixed_now)
+        .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), json!({
+            "codex":{"models":["gpt-6.2-sol"]},
+            "claude":{"enabled":false}, "antigravity":{"enabled":false}
+        })))));
+    let mut run = schedule_run_for_fallback_test();
+    run.reasoning_effort = Some("high".into());
+    dispatcher.dispatch(&run).unwrap();
+    let calls = exec.recorded.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(calls[0].effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn schedule_admission_checks_mixed_case_pin_against_canonical_profile() {
+    let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+    providers["antigravity"] = json!({"enabled":true, "models":["Gemini-Helium"]});
+    let mut policy = AutoRoutePolicy::default();
+    let admit = |policy: &AutoRoutePolicy| schedule_runner::admission::admit_pin(
+        &Snapshot { status: &status, providers: &providers },
+        "agy", Some("Gemini-Helium"), Some("high"), policy, None, false,
+        Default::default(), false, None, fixed_now(),
+    );
+    assert!(admit(&policy).is_ok());
+    policy.capability_scores.insert(("antigravity".into(), "gemini-helium".into()), 0.1);
+    assert_eq!(admit(&policy).unwrap_err(), "scheduled_model_unavailable");
+}

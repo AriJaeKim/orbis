@@ -37,6 +37,11 @@ pub(crate) fn explicit_gemini_effort(
     if !base.starts_with("gemini-") {
         return effort;
     }
+    // An explicit suffix is part of the request. Only unsuffixed IDs need a tier default.
+    let (cli_id, level) = crate::web_host_routes::agy_cli_target(id, effort.as_deref());
+    if cli_id != id {
+        return level.map(str::to_owned);
+    }
     let default = target(base, tier).map(|e| e.as_str());
     fw_core::direct_cli_runner::agy_effort(id, effort.as_deref().or(default)).map(str::to_owned)
 }
@@ -172,6 +177,16 @@ pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: Opti
         model.supported_effort_levels.is_empty()
             || model.supported_effort_levels.iter().any(|v| v == level)
     })
+}
+
+/// Retain legacy thread preferences without a cache, but require a live offer
+/// when discovery is available. The configured model list always applies.
+pub(crate) fn saved_effort(providers: &Value, provider: P, id: &str, wanted: E) -> Option<E> {
+    let level = match discovery()(provider) {
+        Some(catalog) => served(Some(&catalog), id, wanted, false)?,
+        None => wanted,
+    };
+    models::catalog_allows(providers, provider, id, Some(level.as_str())).then_some(level)
 }
 
 /// [`served`] against the provider's current discovery cache.
@@ -341,7 +356,7 @@ impl<'a> Plan<'a> {
 }
 
 #[cfg(test)]
-fn fixture_catalog(p: P) -> Option<ProviderDiscovery> {
+pub(crate) fn fixture_catalog(p: P) -> Option<ProviderDiscovery> {
     let mut models: Vec<_> = CATALOG
         .iter()
         .filter(|m| m.provider == p)

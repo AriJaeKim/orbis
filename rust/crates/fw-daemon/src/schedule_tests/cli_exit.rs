@@ -226,3 +226,36 @@ fn schedule_auto_recovers_gemini_auth_in_one_console_turn_but_never_switches_a_p
     assert_eq!(calls.last().unwrap(), "codex");
     assert!(calls.iter().all(|p| !matches!(p.as_str(), "auto" | "claude" | "bonsai")));
 }
+
+#[test]
+fn prompt_provider_selection_console_preserves_low_suffix_through_cli_arguments() {
+    use crate::dispatch_eval::{ProviderKind, effort_matrix::with_low_only_offer};
+    use crate::web_host_routes::{build_agy_command_args_for_mode, tests::StubPromptExecutor};
+
+    let (dir, svc, _) = session_harness();
+    let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("done"));
+    let dispatcher = schedule_fixture(exec.clone());
+    let web = WebHostConfig::default().with_prompt_executor(exec.clone());
+    server.attach_schedule_routes(&dispatcher.routes, Arc::new(svc), Some(web));
+    let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+    let service = access.service().unwrap();
+    let mut input: Value = serde_json::from_slice(&hourly_schedule("notes")).unwrap();
+    input["execution_mode"] = json!("console");
+    input["use_schedule_provider"] = json!(true);
+    input["provider"] = json!("antigravity");
+    input["model"] = json!("gemini-4-neon-low");
+    let row = create_schedule(&access, input.to_string().as_bytes());
+    let id = row["id"].as_str().unwrap();
+    with_low_only_offer(ProviderKind::Antigravity, "gemini-4-neon", || {
+        service.request_run(id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1, "{:?}", service.store().get(id).unwrap());
+    });
+    let calls = exec.recorded.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let (args, model) = build_agy_command_args_for_mode(
+        &calls[0], std::time::Duration::from_secs(60), false,
+    ).unwrap();
+    assert_eq!(model, "gemini-4-neon");
+    assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]), "{args:?}");
+}
