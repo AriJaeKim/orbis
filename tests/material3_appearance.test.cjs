@@ -25,6 +25,16 @@ function roles(css, selector) {
   );
 }
 
+/** All --md-sys-color-* role declarations (hex or theme-derived) for `selector`. */
+function roleDecls(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const block = css.match(new RegExp(`\\n${escaped}(?:,\\n[^{]*)? \\{\\n  color-scheme: (?:dark|light);\\n([^}]*)\\}`));
+  assert.ok(block, `missing color block for ${selector}`);
+  return Object.fromEntries(
+    [...block[1].matchAll(/--md-sys-color-([a-z-]+): ([^;]+);/g)].map((m) => [m[1], m[2].trim()]),
+  );
+}
+
 function luminance(hex) {
   const [r, g, b] = [1, 3, 5].map((i) => {
     const c = parseInt(hex.slice(i, i + 2), 16) / 255;
@@ -56,10 +66,19 @@ const MODES = [
 ];
 
 describe("Material 3 color roles", () => {
+  const desktopBase = roleDecls(desktopCss, ROOT);
   for (const mode of MODES) {
-    it(`${mode.name}: web and desktop agree and text pairs reach ${mode.min}:1`, () => {
+    it(`${mode.name}: web fallbacks reach ${mode.min}:1 and desktop derives roles from theme vars`, () => {
       const c = roles(webCss, mode.web);
-      assert.deepEqual(roles(desktopCss, mode.desktop), c);
+      const desktopMode = roleDecls(desktopCss, mode.desktop);
+      const effectiveDesktop = { ...desktopBase, ...desktopMode };
+      for (const role of Object.keys(c)) {
+        const value = effectiveDesktop[role];
+        assert.ok(value, `desktop missing --md-sys-color-${role} in ${mode.name}`);
+        assert.match(value, /(?:var\(|color-mix\()/, `desktop --md-sys-color-${role} must be theme-derived`);
+        assert.doesNotMatch(value, /#[0-9a-f]{3,8}\b/i, `desktop --md-sys-color-${role} must not hardcode hex`);
+        assert.doesNotMatch(value, /!important/i, `desktop --md-sys-color-${role} must not use !important`);
+      }
       const pairs = [...ON_PAIRS, ...SURFACES.flatMap((s) => ON_SURFACE.map((f) => [f, s]))];
       for (const [fg, bg] of pairs) {
         const ratio = contrast(c[fg], c[bg]);
