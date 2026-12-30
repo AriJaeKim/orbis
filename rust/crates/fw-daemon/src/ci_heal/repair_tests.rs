@@ -357,4 +357,135 @@ mod suite {
             Err(RepairPolicyViolation::FileSizeCapEditForbidden { path: "src/big.rs".to_owned() })
         );
     }
+
+    #[test]
+    fn repair_safety_policy_r1_merge_guard_fail_closed_and_separators() {
+        for line in [
+            concat!("+let c = r#\"python ", "neon_", "merge.py 823 --base dev\"#;\n"),
+            concat!("+echo '#' && python ", "neon_", "merge.py 823 --base dev\n"),
+            concat!("+x = 1 // 2; run('", "neon_", "merge.py 823')\n"),
+            concat!("+", "neon_", "merge.py 1 --dry-run & python ", "neon_", "merge.py 2\n"),
+            concat!("+python ", "neon_", "merge.py 1 --dry-run `python ", "neon_", "merge.py 2`\n"),
+            concat!("+python ", "neon_", "merge.py 1 --dry-run $(python ", "neon_", "merge.py 2)\n"),
+        ] {
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], line),
+                    Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+                ),
+                "expected merge block for {line:?}"
+            );
+        }
+        let ok = concat!("+python ", "neon_", "merge.py 823 --base dev --dry-run\n");
+        assert!(validate_repair_diff(&[], ok).is_ok());
+    }
+
+    #[test]
+    fn repair_safety_policy_r1_fit_scoping_test_case_skip_patterns_and_hunk_headers() {
+        // Ordinary `fit()` method/associated/non-test calls must pass.
+        assert!(
+            validate_repair_diff(
+                &["src/model.py"],
+                "diff --git a/src/model.py b/src/model.py\n@@ -1 +1,2 @@\n+    model.fit(data)\n+def fit(self, x):\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/ui.ts"],
+                "diff --git a/src/ui.ts b/src/ui.ts\n@@ -1 +1,2 @@\n+    fitAddon.fit()\n+export function fit() {}\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/layout.rs"],
+                "diff --git a/src/layout.rs b/src/layout.rs\n@@ -1 +1 @@\n+    Rect::fit(w, h)\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/foo.test.ts"],
+                "diff --git a/src/foo.test.ts b/src/foo.test.ts\n@@ -1 +1 @@\n+  model.fit(data);\n"
+            )
+            .is_ok()
+        );
+
+        // Real JS/TS focused skips and extended skip patterns must be blocked.
+        let js_fit = "diff --git a/src/foo.test.ts b/src/foo.test.ts\n\
+                      --- a/src/foo.test.ts\n\
+                      +++ b/src/foo.test.ts\n\
+                      @@ -1 +1 @@\n\
+                      +  fit(\"works\", () => {});\n";
+        assert!(matches!(
+            validate_repair_diff(&[], js_fit),
+            Err(RepairPolicyViolation::TestSkipForbidden { .. })
+        ));
+        for skip in [
+            "+  it.only.each([1, 2])('a', () => {});\n",
+            "+  test.only.each([1, 2])('a', () => {});\n",
+            "+  t.Skip(\"flaky\");\n",
+        ] {
+            assert!(
+                matches!(validate_repair_diff(&[], skip), Err(RepairPolicyViolation::TestSkipForbidden { .. })),
+                "expected skip block for {skip:?}"
+            );
+        }
+        assert!(validate_repair_diff(&[], "+  client.skip();\n").is_ok());
+
+        // `#[test_case(` must not offset deleting a `#[test]` in the same file.
+        let test_case_mask = "diff --git a/tests/math.rs b/tests/math.rs\n\
+                              --- a/tests/math.rs\n\
+                              +++ b/tests/math.rs\n\
+                              @@ -1,4 +1,3 @@\n\
+                              -#[test]\n\
+                              +#[test_case(3)]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], test_case_mask),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Added lines starting with `++ ` (rendered as `+++ `) inside a hunk must never be
+        // parsed as file headers or bypass skip checks.
+        let spoof_header = "diff --git a/tests/a.rs b/tests/a.rs\n\
+                            --- a/tests/a.rs\n\
+                            +++ b/tests/a.rs\n\
+                            @@ -1,2 +1,1 @@\n\
+                            -#[test]\n\
+                            diff --git a/src/b.rs b/src/b.rs\n\
+                            --- a/src/b.rs\n\
+                            +++ b/src/b.rs\n\
+                            @@ -1,1 +1,3 @@\n\
+                            +++ b/tests/a.rs\n\
+                            +#[test]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], spoof_header),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+        let spoof_skip = "diff --git a/src/b.rs b/src/b.rs\n\
+                          --- a/src/b.rs\n\
+                          +++ b/src/b.rs\n\
+                          @@ -1,1 +1,2 @@\n\
+                          +++ n; it.skip('a', f);\n";
+        assert!(matches!(
+            validate_repair_diff(&[], spoof_skip),
+            Err(RepairPolicyViolation::TestSkipForbidden { .. })
+        ));
+
+        // Renaming a test file to a non-test path must be blocked as test deletion.
+        let rename_away = "diff --git a/tests/a.rs b/docs/a.txt\n\
+                           similarity index 100%\n\
+                           rename from tests/a.rs\n\
+                           rename to docs/a.txt\n";
+        assert!(matches!(
+            validate_repair_diff(&[], rename_away),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+        let rename_test_to_test = "diff --git a/tests/a.rs b/tests/b.rs\n\
+                                   similarity index 100%\n\
+                                   rename from tests/a.rs\n\
+                                   rename to tests/b.rs\n";
+        assert!(validate_repair_diff(&[], rename_test_to_test).is_ok());
+    }
 }

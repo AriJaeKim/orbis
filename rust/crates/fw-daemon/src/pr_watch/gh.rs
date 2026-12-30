@@ -22,8 +22,10 @@ const VIEW_FIELDS: &str = "number,title,state,isDraft,createdAt,mergedAt,closedA
 pub enum GhError {
     /// `gh` is not installed or could not be spawned.
     Unavailable,
+    /// `gh` failed to spawn before the command started.
+    SpawnFailed(String),
     TimedOut,
-    /// `gh` exited unsuccessfully; carries a short redacted reason.
+    /// `gh` failed after launch (wait/I/O/non-zero exit); carries a short redacted reason.
     Failed(String),
     /// `gh` output was not the expected shape or exceeded its byte cap.
     InvalidOutput,
@@ -33,8 +35,8 @@ impl GhError {
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Unavailable => "gh_unavailable",
+            Self::SpawnFailed(_) | Self::Failed(_) => "gh_failed",
             Self::TimedOut => "gh_timeout",
-            Self::Failed(_) => "gh_failed",
             Self::InvalidOutput => "gh_invalid_output",
         }
     }
@@ -45,7 +47,7 @@ impl From<GhError> for PrWatchError {
         match err {
             GhError::Unavailable => Self::new(503, "gh_unavailable"),
             GhError::TimedOut => Self::new(504, "gh_timeout"),
-            GhError::Failed(_) => Self::new(502, "gh_failed"),
+            GhError::SpawnFailed(_) | GhError::Failed(_) => Self::new(502, "gh_failed"),
             GhError::InvalidOutput => Self::new(502, "gh_invalid_output"),
         }
     }
@@ -108,7 +110,7 @@ impl GhCli {
             if e.kind() == io::ErrorKind::NotFound {
                 GhError::Unavailable
             } else {
-                GhError::Failed("spawn_failed".into())
+                GhError::SpawnFailed("spawn_failed".into())
             }
         })?;
         let stdout = child

@@ -496,13 +496,20 @@ fn ci_rerun_targets_failed_runs_and_rejects_green_prs() {
     let err = watcher.ci_rerun(&id, None).unwrap_err();
     assert_eq!((err.status, err.code), (409, "no_failed_runs"));
 
-    // A rerun GitHub never accepted gives its slot back, so the same run can try again.
+    // A rerun that never started gives its slot back, so the same run can try again.
     *lock(&gh.rerun_error) = Some(GhError::Unavailable);
     assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap_err().code, "gh_unavailable");
-    *lock(&gh.rerun_error) = Some(GhError::Failed("x".into()));
+    *lock(&gh.rerun_error) = Some(GhError::SpawnFailed("spawn_failed".into()));
     assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap_err().code, "gh_failed");
     *lock(&gh.rerun_error) = None;
     assert_eq!(watcher.ci_rerun(&id, Some(8)).unwrap()["rerun"], json!([8]));
+    // A post-dispatch failure (wait/I/O/exit after launch) may have reached GitHub,
+    // so its slot stays spent.
+    *lock(&gh.rerun_error) = Some(GhError::Failed("wait_failed".into()));
+    assert_eq!(watcher.ci_rerun(&id, Some(10)).unwrap_err().code, "gh_failed");
+    *lock(&gh.rerun_error) = None;
+    let err = watcher.ci_rerun(&id, Some(10)).unwrap_err();
+    assert_eq!((err.status, err.code), (429, "ci_rerun_budget_exhausted"));
     // A timed-out submission may have reached GitHub, so its slot stays spent.
     *lock(&gh.rerun_error) = Some(GhError::TimedOut);
     assert_eq!(watcher.ci_rerun(&id, Some(9)).unwrap_err().code, "gh_failed");
