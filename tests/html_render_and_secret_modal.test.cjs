@@ -21,6 +21,7 @@ function loadVisualHelpers(w) {
   assert.ok(start >= 0 && end > start, "visual helper block in web/index.html");
   const slice = html
     .slice(start, end)
+    .replace('import("./assets/generated/v1-routes.js")', "window.routes")
     .replace("window.__fwIsSafeMediaUrl = isSafeMediaUrl;", "")
     .replace("window.__fwIsValidThreadLinkId = isValidThreadLinkId;", "");
   w.eval(slice);
@@ -111,6 +112,51 @@ test("visual source toggle switches between sandboxed iframe and raw source", as
   btn.click();
   assert.equal(iframe.hidden, false);
   assert.equal(source.hidden, true);
+});
+
+test("dashboard uses prepared HTML only under the fixed sandbox", async (t) => {
+  const w = dom(t);
+  loadVisualHelpers(w);
+  w.routes = { V1_ROUTES: { postPreviewHtmlPrepare: "/prepare" } };
+  const calls = [];
+  let sandbox = "allow-scripts";
+  w.fwPrivateFetch = async (url, options) => {
+    calls.push([url, options.method, JSON.parse(options.body)]);
+    return reply({ ok: true, sandbox, srcdoc: "<html>locked</html>" });
+  };
+  const spec = { title: "Demo", html: "<html>original</html>" };
+  const card = w.__fwCreateSandboxedVisualCardEl(spec);
+  await tick();
+  assert.deepEqual(calls, [["/prepare", "POST", spec]]);
+  assert.equal(card.querySelector("iframe").srcdoc, "<html>locked</html>");
+  assert.equal(card.querySelector("code").textContent, spec.html);
+  sandbox = "allow-scripts allow-same-origin";
+  const refused = w.__fwCreateSandboxedVisualCardEl(spec);
+  await tick();
+  assert.equal(refused.querySelector("iframe").hasAttribute("srcdoc"), false);
+});
+
+test("zoom probes local image dimensions once, leaving T3 sources alone", async (t) => {
+  const w = dom(t, "<button><img></button>");
+  w.eval(read("assets/thread_documents.js").replace('import("./generated/v1-routes.js")', "window.routes"));
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new w.Event("close"));
+  };
+  w.routes = { V1_ROUTES: { getMediaLocal: "/local", getMediaProbe: "/probe" } };
+  const calls = [];
+  w.fwPrivateFetch = async url => {
+    calls.push(url);
+    return reply({ ok: true, kind: "image", width: 120, height: 80 });
+  };
+  const zoom = url => w.fwThreadDocuments.zoom(w.document.querySelector("button"),
+    w.document.createElement("img"), url, "sample.png");
+  zoom("/local?path=a%20b.png");
+  zoom("/attachments/image");
+  await tick();
+  assert.deepEqual(calls, ["/probe?path=a%20b.png"]);
+  assert.equal(w.document.querySelector("dialog span").textContent, "120 \u00d7 80");
 });
 
 function secretPage(t, fetch) {

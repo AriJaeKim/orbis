@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 311 paths / 398 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 313 paths / 400 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -224,6 +224,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/mcp | `/v1/mcp/servers` | POST |
 | /v1/mcp | `/v1/mcp/servers/{id}` | DELETE, PATCH |
 | /v1/media | `/v1/media/local` | GET |
+| /v1/media | `/v1/media/probe` | GET |
 | /v1/memory-files | `/v1/memory-files/{id}` | GET, PUT |
 | /v1/merge-train | `/v1/merge-train/build` | POST |
 | /v1/merge-train | `/v1/merge-train/plan` | POST |
@@ -265,6 +266,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/peers | `/v1/peers/identity/rotate` | POST |
 | /v1/peers | `/v1/peers/pairing-code` | POST |
 | /v1/preview | `/v1/preview/fetch` | POST |
+| /v1/preview | `/v1/preview/html/prepare` | POST |
 | /v1/preview | `/v1/preview/html/validate` | POST |
 | /v1/preview | `/v1/preview/open` | POST |
 | /v1/preview | `/v1/preview/screenshot` | POST |

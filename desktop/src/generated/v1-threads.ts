@@ -420,9 +420,12 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("GET", V1_ROUTES.getIntegrationsT3ThreadsIdMessagesMessageId.replace("{id}", t3Id(id)).replace("{message_id}", t3Id(messageId, true))); },
     async postIntegrationsT3ThreadsIdSend<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", V1_ROUTES.postIntegrationsT3ThreadsIdSend.replace("{id}", t3Id(id))); },
-    async getMediaLocal<T>(request: Request<"GET", string, T>, path: string) {
+    async getMediaLocal<T>(request: Request<"GET", string, T>, path: string, download?: 1) {
       if (!path) throw new Error("Missing media path");
-      return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path })); },
+      return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path, download })); },
+    async getMediaProbe<T>(request: Request<"GET", string, T>, path: string) {
+      if (!path) throw new Error("Missing media path");
+      return request("GET", withQuery(V1_ROUTES.getMediaProbe, { path })); },
     async getMessages<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessages, T>] |
       [request: Request<"GET", string, T>, query: V1Queries["getMessages"] | undefined]) {
       if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessages);

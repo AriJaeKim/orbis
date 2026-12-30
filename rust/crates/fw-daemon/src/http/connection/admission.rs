@@ -98,7 +98,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) | Resource::ProjectRules(_)
         | Resource::ProjectDesignDoc(_) | Resource::MemoryFiles | Resource::MemoryFile(_)
         | Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::WorkspaceTree
-        | Resource::LocalMedia | Resource::T3Attachment(_) | Resource::WorkspaceFile
+        | Resource::LocalMedia | Resource::MediaProbe | Resource::T3Attachment(_) | Resource::WorkspaceFile
         | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::FleetThreads | Resource::RagContents
         | Resource::RagProbe | Resource::RagQuery | Resource::RagDocument | Resource::RagThreadsSearch
         | Resource::RagEngine | Resource::RagCollections | Resource::RagSyncConfig | Resource::RagPolicy
@@ -111,7 +111,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::UpdaterRemove | Resource::UpdaterRestore | Resource::DispatchLedger
         | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_)
         | Resource::SecretsConsume(_) | Resource::Devices
-        | Resource::PreviewStatus | Resource::PreviewHtmlValidate
+        | Resource::PreviewStatus | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare
         | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
         | Resource::Deliveries(_) | Resource::SlotRefillPools
         | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)

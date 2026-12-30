@@ -10,7 +10,7 @@ use std::io::Read;
 fn test_head<'a>(path: &'a str, query: Option<&'a str>) -> Head<'a> {
     Head {
         tls_group: "", secure_cookie: false, host: Some("127.0.0.1"), origin: None,
-        method: "GET", path, query, if_match: None, if_none_match: None,
+        method: "GET", path, query, range: None, if_range: None, if_match: None, if_none_match: None,
         if_modified_since: None, authorization: None, cookie: None, accept: None,
         accept_encoding: None, last_event_id: None, fw_run_id: None, content_type: None,
         content_length: None, body_start: 0, body: &[],

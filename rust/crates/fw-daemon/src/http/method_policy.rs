@@ -67,7 +67,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -196,7 +196,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch
-        | Resource::PreviewHtmlValidate => method == "POST",
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::ModelDrift(route) => route.accepts(method),
         Resource::Onboarding(route) => route.accepts(method),

@@ -2,6 +2,39 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type HtmlPreviewPrepareRequest = {
+  html?: string | null;
+  path?: string | null;
+  title?: string | null;
+};
+export type HtmlPreviewPrepareResponse = {
+  byte_len: number;
+  csp: string;
+  ok: boolean;
+  sandbox: string;
+  schema_version: number;
+  source: string;
+  srcdoc: string;
+  title: string;
+  warnings?: Array<string>;
+};
+export type MediaKind = "image" | "svg" | "video" | "audio" | "pdf" | "html" | "document";
+export type MediaProbeResponse = {
+  bytes: number;
+  duration_ms?: number | null;
+  etag?: string | null;
+  filename: string;
+  height?: number | null;
+  kind: MediaKind;
+  mime: string;
+  ok: boolean;
+  page_count?: number | null;
+  previewable: boolean;
+  range_supported: boolean;
+  refusal_reason?: string | null;
+  schema_version: number;
+  width?: number | null;
+};
 export type PreviewFetchRequest = {
   max_chars?: number | null;
   timeout_ms?: number | null;

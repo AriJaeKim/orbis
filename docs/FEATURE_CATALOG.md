@@ -8,8 +8,8 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | --- | --- |
 | Workspace crates | 11 |
 | API route families | 73 |
-| API paths | 311 |
-| API operations (excluding HEAD) | 398 |
+| API paths | 313 |
+| API operations (excluding HEAD) | 400 |
 | MCP tools | 74 |
 | CLI commands | 18 |
 | Web tabs | 5 |
@@ -30,7 +30,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **264 of 268** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **392** entries. Manifest overrides determine **8** entries.
+Found client requests for **266 of 270** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **392** entries. Manifest overrides determine **8** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -121,10 +121,10 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Fleet & dashboard | `/v1/dashboard`, `/v1/dashboard/snapshot`, `/v1/fleet/peers`, `/v1/fleet/threads`, `/v1/live` |
 | Import & export | `/v1/export/configs-md`, `/v1/export/info`, `/v1/import/service` |
 | Licensing | `/v1/license`, `/v1/license/import` |
-| Local thread images | `/v1/media/local` |
+| Local thread images | `/v1/media/local`, `/v1/media/probe` |
 | Merge train | `/v1/merge-train/build`, `/v1/merge-train/plan` |
 | PR watch & CI logs | `/v1/prs`, `/v1/prs/links`, `/v1/prs/links/{id}`, `/v1/prs/settings`, `/v1/prs/watch`, `/v1/prs/watch/{id}`, `/v1/prs/{id}/ci-logs`, `/v1/prs/{id}/ci-rerun` |
-| Preview | `/v1/preview/fetch`, `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/snapshot`, `/v1/preview/status` |
+| Preview | `/v1/preview/fetch`, `/v1/preview/html/prepare`, `/v1/preview/html/validate`, `/v1/preview/open`, `/v1/preview/screenshot`, `/v1/preview/snapshot`, `/v1/preview/status` |
 | Runtime switches & capabilities | `/v1/capabilities`, `/v1/toggles` |
 | SSE events | `/v1/events/stream`, `/v1/prompt/trace` |
 | Secrets request flow | `/v1/secrets/pending`, `/v1/secrets/request`, `/v1/secrets/{id}/cancel`, `/v1/secrets/{id}/consume`, `/v1/secrets/{id}/submit` |

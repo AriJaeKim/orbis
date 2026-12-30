@@ -17,6 +17,7 @@ pub mod fetch;
 #[cfg(test)]
 mod hardening_tests;
 pub mod html_extract;
+pub(crate) mod html_prepare;
 pub mod snapshot;
 pub mod snapshot_cdp;
 #[cfg(test)]

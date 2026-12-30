@@ -329,7 +329,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   // Keep the connected private bearer inside this closure. Never follow redirects.
   window.fwPrivateFetch = (path, options = {}) => {
     const url = new URL(path, location.origin);
-    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file|attachments)$/.test(url.pathname)
+    const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?)$/.test(url.pathname)
+      || /^\/v1\/(?:media\/(?:local|probe)|preview\/html\/prepare|workspace\/file|attachments)$/.test(url.pathname)
       || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname);
     const panelRoute = /^\/v1\/(?:capabilities|estop|fleet\/threads|hooks\/write-scan|status)$/.test(url.pathname)
       || /^\/v1\/models\/(?:drift(?:\/(?:catalog(?:\/ack)?|config|outcome))?|probe)$/.test(url.pathname)

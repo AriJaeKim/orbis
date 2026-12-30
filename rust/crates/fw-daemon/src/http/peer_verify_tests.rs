@@ -770,3 +770,27 @@ fn peer_recent_failures_are_isolated_per_root() {
     assert_eq!(b[0].at_secs, 9);
     assert_eq!(b[31].at_secs, 40);
 }
+
+#[test]
+fn verified_peer_local_media_streams_bounded_blocks() {
+    let mut mesh = PeerMesh::new();
+    mesh.set_mode("require");
+    let mut roots = crate::workspace_routes::WorkspaceRoots::new();
+    roots.insert("repo", mesh.root.clone());
+    mesh.server.workspace_roots = Some(roots);
+    let mut data = b"ID3".to_vec();
+    data.resize(65536 + 37, 42);
+    std::fs::write(mesh.root.join("clip.mp3"), &data).unwrap();
+    let path = "/v1/media/local?path=clip.mp3";
+    let envelope = mesh.envelope("GET", path, &[], RECEIVER_ID, epoch_secs());
+    let mut headers = mesh.owner.clone();
+    for (name, value) in crate::peer_identity::headers::encode(&envelope) {
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let raw = get(path, &headers);
+    stream_io::MEDIA_BLOCKS.with_borrow_mut(Vec::clear);
+    let (status, _, body) = peer_wire(&mesh.server, &mesh.svc, &raw);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, data);
+    stream_io::MEDIA_BLOCKS.with_borrow(|sizes| assert_eq!(sizes, &[65536, 37]));
+}

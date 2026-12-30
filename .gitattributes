@@ -11,6 +11,7 @@ rust/store-policy/legacy.json -text whitespace=cr-at-eol
 # Dashboard sources are stored with CRLF. Still check trailing spaces and blank lines.
 web/assets/bundles/dashboard.js whitespace=cr-at-eol
 web/assets/bundles/dashboard/*.js whitespace=cr-at-eol
+web/assets/bundles/ux-polish-wave/01-is-safe-media-url.js whitespace=cr-at-eol
 web/index.html whitespace=cr-at-eol
 
 # These dashboard bundle parts are checked in with CRLF.

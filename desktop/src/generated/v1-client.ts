@@ -107,6 +107,7 @@ export const V1_ROUTES = Object.freeze({
   deleteMcpServersId: "/v1/mcp/servers/{id}",
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
+  getMediaProbe: "/v1/media/probe",
   getMemoryFiles: "/v1/memory-files",
   postMergeTrainBuild: "/v1/merge-train/build",
   postMergeTrainPlan: "/v1/merge-train/plan",
@@ -151,6 +152,7 @@ export const V1_ROUTES = Object.freeze({
   postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
   postPreviewFetch: "/v1/preview/fetch",
+  postPreviewHtmlPrepare: "/v1/preview/html/prepare",
   postPreviewSnapshot: "/v1/preview/snapshot",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -317,8 +319,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getColabPacing); },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
     return request("GET", V1_ROUTES.getColabStatus); },
-  async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
-    return request("GET", V1_ROUTES.getCutoverReadiness); },
   async getDashboardSnapshot<T>(request: Request<"GET", typeof V1_ROUTES.getDashboardSnapshot, T>) {
     return request("GET", V1_ROUTES.getDashboardSnapshot); },
   async getDelegates<T>(request: Request<"GET", typeof V1_ROUTES.getDelegates, T>) {
@@ -461,8 +461,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
   async getSlotRefillPools<T>(request: Request<"GET", typeof V1_ROUTES.getSlotRefillPools, T>) {
     return request("GET", V1_ROUTES.getSlotRefillPools); },
-  async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
-    return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
     return request("GET", V1_ROUTES.getStatus); },
   async getTailscaleStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTailscaleStatus, T>) {

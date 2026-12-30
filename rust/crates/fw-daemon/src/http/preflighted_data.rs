@@ -232,7 +232,12 @@ pub(super) fn respond(
         let fw_dir = live_services.and_then(|s| s.fw_dir.as_deref());
         return crate::agent_rules::respond(crate::file_policy::RULES_ACCESS,head, fw_dir, policy_dir);
     }
-    if res == Resource::LocalMedia {
+    if res == Resource::PreviewHtmlPrepare {
+        return crate::preview_routes::html_prepare::respond(head.query, head.body, |path| {
+            local_media::open_html(path, workspace_roots, effective_daemon_dir, policy_dir)
+        });
+    }
+    if matches!(res, Resource::LocalMedia | Resource::MediaProbe) {
         return local_media::respond(head, workspace_roots, web_host, effective_daemon_dir, policy_dir);
     }
     if let Resource::T3Attachment(id) = res {

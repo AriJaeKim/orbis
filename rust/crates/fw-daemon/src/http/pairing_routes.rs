@@ -114,7 +114,7 @@ pub(super) fn paired_allowed(res: Resource<'_>, method: &str) -> bool {
                 | Resource::Status
                 | Resource::Capabilities
                 | Resource::Doctor
-                | Resource::LocalMedia
+                | Resource::LocalMedia | Resource::MediaProbe
                 | Resource::T3Attachment(_)
                 | Resource::Projects
         )

@@ -1,6 +1,13 @@
 """Expected daemon operations used in contract compatibility tests."""
 
 # Pin the daemon surface independently of the generated OpenAPI and clients.
+LOGOUT = "/v1/auth/logout"
+APPROVALS = "/v1/approvals/{id}"
+# A bearer must never be documented for these.
+OWNER_ONLY = {"/v1/peers/pairing-code", APPROVALS + "/respond", APPROVALS + "/check",
+              "/v1/secrets/pending", "/v1/secrets/{id}/submit", "/v1/secrets/{id}/cancel"}
+SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
+
 T3 = "/v1/integrations/t3"
 MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
@@ -37,6 +44,8 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/media/probe": {"get": ("Ui", None, "MediaProbeResponse")},
+    "/v1/preview/html/prepare": {"post": ("Ui", "HtmlPreviewPrepareRequest", "HtmlPreviewPrepareResponse")},
     "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},
     "/v1/backlog/claim-next": {"post": ("Operator", "ClaimNextBacklogRequest", "BacklogLeaseResponse")},
     "/v1/backlog/{id}/claim": {"post": ("Operator", "ClaimBacklogRequest", "BacklogLeaseResponse")},

@@ -117,10 +117,30 @@
     dialog.showModal();
   }
 
+  async function showImageDimensions(dialog, url) {
+    if (typeof window.fwPrivateFetch !== "function" || !url.startsWith("/")) return;
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const prefix = V1_ROUTES.getMediaLocal + "?path=";
+      if (!dialog.open || !url.startsWith(prefix)) return;
+      const response = await window.fwPrivateFetch(V1_ROUTES.getMediaProbe + "?path=" + url.slice(prefix.length),
+        { cache: "no-store" });
+      if (!response.ok) return;
+      const info = await response.json();
+      if (dialog.open && info.ok && info.kind === "image" && Number.isInteger(info.width) &&
+          Number.isInteger(info.height) && info.width > 0 && info.height > 0) {
+        const size = document.createElement("span");
+        size.textContent = info.width + " \u00d7 " + info.height;
+        dialog.append(size);
+      }
+    } catch { /* Missing metadata must not prevent zooming. */ }
+  }
+
   function zoom(button, image, url, name, imageRe) {
     const dialog = previewDialog(image.alt || "Image preview");
     dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
     dialog.append(downloadButton(url, name, imageRe), image);
+    void showImageDimensions(dialog, url);
     showPreview(button, dialog, () => { if (image.parentNode === dialog) button.append(image); });
   }
 

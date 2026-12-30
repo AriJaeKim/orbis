@@ -67,7 +67,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -193,7 +193,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch
-        | Resource::PreviewHtmlValidate => "POST",
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::ModelDrift(route) => route.allow(),
         Resource::Onboarding(route) => route.allow(),
@@ -316,7 +316,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         // A photo is base64 JSON far above the plain prompt cap. Without an uploads
         // directory the route answers 503 uploads_unavailable, never a false 413.
-        Resource::Attachments => MAX_PROMPT_WITH_IMAGES_BODY_BYTES,
+        Resource::Attachments => crate::uploads::media_magic::VIDEO_LIMIT,
         Resource::Transcribe => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -381,6 +381,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewHtmlPrepare => crate::preview_routes::html_prepare::MAX_BODY,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
         Resource::PrWatchSettings
         | Resource::PrWatchCreate
@@ -406,7 +407,7 @@ mod tests {
     fn request_policy_attachment_cap_fits_a_photo_with_or_without_an_uploads_dir() {
         for uploads in [true, false] {
             let cap = max_body_bytes_for(Resource::Attachments, uploads);
-            assert_eq!(cap, MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+            assert_eq!(cap, 64 * 1024 * 1024);
             assert!(cap > PHOTO_UPLOAD_BODY_BYTES);
         }
     }

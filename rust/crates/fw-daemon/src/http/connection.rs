@@ -686,8 +686,9 @@ impl LoopbackServer {
                 }
                 return;
             }
-            // Authentication, admission and ESTOP checks have all run. Signed
-            // replies need an owned body for sealing, and demos depend on time.
+            if res == Resource::LocalMedia {
+                return local_media::serve(self, &mut stream, &head);
+            }
             if res == Resource::Status && head.method == "GET" && verified.is_none()
                 && !crate::demo::is_demo_query(head.query)
                 && !crate::demo::is_demo_snapshot(snap.status)

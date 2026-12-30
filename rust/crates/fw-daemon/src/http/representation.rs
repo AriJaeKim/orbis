@@ -246,7 +246,7 @@ pub(super) fn representation_for(
         | Resource::MemoryFiles
         | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -312,7 +312,7 @@ pub(super) fn representation_for(
         | Resource::PreviewScreenshot
         | Resource::PreviewSnapshot
         | Resource::PreviewFetch
-        | Resource::PreviewHtmlValidate => {
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => {
             unreachable!("route handled by dedicated responder")
         }
     }

@@ -37,7 +37,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         Resource::Backlog | Resource::BacklogSummary | Resource::Pacing | Resource::Projects
         | Resource::Providers | Resource::Status | Resource::UiTheme if read => &[UiRead, McpTool],
         Resource::Capabilities | Resource::DashboardSnapshot | Resource::Doctor
-        | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::Ready
+        | Resource::HooksHealth | Resource::Live | Resource::LocalMedia | Resource::MediaProbe | Resource::Ready
         | Resource::RegressionSummary | Resource::T3Attachment(_) | Resource::T3Quota
         | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources | Resource::TokenEconomics if read => &[UiRead],
@@ -46,7 +46,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         | Resource::Worktrees if read => &[McpTool],
         Resource::Devices | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_)
         | Resource::Messages | Resource::MessageAck(_)
-        | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewOpen
+        | Resource::PreviewFetch | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare | Resource::PreviewOpen
         | Resource::PreviewScreenshot | Resource::PreviewSnapshot | Resource::PreviewStatus
         | Resource::PrCiLogs(_) | Resource::PrCiRerun(_) | Resource::PrLinkCreate
         | Resource::PrUnlink(_) | Resource::PrUnwatch(_) | Resource::PrWatchCreate
@@ -260,7 +260,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::MemoryFiles
                 | Resource::MemoryFile(_)
                 | Resource::WorkspaceTree
-                | Resource::LocalMedia
+                | Resource::LocalMedia | Resource::MediaProbe
                 | Resource::T3Attachment(_)
                 | Resource::WorkspaceFile
                 | Resource::WorkspaceGit
@@ -332,7 +332,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PreviewScreenshot
                 | Resource::PreviewSnapshot
                 | Resource::PreviewFetch
-                | Resource::PreviewHtmlValidate
+                | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare
                 | Resource::WakeInbox
                 | Resource::PrWatches
                 | Resource::PrWatchSettings
@@ -396,7 +396,13 @@ pub(super) fn preflight_head<'a>(
         }
     }
     if method_carries_body(head.method) {
-        let max_body = max_body_bytes_for(res, web_host_uploads) as u64;
+        let max_body = if res == Resource::Attachments && head.query.is_none()
+            && head.content_type.is_none_or(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
+        {
+            MAX_PROMPT_WITH_IMAGES_BODY_BYTES
+        } else {
+            max_body_bytes_for(res, web_host_uploads)
+        } as u64;
         if let Some(n) = head.content_length {
             if n > max_body {
                 return Err(error(413, "payload_too_large"));
