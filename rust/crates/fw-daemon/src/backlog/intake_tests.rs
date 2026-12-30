@@ -6,15 +6,22 @@ fn submit(db: &mut Ledger, body: Value) -> Result<(u16, Value)> {
     db.propose(serde_json::from_value(body).unwrap())
 }
 
+impl Ledger {
+    pub(crate) fn seed_review_proposal(&mut self) -> String {
+        let (code, created) = submit(self, json!({"title":"Review","source":"manual","priority":"P0"})).unwrap();
+        assert_eq!(code, 201);
+        created["item"]["id"].as_str().unwrap().to_owned()
+    }
+}
+
 #[test]
 fn project_backlog_counts_only_include_reviewed_proposals() {
     let dir = TempDir::new("project-backlog-intake");
     let mut db = Ledger::open(dir.path()).unwrap();
-    let (_, created) = submit(&mut db, json!({"title":"Review","source":"manual"})).unwrap();
-    let id = created["item"]["id"].as_str().unwrap();
+    let id = db.seed_review_proposal();
     let rows = || Ledger::active_rows_readonly(dir.path(), 100).unwrap();
     assert!(rows().is_empty());
-    db.promote(id, Default::default()).unwrap();
+    db.promote(&id, Default::default()).unwrap();
     let active = rows();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, id);

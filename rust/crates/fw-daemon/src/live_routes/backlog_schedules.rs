@@ -100,19 +100,20 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
 #[test]
 fn live_backlog_excludes_proposals_before_limiting_the_queue() {
     let dir = crate::storage::tests::TempDir::new("live-backlog-intake");
-    let db = rusqlite::Connection::open(dir.path().join("backlog.sqlite3")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE backlog_items(seq INTEGER PRIMARY KEY, id, title, status, priority, repo, source, terminal_receipt_json);
-         INSERT INTO backlog_items VALUES (1,'a','Review','proposed','P0','app','manual',NULL),
-                                          (2,'b','Run','todo','P2','app','manual',NULL);",
-    ).unwrap();
+    let mut db = crate::backlog::Ledger::open(dir.path()).unwrap();
+    db.seed_review_proposal();
+    let runnable = db.upsert(&crate::backlog::Entry {
+        repo: "orbis".into(),
+        title: "Run".into(),
+        ..Default::default()
+    }).unwrap();
     let report = live_backlog(Some(dir.path()));
     for key in ["count", "queue_count"] {
         assert_eq!(report[key], 1);
     }
     for key in ["todo_items", "queue_items"] {
         assert_eq!(report[key].as_array().unwrap().len(), 1);
-        assert_eq!(report[key][0]["id"], "b");
+        assert_eq!(report[key][0]["id"], runnable);
     }
 }
 
