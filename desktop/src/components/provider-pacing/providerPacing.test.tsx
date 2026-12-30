@@ -40,8 +40,9 @@ describe("provider pacing", () => {
 
   it.each([
     [{ reserve5hPct: 90, hardCapPct: 89 }, "Hard cap must be at least the 5h reserve."],
-    [{ reserve5hPct: 100 }, "5h reserve must be between 50% and 99%."],
-    [{ reserve5hPct: NaN }, "5h reserve must be between 50% and 99%."],
+    [{ reserve5hPct: -1 }, "5h reserve must be between 0% and 100%."],
+    [{ reserve5hPct: 101 }, "5h reserve must be between 0% and 100%."],
+    [{ reserve5hPct: NaN }, "5h reserve must be between 0% and 100%."],
     [{ hardCapPct: 101 }, "Hard cap must be between 50% and 100%."],
     [{ hardCapPct: 49 }, "Hard cap must be between 50% and 100%."],
   ] as const)("rejects invalid percent settings %o", (patch, message) => {
@@ -56,6 +57,11 @@ describe("provider pacing", () => {
     expect(isProviderPacingDirty(saved, draft)).toBe(true);
     draft.ollama.maxParallelStreams = null;
     expect(isProviderPacingDirty(saved, draft)).toBe(false);
+  });
+
+  it.each([0, 12, 100])("accepts an edited 5h reserve of %i percent", (reserve5hPct) => {
+    const saved = { ...createDefaultProviderPacing().claude, reserve5hPct: 50, hardCapPct: 100 };
+    expect(validateProviderPacing({ ...saved, reserve5hPct }, saved)).toEqual([]);
   });
 
   it("warns only when Keep free (5h) % exceeds 50 and is at most 100", () => {
@@ -80,6 +86,7 @@ describe("provider pacing panel SSR", () => {
     config.ollama.reserve5hPct = 50;
     const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={config} />);
     expect(html.match(/Keep free \(5h\) %/g)).toHaveLength(providerIds.length);
+    expect(html.match(/Keep free \(5h\) %\s*<input[^>]*min="0"[^>]*max="100"/g)).toHaveLength(providerIds.length);
     expect(html).not.toContain("5h Reserve %");
     expect(html).not.toContain('data-testid="reserve-5h-warn-claude"');
     expect(html).not.toContain('data-testid="reserve-5h-warn-gemini"');
@@ -101,14 +108,15 @@ describe("provider pacing panel SSR", () => {
     expect(html).not.toContain("provider-pacing-actions");
   });
 
-  it("allows a hold with an unchanged daemon reserve outside the editor range", () => {
+  it("allows a hold with an edited low reserve and blocks negative reserves", () => {
     const value = createDefaultProviderPacing();
-    value.codex.reserve5hPct = 12;
+    value.codex.reserve5hPct = 50;
     const draft = structuredClone(value);
     draft.claude.mode = "hold";
+    draft.codex.reserve5hPct = 12;
     const html = renderToStaticMarkup(<ProviderPacingAndInstallPanel value={value} draft={draft} />);
     expect(html).toContain('<button type="button">Apply</button>');
-    draft.codex.reserve5hPct = 11;
+    draft.codex.reserve5hPct = -1;
     expect(renderToStaticMarkup(<ProviderPacingAndInstallPanel value={value} draft={draft} />))
       .toContain('<button type="button" disabled="">Apply</button>');
   });

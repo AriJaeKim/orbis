@@ -212,7 +212,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 :root[data-design-theme="glass"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn, .fw-hc-status-pill) {
   background: color-mix(in srgb, var(--fw-surface-card, var(--bg-card)) 84%, transparent);
   border-color: color-mix(in srgb, var(--ink) 14%, transparent);
-  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: var(--fw-glass-blur, blur(14px)); backdrop-filter: var(--fw-glass-blur, blur(14px));
 }
 :root[data-design-theme="material"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn) {
   background: var(--fw-surface-card, var(--bg-card));

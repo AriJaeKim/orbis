@@ -68,7 +68,7 @@
 .provider-pacing-reserve-warn {
   margin-block: 0.5rem 0;
   font-size: 0.875rem;
-  color: var(--warn, #f5b84b);
+  color: var(--warn, currentColor);
 }
 
 .provider-pacing-errors {

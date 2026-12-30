@@ -280,6 +280,10 @@
   color: var(--muted, var(--fw-text-secondary));
 }
 
+.stack.home-pulse__provider {
+  gap: var(--fw-space-1, 4px);
+}
+
 .home-pulse__rows {
   display: flex;
   flex-direction: column;

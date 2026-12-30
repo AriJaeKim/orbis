@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { browserDaemonFetchJson } from "../../browserDaemonTransport";
 import { readCss } from "../../__tests__/readCss";
 import { DEMO_PROVIDERS, DEMO_SNAPSHOT } from "../../demo";
 import type { DashboardSnapshot } from "../../types";
@@ -11,6 +12,7 @@ import {
   formatColabReadiness,
   formatLocalLlmReadiness,
   loadHomeCockpitSignals,
+  mergePrGateSummary,
   parseDoctorLoad,
   parseFleetPeersSummary,
   parseLiveSupplement,
@@ -24,6 +26,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => false,
   invoke: vi.fn(),
 }));
+
+vi.mock("../../panelWorkbench/panelFeeds", () => ({
+  apiJson: async () => ({ memory: { used_percent: 62 } }),
+  loadApprovals: async () => [{ state: "waiting_for_input" }, { state: "approved" }],
+}));
+vi.mock("../../daemonApi", () => ({ fetchFleetPeers: async () => null }));
+vi.mock("../../browserDaemonTransport", () => ({ browserDaemonFetchJson: vi.fn() }));
 
 const ZERO_METRIC = /(>|\s)0(\.0)?(%|M| GB)?</;
 
@@ -74,6 +83,7 @@ const LIVE_SIGNALS: HomeCockpitSignals = {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
   vi.restoreAllMocks();
 });
 
@@ -172,6 +182,37 @@ describe("HomeCockpit pure parsers (fail-closed, never fake 0)", () => {
       peers: [],
       legacy: false,
     })).toBeNull();
+  });
+
+  it("preserves a failed-only gate summary without inventing queue counts", () => {
+    expect(mergePrGateSummary(null, {
+      cpuPct: null, cpuCores: null, ramPct: null, openPrCount: null,
+      gateAvailable: null, gateRunning: null, gateQueued: null, gateFailed: 2,
+    })).toEqual({
+      openPrCount: null, gateAvailable: null, gateRunning: null, gateQueued: null, gateFailed: 2,
+    });
+  });
+
+  it("loads live Tauri signals without direct browser requests", async () => {
+    const result = await loadHomeCockpitSignals({ live: true, isTauri: true, isBrowserDaemon: false });
+    expect(browserDaemonFetchJson).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      doctor: { ramPct: 62 }, pendingApprovals: 1, liveSupplement: null, colab: null, localLlm: null,
+    });
+  });
+
+  it("loads live browser signals from the supplemental daemon routes", async () => {
+    vi.mocked(browserDaemonFetchJson)
+      .mockResolvedValueOnce({ hardware: { cpu_pct: 37 } })
+      .mockResolvedValueOnce({ status: "running" })
+      .mockResolvedValueOnce({ status: "healthy" });
+    const result = await loadHomeCockpitSignals({ live: true, isTauri: false, isBrowserDaemon: true });
+    expect(vi.mocked(browserDaemonFetchJson).mock.calls.map(([request]) => request.path))
+      .toEqual(["/v1/live", "/v1/colab/status", "/v1/local-llm/status"]);
+    expect(result).toMatchObject({
+      doctor: { ramPct: 62 }, pendingApprovals: 1, liveSupplement: { cpuPct: 37 },
+      colab: { status: "running" }, localLlm: { state: "ready" },
+    });
   });
 
   it("returns empty signals immediately when not live", async () => {
