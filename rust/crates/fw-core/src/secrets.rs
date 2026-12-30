@@ -131,7 +131,7 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
         || FORBIDDEN_SUFFIXES.iter().any(|s| norm.ends_with(s))
 }
 
-fn is_basic_credential(token: &str) -> bool {
+pub(crate) fn is_basic_credential(token: &str) -> bool {
     let engine = if token.ends_with('=') {
         &STANDARD
     } else {
