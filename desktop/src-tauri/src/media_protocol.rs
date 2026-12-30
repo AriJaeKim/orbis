@@ -21,6 +21,12 @@ fn app_origin(origin: &str) -> bool {
 
 /// Only subresource loads made by the app document itself. A sandboxed frame has an opaque
 /// (`null`) origin, and a frame or navigation is never a media element.
+/// The essence of a `Content-Type`, without parameters.
+pub(crate) fn essence(content_type: &str) -> String {
+    let essence = content_type.split(';').next().unwrap_or_default();
+    essence.trim().to_ascii_lowercase()
+}
+
 fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
     let value = |name: &str| {
         request
@@ -29,8 +35,12 @@ fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
             .map(|v| v.to_str().unwrap_or(""))
     };
     if label != WINDOW
-        || value("sec-fetch-dest")
-            .is_some_and(|d| matches!(d, "iframe" | "frame" | "document" | "embed" | "object"))
+        || value("sec-fetch-dest").is_some_and(|d| {
+            !matches!(
+                d.trim().to_ascii_lowercase().as_str(),
+                "image" | "video" | "audio"
+            )
+        })
     {
         return false;
     }
@@ -46,9 +56,8 @@ fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
                 url.host_str().unwrap_or("")
             ))
         }),
-        // WebView2 always names the app on media loads. WKWebView and WebKitGTK send neither
-        // header from a custom-scheme page; the CSP keeps other documents off this scheme.
-        None => !cfg!(windows),
+        // The media elements ask in CORS mode, so every platform names the app.
+        None => false,
     }
 }
 
@@ -65,7 +74,12 @@ fn empty(status: u16) -> Response<Vec<u8>> {
 fn serve(
     label: &str,
     request: &Request<Vec<u8>>,
-    fetch: impl FnOnce(&str, &str, Option<&str>) -> Result<stream::MediaReply, DaemonClientError>,
+    fetch: impl FnOnce(
+        &str,
+        &str,
+        Option<&str>,
+        Option<&str>,
+    ) -> Result<stream::MediaReply, DaemonClientError>,
 ) -> Response<Vec<u8>> {
     if !trusted(label, request) {
         return empty(403);
@@ -84,7 +98,13 @@ fn serve(
             None => return empty(416),
         },
     };
-    let Ok(reply) = fetch(method, &target, range.as_deref()) else {
+    let if_range = request
+        .headers()
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(stream::if_range_value)
+        .filter(|_| range.is_some());
+    let Ok(reply) = fetch(method, &target, range.as_deref(), if_range) else {
         return empty(502);
     };
     match reply.status {
@@ -103,9 +123,13 @@ fn serve(
         .status(reply.status)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "private, no-store");
-    let locked = reply.header("content-type").is_some_and(|mime| {
-        mime.eq_ignore_ascii_case("image/svg+xml") || mime.eq_ignore_ascii_case("application/pdf")
-    });
+    // `trusted` already refused any origin that is not the app's own.
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    let locked = reply
+        .header("content-type")
+        .is_some_and(|mime| matches!(essence(mime).as_str(), "image/svg+xml" | "application/pdf"));
     if locked {
         response = response.header(header::CONTENT_SECURITY_POLICY, LOCKED);
     }
@@ -122,9 +146,15 @@ pub fn handle<R: Runtime>(
 ) {
     let label = context.webview_label().to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        responder.respond(serve(&label, &request, |method, target, range| {
-            daemon_client::with_local_api(|api| stream::fetch(api, method, target, range))
-        }));
+        responder.respond(serve(
+            &label,
+            &request,
+            |method, target, range, if_range| {
+                daemon_client::with_local_api(|api| {
+                    stream::fetch(api, method, target, range, if_range)
+                })
+            },
+        ));
     });
 }
 
@@ -150,10 +180,15 @@ mod tests {
         )
         .into_bytes();
         wire.extend_from_slice(body);
-        stream::parse_media_reply("GET", &wire).unwrap()
+        stream::parse_media_reply("GET", wire).unwrap()
     }
 
-    fn unused(_: &str, _: &str, _: Option<&str>) -> Result<stream::MediaReply, DaemonClientError> {
+    fn unused(
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<stream::MediaReply, DaemonClientError> {
         panic!("a refused request must not reach the daemon")
     }
 
@@ -172,6 +207,10 @@ mod tests {
             &[("referer", "http://tauri.localhost.evil.example/")],
             &[("origin", APP), ("sec-fetch-dest", "iframe")],
             &[("origin", APP), ("sec-fetch-dest", "document")],
+            &[("origin", APP), ("sec-fetch-dest", "IFrame")],
+            &[("origin", APP), ("sec-fetch-dest", "empty")],
+            &[("origin", APP), ("sec-fetch-dest", "script")],
+            &[],
         ] {
             let response = serve("main", &request("GET", url, headers), unused);
             assert_eq!(response.status(), 403, "{headers:?}");
@@ -197,7 +236,10 @@ mod tests {
                 400
             );
         }
-        assert_eq!(trusted("main", &request("GET", url, &[])), !cfg!(windows));
+        for dest in ["image", "Video", "audio"] {
+            let headers = [("origin", APP), ("sec-fetch-dest", dest)];
+            assert!(trusted("main", &request("GET", url, &headers)), "{dest}");
+        }
         for origin in APP_ORIGINS {
             assert!(trusted("main", &request("GET", url, &[("origin", origin)])));
         }
@@ -208,20 +250,25 @@ mod tests {
     #[test]
     fn media_protocol_streams_partial_content_without_credentials_or_cookies() {
         let url = "orbis-media://localhost/local?path=C%3A%2Fa%20b.mp4";
-        let headers = [("origin", APP), ("range", "bytes=10-")];
+        let headers = [
+            ("origin", APP),
+            ("range", "bytes=10-"),
+            ("if-range", "\"v1\""),
+        ];
         let response = serve(
             "main",
             &request("GET", url, &headers),
-            |method, target, range| {
+            |method, target, range, if_range| {
+                assert_eq!(if_range, Some("\"v1\""));
                 assert_eq!(
                     (method, target),
                     ("GET", "/v1/media/local?path=C%3A%2Fa%20b.mp4")
                 );
                 assert_eq!(range, Some("bytes=10-4194313"));
-                let sent = String::from_utf8(stream::request_bytes(&api(), method, target, range))
-                    .unwrap();
+                let wire = stream::request_bytes(&api(), method, target, range, if_range);
+                let sent = String::from_utf8(wire).unwrap();
                 assert!(sent.contains("Authorization: Bearer "));
-                assert!(sent.ends_with("\r\nRange: bytes=10-4194313\r\n\r\n"));
+                assert!(sent.ends_with("\r\nRange: bytes=10-4194313\r\nIf-Range: \"v1\"\r\n\r\n"));
                 Ok(reply(
                     206,
                     "Content-Type: video/mp4\r\nContent-Range: bytes 10-12/99\r\n\
@@ -243,10 +290,10 @@ mod tests {
             "authorization",
             "cross-origin-resource-policy",
             "content-security-policy",
-            "access-control-allow-origin",
         ] {
             assert_eq!(header(name), None, "{name}");
         }
+        assert_eq!(header("access-control-allow-origin"), Some(APP));
     }
 
     #[test]
@@ -255,10 +302,15 @@ mod tests {
             serve(
                 "main",
                 &request("GET", url, &[("origin", APP)]),
-                |_, _, _| result,
+                |_, _, _, _| result,
             )
         };
-        for mime in ["image/svg+xml", "application/pdf"] {
+        for mime in [
+            "image/svg+xml",
+            "application/pdf",
+            "Image/SVG+XML; charset=utf-8",
+            "application/pdf ;x=y",
+        ] {
             let head = format!("Content-Type: {mime}\r\n");
             let response = get(
                 "orbis-media://localhost/local?path=a",
@@ -300,13 +352,17 @@ mod tests {
         ] {
             assert_eq!(clamp(bad), None, "{bad}");
         }
-        let head =
-            stream::parse_media_reply("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")
-                .unwrap();
+        let head = stream::parse_media_reply(
+            "HEAD",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n".to_vec(),
+        )
+        .unwrap();
         assert_eq!(
             (head.status, head.header("content-length")),
             (200, Some("9"))
         );
-        assert!(stream::parse_media_reply("GET", b"HTTP/1.1 200 OK\r\n\r\nshort").is_err());
+        assert!(
+            stream::parse_media_reply("GET", b"HTTP/1.1 200 OK\r\n\r\nshort".to_vec()).is_err()
+        );
     }
 }

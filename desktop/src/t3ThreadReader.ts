@@ -1,6 +1,7 @@
 import type { T3ThreadResponse } from "./generated/v1-threads";
 
-export type T3Message = Pick<T3ThreadResponse["messages"][number], "message_id" | "role" | "content" | "truncated">;
+export type T3Message = Pick<T3ThreadResponse["messages"][number], "message_id" | "role" | "content" | "truncated">
+  & Partial<Pick<T3ThreadResponse["messages"][number], "attachments" | "image_refs">>;
 export interface T3ThreadPage {
   messages: T3Message[];
   /** Pass this to load the page before `messages`. */

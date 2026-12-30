@@ -4,7 +4,7 @@ use super::{
     DaemonErrorCode, LocalApi, HTTP_OK,
 };
 use fw_contract::media::ROUTE_PREVIEW_HTML_PREPARE;
-use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse, ROUTE_MEDIA_PROBE};
+use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse};
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -12,9 +12,10 @@ use std::time::Duration;
 #[path = "media_stream.rs"]
 pub(crate) mod stream;
 
-// Mirror fw-contract routes. The standalone shell does not link fw-contract.
 const ROUTE_ATTACHMENTS: &str = "/v1/attachments";
 const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
+// Spelled here so the wiring scan can trace the call; a test pins it to the contract.
+const ROUTE_MEDIA_PROBE: &str = "/v1/media/probe";
 const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 const MEDIA_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
@@ -29,8 +30,11 @@ const MAX_DATA_HEADER_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_BASE64_BYTES: usize = MAX_UPLOAD_BYTES.div_ceil(3) * 4;
 const MAX_INLINE_HTML_BYTES: usize = 2 * 1024 * 1024;
-// `source` and `srcdoc` each repeat the document, JSON escaped.
-const MAX_PREVIEW_REPLY_BYTES: usize = 26 * 1024 * 1024;
+// `source` and `srcdoc` each repeat a file of up to 25 MiB, JSON escaped.
+const MAX_PREVIEW_REPLY_BYTES: usize = 76 * 1024 * 1024;
+const ROUTE_WORKSPACE_FILE: &str = "/v1/workspace/file";
+// The daemon returns at most 128 KiB of text; escaping can grow it sixfold.
+const MAX_WORKSPACE_REPLY_BYTES: usize = 1024 * 1024;
 
 /// The status and body of any complete reply, for callers that must read a refusal themselves.
 pub(crate) fn exchange_reply(
@@ -256,26 +260,48 @@ fn image_target(kind: &str, value: &str) -> Result<String, DaemonClientError> {
         {
             Ok(T3_ATTACHMENT.replace("{id}", value))
         }
-        "local" if valid_local_path(value) => query_target(ROUTE_MEDIA_LOCAL, value),
+        "local" if valid_local_path(value) => {
+            let query = path_query(value)?;
+            let target = format!("{ROUTE_MEDIA_LOCAL}?{query}");
+            bounded(&target)?;
+            Ok(target)
+        }
         _ => Err(invalid()),
     }
 }
 
-fn query_target(route: &str, value: &str) -> Result<String, DaemonClientError> {
+fn path_query(value: &str) -> Result<String, DaemonClientError> {
     let mut url = tauri::Url::parse("http://127.0.0.1/").map_err(|_| invalid())?;
     url.query_pairs_mut().append_pair("path", value);
-    let query = url.query().ok_or_else(invalid)?.replace('+', "%20");
-    let target = format!("{route}?{query}");
+    Ok(url.query().ok_or_else(invalid)?.replace('+', "%20"))
+}
+
+fn bounded(target: &str) -> Result<(), DaemonClientError> {
     if target.len() > MAX_TARGET_BYTES {
         return Err(invalid());
     }
+    Ok(())
+}
+
+fn probe_target(value: &str) -> Result<String, DaemonClientError> {
+    if !valid_reference(value) {
+        return Err(invalid());
+    }
+    let query = path_query(value)?;
+    let target = format!("{ROUTE_MEDIA_PROBE}?{query}");
+    bounded(&target)?;
     Ok(target)
 }
 
 /// Any media reference, not only rasters. Used for downloads.
 pub(crate) fn media_target(kind: &str, value: &str) -> Result<String, DaemonClientError> {
     match kind {
-        "local" if valid_reference(value) => query_target(ROUTE_MEDIA_LOCAL, value),
+        "local" if valid_reference(value) => {
+            let query = path_query(value)?;
+            let target = format!("{ROUTE_MEDIA_LOCAL}?{query}");
+            bounded(&target)?;
+            Ok(target)
+        }
         "local" => Err(invalid()),
         _ => image_target(kind, value),
     }
@@ -300,14 +326,51 @@ pub(crate) fn protocol_target(path: &str, query: Option<&str>) -> Option<String>
         .then_some(target)
 }
 
+/// `workspace://root/rel` names a root; any other reference goes through as the path.
+fn workspace_target(value: &str) -> Result<String, DaemonClientError> {
+    if !valid_reference(value) || value.replace('\\', "/").starts_with("/v1/") {
+        return Err(invalid());
+    }
+    let (root, path) = value
+        .strip_prefix("workspace://")
+        .and_then(|rest| rest.split_once('/'))
+        .unwrap_or(("", value));
+    let mut url = tauri::Url::parse("http://127.0.0.1/").map_err(|_| invalid())?;
+    url.query_pairs_mut()
+        .append_pair("root", root)
+        .append_pair("path", path);
+    let query = url.query().ok_or_else(invalid)?.replace('+', "%20");
+    let target = format!("{ROUTE_WORKSPACE_FILE}?{query}");
+    if target.len() > MAX_TARGET_BYTES {
+        return Err(invalid());
+    }
+    Ok(target)
+}
+
+pub(crate) fn workspace_file(api: &LocalApi, value: &str) -> Result<Value, DaemonClientError> {
+    let target = workspace_target(value)?;
+    let exchange = exchange_with_stage_deadline(
+        api,
+        "GET",
+        &target,
+        None,
+        MEDIA_DEADLINE,
+        MAX_WORKSPACE_REPLY_BYTES,
+    );
+    let mut reply =
+        super::parse_object_exchange_bounded(exchange, "GET", true, MAX_WORKSPACE_REPLY_BYTES)?;
+    if !reply.get("content").is_some_and(Value::is_string) {
+        return Err(malformed());
+    }
+    reply.retain(|key, _| matches!(key.as_str(), "ok" | "content" | "binary" | "truncated"));
+    Ok(Value::Object(reply))
+}
+
 pub(crate) fn probe_media(
     api: &LocalApi,
     value: &str,
 ) -> Result<MediaProbeResponse, DaemonClientError> {
-    if !valid_reference(value) {
-        return Err(invalid());
-    }
-    let target = query_target(ROUTE_MEDIA_PROBE, value)?;
+    let target = probe_target(value)?;
     let exchange =
         exchange_with_stage_deadline(api, "GET", &target, None, MEDIA_DEADLINE, MAX_RECEIPT_BYTES);
     let reply = parse_object_exchange(exchange, "GET", true)?;

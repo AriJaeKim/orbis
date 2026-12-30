@@ -779,7 +779,7 @@ pub fn run() {
             daemon_web_prompt,
             daemon_upload_attachment,
             daemon_read_image,
-            media_ipc::daemon_probe_media, media_ipc::daemon_prepare_html_preview, media_ipc::daemon_download_media,
+            media_ipc::daemon_probe_media, media_ipc::daemon_prepare_html_preview, media_ipc::daemon_download_media, media_ipc::daemon_read_workspace_file,
             daemon_poll_events,
             daemon_close_events,
             daemon_get_toggles,

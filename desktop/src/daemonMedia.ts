@@ -3,6 +3,7 @@ import { isLiveTauri } from "./api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
 import { V1_ROUTES } from "./generated/v1-client";
 import { isObj } from "./daemonValues";
+import { MAX_PREVIEW_CHARS } from "./previewSandbox";
 
 export interface UploadedAttachment {
   upload_id: string;
@@ -140,7 +141,7 @@ export type MediaKind = "image" | "svg" | "video" | "audio" | "pdf" | "html" | "
 const KIND_EXT: ReadonlyArray<readonly [MediaKind, RegExp]> = [
   ["image", IMAGE_EXT], ["svg", /\.svg$/i], ["video", /\.(?:mp4|m4v|mov|webm)$/i],
   ["audio", /\.(?:mp3|wav|ogg|oga|opus|m4a)$/i], ["pdf", /\.pdf$/i], ["html", /\.html?$/i],
-  ["document", /\.(?:md|markdown|csv|json|diff|patch)$/i],
+  ["document", /\.(?:md|markdown|csv|tsv|json|diff|patch)$/i],
 ];
 
 export function mediaKindOf(path: string): MediaKind | null {
@@ -213,9 +214,13 @@ export async function probeDaemonMedia(path: string): Promise<MediaProbe> {
 }
 
 /** Returns the HTML source only; the caller wraps it in the desktop sandbox policy. */
-export async function prepareHtmlPreview(input: { path: string; title?: string }): Promise<string> {
-  if (!isLocalReference(input.path) || mediaKindOf(input.path) !== "html") invalidReference();
-  const body = { path: input.path, title: input.title };
+export async function prepareHtmlPreview(input: { html?: string; path?: string; title?: string }): Promise<string> {
+  const { html, path, title } = input;
+  if (html === undefined && (!path || !isLocalReference(path) || mediaKindOf(path) !== "html")) invalidReference();
+  if (html !== undefined && new TextEncoder().encode(html).length > MAX_PREVIEW_CHARS) {
+    throw { code: "invalid_input", http_status: 413, message: "Inline HTML is too large." };
+  }
+  const body = html === undefined ? { path, title } : { html, title };
   const raw: unknown = inBrowser()
     ? await browserDaemonFetchJson({ method: "POST", path: V1_ROUTES.postPreviewHtmlPrepare, body })
     : await invoke<unknown>("daemon_prepare_html_preview", body);
@@ -235,6 +240,38 @@ function clickDownload(href: string, name: string): void {
   link.remove();
 }
 
+export interface WorkspaceFile {
+  content: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+/** Text of a workspace file, redacted and size-bounded by the daemon. */
+export async function readWorkspaceFile(value: string): Promise<WorkspaceFile> {
+  if (!isLocalReference(value) || value.replace(/\\/g, "/").startsWith(MANAGED_UPLOAD_PREFIX)) invalidReference();
+  let raw: unknown;
+  if (inBrowser()) {
+    const workspace = /^workspace:\/\/([^/]+)\/(.+)$/i.exec(value);
+    const query = "root=" + encodeURIComponent(workspace?.[1] ?? "") + "&path=" + encodeURIComponent(workspace?.[2] ?? value);
+    raw = await browserDaemonFetchJson({ method: "GET", path: API_VERSION + "/workspace/file?" + query });
+  } else {
+    raw = await invoke<unknown>("daemon_read_workspace_file", { value });
+  }
+  if (!isObj(raw) || raw.ok !== true || typeof raw.content !== "string") {
+    throw { code: "malformed_response", next_action: "check_status", message: "Invalid workspace file response." };
+  }
+  return { content: raw.content, binary: raw.binary === true, truncated: raw.truncated === true };
+}
+
+export const canOpenMedia = () => !inBrowser();
+
+/** Desktop only: save a PDF to Downloads and hand it to the system viewer. */
+export async function openDaemonPdf(path: string): Promise<string> {
+  const { kind, value } = checkedMedia({ kind: "local", value: path });
+  const name = await invoke<string>("daemon_download_media", { kind, value, open: true });
+  return "Opened " + name;
+}
+
 /** Returns a short status line for the control that asked. */
 export async function downloadDaemonMedia(source: DaemonImageSource): Promise<string> {
   const { kind, value } = checkedMedia(source);
@@ -251,7 +288,8 @@ export async function downloadDaemonMedia(source: DaemonImageSource): Promise<st
 export function saveTextFile(name: string, text: string, mime: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: mime }));
   clickDownload(url, name);
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  // The click only queues the download; revoking at once can cancel it.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function isSvgMarkup(text: string): boolean {

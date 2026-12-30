@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import { isObj } from "../daemonValues";
 import { V1_CLIENT } from "../generated/v1-client";
+import { indexedImages } from "../threadTranscript";
 import { T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, type T3ThreadView } from "../t3ThreadReader";
 import { ThreadContextActions } from "./context-lifecycle/ThreadContextActions";
 import { MessageFiles, RichContent } from "./ArtifactCard";
@@ -19,7 +20,12 @@ export function parseT3Page(raw: unknown): T3ThreadPage {
   const messages = raw.messages.map((row: unknown): T3Message => {
     if (!isObj(row) || typeof row.message_id !== "string" || typeof row.role !== "string" ||
         typeof row.content !== "string") throw new Error("Invalid T3 message.");
-    return { message_id: row.message_id, role: row.role, content: row.content, truncated: row.truncated === true };
+    return {
+      message_id: row.message_id, role: row.role, content: row.content, truncated: row.truncated === true,
+      attachments: Array.isArray(row.attachments) ? row.attachments as T3Message["attachments"] : [],
+      image_refs: Array.isArray(row.image_refs)
+        ? row.image_refs.filter((ref): ref is string => typeof ref === "string") : [],
+    };
   });
   return { messages, next_before_id: typeof raw.next_before_id === "string" ? raw.next_before_id : null };
 }
@@ -42,11 +48,12 @@ const sharedReader = new T3ThreadReader(fetchPage);
 function Message({ message }: { message: T3Message }) {
   // Redact before anything parses the text, so no card or link can carry a secret.
   const text = redactLogStream(message.content);
+  const images = useMemo(() => indexedImages(message), [message]);
   return (
     <div className="fw-subagent-prose">
       <strong>{message.role}</strong>
       <RichContent text={message.truncated ? text + "…" : text} />
-      <TranscriptImages text={text} />
+      <TranscriptImages text={text} images={images} />
       <MessageFiles text={text} />
     </div>
   );

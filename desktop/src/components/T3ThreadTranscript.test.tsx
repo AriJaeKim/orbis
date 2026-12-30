@@ -1,9 +1,15 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { V1_ROUTES } from "../generated/v1-client";
 import { T3ThreadReader, type T3ThreadPage } from "../t3ThreadReader";
 import { parseT3Page, T3ThreadTranscript } from "./T3ThreadTranscript";
 
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => true,
+  invoke: async (command: string, args: { html?: string }) =>
+    command === "daemon_prepare_html_preview" ? { ok: true, sandbox: "allow-scripts", source: args.html } : null,
+}));
 vi.mock("./context-lifecycle/lifecycleClient", () => ({ changeThreadContext: vi.fn(async () => {}), formatLifecycleError: String }));
 
 afterEach(cleanup);
@@ -63,13 +69,25 @@ it("renders rich messages with cards, and redacts before anything parses them", 
   const fake = JSON.stringify({ ["api" + "_key"]: ["sk", "ant", "api03", tail].join("-") });
   const content = [
     "**done**, see [clip](media/demo.mp4)", "```csv", "a,b", "1,2", "```",
-    "```html", "<p>hi</p>", "```", "```json", fake, "```",
+    "```html-preview", "<p>hi</p>", "```", "```json", fake, "```",
   ].join("\n");
   const reader = new T3ThreadReader(async () => page(content));
   const { container } = render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
   await screen.findByRole("table");
   expect(container.querySelector(".fw-rt-strong")?.textContent).toBe("done");
   expect(container.querySelector("video")?.getAttribute("src")).toContain("media%2Fdemo.mp4");
-  expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+  await waitFor(() => expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts"));
   expect(container.textContent).not.toContain(tail);
+});
+
+it("renders the media of a message that has attachments and no text", async () => {
+  const parsed = parseT3Page({ messages: [{
+    message_id: "m1", role: "user", content: "", truncated: false,
+    attachments: [{ type: "image", id: "att-t3-1" }], image_refs: [V1_ROUTES.getIntegrationsT3AttachmentsId.replace("{id}", "att-t3-2")],
+  }] });
+  expect(parsed.messages[0].attachments).toHaveLength(1);
+  const reader = new T3ThreadReader(async () => parsed);
+  render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  const group = await screen.findByRole("group", { name: "Message images" });
+  expect(group.children).toHaveLength(2);
 });

@@ -1,22 +1,31 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { isSvgMarkup, probeDaemonMedia, saveTextFile, type MediaProbe } from "../daemonMedia";
+import {
+  canOpenMedia, isSvgMarkup, openDaemonPdf, probeDaemonMedia, readWorkspaceFile, saveTextFile,
+  type MediaProbe, type WorkspaceFile,
+} from "../daemonMedia";
 import { RichText } from "../RichText";
 import { mediaRefs, transcriptSegments, type BlockKind, type MediaRef } from "../transcriptMediaPaths";
 import { HtmlPreviewCard } from "./HtmlPreviewCard";
 import { MediaLightbox } from "./MediaLightbox";
-import { DownloadButton, fileName, MediaPlayers } from "./MediaPlayers";
+import { DownloadButton, fileName, formatSize, MediaPlayers } from "./MediaPlayers";
 import "./richMedia.css";
 
 export const CSV_MAX_ROWS = 200;
 export const CSV_MAX_COLUMNS = 24;
 const MAX_VIEW_CHARS = 200_000;
+/** Longer blocks start closed. */
+const OPEN_LINES = 30;
 
-const TITLES: Record<Exclude<BlockKind, "html" | "svg">, string> = {
-  markdown: "Markdown", csv: "CSV", json: "JSON", diff: "Diff",
+type ArtifactKind = Exclude<BlockKind, "html" | "svg">;
+
+const TITLES: Record<ArtifactKind, string> = {
+  markdown: "Markdown", csv: "CSV", tsv: "TSV", json: "JSON", diff: "Diff",
 };
+/** Kinds whose rendered view differs enough from the text to offer both. */
+const RENDERED: ReadonlySet<ArtifactKind> = new Set(["markdown", "csv", "tsv", "json"]);
 
 /** RFC 4180 quoting, bounded to the table we will actually draw. */
-export function parseCsv(text: string): { rows: string[][]; clipped: boolean } {
+export function parseCsv(text: string, delimiter = ","): { rows: string[][]; clipped: boolean } {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -40,7 +49,7 @@ export function parseCsv(text: string): { rows: string[][]; clipped: boolean } {
       else if (text[i + 1] === '"') cell += text[++i];
       else quoted = false;
     } else if (c === '"' && !cell) quoted = true;
-    else if (c === ",") endCell();
+    else if (c === delimiter) endCell();
     else if (c === "\n") endRow();
     else if (c !== "\r") cell += c;
   }
@@ -49,8 +58,8 @@ export function parseCsv(text: string): { rows: string[][]; clipped: boolean } {
   return { rows, clipped };
 }
 
-function CsvTable({ text }: { text: string }) {
-  const { rows, clipped } = useMemo(() => parseCsv(text), [text]);
+function CsvTable({ text, delimiter }: { text: string; delimiter: string }) {
+  const { rows, clipped } = useMemo(() => parseCsv(text, delimiter), [text, delimiter]);
   const [head = [], ...body] = rows;
   return (
     <div className="fw-artifact-scroll" tabIndex={0}>
@@ -79,17 +88,33 @@ function prettyJson(text: string): string {
   }
 }
 
-function ArtifactBody({ kind, content }: { kind: keyof typeof TITLES; content: string }) {
+function ArtifactBody({ kind, content }: { kind: ArtifactKind; content: string }) {
+  const [raw, setRaw] = useState(false);
   const view = content.length > MAX_VIEW_CHARS ? content.slice(0, MAX_VIEW_CHARS) + "\n…" : content;
-  if (kind === "markdown") return <RichText text={view} />;
-  if (kind === "csv") return <CsvTable text={view} />;
+  function body() {
+    if (!raw) {
+      if (kind === "markdown") return <RichText text={view} />;
+      if (kind === "csv" || kind === "tsv") return <CsvTable text={view} delimiter={kind === "tsv" ? "\t" : ","} />;
+    }
+    return (
+      <pre className="fw-artifact-scroll" tabIndex={0}>
+        <code>
+          {raw ? view : kind === "json" ? prettyJson(view)
+            : view.split("\n").map((line, i) => <span key={i} className={diffLineClass(line)}>{line + "\n"}</span>)}
+        </code>
+      </pre>
+    );
+  }
   return (
-    <pre className="fw-artifact-scroll" tabIndex={0}>
-      <code>
-        {kind === "json" ? prettyJson(view)
-          : view.split("\n").map((line, i) => <span key={i} className={diffLineClass(line)}>{line + "\n"}</span>)}
-      </code>
-    </pre>
+    <>
+      {RENDERED.has(kind) && (
+        <div className="fw-media-bar" role="group" aria-label="View">
+          <button type="button" aria-pressed={!raw} onClick={() => setRaw(false)}>Rendered</button>
+          <button type="button" aria-pressed={raw} onClick={() => setRaw(true)}>Raw</button>
+        </div>
+      )}
+      {body()}
+    </>
   );
 }
 
@@ -123,12 +148,15 @@ function CopyButton({ text, label }: { text: string; label: string }) {
   return <button type="button" onClick={() => void copy()}>{status || label}</button>;
 }
 
-const DOWNLOADS = { markdown: ["md", "text/markdown"], csv: ["csv", "text/csv"], json: ["json", "application/json"], diff: ["diff", "text/plain"] };
+const DOWNLOADS = {
+  markdown: ["md", "text/markdown"], csv: ["csv", "text/csv"], tsv: ["tsv", "text/tab-separated-values"],
+  json: ["json", "application/json"], diff: ["diff", "text/plain"],
+};
 
-export function ArtifactCard({ kind, content }: { kind: keyof typeof TITLES; content: string }) {
+export function ArtifactCard({ kind, content }: { kind: ArtifactKind; content: string }) {
   const [extension, mime] = DOWNLOADS[kind];
   return (
-    <Collapsible title={TITLES[kind]} open actions={<>
+    <Collapsible title={TITLES[kind]} open={content.split("\n", OPEN_LINES + 1).length <= OPEN_LINES} actions={<>
       <CopyButton text={content} label="Copy" />
       <button type="button" onClick={() => saveTextFile("artifact." + extension, content, mime)}>Download</button>
     </>}>
@@ -137,11 +165,60 @@ export function ArtifactCard({ kind, content }: { kind: keyof typeof TITLES; con
   );
 }
 
-function size(bytes: number): string {
-  return bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + " KiB" : (bytes / 1024 / 1024).toFixed(1) + " MiB";
+const EXTENSION_KINDS: Record<string, ArtifactKind> = {
+  md: "markdown", markdown: "markdown", csv: "csv", tsv: "tsv", json: "json", diff: "diff", patch: "diff",
+};
+
+/** Workspace text, read only when asked for. */
+function FileContents({ path }: { path: string }) {
+  const [file, setFile] = useState<WorkspaceFile | null>(null);
+  const [status, setStatus] = useState("");
+  async function read() {
+    setStatus("Reading…");
+    try {
+      setFile(await readWorkspaceFile(path));
+      setStatus("");
+    } catch {
+      setStatus("The file is unavailable.");
+    }
+  }
+  if (!file) {
+    return (
+      <>
+        <button type="button" onClick={() => void read()}>Show contents</button>
+        {status && <p role="status">{status}</p>}
+      </>
+    );
+  }
+  if (file.binary) return <p role="status">This is a binary file.</p>;
+  const kind = EXTENSION_KINDS[path.slice(path.lastIndexOf(".") + 1).toLowerCase()];
+  return (
+    <>
+      {kind ? <ArtifactBody kind={kind} content={file.content} />
+        : <pre className="fw-artifact-scroll" tabIndex={0}><code>{file.content}</code></pre>}
+      {file.truncated && <p role="note">The daemon returned only the start of this file.</p>}
+    </>
+  );
 }
 
-/** A file the page cannot read itself: metadata on request, and a download for PDF. */
+function OpenPdfButton({ path }: { path: string }) {
+  const [status, setStatus] = useState("");
+  async function open() {
+    try {
+      setStatus(await openDaemonPdf(path));
+    } catch {
+      setStatus("Open failed");
+    }
+  }
+  return (
+    <>
+      <button type="button" aria-label={"Open " + fileName(path)} onClick={() => void open()}>Open</button>
+      {status && <span role="status">{status}</span>}
+    </>
+  );
+}
+
+/** A file named in a message: closed until asked, with metadata, text or PDF actions. */
 export function FileArtifactCard({ reference }: { reference: MediaRef }) {
   const { path, line, kind } = reference;
   const [probe, setProbe] = useState<MediaProbe | null>(null);
@@ -157,18 +234,22 @@ export function FileArtifactCard({ reference }: { reference: MediaRef }) {
     }
   }
   return (
-    <Collapsible title={fileName(path) + (line ? ":" + line : "")} open={kind === "pdf"} actions={<>
+    <Collapsible title={fileName(path) + (line ? ":" + line : "")} open={false} actions={<>
       <CopyButton text={location} label="Copy path" />
-      {kind === "pdf" && <DownloadButton source={{ kind: "local", value: path }} label={fileName(path)} />}
+      {kind === "pdf" && <>
+        {canOpenMedia() && <OpenPdfButton path={path} />}
+        <DownloadButton source={{ kind: "local", value: path }} label={fileName(path)} />
+      </>}
     </>}>
       <p className="fw-artifact-path"><code>{location}</code></p>
       {probe ? (
-        <p>{[probe.mime, size(probe.bytes), probe.page_count ? probe.page_count + " pages" : "", probe.refusal_reason]
+        <p>{[probe.mime, formatSize(probe.bytes), probe.page_count ? probe.page_count + " pages" : "", probe.refusal_reason]
           .filter(Boolean).join(" · ")}</p>
       ) : (
         <button type="button" onClick={() => void details()}>Show details</button>
       )}
       {status && <p role="status">{status}</p>}
+      {kind !== "pdf" && <FileContents path={path} />}
     </Collapsible>
   );
 }
@@ -193,7 +274,9 @@ export function RichContent({ text }: { text: string }) {
     <>
       {segments.map((segment, i) => {
         if (segment.type === "text") return <RichText key={i} text={segment.text} />;
-        if (segment.block === "html") return <HtmlPreviewCard key={i} html={segment.code} />;
+        if (segment.block === "html") {
+          return <HtmlPreviewCard key={i} html={segment.code} title={segment.title} height={segment.height} />;
+        }
         if (segment.block === "svg") {
           return isSvgMarkup(segment.code) ? <SvgBlock key={i} code={segment.code} />
             : <pre key={i} className="fw-rt-pre"><code>{segment.code}</code></pre>;

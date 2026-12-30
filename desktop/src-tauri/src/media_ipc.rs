@@ -4,6 +4,7 @@ use crate::daemon_client::{DaemonClientError, DaemonErrorCode};
 use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse};
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 use tauri::Manager;
 
 const MAX_STEM_CHARS: usize = 100;
@@ -30,8 +31,15 @@ pub async fn daemon_prepare_html_preview(
     .await
 }
 
+#[tauri::command]
+pub async fn daemon_read_workspace_file(
+    value: String,
+) -> Result<serde_json::Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| media::workspace_file(api, &value)).await
+}
+
 fn extension_for(mime: &str) -> Option<&'static str> {
-    Some(match mime {
+    Some(match crate::media_protocol::essence(mime).as_str() {
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
@@ -108,12 +116,42 @@ fn save_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// Hand a saved PDF to the system's default viewer. No shell parses the path.
+fn open_with_system(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("explorer.exe");
+        // Windows file names cannot contain a quote, so this stays one argument.
+        command.raw_arg(format!("\"{}\"", path.display()));
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut command = Command::new(opener);
+        command.arg(path);
+        command
+    };
+    command.spawn().map(drop)
+}
+
+/// Only a PDF, by both the verified type and its own header, may be opened.
+fn openable_pdf(name: &str, bytes: &[u8]) -> bool {
+    name.ends_with(".pdf") && bytes.starts_with(b"%PDF-")
+}
+
 /// Save one daemon-verified media file to the Downloads folder and return its name.
 #[tauri::command]
 pub async fn daemon_download_media(
     app: tauri::AppHandle,
     kind: String,
     value: String,
+    open: Option<bool>,
 ) -> Result<String, DaemonClientError> {
     let dir = app
         .path()
@@ -124,7 +162,7 @@ pub async fn daemon_download_media(
         if kind == "local" {
             target.push_str("&download=1");
         }
-        let reply = stream::fetch(api, "GET", &target, None)?;
+        let reply = stream::fetch(api, "GET", &target, None, None)?;
         if reply.status != 200 {
             return Err(DaemonClientError::from_http_error(reply.status, &[]));
         }
@@ -132,7 +170,17 @@ pub async fn daemon_download_media(
             .header("content-type")
             .and_then(|mime| file_name(&value, mime))
             .ok_or_else(|| failed(DaemonErrorCode::MalformedResponse))?;
-        save_new(&dir, &name, &reply.body).map_err(|_| failed(DaemonErrorCode::Unconfigured))
+        let open = open == Some(true);
+        if open && !openable_pdf(&name, &reply.body) {
+            return Err(failed(DaemonErrorCode::InvalidInput));
+        }
+        let saved = save_new(&dir, &name, &reply.body)
+            .map_err(|_| failed(DaemonErrorCode::Unconfigured))?;
+        if open {
+            open_with_system(&dir.join(&saved))
+                .map_err(|_| failed(DaemonErrorCode::Unconfigured))?;
+        }
+        Ok(saved)
     })
     .await
 }
@@ -154,6 +202,10 @@ mod tests {
         assert_eq!(name("con.pdf", "application/pdf"), "_con.pdf");
         assert_eq!(name("LPT1.x.svg", "image/svg+xml"), "_LPT1.x.svg");
         assert!(file_name("a.html", "text/html").is_none());
+        assert_eq!(name("a", "Application/PDF; charset=binary"), "a.pdf");
+        assert!(openable_pdf("a.pdf", b"%PDF-1.7"));
+        assert!(!openable_pdf("a.pdf", b"MZ"));
+        assert!(!openable_pdf("a.png", b"%PDF-1.7"));
 
         let dir = std::env::temp_dir().join(format!("orbis-media-ipc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

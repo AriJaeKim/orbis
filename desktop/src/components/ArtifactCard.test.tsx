@@ -46,8 +46,51 @@ it("finds file references but not web links, fenced paths or bare words", () => 
 it("shows PDF metadata and download, and never frames the PDF", async () => {
   ipc.invoke.mockResolvedValue({ ok: true, kind: "pdf", mime: "application/pdf", bytes: 2048, filename: "a.pdf", previewable: true, page_count: 3 });
   const { container } = render(<MessageFiles text="[report](reports/a.pdf)" />);
+  expect(screen.queryByRole("button", { name: "Show details" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "a.pdf" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open a.pdf" })); });
+  expect(ipc.invoke).toHaveBeenCalledWith("daemon_download_media", { kind: "local", value: "reports/a.pdf", open: true });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show details" })); });
   expect(screen.getByText("application/pdf · 2 KiB · 3 pages")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Download a.pdf" })).toBeTruthy();
   expect(container.querySelector("iframe, object, embed")).toBeNull();
+});
+
+it("recognizes every canonical preview form and leaves plain html fences as code", () => {
+  const blocks = (text: string) => transcriptSegments(text).flatMap(s => (s.type === "block" ? [s] : []));
+  for (const lang of ["html-preview", "html-render", "orbis-visual", "orbis_html_preview", "orbis_html_render"]) {
+    expect(blocks("```" + lang + "\n<p>x</p>\n```")[0]).toMatchObject({ block: "html", code: "<p>x</p>" });
+  }
+  expect(blocks("```orbis-visual\n<p>x</p>\n```")[0].title).toBe("Orbis Visual");
+  expect(blocks("```html\n<p>x</p>\n```")).toEqual([]);
+  expect(blocks("```html\n<!-- orbis_html_preview --><p>x</p>\n```")[0].block).toBe("html");
+  expect(blocks("<!-- orbis_html_render -->\n<p>x</p>")[0].block).toBe("html");
+  const json = JSON.stringify({ orbis_html_preview: true, html: "<p>x</p>", title: " Chart ", height: 9000 });
+  for (const text of [json, "```json\n" + json + "\n```", "```\n" + json + "\n```"]) {
+    expect(blocks(text)).toEqual([{ type: "block", block: "html", code: "<p>x</p>", title: "Chart", height: 720 }]);
+  }
+  expect(mediaRefs(json)).toEqual([]);
+  expect(blocks('```json\n{"html":"<p>x</p>"}\n```')[0].block).toBe("json");
+});
+
+it("starts long blocks closed and switches a table to raw text", () => {
+  render(<ArtifactCard kind="csv" content={"a\n".repeat(31)} />);
+  expect(screen.queryByRole("table")).toBeNull();
+  cleanup();
+  const { container } = render(<ArtifactCard kind="tsv" content={"a\tb,c\n1\t2"} />);
+  expect(screen.getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["a", "b,c"]);
+  fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+  expect(container.querySelector("pre")?.textContent).toBe("a\tb,c\n1\t2");
+});
+
+it("reads a workspace text file through the daemon only when asked", async () => {
+  ipc.invoke.mockReset();
+  ipc.invoke.mockResolvedValue({ ok: true, content: "a,b\n1,2", binary: false, truncated: true });
+  render(<MessageFiles text="[data](workspace://demo/out/data.csv)" />);
+  fireEvent.click(screen.getByRole("button", { name: "data.csv" }));
+  expect(ipc.invoke).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show contents" })); });
+  expect(ipc.invoke).toHaveBeenCalledWith("daemon_read_workspace_file", { value: "workspace://demo/out/data.csv" });
+  expect(screen.getByRole("table")).toBeTruthy();
+  expect(screen.getByRole("note").textContent).toContain("only the start");
 });

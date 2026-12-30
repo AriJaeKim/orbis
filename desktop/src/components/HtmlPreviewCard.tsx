@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { isLiveTauri } from "../api";
 import { prepareHtmlPreview, saveTextFile } from "../daemonMedia";
-import { buildPreviewSrcdoc, hasScript, PREVIEW_SANDBOX } from "../previewSandbox";
+import {
+  buildPreviewSrcdoc, hasScript, MAX_FILE_PREVIEW_CHARS, MAX_PREVIEW_CHARS, previewDocument, PREVIEW_SANDBOX,
+} from "../previewSandbox";
 import { MediaModal } from "./MediaLightbox";
 import "./richMedia.css";
 
@@ -12,28 +14,42 @@ interface Props {
   /** Inline source. When absent the daemon reads `path`. */
   html?: string;
   path?: string;
+  height?: number;
 }
 
 type Loaded = { source: string; srcdoc: string } | { error: string } | null;
 
-function wrap(source: string): Loaded {
+const TOO_LARGE = "This HTML is too large to preview.";
+
+function previewError(error: unknown): string {
+  const { daemon_code: code, http_status: status } = (error ?? {}) as { daemon_code?: string; http_status?: number };
+  if (status === 413 || code === "payload_too_large") return TOO_LARGE;
+  if (code === "viewport_height_not_allowed") return "This HTML uses vh units, which previews do not allow.";
+  if (status === 400) return "The daemon refused this HTML. A preview needs an HTML document without vh units.";
+  if (status === 403) return "The daemon's file policy blocked this preview.";
+  if (status === 404) return "The HTML file was not found.";
+  return "The preview is unavailable.";
+}
+
+function wrap(source: string, shown: string, maxChars: number): Loaded {
   try {
-    return { source, srcdoc: buildPreviewSrcdoc(source) };
+    return { source: shown, srcdoc: buildPreviewSrcdoc(source, maxChars) };
   } catch {
-    return { error: "This HTML is too large to preview." };
+    return { error: TOO_LARGE };
   }
 }
 
-function PreviewFrame({ srcdoc, title, width, reload }: { srcdoc: string; title: string; width: string; reload: number }) {
+function PreviewFrame({ srcdoc, title, width, height, reload }: {
+  srcdoc: string; title: string; width: string; height?: number; reload: number;
+}) {
   // The frame gets no message bridge: nothing here listens to it.
   return (
-    <iframe key={reload} className="fw-preview-frame" style={{ width }} title={title}
+    <iframe key={reload} className="fw-preview-frame" style={{ width, height }} title={title}
       sandbox={PREVIEW_SANDBOX} referrerPolicy="no-referrer" loading="lazy" srcDoc={srcdoc} />
   );
 }
 
-export function HtmlPreviewCard({ title = "HTML preview", html, path }: Props) {
-  const inline = useMemo(() => (html === undefined ? null : wrap(html)), [html]);
+export function HtmlPreviewCard({ title = "HTML preview", html, path, height }: Props) {
   const [fetched, setFetched] = useState<Loaded>(null);
   const [view, setView] = useState<"preview" | "source">("preview");
   const [width, setWidth] = useState<(typeof WIDTHS)[number]>("100%");
@@ -42,19 +58,24 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path }: Props) {
   const [reload, setReload] = useState(0);
   const [status, setStatus] = useState("");
 
-  // eslint-disable-next-line no-restricted-syntax -- read a file-backed preview from the daemon, again on Reload.
+  // eslint-disable-next-line no-restricted-syntax -- the daemon validates every preview, again on Reload.
   useEffect(() => {
-    if (html !== undefined || !path) return;
+    if (html === undefined && !path) return;
     let cancelled = false;
     setFetched(null);
-    void prepareHtmlPreview({ path, title }).then(
-      source => { if (!cancelled) setFetched(wrap(source)); },
-      () => { if (!cancelled) setFetched({ error: "The preview is unavailable." }); },
+    const input = html === undefined ? { path, title } : { html: previewDocument(html), title };
+    void prepareHtmlPreview(input).then(
+      source => {
+        if (cancelled) return;
+        setFetched(html === undefined ? wrap(source, source, MAX_FILE_PREVIEW_CHARS)
+          : wrap(source, html, MAX_PREVIEW_CHARS));
+      },
+      error => { if (!cancelled) setFetched({ error: previewError(error) }); },
     );
     return () => { cancelled = true; };
   }, [html, path, title, reload]);
 
-  const loaded = inline ?? fetched;
+  const loaded = fetched;
   const ready = loaded && "srcdoc" in loaded ? loaded : null;
 
   async function copy() {
@@ -91,7 +112,7 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path }: Props) {
         {hasScript(ready.source) && isLiveTauri() && (
           <p className="fw-preview-note">Scripts do not run in the desktop app preview.</p>
         )}
-        <PreviewFrame srcdoc={ready.srcdoc} title={title} width={width} reload={reload} />
+        <PreviewFrame srcdoc={ready.srcdoc} title={title} width={width} height={fullscreen ? undefined : height} reload={reload} />
       </>
     );
   }

@@ -1,6 +1,8 @@
-import { useState } from "react";
-import { downloadDaemonMedia, orbisMediaUrl, type DaemonImageSource } from "../daemonMedia";
-import { MediaLightbox } from "./MediaLightbox";
+import { useEffect, useState } from "react";
+import {
+  downloadDaemonMedia, orbisMediaUrl, probeDaemonMedia, type DaemonImageSource, type MediaProbe,
+} from "../daemonMedia";
+import { MEDIA_CORS, MediaLightbox } from "./MediaLightbox";
 import "./richMedia.css";
 
 export function fileName(path: string): string {
@@ -13,6 +15,17 @@ function mediaUrl(source: DaemonImageSource): string | null {
   } catch {
     return null;
   }
+}
+
+const COLLAPSE_BYTES = 16 * 1024 * 1024;
+
+export function formatSize(bytes: number): string {
+  return bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + " KiB" : (bytes / 1024 / 1024).toFixed(1) + " MiB";
+}
+
+function formatDuration(ms: number): string {
+  const total = Math.round(ms / 1000);
+  return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
 }
 
 export function DownloadButton({ source, label }: { source: DaemonImageSource; label: string }) {
@@ -38,47 +51,91 @@ export function DownloadButton({ source, label }: { source: DaemonImageSource; l
   );
 }
 
-function Player({ kind, path }: { kind: "video" | "audio" | "svg"; path: string }) {
+type PlayerKind = "video" | "audio" | "svg";
+
+interface PlayerProps {
+  kind: PlayerKind;
+  path: string;
+  /** Several videos in one message start closed. */
+  crowded: boolean;
+  onEnlarge: () => void;
+}
+
+function Player({ kind, path, crowded, onEnlarge }: PlayerProps) {
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [open, setOpen] = useState(false);
+  const [probe, setProbe] = useState<MediaProbe | null>(null);
+  const [chosen, setChosen] = useState<boolean | null>(null);
   const source: DaemonImageSource = { kind: "local", value: path };
   const url = mediaUrl(source);
   const name = fileName(path);
+  const playable = kind !== "svg";
+
+  // eslint-disable-next-line no-restricted-syntax -- duration and size come from the daemon probe.
+  useEffect(() => {
+    if (!playable) return;
+    let cancelled = false;
+    // Badges are optional: a failed probe leaves the player as it is.
+    void probeDaemonMedia(path).then(found => { if (!cancelled) setProbe(found); }, () => {});
+    return () => { cancelled = true; };
+  }, [path, playable]);
+
   if (!url) return null;
+  const open = !playable || (chosen ?? !((kind === "video" && crowded) || (probe?.bytes ?? 0) > COLLAPSE_BYTES));
   // No referrerpolicy here: the desktop protocol identifies the app by Origin or Referer.
   const fail = () => setFailed(true);
   return (
     <figure className="fw-media">
-      {failed ? (
+      {!open ? null : failed ? (
         <button type="button" aria-label={"Retry " + name}
           onClick={() => { setFailed(false); setAttempt(attempt + 1); }}>
           Media unavailable · Retry
         </button>
       ) : kind === "video" ? (
-        <video key={attempt} src={url} controls preload="metadata" playsInline aria-label={name} onError={fail} />
+        <video key={attempt} src={url} controls preload="metadata" playsInline aria-label={name}
+          crossOrigin={MEDIA_CORS} onError={fail} />
       ) : kind === "audio" ? (
-        <audio key={attempt} src={url} controls preload="metadata" aria-label={name} onError={fail} />
+        <audio key={attempt} src={url} controls preload="metadata" aria-label={name}
+          crossOrigin={MEDIA_CORS} onError={fail} />
       ) : (
-        <button type="button" className="fw-media-zoom" aria-label={"Enlarge " + name} onClick={() => setOpen(true)}>
-          <img key={attempt} src={url} alt={name} loading="lazy" onError={fail} />
+        <button type="button" className="fw-media-zoom" aria-label={"Enlarge " + name} onClick={onEnlarge}>
+          <img key={attempt} src={url} alt={name} loading="lazy" crossOrigin={MEDIA_CORS} onError={fail} />
         </button>
       )}
       <figcaption className="fw-media-bar">
         <span className="fw-media-name">{name}</span>
+        {probe?.duration_ms ? <span className="fw-badge">{formatDuration(probe.duration_ms)}</span> : null}
+        {probe ? <span className="fw-badge">{formatSize(probe.bytes)}</span> : null}
+        {playable && (
+          <button type="button" aria-expanded={open} aria-label={(open ? "Collapse " : "Expand ") + name}
+            onClick={() => setChosen(!open)}>{open ? "Collapse" : "Expand"}</button>
+        )}
         <DownloadButton source={source} label={name} />
       </figcaption>
-      {open && <MediaLightbox src={url} alt={name} onClose={() => setOpen(false)}
-        onDownload={() => downloadDaemonMedia(source)} />}
     </figure>
   );
 }
 
-export function MediaPlayers({ items }: { items: ReadonlyArray<{ kind: "video" | "audio" | "svg"; path: string }> }) {
+export function MediaPlayers({ items }: { items: ReadonlyArray<{ kind: PlayerKind; path: string }> }) {
+  const [enlarged, setEnlarged] = useState<number | null>(null);
   if (!items.length) return null;
+  const crowded = items.filter(item => item.kind === "video").length > 1;
+  const images = items.filter(item => item.kind === "svg" && mediaUrl({ kind: "local", value: item.path }));
+  const shown = enlarged === null ? undefined : images[enlarged % images.length];
   return (
     <div role="group" aria-label="Message media">
-      {items.map(item => <Player key={item.path} {...item} />)}
+      {items.map(item => (
+        <Player key={item.path} {...item} crowded={crowded} onEnlarge={() => setEnlarged(images.indexOf(item))} />
+      ))}
+      {shown && (
+        <MediaLightbox src={mediaUrl({ kind: "local", value: shown.path })!} alt={fileName(shown.path)}
+          onClose={() => setEnlarged(null)}
+          onDownload={() => downloadDaemonMedia({ kind: "local", value: shown.path })}
+          gallery={{
+            index: enlarged!, count: images.length,
+            onStep: delta => setEnlarged(at => ((at ?? 0) + delta + images.length) % images.length),
+          }} />
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { html as dashboardHtml } from "./webDashboardFixture";
-import { buildPreviewSrcdoc, PREVIEW_CSP, PREVIEW_SANDBOX } from "./previewSandbox";
+import { buildPreviewSrcdoc, previewDocument, PREVIEW_CSP, PREVIEW_SANDBOX } from "./previewSandbox";
 
 // Behavioral containment tests for the shipping inline HTML preview sandbox in web/index.html.
 type Sandbox = {
@@ -159,4 +159,11 @@ describe("desktop preview policy", () => {
   it("refuses oversized documents", () => {
     expect(() => buildPreviewSrcdoc("x".repeat(2 * 1024 * 1024 + 1))).toThrow("too large");
   });
+});
+
+it("strips the preview marker and wraps only bare fragments", () => {
+  expect(previewDocument("<!-- orbis_html_preview -->\n<p>x</p>"))
+    .toBe('<!doctype html><html><head><meta charset="utf-8"></head><body><p>x</p></body></html>');
+  expect(previewDocument("\uFEFF<!DOCTYPE html><html></html>")).toBe("<!DOCTYPE html><html></html>");
+  expect(previewDocument("just words")).toBe("just words");
 });

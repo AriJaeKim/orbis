@@ -63,25 +63,37 @@ pub(crate) fn clamp_range(value: &str) -> Option<String> {
     (start <= end).then(|| format!("bytes={start}-{end}"))
 }
 
-/// `range` must already have passed [`clamp_range`].
+/// A validator the daemon may compare before honouring a range: visible ASCII only.
+pub(crate) fn if_range_value(value: &str) -> Option<&str> {
+    let visible = value.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+    (!value.is_empty() && value.len() <= 256 && visible).then_some(value)
+}
+
+/// `range` must already have passed [`clamp_range`], `if_range` [`if_range_value`].
 pub(crate) fn request_bytes(
     api: &LocalApi,
     method: &str,
     target: &str,
     range: Option<&str>,
+    if_range: Option<&str>,
 ) -> Vec<u8> {
     let mut request = build_request(api, method, target, None);
     if let Some(range) = range {
         request.truncate(request.len() - 2);
-        request.extend_from_slice(format!("Range: {range}\r\n\r\n").as_bytes());
+        request.extend_from_slice(format!("Range: {range}\r\n").as_bytes());
+        if let Some(validator) = if_range {
+            request.extend_from_slice(format!("If-Range: {validator}\r\n").as_bytes());
+        }
+        request.extend_from_slice(b"\r\n");
     }
     request
 }
 
 pub(crate) fn parse_media_reply(
     method: &str,
-    reply: &[u8],
+    mut wire: Vec<u8>,
 ) -> Result<MediaReply, DaemonClientError> {
+    let reply = wire.as_slice();
     let malformed = || DaemonClientError::new(DaemonErrorCode::MalformedResponse);
     let end = reply
         .windows(HEAD_END.len())
@@ -119,10 +131,13 @@ pub(crate) fn parse_media_reply(
         }
         headers.push((name, value.trim().to_owned()));
     }
+    // Drop the head in place: a full reply can be tens of mebibytes, too large to copy.
+    let start = wire.len() - body.len();
+    wire.drain(..start);
     let reply = MediaReply {
         status,
         headers,
-        body: body.to_vec(),
+        body: wire,
     };
     // A truncated download must never look complete.
     if method == "GET" && reply.header("content-length").is_none() {
@@ -136,11 +151,13 @@ pub(crate) fn fetch(
     method: &str,
     target: &str,
     range: Option<&str>,
+    if_range: Option<&str>,
 ) -> Result<MediaReply, DaemonClientError> {
     let unreachable = || DaemonClientError::new(DaemonErrorCode::Unreachable);
     let limit = MAX_HEAD_BYTES
         + HEAD_END.len()
-        + if range.is_some() {
+        // A stale If-Range makes the daemon answer with the whole file.
+        + if range.is_some() && if_range.is_none() {
             RANGE_CAP as usize
         } else {
             FULL_CAP
@@ -149,7 +166,7 @@ pub(crate) fn fetch(
     let deadline = Instant::now() + DEADLINE;
     stream
         .set_write_timeout(Some(remaining(deadline)?))
-        .and_then(|()| stream.write_all(&request_bytes(api, method, target, range)))
+        .and_then(|()| stream.write_all(&request_bytes(api, method, target, range, if_range)))
         .map_err(|_| unreachable())?;
     let mut reply = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -167,5 +184,5 @@ pub(crate) fn fetch(
             Err(_) => return Err(unreachable()),
         }
     }
-    parse_media_reply(method, &reply)
+    parse_media_reply(method, reply)
 }

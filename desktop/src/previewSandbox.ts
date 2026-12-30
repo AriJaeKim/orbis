@@ -8,13 +8,29 @@ export const PREVIEW_CSP =
 
 /** Never add allow-same-origin: the preview must keep an opaque origin. */
 export const PREVIEW_SANDBOX = "allow-scripts";
+/** Inline source cap. A file the daemon read may be larger, up to its own file limit. */
 export const MAX_PREVIEW_CHARS = 2 * 1024 * 1024;
+export const MAX_FILE_PREVIEW_CHARS = 25 * 1024 * 1024;
+
+const MARKER_PREFIX = /^\s*(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
+const FULL_DOCUMENT = /^\s*(?:<!doctype\s+html\b|<html\b)/i;
+const FRAGMENT_TAG = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
+
+/**
+ * The daemon accepts whole documents only. As in fw-mcp and the web app, drop the
+ * preview marker and wrap a bare fragment; anything else goes through to be refused.
+ */
+export function previewDocument(raw: string): string {
+  const cleaned = raw.replace(/^\uFEFF/, "").replace(MARKER_PREFIX, "");
+  if (FULL_DOCUMENT.test(cleaned) || !FRAGMENT_TAG.test(cleaned.trim())) return cleaned;
+  return `<!doctype html><html><head><meta charset="utf-8"></head><body>${cleaned}</body></html>`;
+}
 
 const AUTHOR_POLICY = 'meta[http-equiv="content-security-policy" i], meta[http-equiv="refresh" i], base';
 
 /** Parsing is inert; the result carries exactly one policy, ahead of any author content. */
-export function buildPreviewSrcdoc(raw: string): string {
-  if (raw.length > MAX_PREVIEW_CHARS) throw new Error("This HTML is too large to preview.");
+export function buildPreviewSrcdoc(raw: string, maxChars: number = MAX_PREVIEW_CHARS): string {
+  if (raw.length > maxChars) throw new Error("This HTML is too large to preview.");
   const doc = new DOMParser().parseFromString(raw.replace(/^\uFEFF/, ""), "text/html");
   doc.querySelectorAll(AUTHOR_POLICY).forEach(node => node.remove());
   doc.querySelectorAll("template").forEach(template =>

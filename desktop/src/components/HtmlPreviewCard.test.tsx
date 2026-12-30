@@ -13,8 +13,16 @@ afterEach(() => {
 
 const html = "<h1>hi</h1><script>parent.postMessage(1,'*')</script>";
 
-it("sandboxes the frame without same-origin and switches views and widths", () => {
-  const { container } = render(<HtmlPreviewCard html={html} />);
+/** The daemon accepts the document and returns it as `source`. */
+const accept = async (_command: string, args: { html?: string }) =>
+  ({ ok: true, sandbox: "allow-scripts", source: args.html });
+
+it("sandboxes the frame without same-origin and switches views and widths", async () => {
+  ipc.invoke.mockImplementation(accept);
+  const { container } = await act(async () => render(<HtmlPreviewCard html={html} />));
+  expect(ipc.invoke).toHaveBeenCalledWith("daemon_prepare_html_preview", {
+    html: expect.stringMatching(/^<!doctype html>.*<body><h1>hi<\/h1>/), title: "HTML preview",
+  });
   const frame = container.querySelector("iframe")!;
   expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
   expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
@@ -33,6 +41,29 @@ it("sandboxes the frame without same-origin and switches views and widths", () =
   fireEvent.keyDown(document, { key: "Escape" });
   fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
   expect(document.querySelector("iframe")).toBeNull();
+});
+
+it("shows nothing for inline HTML the daemon refuses, and says why", async () => {
+  for (const [error, message] of [
+    [{ daemon_code: "viewport_height_not_allowed", http_status: 400 }, "vh units"],
+    [{ http_status: 400 }, "daemon refused"],
+    [{ http_status: 413 }, "too large"],
+    [{ http_status: 403 }, "file policy"],
+    [{ code: "unreachable" }, "unavailable"],
+  ] as const) {
+    ipc.invoke.mockRejectedValue(error);
+    const { container } = await act(async () => render(<HtmlPreviewCard html="<p>x</p>" />));
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain(message);
+    cleanup();
+  }
+});
+
+it("renders a file the daemon read that is larger than the inline cap", async () => {
+  const source = "<!doctype html><html><body>" + "a".repeat(2 * 1024 * 1024) + "</body></html>";
+  ipc.invoke.mockResolvedValue({ ok: true, sandbox: "allow-scripts", source });
+  const { container } = await act(async () => render(<HtmlPreviewCard path="output/big.html" />));
+  expect(container.querySelector("iframe")!.getAttribute("srcdoc")!.length).toBeGreaterThan(2 * 1024 * 1024);
 });
 
 it("reads a file preview through the daemon, rewraps it, and reloads", async () => {

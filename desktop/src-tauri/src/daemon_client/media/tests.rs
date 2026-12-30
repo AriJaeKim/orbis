@@ -192,3 +192,27 @@ fn rejects_redirects_bad_framing_oversize_and_mislabeled_images() {
         DaemonErrorCode::Unauthorized
     );
 }
+
+#[test]
+fn workspace_reads_split_the_root_and_refuse_traversal() {
+    let target = |value| workspace_target(value).unwrap();
+    assert_eq!(
+        target("workspace://demo/src/a b.rs"),
+        "/v1/workspace/file?root=demo&path=src%2Fa%20b.rs"
+    );
+    assert_eq!(
+        target("C:/work/a&root=x.md"),
+        "/v1/workspace/file?root=&path=C%3A%2Fwork%2Fa%26root%3Dx.md"
+    );
+    for bad in ["../a.md", "/v1/uploads/att-1.md", "a.md?root=x", ""] {
+        assert!(workspace_target(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn probe_route_matches_the_contract() {
+    assert_eq!(
+        super::ROUTE_MEDIA_PROBE,
+        fw_contract::media::ROUTE_MEDIA_PROBE
+    );
+}
