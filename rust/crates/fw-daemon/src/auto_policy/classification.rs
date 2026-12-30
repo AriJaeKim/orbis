@@ -2,6 +2,7 @@
 use super::{AutoPolicy, AutoPolicyStore, ClassifyPromptResponse, RiskLevel};
 use crate::decision_model::{Decision, DecisionBackendKind};
 
+#[derive(Clone)]
 pub(crate) struct AutoClassification {
     pub response: ClassifyPromptResponse,
     /// A prediction must also respect the original category's provider restrictions.
@@ -9,7 +10,7 @@ pub(crate) struct AutoClassification {
     pub(super) backend: DecisionBackendKind,
     /// Evidence for the returned category only, never for a rejected prediction.
     pub(super) confidence: Option<f64>,
-    pub(super) fallback_reason: Option<&'static str>,
+    pub(crate) fallback_reason: Option<&'static str>,
 }
 
 impl AutoPolicy {

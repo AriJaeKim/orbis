@@ -13,11 +13,10 @@ impl SessionService {
     pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
         let key = item.map(|id| format!("refill-{id}"));
         let mut active = 0;
-        let complete = self
-            .thread_store()
-            .lock()
-            .ok()?
-            .all_delegates(
+        // Only advisory counts may run outside the session mutex. Keep
+        // item-specific duplicate and occupancy checks serialized at claim.
+        let mut scan = |store: &crate::threads::ThreadStore| {
+            store.all_delegates(
                 || true,
                 |run| {
                     if !run.state.is_terminal() {
@@ -31,8 +30,13 @@ impl SessionService {
                     }
                     true
                 },
-            )
-            .ok()?;
+            ).ok()
+        };
+        let complete = if item.is_some() {
+            scan(&*self.thread_store().lock().ok()?)?
+        } else {
+            scan(&self.read_store().ok()?)?
+        };
         complete.then_some(())?;
         self.refill_occupancy(active, false)
     }
@@ -102,8 +106,27 @@ impl Ledger {
         self.refill_planned(checks,id,admit,svc,provider,(model,effort),revision,failover,None,approve_prompt)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refill_planned(
+        &mut self,
+        checks: &mut crate::worktrees::RefillChecks,
+        id: &str,
+        admit: impl FnMut(usize, Option<&crate::toggles::ToggleState>) -> std::result::Result<(), &'static str>,
+        svc: &SessionService,
+        provider: &str,
+        (model, effort): (&str, Option<crate::dispatch_eval::EffortLevel>),
+        revision: &str,
+        failover: Option<&crate::workload_balancer::WorkloadBalancer>,
+        peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
+        approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
+    ) -> Result<&'static str> {
+        self.refill_guarded(checks, id, admit, svc, provider, (model, effort), revision,
+            failover, peer, approve_prompt, || Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refill_guarded(
         &mut self,
         checks: &mut crate::worktrees::RefillChecks,
         id: &str,
@@ -115,6 +138,7 @@ impl Ledger {
         failover: Option<&crate::workload_balancer::WorkloadBalancer>,
         peer: Option<&dyn crate::slot_refill_publisher::live::peer::PeerLaunch>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
+        check_meters: impl Fn() -> std::result::Result<(), &'static str>,
     ) -> Result<&'static str> {
         // Resolve the session directory before dialing. A writer can hold the
         // store mutex longer than the peer's header deadline. Re-read ESTOP itself
@@ -230,6 +254,10 @@ impl Ledger {
                 denied.set(Some(reason));
                 return Ok(None);
             }
+            if !svc.admission.allows_refill() {
+                denied.set(Some("draining"));
+                return Ok(None);
+            }
             let changed = tx.execute(
                 "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
                  worktree=coalesce(?,worktree), branch=coalesce(?,branch)
@@ -288,6 +316,9 @@ impl Ledger {
         let mut reserve = |phase: Phase| {
             // A failed dial or pre-write recheck is a proven non-launch.
             launch = Launch::Refused;
+            if !svc.admission.allows_refill() {
+                return Err(deny("draining"));
+            }
             if phase == Phase::Reserve && stopped() {
                 return Err(deny(crate::estop::BLOCKED));
             }
@@ -320,6 +351,11 @@ impl Ledger {
                 return Err(deny(crate::estop::BLOCKED));
             }
             if peer.is_none() || phase == Phase::BeforeWrite {
+                // Classification, replication and dialing may outlast a heartbeat.
+                check_meters().map_err(deny)?;
+                if !svc.admission.allows_refill() {
+                    return Err(deny("draining"));
+                }
                 launch = Launch::Committed;
             }
             Ok(())

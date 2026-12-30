@@ -205,17 +205,15 @@ fn list_page(db: &Connection, page: &history::ListPage) -> rusqlite::Result<Valu
         "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
          WHERE rowid=?1",
     )?;
-    let mut binding_stmt = db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-    )?;
+    let ids: Vec<_> = threads.iter().filter_map(|t| t["id"].as_str()).collect();
+    let bindings = binding::page_bindings(db, &ids)?;
     for thread in &mut threads {
         crate::host_label::stamp(thread);
         if let Some(id) = thread["id"].as_str()
-            && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
-            && let Some((provider, model)) = binding::binding(&raw)
+            && let Some(Some((provider, model))) = bindings.get(id)
         {
-            thread["provider"] = Value::String(provider);
-            thread["model"] = Value::String(model);
+            thread["provider"] = Value::String(provider.clone());
+            thread["model"] = Value::String(model.clone());
         }
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);

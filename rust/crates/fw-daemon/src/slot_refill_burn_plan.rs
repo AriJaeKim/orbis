@@ -168,6 +168,14 @@ impl Work {
     }
 }
 
+fn scan_workers(
+    svc: &SessionService,
+    within_budget: impl FnMut() -> bool,
+    accept: impl FnMut(crate::threads::DelegateRun) -> bool,
+) -> Option<bool> {
+    svc.read_store().ok()?.all_delegates(within_budget, accept).ok()
+}
+
 fn workers(dir: &Path, svc: &SessionService) -> Option<(BTreeMap<String, Work>, Vec<String>)> {
     // Only the owning ledger can identify a managed build. A matching id
     // prefix or a read-only checkout alone is never authority to cancel.
@@ -193,43 +201,39 @@ fn workers(dir: &Path, svc: &SessionService) -> Option<(BTreeMap<String, Work>, 
     }
     let mut work = BTreeMap::<String, Work>::new();
     let mut builds = vec![];
-    let lock = svc.thread_store();
-    let complete = lock
-        .lock()
-        .ok()?
-        .all_delegates(
-            || true,
-            |run| {
-                let key = super::routing::canonical_burn_provider(&run.provider);
-                let load = work.entry(key.to_owned()).or_default();
-                let terminal = run.state.is_terminal();
-                if !terminal {
-                    load.active += 1;
-                    if managed.contains(&run.id) && run.worktree.is_some() {
-                        builds.push(run.id.clone());
-                    }
+    let complete = scan_workers(
+        svc,
+        || true,
+        |run| {
+            let key = super::routing::canonical_burn_provider(&run.provider);
+            let load = work.entry(key.to_owned()).or_default();
+            let terminal = run.state.is_terminal();
+            if !terminal {
+                load.active += 1;
+                if managed.contains(&run.id) && run.worktree.is_some() {
+                    builds.push(run.id.clone());
                 }
-                let parse = |stamp: &str| {
-                    DateTime::parse_from_rfc3339(stamp)
-                        .ok()
-                        .map(|t| t.with_timezone(&Utc))
+            }
+            let parse = |stamp: &str| {
+                DateTime::parse_from_rfc3339(stamp)
+                    .ok()
+                    .map(|t| t.with_timezone(&Utc))
+            };
+            if let Some(start) = run.started_at.as_deref().and_then(parse) {
+                let stop = if terminal {
+                    parse(&run.updated_at)
+                } else {
+                    None
                 };
-                if let Some(start) = run.started_at.as_deref().and_then(parse) {
-                    let stop = if terminal {
-                        parse(&run.updated_at)
-                    } else {
-                        None
-                    };
-                    if !terminal || stop.is_some() {
-                        load.intervals.push((start, stop));
-                    }
-                } else if !terminal {
-                    load.unknown = true;
+                if !terminal || stop.is_some() {
+                    load.intervals.push((start, stop));
                 }
-                true
-            },
-        )
-        .ok()?;
+            } else if !terminal {
+                load.unknown = true;
+            }
+            true
+        },
+    )?;
     complete.then_some((work, builds))
 }
 
@@ -613,5 +617,26 @@ impl Batch {
             return Err("stream_limit");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegate_scan_releases_session_store_before_visiting_files() {
+        let root = crate::storage::tests::TempDir::new("burn-store");
+        let store = crate::threads::ThreadStore::open(root.path()).unwrap();
+        std::fs::write(root.path().join("sessions/delegates/.fw-test.tmp"), b"").unwrap();
+        let svc = SessionService::without_runner(store);
+        let mut visited = false;
+        let complete = scan_workers(&svc, || {
+            visited = true;
+            assert!(svc.thread_store().try_lock().is_ok());
+            true
+        }, |_| true);
+        assert!(visited);
+        assert_eq!(complete, Some(true));
     }
 }
