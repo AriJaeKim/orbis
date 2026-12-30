@@ -233,7 +233,7 @@
   }
   .design-theme-btn:hover { color: var(--ink); }
   .design-theme-btn[aria-pressed="true"] {
-    background: rgb(255 255 255 / 12%);
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
     color: var(--ink);
   }
 
@@ -247,16 +247,16 @@
     --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 78%, transparent);
     --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 76%, transparent);
     --fw-glass-blur: blur(18px);
-    --fw-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    --fw-glass-edge: inset 0 1px 0 color-mix(in srgb, var(--ink) 12%, transparent);
     --fw-glass-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.58);
   }
   :root[data-design-theme="glass"][data-theme="light"],
   :root[data-design-theme="glass"][data-theme-id="alabaster"] {
-    --fw-surface-card: rgba(255, 255, 255, 0.72);
-    --fw-surface-shell: rgba(245, 245, 242, 0.78);
-    --fw-surface-raised: rgba(247, 247, 244, 0.76);
-    --fw-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.88);
-    --fw-glass-shadow: 0 10px 28px -12px rgba(15, 17, 21, 0.14);
+    --fw-surface-card: color-mix(in srgb, var(--bg-card) 78%, transparent);
+    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 82%, transparent);
+    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 80%, transparent);
+    --fw-glass-edge: inset 0 1px 0 color-mix(in srgb, var(--bg-card) 88%, #ffffff);
+    --fw-glass-shadow: 0 10px 28px -12px color-mix(in srgb, var(--ink) 16%, transparent);
   }
 
   :root[data-design-theme="glass"] .panel,
@@ -337,7 +337,7 @@
   }
   :root[data-design-theme="glass"] #promptComposer .send-btn {
     background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 72%, var(--violet)));
-    color: #ffffff;
+    color: var(--accent-ink, var(--gem-accent-ink, #0b0d12));
     box-shadow: 0 6px 18px -4px color-mix(in srgb, var(--accent) 55%, transparent);
   }
 
@@ -548,7 +548,7 @@
   }
   :root[data-design-theme="instrument"] #promptComposer .send-btn {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink, var(--gem-accent-ink, #0b0d12));
     box-shadow: var(--inset-keycap);
   }
 
