@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,11 @@ class ReviewBriefTests(unittest.TestCase):
                     "from src.billing_engine import compute_invoice_total\n\n"
                     "def finalize_order(items):\n"
                     "    return compute_invoice_total(items)\n"
+                ),
+                "src/reports/monthly_invoice_summary.py": (
+                    "from src.billing_engine import compute_invoice_total\n"
+                    "total = compute_invoice_total(items)  # 円\n"
+                    "taxed = compute_invoice_total(items, tax_rate=0.1)\n"
                 ),
                 "src/large_fixture.txt": "line\n",
             },
@@ -128,6 +134,10 @@ class ReviewBriefTests(unittest.TestCase):
         self.assertEqual(first.stdout, second.stdout)
 
         packet = json.loads(first.stdout)
+        self.assertEqual(packet, review_brief.build_review_brief(
+            repo=self.repo, base=self.base_sha, head=self.r1_sha,
+        ))
+        self.assertEqual(first.stdout, json.dumps(packet, sort_keys=True, separators=(",", ":")) + "\n")
         self.assertEqual(packet["schema_version"], 1)
         self.assertEqual(packet["mode"], "full")
         self.assertEqual(packet["recommended_effort"], "high")
@@ -142,9 +152,37 @@ class ReviewBriefTests(unittest.TestCase):
         self.assertFalse(packet["diff_truncated"])
 
         caller_paths = {hit["path"] for hit in packet["callers"]}
-        self.assertEqual(caller_paths, {"src/checkout_flow.py"})
+        self.assertEqual(caller_paths, {"src/checkout_flow.py", "src/reports/monthly_invoice_summary.py"})
         caller_symbols = {hit["symbol"] for hit in packet["callers"]}
         self.assertIn("compute_invoice_total", caller_symbols)
+
+    def test_grouped_callers_preserve_order_and_bounded_diff(self):
+        packet = review_brief.build_review_brief(
+            repo=self.repo, base=self.base_sha, head=self.r1_sha,
+            max_caller_lines=6, max_diff_bytes=80,
+        )
+        expected = [(h["path"], h["line"], h["symbol"], h["text"]) for h in packet["callers"]]
+        md = review_brief.render_markdown(packet)
+        self.assertIn(f"- **Head SHA**: `{self.r1_sha}`\n", md)
+        callers, diff = md.split("## Unified Diff\n\n")
+        self.assertIn("[TRUNCATED: unified diff exceeded 80 bytes", packet["unified_diff"])
+        self.assertEqual(diff.encode(), f"```diff\n{packet['unified_diff']}```\n".encode())
+        _, rows, notice, _ = callers.split("## Discovered Callers & Importers\n\n")[1].split("\n\n")
+        self.assertEqual(notice, "_[TRUNCATED: showing 6 of 7 caller matches.]_")
+
+        actual = []
+        paths = []
+        for row in rows.splitlines():
+            if header := re.fullmatch(r"- `(.+)`", row):
+                paths.append(header[1])
+            else:
+                hit = re.fullmatch(r"  - `(\d+)` \(`(\w+)`\): `(.*)`", row)
+                self.assertIsNotNone(hit, row)
+                actual.append((paths[-1], int(hit[1]), hit[2], hit[3]))
+        self.assertEqual(paths, ["src/checkout_flow.py", "src/reports/monthly_invoice_summary.py"])
+        self.assertEqual(actual, expected)
+        flat = "\n".join(f"- `{p}:{n}` (`{s}`): `{t}`" for p, n, s, t in expected)
+        self.assertLess(len(rows.encode()), len(flat.encode()))
 
     def test_delta_r2_mode_diffs_prev_head_to_head_and_recommends_low_effort(self):
         proc = self.run_cli(

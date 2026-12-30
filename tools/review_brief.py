@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from itertools import groupby
 import json
 from pathlib import Path
 import re
@@ -419,8 +420,10 @@ def render_markdown(packet: dict[str, object]) -> str:
         lines.append(f"Symbols searched ({len(symbols)}): " + ", ".join(f"`{s}`" for s in symbols))
         lines.append("")
     if callers:
-        for hit in callers:
-            lines.append(f"- `{hit['path']}:{hit['line']}` (`{hit['symbol']}`): `{hit['text']}`")
+        for path, hits in groupby(callers, key=lambda hit: hit["path"]):
+            lines.append(f"- `{path}`")
+            for hit in hits:
+                lines.append(f"  - `{hit['line']}` (`{hit['symbol']}`): `{hit['text']}`")
         if packet["callers_truncated"]:
             lines.append(
                 f"\n_[TRUNCATED: showing {len(callers)} of {packet['callers_total_found']} "
@@ -472,7 +475,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     if args.format == "json":
-        rendered = json.dumps(packet, indent=2, sort_keys=True) + "\n"
+        rendered = json.dumps(packet, separators=(",", ":"), sort_keys=True) + "\n"
     else:
         rendered = render_markdown(packet)
 
