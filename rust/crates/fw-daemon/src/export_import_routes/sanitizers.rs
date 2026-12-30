@@ -76,13 +76,13 @@ fn scan_other_glob(
         let root_posix = path_posix(&canon_root);
         let rel = if Path::new(&normalized).is_absolute() {
             let prefix = format!("{}/", root_posix.trim_end_matches('/'));
-            if !normalized
-                .to_ascii_lowercase()
-                .starts_with(&prefix.to_ascii_lowercase())
-            {
+            let Some((base, relative)) = normalized.split_at_checked(prefix.len()) else {
+                continue;
+            };
+            if !base.eq_ignore_ascii_case(&prefix) {
                 continue;
             }
-            &normalized[prefix.len()..]
+            relative
         } else {
             normalized.as_str()
         };
@@ -249,7 +249,21 @@ fn read_text_bounded(
     }
     let mut buf = Vec::with_capacity(size.min(max_bytes));
     fh.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    // Keep lossy decoding for invalid file contents, but omit a partial
+    // character at the edge of the requested byte window.
+    let mut window = buf.as_slice();
+    if size > max_bytes {
+        if tail {
+            while let Some((0x80..=0xbf, rest)) = window.split_first() {
+                window = rest;
+            }
+        } else if let Err(err) = std::str::from_utf8(window)
+            && err.error_len().is_none()
+        {
+            window = &window[..err.valid_up_to()];
+        }
+    }
+    let mut text = String::from_utf8_lossy(window).into_owned();
     if size > max_bytes {
         if tail {
             text = format!("[... head truncated ...]\n{text}");

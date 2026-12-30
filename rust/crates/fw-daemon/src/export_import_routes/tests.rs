@@ -34,6 +34,23 @@
     }
 
     #[test]
+    fn bounded_export_omits_partial_utf8_at_either_edge() {
+        let dir = crate::storage::tests::TempDir::new("export-utf8");
+        let path = dir.path().join("notes.md");
+        let cfg = ExportImportConfig::default();
+        let mut ctr = ExportCounter::default();
+        for ch in ['é', '界', '🙂'] {
+            std::fs::write(&path, format!("a{ch}b")).unwrap();
+            for cap in 2..=ch.len_utf8() {
+                let head = read_text_bounded(&path, cap, false, &cfg, &mut ctr).unwrap();
+                let tail = read_text_bounded(&path, cap, true, &cfg, &mut ctr).unwrap();
+                assert_eq!(head, "a\n[... truncated ...]");
+                assert_eq!(tail, "[... head truncated ...]\nb");
+            }
+        }
+    }
+
+    #[test]
     fn routes_require_auth_post_method_and_no_query() {
         let (status, providers) = (json!({}), json!({}));
         let snap = Snapshot {

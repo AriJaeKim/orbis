@@ -8,6 +8,7 @@ use std::{collections::HashSet, path::Path};
 
 const MAX_CANDIDATE_THREADS_PER_TICK: usize = 32;
 const MAX_QUEUED_ROWS_PER_SCAN: i64 = 256;
+const ACTIVITY_WINDOW_ROWS: i64 = 16;
 const MAX_CHECKPOINT_ID_BYTES: usize = 256;
 
 // Keep the full sort key between ticks. An offset would skip restores when
@@ -144,28 +145,12 @@ pub(super) fn verify_candidate_still_stuck(
     if !queued_still_waiting {
         return false;
     }
-    let Some(active_payload_raw) = db
-        .query_row(
-            "SELECT payload_json \
-             FROM orchestration_v2_projection_runs \
-             WHERE run_id = ?1 AND thread_id = ?2 \
-               AND completed_at IS NULL \
-               AND status IN ('running', 'starting', 'preparing')",
-            [active_run_id, thread_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    else {
+    let Some((current_id, active_started_at_ms)) = find_active_run(db, thread_id) else {
         return false;
     };
-    let Ok(active_payload) = serde_json::from_str::<Value>(&active_payload_raw) else {
+    if current_id != active_run_id {
         return false;
-    };
-    let Some(active_started_at_ms) = parse_active_started_at_ms(&active_payload) else {
-        return false;
-    };
+    }
     if elapsed_secs(now_ms, active_started_at_ms) < config.stuck_turn_age_secs {
         return false;
     }
@@ -187,7 +172,7 @@ fn find_active_run(db: &Connection, thread_id: &str) -> Option<(String, i64)> {
              FROM orchestration_v2_projection_runs \
              WHERE thread_id = ?1 AND completed_at IS NULL \
                AND status IN ('running', 'starting', 'preparing') \
-             ORDER BY ordinal ASC LIMIT 1",
+             ORDER BY ordinal DESC, run_id DESC LIMIT 1",
             [thread_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -304,13 +289,17 @@ fn latest_activity_ms(
 ) -> rusqlite::Result<i64> {
     let mut latest = started_at_ms;
     // Fail closed if `orchestration_v2_projection_turn_items` cannot be read.
+    // A low-ordinal tool can finish after newer items. Check both bounded
+    // windows, preserving payload timestamps from the newest ordinals.
     let mut item_stmt = db.prepare(
-        "SELECT updated_at, payload_json \
-         FROM orchestration_v2_projection_turn_items \
-         WHERE run_id = ?1 \
-         ORDER BY ordinal DESC LIMIT 16",
+        "SELECT * FROM (SELECT updated_at, payload_json \
+             FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
+             ORDER BY ordinal DESC LIMIT ?2) \
+         UNION ALL SELECT * FROM (SELECT updated_at, payload_json \
+             FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
+             ORDER BY updated_at DESC, ordinal DESC LIMIT ?2)",
     )?;
-    let item_rows = item_stmt.query_map([active_run_id], |row| {
+    let item_rows = item_stmt.query_map(rusqlite::params![active_run_id, ACTIVITY_WINDOW_ROWS], |row| {
         Ok((row.get::<_, SqlValue>(0)?, row.get::<_, Option<String>>(1)?))
     })?;
     for row in item_rows {
@@ -380,7 +369,7 @@ mod tests {
     use super::*;
     use crate::t3_chat::MIN_EPOCH_MS;
     use crate::t3_chat::stuck_turn_watchdog::{
-        MS_PER_SEC, run_pass_with,
+        MS_PER_SEC, run_page_with, run_pass_with,
         tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
     };
     use serde_json::json;
@@ -431,6 +420,82 @@ mod tests {
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].thread_id, format!("mcp:launch:page-{count:03}"));
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn next_tick_recovers_stuck_thread_after_full_page_of_young_turns() {
+        let fix = Fixture::new("watchdog-next-page");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        let db = fix.db();
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?1)
+             INSERT INTO orchestration_v2_projection_threads
+             SELECT printf('mcp:launch:young-%03d', n), 'proj-1', 'Young', NULL, NULL, '{}' FROM seq",
+            [MAX_CANDIDATE_THREADS_PER_TICK as i64],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT status || thread_id, thread_id, ordinal, 'codex', 'codex', status, ?1, NULL, payload
+             FROM orchestration_v2_projection_threads CROSS JOIN
+                (SELECT 'running' status, 1 ordinal, ?2 payload UNION ALL SELECT 'queued', 2, ?3)
+             WHERE thread_id LIKE 'mcp:launch:young-%'",
+            [iso(now - 3600), json!({"startedAt": iso(now - 30)}).to_string(),
+             json!({"freshContext": true}).to_string()],
+        ).unwrap();
+        let cursor = std::sync::Mutex::default();
+        let tick = || run_page_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), || now * MS_PER_SEC, &cursor,
+            |_, _, plan, recheck| {
+                assert_eq!(plan.thread_id, THREAD_ID);
+                assert!(recheck(false));
+                ok_receipt(plan)
+            },
+        );
+        let first = tick();
+        assert_eq!(first.scanned, MAX_CANDIDATE_THREADS_PER_TICK);
+        assert_eq!(first.restarted, 0);
+        assert_eq!(tick().restarted, 1);
+    }
+
+    #[test]
+    fn newest_active_ordinal_wins_and_is_rechecked_before_restart() {
+        let fix = Fixture::new("watchdog-latest");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        for ordinal in 3..=20 {
+            fix.insert_run(&format!("run-{ordinal}"), ordinal, "running", now - 2400,
+                           json!({"startedAt": iso(now - 2400)}));
+        }
+        let report = run_pass_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), now * MS_PER_SEC,
+            |_, _, plan, recheck| {
+                assert_eq!(plan.active_run_id, "run-20");
+                assert!(recheck(false));
+                fix.insert_run("newer", 21, "starting", now, json!({"startedAt": iso(now)}));
+                assert!(!recheck(false));
+                Err(crate::t3_chat::DeliveryError::NotSendable)
+            },
+        );
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.restarted, 0);
+    }
+
+    #[test]
+    fn recently_updated_early_item_keeps_long_turn_live() {
+        let fix = Fixture::new("watchdog-late-update");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        fix.insert_turn_item("recent", "run-active", 1, now - 5);
+        for n in 2..=ACTIVITY_WINDOW_ROWS + 1 {
+            fix.insert_turn_item(&format!("old-{n}"), "run-active", n, now - 1800);
+        }
+        let report = run_pass_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), now * MS_PER_SEC,
+            |_, _, _, _| panic!("recent activity must prevent recovery"),
+        );
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.restarted, 0);
     }
 
     fn setup_completed_and_active_runs(fix: &Fixture, now_secs: i64) {
