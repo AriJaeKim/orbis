@@ -235,6 +235,26 @@ impl Model {
         Some(logits)
     }
 }
+
+// Stable single-label softmax. A sole candidate requires independent
+// sigmoid evidence, since a one-element softmax always returns one.
+pub(crate) fn best(logits: &[f32]) -> Option<(usize, f64)> {
+    if !logits.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let (index, &max) = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let max = f64::from(max);
+    let denominator = if logits.len() == 1 {
+        1.0 + (-max).exp()
+    } else {
+        logits.iter().map(|&x| (f64::from(x) - max).exp()).sum()
+    };
+    Some((index, denominator.recip()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,23 +283,4 @@ mod tests {
         }
         assert_eq!(parse_margin("0.25"), Some(0.25));
     }
-}
-
-// Stable single-label softmax. A sole candidate requires independent
-// sigmoid evidence, since a one-element softmax always returns one.
-pub(crate) fn best(logits: &[f32]) -> Option<(usize, f64)> {
-    if !logits.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let (index, &max) = logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))?;
-    let max = f64::from(max);
-    let denominator = if logits.len() == 1 {
-        1.0 + (-max).exp()
-    } else {
-        logits.iter().map(|&x| (f64::from(x) - max).exp()).sum()
-    };
-    Some((index, denominator.recip()))
 }
