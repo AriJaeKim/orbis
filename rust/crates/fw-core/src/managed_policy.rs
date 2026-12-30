@@ -230,10 +230,11 @@ fn is_provider_id(id: &str) -> bool {
 }
 
 fn is_https_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.len() >= HTTPS_PREFIX.len()
-        && trimmed[..HTTPS_PREFIX.len()].eq_ignore_ascii_case(HTTPS_PREFIX)
-        && trimmed[HTTPS_PREFIX.len()..]
+    let Some((scheme, rest)) = url.trim().split_at_checked(HTTPS_PREFIX.len()) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case(HTTPS_PREFIX)
+        && rest
             .chars()
             .next()
             .is_some_and(|c| !c.is_whitespace() && c != '/')
@@ -575,6 +576,9 @@ mod tests {
             "ftp://x",
             "https:// x",
             "https:///x",
+            "https:/é",
+            "https:/界",
+            "https:/🙂",
         ] {
             let text = format!(
                 r#"{{"schema_version":1,"organization":"X","limits":{{"updates":{{"mode":"auto","feed_url":"{url}"}}}}}}"#
