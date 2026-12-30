@@ -76,7 +76,8 @@ impl ThreadProfile {
     /// The context saved in this bookmark may already have been cleared.
     pub(crate) fn may_have_reset(&self, sha: Option<&str>) -> bool {
         self.pending_t3_context.as_ref().is_some_and(|p| {
-            p.bookmark_sha256.is_none() && p.prior_bookmark_sha256.as_deref() == sha
+            (p.bookmark_sha256.is_none() || p.deferred_summary.is_some())
+                && p.prior_bookmark_sha256.as_deref() == sha
         })
     }
 

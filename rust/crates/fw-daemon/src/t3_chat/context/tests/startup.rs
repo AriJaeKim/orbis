@@ -1,5 +1,94 @@
 use super::*;
 
+fn queued_restore(now: DateTime<Utc>) -> (TempDir, Connection, Mutex<ThreadStore>) {
+    let (dir, db, threads) = lost_setup();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let mut result = response(ThreadContextAction::ClearAndRestore);
+    let queued = start_with(dir.path(), &threads, &key, &mut result, now, |_, _| {
+        let mut data = started();
+        data["status"] = json!("queued");
+        Ok(data)
+    });
+    assert_eq!(queued.unwrap_err().status, 409);
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('mcp:1','queued',NULL,'r:1','{}',2)",
+    )
+    .unwrap();
+    (dir, db, threads)
+}
+
+#[test]
+fn terminal_restore_with_start_or_output_withholds_prior_bookmark() {
+    for status in ["failed", "cancelled", "interrupted", "rolled_back"] {
+        for output in [false, true] {
+            let (dir, db, threads) = queued_restore(stale());
+            db.execute(
+                "UPDATE orchestration_v2_projection_runs SET status=?1,completed_at=4,
+                 payload_json=CASE WHEN ?2 THEN '{}' ELSE json_object('startedAt',3) END",
+                params![status, output],
+            )
+            .unwrap();
+            if output {
+                db.execute_batch(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES
+                     ('m3','mcp:1','assistant',3,json_object('text','partial'),'r:1')",
+                )
+                .unwrap();
+            }
+            assert_unconfirmed(&dir, &threads);
+        }
+    }
+}
+
+#[test]
+fn expired_restore_publishes_deferred_handoff_on_late_completion() {
+    let now = Utc::now() - chrono::Duration::minutes(15);
+    let (dir, db, threads) = queued_restore(now);
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let pending = store
+        .thread_profile(&key)
+        .unwrap()
+        .pending_t3_context
+        .unwrap();
+    assert!(pending.deferred_summary.is_some());
+    assert_unconfirmed(&dir, &threads);
+    assert_eq!(
+        store.thread_profile(&key).unwrap().pending_t3_context,
+        Some(pending.clone())
+    );
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=4",
+    )
+    .unwrap();
+    let sent = export(&dir).unwrap();
+    assert_eq!(sent.handoff_summary, "> recent work");
+    assert_eq!(sent.bookmark_sha256, pending.bookmark_sha256);
+    let profile = store.thread_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    assert_eq!(profile.runtime.last_restore_sha, sent.bookmark_sha256);
+}
+
+#[test]
+fn stuck_turn_watchdog_treats_pending_restore_prior_bookmark_as_missing() {
+    use crate::t3_chat::stuck_turn_watchdog::{BookmarkStatus, WatchdogConfig, classify_bookmark};
+    let (_dir, _db, threads) = queued_restore(Utc::now());
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let (mut profile, saved) = threads
+        .lock()
+        .unwrap()
+        .load_bookmark_with_profile(&key)
+        .unwrap();
+    let saved = saved.unwrap();
+    let now = Utc::now().timestamp_millis();
+    let classify = |p: &crate::threads::profile::ThreadProfile| {
+        classify_bookmark(&saved, p, 0, now, WatchdogConfig::default())
+    };
+    assert_eq!(classify(&profile), BookmarkStatus::Missing);
+    profile.pending_t3_context = None;
+    assert!(matches!(classify(&profile), BookmarkStatus::Fresh { .. }));
+}
+
 #[test]
 fn pre_start_receipts_preserve_the_prior_bookmark_until_confirmed() {
     for action in [
