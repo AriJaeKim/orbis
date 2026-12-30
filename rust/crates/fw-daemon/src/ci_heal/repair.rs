@@ -443,23 +443,17 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 
 fn is_test_path(normalized: &str) -> bool {
     let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
-    normalized.starts_with("tests/")
-        || normalized.contains("/tests/")
-        || normalized == "tests.rs"
-        || normalized.ends_with("/tests.rs")
-        || normalized.ends_with("_test.rs")
-        || normalized.ends_with("_tests.rs")
-        || normalized.ends_with("_test.py")
-        || file_name.starts_with("test_") && file_name.ends_with(".py")
+    normalized.starts_with("tests/") || normalized.contains("/tests/")
+        || normalized.starts_with("__tests__/") || normalized.contains("/__tests__/")
+        || normalized == "tests.rs" || normalized.ends_with("/tests.rs")
+        || normalized.ends_with("_test.rs") || normalized.ends_with("_tests.rs")
+        || normalized.ends_with("_test.py") || (file_name.starts_with("test_") && file_name.ends_with(".py"))
         || normalized.ends_with("_test.go")
-        || normalized.ends_with(".test.ts")
-        || normalized.ends_with(".test.tsx")
-        || normalized.ends_with(".spec.ts")
-        || normalized.ends_with(".spec.tsx")
-        || normalized.ends_with(".test.js")
-        || normalized.ends_with(".test.jsx")
-        || normalized.ends_with(".spec.js")
-        || normalized.ends_with(".spec.jsx")
+        || [".test.", ".spec."].iter().any(|mid| {
+            ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+                .iter()
+                .any(|ext| normalized.ends_with(&format!("{mid}{ext}")))
+        })
 }
 
 fn is_js_ts_test_path(normalized: &str) -> bool {
@@ -566,17 +560,20 @@ fn line_has_forbidden_merge(lower: &str) -> bool {
     }
     let neon_merge = concat!("neon_", "merge.py");
     if lower.contains(neon_merge) {
-        // Strip trailing comments only when neon_merge.py also appears before them;
-        // otherwise fail closed (blocks raw strings, quoted `#`, and ` //` before code).
-        // Require `--dry-run` in EVERY command segment invoking the helper.
-        let before_comment = lower
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split(" //")
-            .next()
-            .unwrap_or("");
-        if !before_comment.contains(neon_merge) {
+        // Strip trailing comments only when `neon_merge.py` appears exclusively before them;
+        // if `#` or ` //` is followed by another `neon_merge.py`, fail closed.
+        let (before_hash, after_hash) = match lower.split_once('#') {
+            Some((before, after)) => (before, Some(after)),
+            None => (lower, None),
+        };
+        let (before_comment, after_slashes) = match before_hash.split_once(" //") {
+            Some((before, after)) => (before, Some(after)),
+            None => (before_hash, None),
+        };
+        if !before_comment.contains(neon_merge)
+            || after_hash.is_some_and(|s| s.contains(neon_merge))
+            || after_slashes.is_some_and(|s| s.contains(neon_merge))
+        {
             return true;
         }
         return before_comment
@@ -605,6 +602,31 @@ fn is_test_definition_line(trimmed: &str) -> bool {
         || trimmed.starts_with("test(")
 }
 
+fn is_test_deletion_line(trimmed: &str) -> bool {
+    is_test_definition_line(trimmed) || trimmed.starts_with("#[test_case(")
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let mut parts = rest[..rest.find(" @@")?].split_whitespace();
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((
+        parse_count(parts.next()?.strip_prefix('-')?)?,
+        parse_count(parts.next()?.strip_prefix('+')?)?,
+    ))
+}
+
 /// Validate proposed repair file paths and unified diff text against [`RepairSafetyPolicy`].
 /// Enforces: no `.github/workflows/` edits, no file-size cap raises, no `..` path
 /// traversal, no test deletions or skips, and no merge command invocations.
@@ -624,6 +646,7 @@ pub fn validate_repair_diff(
     let mut current_new_path: Option<String> = None;
     let mut rename_from_path: Option<String> = None;
     let mut in_hunk = false;
+    let mut hunk_remaining: Option<(usize, usize)> = None;
     let mut test_counts: std::collections::BTreeMap<String, (usize, usize)> =
         std::collections::BTreeMap::new();
 
@@ -633,6 +656,7 @@ pub fn validate_repair_diff(
             current_new_path = Some(check_forbidden_path(&b_path)?);
             rename_from_path = None;
             in_hunk = false;
+            hunk_remaining = None;
             continue;
         }
         if !in_hunk {
@@ -697,7 +721,13 @@ pub fn validate_repair_diff(
             }
         }
         if line.starts_with("@@ ") {
-            in_hunk = true;
+            hunk_remaining = parse_hunk_counts(line);
+            if hunk_remaining == Some((0, 0)) {
+                in_hunk = false;
+                hunk_remaining = None;
+            } else {
+                in_hunk = true;
+            }
             continue;
         }
         let active_path = current_new_path
@@ -706,6 +736,9 @@ pub fn validate_repair_diff(
             .or(fallback_path.as_deref())
             .unwrap_or("<diff>");
         if let Some(added) = line.strip_prefix('+') {
+            if let Some((_, new_rem)) = hunk_remaining.as_mut() {
+                *new_rem = new_rem.saturating_sub(1);
+            }
             let lower = added.to_ascii_lowercase();
             if line_has_test_skip(&lower, active_path) {
                 return Err(RepairPolicyViolation::TestSkipForbidden {
@@ -728,10 +761,22 @@ pub fn validate_repair_diff(
             if is_test_definition_line(added.trim()) {
                 test_counts.entry(active_path.to_owned()).or_default().1 += 1;
             }
-        } else if let Some(removed) = line.strip_prefix('-')
-            && is_test_definition_line(removed.trim())
+        } else if let Some(removed) = line.strip_prefix('-') {
+            if let Some((old_rem, _)) = hunk_remaining.as_mut() {
+                *old_rem = old_rem.saturating_sub(1);
+            }
+            if is_test_deletion_line(removed.trim()) {
+                test_counts.entry(active_path.to_owned()).or_default().0 += 1;
+            }
+        } else if line.starts_with(' ')
+            && let Some((old_rem, new_rem)) = hunk_remaining.as_mut()
         {
-            test_counts.entry(active_path.to_owned()).or_default().0 += 1;
+            *old_rem = old_rem.saturating_sub(1);
+            *new_rem = new_rem.saturating_sub(1);
+        }
+        if hunk_remaining == Some((0, 0)) {
+            in_hunk = false;
+            hunk_remaining = None;
         }
     }
 

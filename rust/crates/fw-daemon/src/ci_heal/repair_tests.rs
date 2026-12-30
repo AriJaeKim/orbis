@@ -488,4 +488,100 @@ mod suite {
                                    rename to tests/b.rs\n";
         assert!(validate_repair_diff(&[], rename_test_to_test).is_ok());
     }
+
+    #[test]
+    fn repair_safety_policy_r2_merge_after_comment_markers() {
+        for line in [
+            concat!(
+                "+python ",
+                "neon_",
+                "merge.py 1 --dry-run; echo '#'; python ",
+                "neon_",
+                "merge.py 2 --base dev\n"
+            ),
+            concat!(
+                "+run(\"",
+                "neon_",
+                "merge.py 1 --dry-run\"); x = 4 // 2; run(\"",
+                "neon_",
+                "merge.py 2\")\n"
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], line),
+                    Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+                ),
+                "expected merge block for {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repair_safety_policy_r2_plain_multifile_hunk_exit_and_test_paths() {
+        let plain_wf = "--- a/src/a.rs\n\
+                        +++ b/src/a.rs\n\
+                        @@ -1 +1 @@\n\
+                        -let x = 1;\n\
+                        +let x = 2;\n\
+                        --- a/.github/workflows/ci.yml\n\
+                        +++ b/.github/workflows/ci.yml\n\
+                        @@ -1,1 +1,1 @@\n\
+                        -run: cargo test\n\
+                        +run: true\n";
+        assert!(matches!(
+            validate_repair_diff(&[], plain_wf),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+
+        let plain_del = concat!(
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " let a = 1;\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "--- a/tests/x.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-fn helper() {}\n",
+        );
+        assert!(matches!(
+            validate_repair_diff(&[], plain_del),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Deleting a `#[test_case(...)]` is caught while adding one cannot mask `#[test]`.
+        let del_test_case = "--- a/tests/math.rs\n\
+                             +++ b/tests/math.rs\n\
+                             @@ -1,1 +0,0 @@\n\
+                             -#[test_case(1)]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], del_test_case),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Extended JS/TS test path patterns and `__tests__/`.
+        for path in [
+            "src/a.test.mjs",
+            "src/a.test.cjs",
+            "src/a.test.mts",
+            "src/a.test.cts",
+            "src/a.spec.mjs",
+            "src/a.spec.cjs",
+            "src/a.spec.mts",
+            "src/a.spec.cts",
+            "__tests__/a.js",
+            "pkg/__tests__/b.ts",
+        ] {
+            let del = format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\n");
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], &del),
+                    Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+                ),
+                "expected deletion block for {path}"
+            );
+        }
+    }
 }
