@@ -181,3 +181,10 @@ describe("daemon media", () => {
     await result;
   });
 });
+
+it("detects SVG markup behind comments without backtracking blowup", async () => {
+  const { isSvgMarkup } = await import("./daemonMedia");
+  expect(isSvgMarkup('<?xml version="1.0"?><!-- a - b --><!---->\n<!DOCTYPE svg><svg>')).toBe(true);
+  expect(isSvgMarkup("<!-- <svg> --><p>")).toBe(false);
+  expect(isSvgMarkup("<!--" + "--><!--".repeat(5000))).toBe(false);
+});

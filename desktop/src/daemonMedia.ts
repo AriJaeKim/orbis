@@ -255,5 +255,5 @@ export function saveTextFile(name: string, text: string, mime: string): void {
 }
 
 export function isSvgMarkup(text: string): boolean {
-  return /^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+svg[^>]*>\s*)?<svg[\s>/]/i.test(text);
+  return /^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--(?:[^-]|-(?!->))*-->\s*)*(?:<!doctype\s+svg[^>]*>\s*)?<svg[\s>/]/i.test(text);
 }
