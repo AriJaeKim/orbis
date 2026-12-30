@@ -64,7 +64,7 @@ impl AutoPolicy {
         let mut matched_rules = Vec::new();
         let mut requires_action_confirmation = false;
         for rule in &self.high_risk_rules {
-            if rule.matches(risk_lower, &paths_lower) {
+            if rule.matches((risk_text, risk_lower), touched_paths, &paths_lower) {
                 matched_rules.push(rule.id.clone());
                 if rule.action == RiskAction::EscalateAndConfirm {
                     requires_action_confirmation = true;

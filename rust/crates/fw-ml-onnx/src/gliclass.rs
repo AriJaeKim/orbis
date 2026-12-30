@@ -113,6 +113,11 @@ impl Model {
         model_pin: Option<[u8; 32]>,
         tokenizer_pin: Option<[u8; 32]>,
     ) -> Option<Self> {
+        let min_margin = match std::env::var("FW_GLICLASS_MIN_MARGIN") {
+            Ok(raw) => parse_margin(&raw)?,
+            Err(std::env::VarError::NotPresent) => DEFAULT_MIN_MARGIN_PROBABILITY,
+            Err(_) => return None,
+        };
         let runtime = PathBuf::from(std::env::var_os("ORT_DYLIB_PATH")?);
         if !local_path(root) || !local_path(&runtime) {
             return None;
@@ -137,11 +142,7 @@ impl Model {
             .ok()?;
         Some(Self {
             tokenizer,
-            min_margin: match std::env::var("FW_GLICLASS_MIN_MARGIN") {
-                Ok(raw) => parse_margin(&raw)?,
-                Err(std::env::VarError::NotPresent) => DEFAULT_MIN_MARGIN_PROBABILITY,
-                Err(_) => return None,
-            },
+            min_margin,
             scorer: Scorer::Ort(Mutex::new(session)),
         })
     }

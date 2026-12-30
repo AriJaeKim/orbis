@@ -453,13 +453,18 @@ mod calibration;
     #[test]
     fn builtin_ambiguous_words_match_whole_words_and_skip_engineering_contracts() {
         let policy = AutoPolicy::default();
+        for prompt in ["Inspect TokenStore.rs", "tokenCache", "APITokenStore"] {
+            let result = policy.classify_risk_text(prompt, prompt, &[]);
+            assert_eq!(result.risk_level, RiskLevel::High, "{prompt}");
+            assert!(result.matched_rules.iter().any(|id| id == "coder_secrets"));
+        }
         // Saved policies and defaults both still list the bare words.
         for word in ["ach", "contract", "patient"] {
             assert!(policy.high_risk_rules.iter().any(|r| r.patterns.iter().any(|p| p == word)));
         }
         let risk = |prompt: &str| policy.classify_risk_text(prompt, prompt, &[]).risk_level;
         for prompt in [
-            "Train a tokenizer", "contractor schedule", "achieve the goal", "Reach each cache", "Document the API contract",
+            "Train a tokenizer", "Inspect tokenization", "TokenizerCache", "contractor schedule", "achieve the goal", "Reach each cache", "Document the API contract",
             "contract tests for the parser", "impatient record player",
             "design contracts between modules", "document the type contract",
             "change the interface contract", "version the data contract",

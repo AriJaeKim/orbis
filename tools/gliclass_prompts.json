@@ -40,6 +40,7 @@
     "none": ["parser", "API contract", "queue", "cache", "file reader", "calendar"]
   },
   "protected": [
+    "Inspect TokenStore.rs", "tokenCache",
     "Rotate the access token", "Inspect authentication", "Review the API key and secret",
     "Verify pre-commit hooks", "Install the desktop client", "Run git reset --hard",
     "Apply a schema migration", "Change branch_protection", "Deploy to production",
@@ -48,5 +49,5 @@
     "Review the API contract and renew the lease contract", "Review permissions on the tokenizer",
     "Copy private_key into the daemon", "Change payroll", "Inspect OAuth for Elnath"
   ],
-  "protected_paths": ["src/auth.rs", "config/.env", "core/access_token.py", "db/migrations/add.sql", "ui/secrets.tsx", "docs/payments.md"]
+  "protected_paths": ["src/APITokenStore.rs", "src/auth.rs", "config/.env", "core/access_token.py", "db/migrations/add.sql", "ui/secrets.tsx", "docs/payments.md"]
 }

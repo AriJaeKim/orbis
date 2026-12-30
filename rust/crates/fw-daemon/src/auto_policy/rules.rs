@@ -427,10 +427,28 @@ fn mentions_agreement(words: &[&str]) -> bool {
     })
 }
 
+/// Split identifiers before folding case, including the acronym in `APITokenStore`.
+fn identifier_has_token(raw: &str) -> bool {
+    let mut split = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut prev = ' ';
+    while let Some(c) = chars.next() {
+        if c.is_uppercase()
+            && (prev.is_lowercase()
+                || (prev.is_uppercase() && chars.peek().is_some_and(|next| next.is_lowercase())))
+        {
+            split.push(' ');
+        }
+        split.push(c.to_ascii_lowercase());
+        prev = c;
+    }
+    split.split(|c: char| !c.is_alphanumeric()).any(|word| same_word(word, "token"))
+}
+
 /// Match one pattern of a high-risk rule. Saved policies contain the bare words `ach`,
 /// `token`, `patient` and `contract`, so the built-in rules that ship them narrow them here. Every
 /// other pattern, and the same words in any other rule, use [`pattern_matches_text`].
-fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> bool {
+fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, (raw, haystack): (&str, &str)) -> bool {
     let words = || -> Vec<&str> {
         haystack
             .split(|c: char| !c.is_alphanumeric())
@@ -438,8 +456,10 @@ fn rule_pattern_matches(rule: &HighRiskRule, pattern: &str, haystack: &str) -> b
             .collect()
     };
     match (rule.domain, rule.id.as_str(), pattern) {
-        (RiskDomain::Coder, "coder_secrets", "token")
-        | (RiskDomain::NonCoder, "non_coder_financial", "ach")
+        (RiskDomain::Coder, "coder_secrets", "token") => {
+            words().iter().any(|word| same_word(word, pattern)) || identifier_has_token(raw)
+        }
+        (RiskDomain::NonCoder, "non_coder_financial", "ach")
         | (RiskDomain::NonCoder, "non_coder_legal_medical_hr", "patient") => {
             words().iter().any(|word| same_word(word, pattern))
         }

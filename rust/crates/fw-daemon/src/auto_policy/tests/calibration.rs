@@ -83,6 +83,7 @@ fn gliclass_calibration_corpus() {
     ) {
         assert!(seen.insert((prompt.to_owned(), paths.clone())));
         let c = policy.classify_for_auto(Some(&store), prompt, &paths);
+        assert_eq!(c.response.risk_level, RiskLevel::High, "{prompt} {paths:?}");
         if store.model.get().is_some()
             || c.fallback_reason != Some("high_risk_policy")
             || c.response.suggested_category != CATEGORY_HIGH_RISK_SENSITIVE
