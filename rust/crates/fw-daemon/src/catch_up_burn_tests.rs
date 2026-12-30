@@ -40,7 +40,7 @@ fn assert_routes(s: &Value, now: DateTime<Utc>, expected: ProviderKind) {
         now,
     )
     .unwrap();
-    assert_eq!(choice.0, expected.as_str());
+    assert_eq!(choice.provider, expected);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn under_pace_prioritizes_catch_up_and_respects_host_pressure() {
             now,
         )
         .unwrap()
-        .0
+        .provider.as_str()
     };
     assert_eq!(pick(&t), "claude");
     t.provider_pacing.get_mut("claude").unwrap().hard_cap_pct = Some(55.0);
@@ -163,7 +163,7 @@ fn pick(s: &Value, policy: Option<&crate::auto_router::AutoRoutePolicy>, now: Da
         now,
     )
     .unwrap()
-    .0
+    .provider.as_str().to_owned()
 }
 
 /// Claude at `claude_used` and Codex 5 points behind pace, both in Catch Up.

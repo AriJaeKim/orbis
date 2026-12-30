@@ -312,11 +312,11 @@ impl HarnessPromptExecutor {
     pub(crate) fn preferred_text_delegate(
         &self,
         policy: &AutoRoutePolicy,
-        eligible: impl Fn(&str) -> bool,
+        eligible: impl Fn(&str, &str) -> bool,
     ) -> Option<(&'static str, Self, String)> {
         self.ordered_loopback_candidates("auto", None, Some(policy))
             .into_iter()
-            .filter(|ep| eligible(&ep.provider))
+            .filter(|ep| eligible(&ep.provider, &ep.model))
             .find_map(|ep| {
                 let provider = match ep.provider.as_str() {
                     "qwen4" | "bonsai" if self.local_concurrency.is_available_with_limit(
@@ -330,9 +330,14 @@ impl HarnessPromptExecutor {
             })
     }
 
-    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+    pub(crate) fn delegate_endpoint(
+        &self,
+        provider: &str,
+        requested: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<(Self, String)> {
         self.loopback_endpoints.iter()
-            .filter(|ep| ep.provider == provider)
+            .filter(|ep| ep.provider == provider && requested.is_none_or(|id| id == ep.model) && allowed(&ep.model))
             .find_map(|ep| self.pin_delegate_endpoint(ep))
     }
 

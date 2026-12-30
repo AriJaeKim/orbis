@@ -61,6 +61,21 @@ mod schedule_compute_tests {
     }
 
     #[test]
+    fn observe_skips_a_live_qwen_endpoint_omitted_from_the_provider_catalog() {
+        let harness = (*delegate_executor(true, true)).clone();
+        let mut d = dispatcher(Arc::new(harness.clone())).with_cloud_fallback_snapshot(Arc::new(|| {
+            let (status, mut providers) = cloud_snapshot_for_test()()?;
+            providers["qwen4"] = json!({"models":["different-local"]});
+            Some((status, providers))
+        }));
+        d.executor = SchedulePromptExecutor::Harness(harness);
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Summarize the supplied text".into();
+        run.compute = Some(ComputeContext { phase: Phase::Observe, ..Default::default() });
+        assert!(d.dispatch(&run).unwrap().starts_with("[colab/"));
+    }
+
+    #[test]
     fn unknown_ram_skips_local_and_risk_classification_overrides_observe() {
         let cli = Arc::new(MockCliPromptRunner::new("answer"));
         let harness = (*delegate_executor(true, true))
@@ -103,6 +118,147 @@ mod schedule_compute_tests {
         run.compute.as_mut().unwrap().stall_count = 2;
         assert_eq!(d.dispatch(&run).unwrap_err(), "replan_required");
         assert!(cli.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduled_astra_admits_only_the_requested_model_and_trigger_effort() {
+        let astra = "gpt-6.3-astra";
+        for (models, build, rescue) in [
+            (json!(["gpt-6.2-sol"]), false, false),
+            (json!([astra]), true, true),
+            (json!([{"id":astra, "enabled":false}, "gpt-6.2-sol"]), false, false),
+            (json!([{"id":astra, "supported_effort_levels":["high"]}]), true, false),
+            (json!([{"id":astra, "supported_effort_levels":["low"]}]), false, true),
+        ] {
+            let exec = Arc::new(StubPromptExecutor::new("done"));
+            let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(move || {
+                let (status, mut providers) = cloud_snapshot_for_test()()?;
+                providers["codex"]["models"] = models.clone();
+                Some((status, providers))
+            }));
+            for (phase, stall_count, effort, allowed) in [
+                (Phase::Build, 0, "high", build),
+                (Phase::Observe, 1, "low", rescue),
+            ] {
+                let mut run = schedule_run_for_fallback_test();
+                run.compute = Some(ComputeContext { phase, stall_count, ..Default::default() });
+                let result = d.dispatch(&run);
+                let mut calls = exec.recorded.lock().unwrap();
+                if allowed {
+                    assert_eq!(result.unwrap(), "[codex/gpt-6.3-astra] done");
+                    assert_eq!(calls.pop().unwrap().effort.as_deref(), Some(effort));
+                } else {
+                    assert_eq!(result.unwrap_err(), "astra_unavailable");
+                }
+                assert!(calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_provider_only_pin_resolves_live_models_or_stops_before_launch() {
+        for (models, accepted) in [
+            (json!(["vendor/next@v2"]), true),
+            (json!([{"id":"vendor/next@v2","enabled":false}]), false),
+            (json!([{"id":"vendor/next@v2","supported_effort_levels":["low"]}]), false),
+            (json!(["gemini-4-blocked","bad id"]), false),
+        ] {
+            let exec = Arc::new(StubPromptExecutor::new("done"));
+            let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(move || {
+                let (status, mut providers) = cloud_snapshot_for_test()()?;
+                providers["codex"]["models"] = models.clone();
+                Some((status, providers))
+            }));
+            let mut run = schedule_run_for_fallback_test();
+            run.provider = Some("codex".into());
+            run.reasoning_effort = Some("high".into());
+            for model in [None, Some("AuTo".into())] {
+                run.model = model;
+                let result = d.dispatch(&run);
+                let mut calls = exec.recorded.lock().unwrap();
+                if accepted {
+                    assert_eq!(result.unwrap(), "[codex/vendor/next@v2] done");
+                    assert_eq!(calls.pop().unwrap().effort.as_deref(), Some("high"));
+                } else {
+                    assert_eq!(result.unwrap_err(), "scheduled_model_unavailable");
+                }
+                assert!(calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_explicit_agy_model_checks_raw_offer_without_changing_automatic_ownership() {
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(|| {
+            let (status, mut providers) = cloud_snapshot_for_test()()?;
+            providers["antigravity"] = json!({"models":[
+                "gemini-4-neon",
+                {"id":"claude-opus-5-5","supported_effort_levels":["high"]},
+                {"id":"claude-sonnet-5-6","enabled":false}
+            ]});
+            Some((status, providers))
+        }));
+        let mut run = schedule_run_for_fallback_test();
+        run.provider = Some("agy".into());
+        run.model = Some("claude-opus-5-5".into());
+        run.reasoning_effort = Some("high".into());
+        d.dispatch(&run).unwrap();
+        run.reasoning_effort = Some("low".into());
+        assert_eq!(d.dispatch(&run).unwrap_err(), "scheduled_model_unavailable");
+        run.model = Some("claude-sonnet-5-6".into());
+        assert_eq!(d.dispatch(&run).unwrap_err(), "scheduled_model_unavailable");
+        run.model = None;
+        d.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(calls[1].model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn schedule_quota_fallback_uses_the_alternatives_admitted_effort() {
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(|| {
+            let (mut status, mut providers) = cloud_snapshot_for_test()()?;
+            status["meters"]["claude"]["weekly"]["pct"] = json!(100);
+            providers["codex"]["models"] = json!([
+                {"id":"gpt-6.2-sol","supported_effort_levels":["medium"]}
+            ]);
+            providers["antigravity"] = json!({"enabled":false});
+            Some((status, providers))
+        }));
+        let mut run = schedule_run_for_fallback_test();
+        run.provider = Some("claude".into());
+        run.model = Some("claude-opus-5-5".into());
+        run.reasoning_effort = Some("high".into());
+        d.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(calls[0].effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn scheduled_pin_checks_luna_and_its_effort_without_a_standard_probe() {
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(Arc::new(|| {
+            let (status, mut providers) = cloud_snapshot_for_test()()?;
+            providers["codex"]["models"] = json!([
+                {"id":"gpt-6-luna", "supported_effort_levels":["low"]}
+            ]);
+            Some((status, providers))
+        }));
+        let mut run = schedule_run_for_fallback_test();
+        run.provider = Some("codex".into());
+        run.model = Some("gpt-6-luna".into());
+        run.reasoning_effort = Some("low".into());
+        assert_eq!(d.dispatch(&run).unwrap(), "[codex/gpt-6-luna] done");
+        run.reasoning_effort = Some("high".into());
+        assert_eq!(d.dispatch(&run).unwrap_err(), "scheduled_model_unavailable");
+        run.model = Some("gpt-6.2-sol".into());
+        assert_eq!(d.dispatch(&run).unwrap_err(), "scheduled_model_unavailable");
+        assert_eq!(exec.recorded.lock().unwrap().len(), 1);
     }
 
     #[test]

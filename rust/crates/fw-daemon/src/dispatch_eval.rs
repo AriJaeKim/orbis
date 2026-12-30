@@ -22,14 +22,20 @@
 pub(crate) mod usage;
 mod models;
 pub(crate) mod effort_matrix;
+#[cfg(test)]
+mod catalog_tests;
 pub(crate) mod ml_isolation;
 #[cfg(test)]
 mod ml_isolation_tests;
 #[cfg(test)]
 mod quota_tests;
 mod request;
-pub(crate) use models::{ASTRA_MODEL, TERRA_MODEL, model_for, select_tier};
-use models::{tier_tiebreak_rank, worker_model};
+pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier, TERRA_MODEL};
+pub(crate) use models::{
+    canonical_id, capability_id, catalog_allows, schedule_default, select_tier, tier_models,
+    valid_catalog_id,
+};
+use models::{RankedChoice, Selector};
 
 use crate::{
     host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes},
@@ -93,14 +99,6 @@ pub use fw_contract::dispatch::{DispatchTaskKind as TaskKind, RiskLevel, ScopeSi
 pub use fw_core::policy_eval::compute::ProviderKind;
 
 pub use fw_core::family_adapter::Effort as EffortLevel;
-
-/// Internal model tier derived from task kind, escalated risk, and scope size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModelTier {
-    Flagship,
-    MidWeight,
-    Lightweight,
-}
 
 /// Request payload for `POST /v1/dispatch/evaluate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,9 +426,9 @@ pub(crate) fn resolve_host_memory(
 fn provider_entry(providers: &Value, provider: ProviderKind) -> Option<&Value> {
     let map = providers.as_object()?;
     let keys: &[&str] = match provider {
-        ProviderKind::Claude => &["claude", "anthropic"],
+        ProviderKind::Claude => &["claude", "anthropic", "claudeAgent"],
         ProviderKind::Codex => &["codex", "openai"],
-        ProviderKind::Antigravity => &["antigravity", "gemini"],
+        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
         ProviderKind::Bonsai => &["bonsai"],
         ProviderKind::Qwen4 => &["qwen4", "qwen4_local"],
     };
@@ -738,14 +736,9 @@ fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> 
 pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
     ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
         .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
-        .is_some_and(|kind| is_demo_object(status) || match read_cloud_meter(status, kind, now) {
-            MeterReading::Unusable(_) => true,
-            MeterReading::Known { session, weekly, limit_reached } => {
-                let (five_cap, week_cap) =
-                    worker_caps(providers, kind, usage::saved_worker_caps(status, None, kind));
-                limit_reached || session.is_some_and(|w| w.pct >= five_cap)
-                    || weekly.is_some_and(|w| w.pct >= week_cap)
-            }
+        .is_some_and(|kind| {
+            is_demo_object(status)
+                || check_cloud_quota(providers, kind, &read_cloud_meter(status, kind, now), Some(status)).is_err()
         })
 }
 
@@ -859,10 +852,21 @@ fn pre_reset_burn_active_with_toggles(
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
         usage::overlay_pacing_caps(obj, toggles);
+        let mut modes = serde_json::json!(toggles.burn_mode_models);
+        for key in toggles.burn_mode_models.keys() {
+            let legacy = key.trim().to_ascii_lowercase();
+            let current = effort_matrix::successor(&legacy);
+            if current != legacy {
+                // Resolve explicit current choices and conflicting legacy keys in one place.
+                modes[current] = toggles.is_model_burn_enabled("", current).into();
+            }
+        }
+        obj.insert("model_burn_modes".into(), modes);
         obj.insert(
-            "model_burn_modes".into(),
-            Value::Object(crate::toggles::pace_models(toggles).into_iter().filter_map(|row| {
-                Some((row["model"].as_str()?.to_owned(), row["burn_mode"].clone()))
+            "provider_burn_modes".into(),
+            Value::Object(ProviderKind::ALL.into_iter().map(|provider| {
+                let name = provider.as_str();
+                (name.into(), toggles.is_model_burn_enabled(name, "").into())
             }).collect()),
         );
         obj.insert(
@@ -985,21 +989,28 @@ pub(crate) fn check_local_online(
     Err(offline)
 }
 
-fn pct_to_bps(pct: f64) -> u32 {
-    (pct.clamp(0.0, 100.0) * 100.0).round() as u32
-}
-
-struct RankedChoice {
+/// Exact schedule pins and ranked candidates share the same meter gates.
+pub(crate) fn check_cloud_quota(
+    providers: &Value,
     provider: ProviderKind,
-    model: &'static str,
-    effort: EffortLevel,
-    /// `0` for unmetered local Bonsai, `1` for metered cloud providers.
-    is_metered: u8,
-    auto_burn: bool,
-    effective_util_bps: u32,
-    session_bps: u32,
-    weekly_bps: u32,
-    tiebreak: usize,
+    reading: &MeterReading,
+    worker_status: Option<&Value>,
+) -> Result<(), &'static str> {
+    let (session, weekly, limit_reached) = match reading {
+        MeterReading::Unusable(why) => return Err(why),
+        MeterReading::Known { session, weekly, limit_reached } => {
+            (session, weekly.ok_or("unknown_telemetry")?, *limit_reached)
+        }
+    };
+    // Orchestrators bypass saved pacing limits, but never the registry or global cap.
+    let saved = worker_status.map_or((WORKER_CAP_PCT, WORKER_CAP_PCT), |status| {
+        usage::saved_worker_caps(status, None, provider)
+    });
+    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
+    if limit_reached || session.is_some_and(|w| w.pct >= hard_session) || weekly.pct >= hard_week {
+        return Err("hard_cap");
+    }
+    Ok(())
 }
 
 /// Evaluates a dispatch request deterministically at `now` with an optional
@@ -1055,18 +1066,13 @@ pub(crate) fn evaluate_for_tier(
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
     let ml = req.has_ml_context() || selection.policy.is_some_and(|p| p.ml_isolation());
-    let plan = effort_matrix::Plan::new(req, tier, &selection, ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation));
+    let ml = ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation);
+    let plan = effort_matrix::Plan::new(req, tier, &selection, ml, status, providers, now);
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = plan.first(provider);
-        let (model_name, effort) = match model_pair {
-            Some((m, e)) => (Some(m.to_owned()), Some(e)),
-            None => (None, None),
-        };
-
         // Track host-menu eligibility gates for fw_core::routing_receipt reuse.
         let mut installed = true;
         let mut enabled = true;
@@ -1076,7 +1082,8 @@ pub(crate) fn evaluate_for_tier(
         let mut session_pct = None;
         let mut weekly_pct = None;
         let mut reject_reason: Option<&'static str> = None;
-        let mut auto_burn = usage::catch_up_burn_active(status, status, providers, None, provider.as_str(), now);
+        let reading = provider.has_weekly_quota().then(|| read_cloud_meter(status, provider, now));
+        let choice = plan.first(provider);
 
         if snapshot_demo {
             login_valid = false;
@@ -1099,7 +1106,7 @@ pub(crate) fn evaluate_for_tier(
             } else {
                 "reviewer_family_mismatch"
             });
-        } else if model_pair.is_none() {
+        } else if choice.is_none() {
             within_budget = false;
             reject_reason = Some("tier_mismatch");
         } else if !selection.is_orchestrator
@@ -1115,52 +1122,27 @@ pub(crate) fn evaluate_for_tier(
         } else if provider == ProviderKind::Qwen4 && ram.is_none_or(|m| m.used_percent >= f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT)) {
             within_budget = false;
             reject_reason = Some("local_ram_unavailable");
-        } else if !provider.has_weekly_quota() {
-            match check_local_online(provider, status, providers, now) {
-                Ok(()) => {}
-                Err(why) => {
-                    installed = false;
-                    login_valid = false;
-                    reject_reason = Some(why);
-                }
+        } else if let Some(reading) = reading {
+            if let MeterReading::Known { session, weekly, .. } = &reading {
+                session_pct = session.map(|w| w.pct);
+                weekly_pct = weekly.map(|w| w.pct);
             }
-        } else {
-            let reading = read_cloud_meter(status, provider, now);
-            auto_burn |= pre_reset_burn_active(status, provider, &reading, now) == Some(true);
-            match reading {
-                MeterReading::Unusable(why) => {
+            let worker_status = (!selection.is_orchestrator).then_some(status);
+            if let Err(why) = check_cloud_quota(providers, provider, &reading, worker_status) {
+                if why == "hard_cap" {
+                    within_quota = false;
+                } else {
                     login_valid = false;
-                    reject_reason = Some(why);
                 }
-                MeterReading::Known {
-                    session,
-                    weekly,
-                    limit_reached,
-                } => {
-                    session_pct = session.map(|w| w.pct);
-                    weekly_pct = weekly.map(|w| w.pct);
-                    // Saved caps and reserves are worker pacing, which orchestrators bypass.
-                    let saved = if selection.is_orchestrator {
-                        (WORKER_CAP_PCT, WORKER_CAP_PCT)
-                    } else {
-                        usage::saved_worker_caps(status, None, provider)
-                    };
-                    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
-
-                    if provider.has_weekly_quota() && weekly_pct.is_none() {
-                        login_valid = false;
-                        reject_reason = Some("unknown_telemetry");
-                    } else if limit_reached
-                        || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week)
-                    {
-                        within_quota = false;
-                        reject_reason = Some("hard_cap");
-                    }
-                }
+                reject_reason = Some(why);
             }
+        } else if let Err(why) = check_local_online(provider, status, providers, now) {
+            installed = false;
+            login_valid = false;
+            reject_reason = Some(why);
         }
-
+        let model_name = choice.as_ref().map(|c| c.model.to_owned());
+        let effort = choice.as_ref().map(|c| c.effort);
         let candidate_id = format!(
             "{}:{}",
             provider.as_str(),
@@ -1188,30 +1170,8 @@ pub(crate) fn evaluate_for_tier(
             reason: reject_reason.unwrap_or("eligible").to_owned(),
         });
 
-        if eligible && let Some((m, e)) = model_pair {
-            let (is_metered, eff_bps, sess_bps, week_bps) = if !provider.has_weekly_quota() {
-                (0, 0, 0, 0)
-            } else {
-                let w = weekly_pct.unwrap_or(100.0);
-                let s = session_pct.unwrap_or(w);
-                let eff = session_pct.map_or(w, |sess| sess.max(w));
-                (1, pct_to_bps(eff), pct_to_bps(s), pct_to_bps(w))
-            };
-            ranked.push((
-                candidate_id,
-                RankedChoice {
-                    provider,
-                    model: m,
-                    effort: e,
-                    is_metered,
-                    // Model preferences affect ranking only, after eligibility checks.
-                    auto_burn: auto_burn || status["model_burn_modes"][m] == true,
-                    effective_util_bps: eff_bps,
-                    session_bps: sess_bps,
-                    weekly_bps: week_bps,
-                    tiebreak: tier_tiebreak_rank(tier, provider),
-                },
-            ));
+        if eligible && let Some(choice) = choice {
+            ranked.push((candidate_id, choice));
         }
     }
 
@@ -1220,18 +1180,9 @@ pub(crate) fn evaluate_for_tier(
     let menu_ids: std::collections::BTreeSet<&str> = menu.iter().map(|c| c.id.as_str()).collect();
     ranked.retain(|(id, _)| menu_ids.contains(id.as_str()));
 
-    let priority = |c: &RankedChoice| {
-        (
-            !c.auto_burn,
-            c.is_metered,
-            c.effective_util_bps,
-            c.session_bps,
-            c.weekly_bps,
-        )
-    };
-    ranked.sort_by_key(|(_, c)| (priority(c), c.tiebreak));
+    ranked.sort_by_key(|(_, c)| c.key());
     if let Some(policy) = selection.policy {
-        for peers in ranked.chunk_by_mut(|a, b| priority(&a.1) == priority(&b.1)) {
+        for peers in ranked.chunk_by_mut(|a, b| a.1.rank == b.1.rank) {
             policy.calibration.break_tie(peers, |(_, c)| {
                 (c.provider.as_str().to_owned(), c.model.to_owned())
             });
@@ -1246,7 +1197,7 @@ pub(crate) fn evaluate_for_tier(
     let mut shadow = None;
     if let Some(policy) = selection.policy
         && let Some((_, baseline)) = ranked.first()
-        && selection.rule.and_then(|rule| rule.pinned_provider()).is_none()
+        && !selection.rule.is_some_and(|rule| rule.is_pinned())
     {
         use crate::model_drift::routing::GatewayHealth;
         let feedback = &policy.feedback;
@@ -1265,7 +1216,7 @@ pub(crate) fn evaluate_for_tier(
                 std::cmp::Reverse(feedback.score(c.provider, c.model).unwrap_or(NEUTRAL_BPS))
             };
             // Quality breaks utilization ties. A gateway outage demotes the provider across tiers.
-            ranked.sort_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, priority(c), quality(c)));
+            ranked.sort_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, c.rank, quality(c)));
             let selected = ranked[0].1.provider;
             let suggested = ranked.iter().min_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, quality(c)))
                 .expect("nonempty eligible set").1.provider;

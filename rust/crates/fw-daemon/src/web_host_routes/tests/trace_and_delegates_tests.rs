@@ -271,6 +271,52 @@ fn thread_prompt_guard_releases_on_early_return_timeout_and_unwind() {
 }
 
 #[test]
+fn dispatch_eval_explicit_loopback_delegates_check_and_bind_the_actual_catalog_endpoint() {
+    use crate::runner::{ChannelSink, SessionService, StubAgentRunner};
+    let root = temp_dir("explicit-delegate-catalog");
+    let mut svc = SessionService::new(ThreadStore::open(&root).unwrap(), Arc::new(StubAgentRunner::new()));
+    svc.create_thread(crate::threads::NewThread {
+        id: Some("parent".into()), title: "Parent".into(), provider: "codex".into(),
+        model: "test".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    svc.subscribe(Arc::new(ChannelSink::new(tx)));
+    let (exec, transport) = captured_text_executor(true, true, false);
+    let mut endpoints = default_loopback_prompt_endpoints();
+    // Both URLs are healthy. The explicit pin must skip the first Qwen endpoint.
+    endpoints.push(LoopbackPromptEndpoint::new("qwen4", DEFAULT_BONSAI_BASE_URL, "alternate"));
+    svc.loopback_executor = Some(Arc::new((*exec).clone().with_loopback_endpoints(endpoints)));
+    let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+    let post = |provider: &str, models: Value, model: Option<&str>| {
+        let payload = json!({
+            "parent_thread_id":"parent","provider":provider,"model":model,
+            "permission_mode":"read_only","prompt":"Summarize the supplied text"
+        });
+        let headers = format!("Authorization: Bearer {}\r\n", token.raw_token());
+        crate::http::route_with_sessions(
+            &http_post("/v1/delegates", payload.to_string().as_bytes(), &headers),
+            &Snapshot { status:&json!({}), providers:&json!({(provider):{"models":models}}) },
+            Some(&svc), Some(&token), fixed_now(),
+        )
+    };
+    for provider in ["qwen4", "bonsai"] {
+        for model in [None, Some("auto"), Some("unlisted")] {
+            assert_eq!(post(provider, json!(["other"]), model).status, 503);
+        }
+    }
+    assert!(svc.list_delegates(10).unwrap().is_empty());
+    assert!(transport.captured_bodies.lock().unwrap().is_empty());
+    assert_eq!(post("qwen4", json!(["absent"]), Some("absent")).status, 503);
+    let response = post("qwen4", json!(["alternate"]), Some("alternate"));
+    assert_eq!(response.status, 201, "{}", parse_json_body(&response));
+    assert_eq!(parse_json_body(&response)["routing"]["model"], "alternate");
+    let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(svc.get_delegate(&event.run_id).unwrap().model, "alternate");
+    assert!(transport.captured_bodies.lock().unwrap()[0].contains("alternate"));
+    assert!(transport.captured_urls.lock().unwrap()[0].starts_with(DEFAULT_BONSAI_BASE_URL));
+}
+
+#[test]
 fn loopback_delegates_use_only_the_requested_endpoint_and_wake_the_parent() {
     use crate::runner::{ChannelSink, SessionService, StubAgentRunner};
     use crate::threads::DelegateState;

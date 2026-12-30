@@ -268,6 +268,14 @@ fn step_down_effort_drop_keeps_the_model_and_never_swaps_helium_for_neon() {
 }
 
 #[test]
+fn step_down_keeps_medium_only_helium_at_seventy_percent() {
+    let mut out = decision(&[(Antigravity, HELIUM, Medium)]);
+    let band = Ladder::default().observe_used(Antigravity, 70.0);
+    step_down(&mut out, work(Light), &|_, _, e| (e == Medium).then_some(e), |_| band);
+    assert_eq!(pick(&out), (Antigravity, HELIUM, Medium));
+}
+
+#[test]
 fn step_down_downgrade_needs_a_served_model_and_clamps_its_effort() {
     let routes = [(Antigravity, HELIUM, High)];
     let run = |served: ServedEffort| {
@@ -276,8 +284,7 @@ fn step_down_downgrade_needs_a_served_model_and_clamps_its_effort() {
         out
     };
     let out = run(&|_, _, _| None);
-    assert_eq!(pick(&out), (Antigravity, HELIUM, Medium));
-    assert_eq!(out.reason, "step_down_effort_drop");
+    assert_eq!(out, decision(&routes));
     let out = run(&|_, model, _| (model == HYDROGEN).then_some(Low));
     assert_eq!(pick(&out), (Antigravity, HYDROGEN, Low));
 }
@@ -336,7 +343,7 @@ fn step_down_failover_prefers_cool_helium_and_never_moves_to_neon() {
 fn step_down_model_downgrade_is_limited_to_unpinned_light_and_standard_work() {
     let routes = [(Claude, OPUS, High)];
     let hot = [(Claude, ModelDowngrade)];
-    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    let cheap = light_model(Claude).unwrap();
     for tier in [Light, Standard] {
         let out = stepped(&routes, work(tier), &hot);
         assert_eq!(pick(&out), (Claude, cheap, Medium));
@@ -459,7 +466,7 @@ fn step_down_toggle_changes_live_dispatch_evaluate_answers() {
     store
         .apply_patch(&serde_json::from_value(patch).unwrap(), 1)
         .unwrap();
-    let cheap = model_for(Claude, ModelTier::Lightweight).unwrap().0;
+    let cheap = light_model(Claude).unwrap();
     let before = evaluate(20.0);
     assert_ne!(before["model"], cheap);
     evaluate(86.0);

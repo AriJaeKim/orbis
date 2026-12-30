@@ -135,18 +135,7 @@ impl PromptExecutorScheduleDispatcher {
             if provider == "auto" {
                 None
             } else {
-                explicit_model
-                    .filter(|m| !m.eq_ignore_ascii_case("auto"))
-                    .or_else(|| {
-                        let kind = SCHEDULE_TOOL_CAPABLE_PROVIDERS
-                            .into_iter()
-                            .find(|&kind| provider_aliases(kind).contains(&provider.as_str()))?;
-                        crate::dispatch_eval::model_for(
-                            kind,
-                            crate::dispatch_eval::ModelTier::MidWeight,
-                        )
-                        .map(|(model, _)| model.to_owned())
-                    })
+                explicit_model.filter(|m| !m.eq_ignore_ascii_case("auto"))
             }
         } else {
             explicit_model.or_else(|| {
@@ -236,11 +225,13 @@ impl PromptExecutorScheduleDispatcher {
             && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
             let (status, providers) = snapshot.as_ref().ok_or("schedule_snapshot_unavailable")?;
+            let policy = admission::schedule_policy(&req, toggle_state.as_ref());
             let admitted = admission::admit_pin(
                 &Snapshot { status, providers },
                 &req.provider,
                 req.model.as_deref(),
-                &admission::schedule_policy(&req, toggle_state.as_ref()),
+                req.effort.as_deref(),
+                &policy,
                 toggle_state.as_ref(),
                 toggle_unavailable,
                 run.compute.unwrap_or_default(),
@@ -271,7 +262,15 @@ impl PromptExecutorScheduleDispatcher {
                 req.model = None;
                 fallback_auto = true;
             } else {
-                admitted?;
+                req.model = admitted?;
+                if run.execution_mode == crate::schedules::ExecutionMode::Delegate
+                    && req.model.is_none()
+                    && let Some(kind) = admission::cloud_kind(&req.provider)
+                {
+                    req.model = crate::dispatch_eval::schedule_default(
+                        kind, providers, status, &policy, req.effort.as_deref(), true,
+                    )?;
+                }
             }
         }
         if !direct {

@@ -90,7 +90,7 @@
     {
       "id": "auto-routing-tiers",
       "status": "Live & Wired",
-      "summary": "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.",
+      "summary": "**Auto routing (Live & Wired).** Dispatch and scheduled work check model offers, supported effort and minimum capability before ranking. Catch Up prioritizes eligible providers behind pace. Legacy burn settings apply to successor models. Auto prompts check saved models against discovery and use the effort admitted for that model. Scheduled Console preserves Gemini effort suffixes. Direct Auto keeps a supported requested effort on the first attempt. Unpinned Codex research uses Astra 6.3.",
       "title": "Auto routing tiers"
     },
     {

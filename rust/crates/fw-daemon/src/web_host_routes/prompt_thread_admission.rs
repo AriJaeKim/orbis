@@ -287,10 +287,11 @@ pub(super) fn admit_thread<'a>(
                     if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || state.is_some() {
                         policy.sync_ml_isolation(state.as_ref());
                     }
-                    schedule_runner::admission::admit_pin(
+                    match schedule_runner::admission::admit_pin(
                         &admit_snap,
                         provider,
                         req.model.as_deref(),
+                        req.effort.as_deref(),
                         &policy,
                         state.as_ref(),
                         toggle_unavailable,
@@ -300,8 +301,13 @@ pub(super) fn admit_thread<'a>(
                             .then(crate::host::sample_memory)
                             .flatten(),
                         now,
-                    )
-                    .is_err()
+                    ) {
+                        Ok(model) => {
+                            req.model = model;
+                            false
+                        }
+                        Err(_) => true,
+                    }
                 } else {
                     (!orchestrator
                         && (toggle_unavailable

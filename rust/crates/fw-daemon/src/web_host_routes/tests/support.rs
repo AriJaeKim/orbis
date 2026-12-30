@@ -240,6 +240,7 @@ pub(super) fn encode_base64(input: &[u8]) -> String {
 pub(crate) struct MockHarnessTransport {
     pub(super) reply: Mutex<Result<crate::native_harness::ChatTransportResponse, crate::native_harness::NativeHarnessError>>,
     pub(crate) captured_bodies: Mutex<Vec<String>>,
+    pub(crate) captured_urls: Mutex<Vec<String>>,
 }
 
 impl MockHarnessTransport {
@@ -261,6 +262,7 @@ impl MockHarnessTransport {
                 body,
             })),
             captured_bodies: Mutex::new(Vec::new()),
+            captured_urls: Mutex::new(Vec::new()),
         })
     }
 }
@@ -271,6 +273,7 @@ impl crate::native_harness::ChatTransport for MockHarnessTransport {
         request: &crate::native_harness::ChatTransportRequest,
     ) -> Result<crate::native_harness::ChatTransportResponse, crate::native_harness::NativeHarnessError>
     {
+        self.captured_urls.lock().unwrap().push(request.endpoint.full_url());
         self.captured_bodies
             .lock()
             .unwrap()

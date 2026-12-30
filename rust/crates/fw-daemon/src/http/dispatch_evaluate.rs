@@ -128,6 +128,32 @@ impl DispatchPlan {
     }
 }
 
+pub(super) fn explicit_loopback(
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    provider: &str,
+    requested: Option<&str>,
+    scheduled: Option<crate::web_host_routes::HarnessPromptExecutor>,
+) -> Result<(crate::web_host_routes::HarnessPromptExecutor, String), Response> {
+    let (kind, unavailable) = match provider {
+        "qwen4" => (Some(ProviderKind::Qwen4), "qwen4_unavailable"),
+        "bonsai" => (Some(ProviderKind::Bonsai), "bonsai_unavailable"),
+        _ => (None, "colab_unavailable"),
+    };
+    let requested = requested.filter(|id| !id.eq_ignore_ascii_case("auto"));
+    let allowed = |model: &str| kind.is_none_or(|kind| {
+        crate::dispatch_eval::catalog_allows(snap.providers, kind, model, None)
+    });
+    if scheduled.is_some() && requested.is_none() {
+        return Err(error(400, "invalid_request"));
+    }
+    // Bind the checked endpoint so execution cannot select a different default.
+    let (exec, model) = scheduled.as_ref().or(svc.loopback_executor.as_deref())
+        .and_then(|exec| exec.delegate_endpoint(provider, requested, allowed))
+        .ok_or_else(|| error(503, unavailable))?;
+    Ok((exec, model))
+}
+
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preferred_loopback(
@@ -151,13 +177,20 @@ pub(super) fn preferred_loopback(
     {
         return None;
     }
+    let pin = rule.pinned_provider(snap.providers);
     svc.loopback_executor
         .as_ref()?
-        .preferred_text_delegate(policy, |name| {
+        .preferred_text_delegate(policy, |name, model| {
+            if rule.is_pinned()
+                && (pin.is_none_or(|p| p.as_str() != name) || !rule.model.eq_ignore_ascii_case(model))
+            {
+                return false;
+            }
             if matches!(name, "qwen4" | "bonsai") {
                 let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
                 if crate::dispatch_eval::provider_is_disabled(snap.providers, local)
+                    || !crate::dispatch_eval::catalog_allows(snap.providers, local, model, None)
                     || ram.is_none_or(|pct| pct >= ceiling)
                     || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
                         && crate::dispatch_eval::check_local_online(

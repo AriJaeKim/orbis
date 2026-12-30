@@ -29,10 +29,20 @@ Each entry under `"providers": { "<id>": { ... } }` also accepts an optional `"s
 | `protocol` | Yes | `string` | — | `"anthropic"` \| `"openai"` \| `"gemini"` \| `"cli"` \| `"custom"`. |
 | `base_url` | For `local` | `string \| null` | `null` | Remote (`subscription`/`api_key`): `https://` only. Local (`local`): `http://` or `https://` on `127.0.0.1`, `localhost`, or `[::1]` only. No userinfo (`user:pass@`), query strings (`?...`), or fragments (`#...`). Trailing slash stripped on normalization. |
 | `api_key_env` | For `api_key` | `string \| null` | `null` | Uppercase env var name `^[A-Z][A-Z0-9_]{1,127}$`. Disallowed for `subscription`; optional for `local`. Raw keys fail closed. |
-| `models` | No | `string[]` | `[]` | Ordered model tier list (max 64 unique entries, case-insensitive deduped). |
+| `models` | No | `string[]` | `[]` | Up to 64 unique model IDs, compared case-insensitively. For automatic worker routing an empty list uses the built-in catalog. A nonempty list limits selection to those IDs, independent of list order. |
 | `burn_mode` | No | `boolean` | `false` (or legacy `burn_mode[id]`) | Strict boolean per-provider burn toggle. |
 | `burn_model_policy` | No | `string` | `"task_aligned"` | `"task_aligned"` \| `"higher_effort"` \| `"highest"`. |
 | `caps` | No | `object \| null` | `{all null}` | Optional `{ "weekly_pct": (0, 100], "five_hour_pct": (0, 100], "monthly_usd": [0, 1000000] }`. Non-finite numbers and unknown keys fail closed. |
+
+### Automatic worker routing
+
+The daemon checks each configured model against task tier, capability, ML isolation, burn mode, remaining quota and supported effort. Equal candidates sort by model ID, then provider ID. Ordinary routing keeps the best eligible model per provider. Ordered Pro and ML chains retain admitted siblings in order. Discovery can restrict the active models and lower their effort. Superseded IDs remain available as explicit pins when served.
+
+Built-in models retain their tier and provider for automatic selection. An explicit provider and model pin can also use a model from another family when the provider offers it. Additional cloud IDs without tier metadata enter Standard and additional local IDs enter Light. IDs such as `vendor/model@v2` are valid. The pin menu compares IDs case-insensitively and preserves the provider's spelling. It omits ambiguous IDs and only lists tool-capable providers for prompt rules. Local models remain available for checked text delegates.
+
+Retries keep the resolved task tier. If no eligible model remains in that tier, the task stops. Burn mode cannot promote a Light task to Sol, bypass a quota hold or override ML isolation. A saved Complex Sol pin remains valid when the provider offers Sol.
+
+When a schedule specifies only a provider with a nonempty list, the daemon resolves an eligible model from that list before launch. If none is eligible, admission fails. Local text delegates check the selected endpoint's model. A scheduled Astra trigger requires Astra at the requested effort, including Low for a pre-stall retry. A retry uses the selected model's admitted effort unless the model also supports the saved thread preference.
 
 ### Fail-Closed Security Rules
 

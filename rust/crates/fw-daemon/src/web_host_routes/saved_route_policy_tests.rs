@@ -310,11 +310,11 @@ fn saved_cloud_aliases_obey_category_allowlists() {
             ..Default::default()
         };
         assert!(prompt_provider_selection::allows_saved_route(
-            &req, alias, "auto", &policy, None, None
+            &req, alias, "auto", &policy, None
         ));
         policy.allowed_providers = vec!["local".into()];
         assert!(!prompt_provider_selection::allows_saved_route(
-            &req, alias, "auto", &policy, None, None
+            &req, alias, "auto", &policy, None
         ));
     }
 }

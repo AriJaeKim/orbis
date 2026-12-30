@@ -1,7 +1,7 @@
 //! Private scheduler admission. Only the scheduler supplies the role. A pacing
 //! exemption never manufactures a healthy meter or an enabled endpoint.
 use super::*;
-use crate::dispatch_eval::{self, ModelTier};
+use crate::dispatch_eval;
 use crate::host::{MemoryPressure, MemorySnapshot};
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
@@ -194,11 +194,55 @@ pub(in crate::web_host_routes) fn schedule_policy(
     policy
 }
 
+/// A scheduled target is already chosen. A different model's eligibility says
+/// nothing about this pin, even when it uses the same quota meter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_cloud_pin(
+    snap: &Snapshot<'_>,
+    kind: ProviderKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+    policy: &AutoRoutePolicy,
+    context: ComputeContext,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    if context.blind_review {
+        let author = context.author_provider.ok_or("missing_author_provider")?;
+        if author == kind {
+            return Err("blind_review_same_provider");
+        }
+    }
+    let name = kind.as_str();
+    if dispatch_eval::provider_is_disabled(snap.providers, kind)
+        || !crate::managed::allows(policy.managed.as_ref(), name)
+    {
+        return Err("provider_disabled");
+    }
+    if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto")) {
+        let base = if kind == ProviderKind::Antigravity {
+            crate::web_host_routes::agy_cli_target(id, effort).0
+        } else {
+            id
+        };
+        let score_id = dispatch_eval::capability_id(policy, name, id, dispatch_eval::canonical_id(base));
+        if !dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
+            || !policy.is_candidate_capable(name, score_id)
+        {
+            return Err("scheduled_model_unavailable");
+        }
+    }
+    let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
+    let worker_status = (!is_orchestrator).then_some(snap.status);
+    dispatch_eval::check_cloud_quota(snap.providers, kind, &reading, worker_status)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_pin(
     snap: &Snapshot<'_>,
     name: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     policy: &AutoRoutePolicy,
     toggle_state: Option<&ToggleState>,
     toggle_unavailable: bool,
@@ -206,7 +250,7 @@ pub(crate) fn admit_pin(
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(snap.status);
     let memory = safe_memory(status, snap.providers, live)?;
@@ -233,34 +277,37 @@ pub(crate) fn admit_pin(
     ) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
-    if let Some(kind) = cloud_kind(name) {
-        let decision = evaluate_for_tier(
-            &request(context, kind),
-            status,
-            snap.providers,
-            memory,
-            now,
-            TierSelection {
-                is_orchestrator,
-                tier: Some(ModelTier::MidWeight),
-                rule: None,
-                policy: Some(policy),
-            },
-            |candidate| candidate == kind,
-        );
-        if !decision.allowed || decision.provider != Some(kind) {
-            return Err(decision
-                .considered_providers
-                .iter()
-                .find(|c| c.provider == kind)
-                .map_or(decision.reason, |c| c.reason.clone()));
+    let kind = cloud_kind(name);
+    let mut model = model.filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto")).map(str::to_owned);
+    if let Some(kind) = kind {
+        if model.is_none() {
+            model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, effort, false)?;
         }
+        check_cloud_pin(
+            &Snapshot { status, providers: snap.providers },
+            kind,
+            model.as_deref(),
+            effort,
+            policy,
+            context,
+            is_orchestrator,
+            now,
+        )?;
     } else {
         // An unclassified endpoint cannot establish independent authorship.
         if context.blind_review {
             return Err("blind_review_provider_unverified".into());
         }
         let id = crate::threads::project_assignment::canonical(name)?;
+        if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id) {
+            if let Some(pin) = model.as_deref() {
+                if !dispatch_eval::catalog_allows(snap.providers, kind, pin, None) {
+                    return Err("scheduled_model_unavailable".into());
+                }
+            } else {
+                model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, None, false)?;
+            }
+        }
         if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
             && snap.providers[name]["available"] != true
         {
@@ -272,7 +319,7 @@ pub(crate) fn admit_pin(
             return Err("local_memory_unavailable".into());
         }
     }
-    Ok(())
+    Ok(model)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +332,7 @@ pub(in crate::web_host_routes) fn auto_cli(
     is_orchestrator: bool,
     now: DateTime<Utc>,
     policy: &AutoRoutePolicy,
-) -> Option<(String, Option<String>)> {
+) -> Option<dispatch_eval::FallbackRoute> {
     if toggle_unavailable && !is_orchestrator {
         return None;
     }
@@ -318,5 +365,9 @@ pub(in crate::web_host_routes) fn auto_cli(
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
         return None;
     }
-    Some((decision.provider?.as_str().into(), decision.model))
+    Some(dispatch_eval::FallbackRoute {
+        provider: decision.provider?,
+        model: decision.model?,
+        effort: decision.effort?,
+    })
 }
