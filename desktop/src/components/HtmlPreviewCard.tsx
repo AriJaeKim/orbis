@@ -1,12 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isLiveTauri } from "../api";
+import { boundedQueue } from "../boundedQueue";
 import { prepareHtmlPreview, saveTextFile } from "../daemonMedia";
+import { isSafeHttpUrl, openExternal } from "../linkTargets";
 import {
-  buildPreviewSrcdoc, hasScript, MAX_FILE_PREVIEW_CHARS, MAX_PREVIEW_CHARS, previewDocument, PREVIEW_SANDBOX,
+  buildPreviewSrcdoc, hasScript, MAX_FILE_PREVIEW_CHARS, MAX_PREVIEW_CHARS, previewDocument, PREVIEW_LINK_MESSAGE,
+  PREVIEW_SANDBOX,
 } from "../previewSandbox";
 import { MediaModal } from "./MediaLightbox";
 import "./richMedia.css";
 
+/** The daemon parses every preview, so a long transcript must not ask for all of them at once. */
+export const MAX_PREPARES = 2;
+const enqueuePrepare = boundedQueue(MAX_PREPARES);
+const NEARBY_MARGIN = "300px";
 const WIDTHS = ["390px", "768px", "100%"] as const;
 
 interface Props {
@@ -42,9 +49,21 @@ function wrap(source: string, shown: string, maxChars: number): Loaded {
 function PreviewFrame({ srcdoc, title, width, height, reload }: {
   srcdoc: string; title: string; width: string; height?: number; reload: number;
 }) {
-  // The frame gets no message bridge: nothing here listens to it.
+  const frame = useRef<HTMLIFrameElement>(null);
+
+  // eslint-disable-next-line no-restricted-syntax -- the frame can ask for one thing: open a web link outside.
+  useEffect(() => {
+    const receive = ({ source, data }: MessageEvent) => {
+      if (!source || source !== frame.current?.contentWindow) return;
+      const { type, href } = (data ?? {}) as { type?: unknown; href?: unknown };
+      if (type === PREVIEW_LINK_MESSAGE && typeof href === "string" && isSafeHttpUrl(href)) openExternal(href);
+    };
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, []);
+
   return (
-    <iframe key={reload} className="fw-preview-frame" style={{ width, height }} title={title}
+    <iframe ref={frame} key={reload} className="fw-preview-frame" style={{ width, height }} title={title}
       sandbox={PREVIEW_SANDBOX} referrerPolicy="no-referrer" loading="lazy" srcDoc={srcdoc} />
   );
 }
@@ -58,13 +77,29 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path, height }: 
   const [reload, setReload] = useState(0);
   const [status, setStatus] = useState("");
 
+  const card = useRef<HTMLElement>(null);
+  const [nearby, setNearby] = useState(typeof IntersectionObserver === "undefined");
+  const [wanted, setWanted] = useState(false);
+  if (nearby && open && !wanted) setWanted(true);
+
+  // eslint-disable-next-line no-restricted-syntax -- prepare only what the reader scrolls near.
+  useEffect(() => {
+    if (nearby || !card.current) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setNearby(true);
+    }, { rootMargin: NEARBY_MARGIN });
+    observer.observe(card.current);
+    return () => observer.disconnect();
+  }, [nearby]);
+
   // eslint-disable-next-line no-restricted-syntax -- the daemon validates every preview, again on Reload.
   useEffect(() => {
-    if (html === undefined && !path) return;
+    if (!wanted || (html === undefined && !path)) return;
     let cancelled = false;
     setFetched(null);
     const input = html === undefined ? { path, title } : { html: previewDocument(html), title };
-    void prepareHtmlPreview(input).then(
+    const { promise, cancel } = enqueuePrepare(() => prepareHtmlPreview(input));
+    void promise.then(
       source => {
         if (cancelled) return;
         setFetched(html === undefined ? wrap(source, source, MAX_FILE_PREVIEW_CHARS)
@@ -72,8 +107,11 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path, height }: 
       },
       error => { if (!cancelled) setFetched({ error: previewError(error) }); },
     );
-    return () => { cancelled = true; };
-  }, [html, path, title, reload]);
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [html, path, title, reload, wanted]);
 
   const loaded = fetched;
   const ready = loaded && "srcdoc" in loaded ? loaded : null;
@@ -118,7 +156,7 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path, height }: 
   }
 
   return (
-    <section className="fw-card" aria-label={title}>
+    <section ref={card} className="fw-card" aria-label={title}>
       <div className="fw-media-bar">
         <span className="fw-media-name">{title}</span>
         <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Collapse" : "Expand"}</button>

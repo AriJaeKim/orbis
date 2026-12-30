@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import {
-  downloadDaemonMedia, orbisMediaUrl, probeDaemonMedia, type DaemonImageSource, type MediaProbe,
+  downloadDaemonMedia, isSvgMarkup, orbisMediaUrl, probeDaemonMedia, readWorkspaceFile,
+  type DaemonImageSource, type MediaProbe,
 } from "../daemonMedia";
-import { MEDIA_CORS, MediaLightbox } from "./MediaLightbox";
+import { MEDIA_CORS, MediaLightbox, type Gallery } from "./MediaLightbox";
 import "./richMedia.css";
 
 export function fileName(path: string): string {
@@ -116,24 +117,36 @@ function Player({ kind, path, crowded, onEnlarge }: PlayerProps) {
   );
 }
 
+async function copySvgFile(path: string): Promise<string> {
+  const { content, binary, truncated } = await readWorkspaceFile(path);
+  if (binary || truncated || !isSvgMarkup(content)) throw new Error("Not a complete SVG file.");
+  await navigator.clipboard.writeText(content);
+  return "Copied";
+}
+
+export function SvgFileLightbox({ path, gallery, onClose }: { path: string; gallery?: Gallery; onClose: () => void }) {
+  const source: DaemonImageSource = { kind: "local", value: path };
+  return <MediaLightbox src={mediaUrl(source) ?? undefined} alt={fileName(path)} onClose={onClose} gallery={gallery}
+    onDownload={() => downloadDaemonMedia(source)} onCopySvg={() => copySvgFile(path)} />;
+}
+
 export function MediaPlayers({ items }: { items: ReadonlyArray<{ kind: PlayerKind; path: string }> }) {
   const [enlarged, setEnlarged] = useState<number | null>(null);
   if (!items.length) return null;
   const crowded = items.filter(item => item.kind === "video").length > 1;
   const images = items.filter(item => item.kind === "svg" && mediaUrl({ kind: "local", value: item.path }));
-  const shown = enlarged === null ? undefined : images[enlarged % images.length];
+  // The list can shrink while a reply streams, so clamp once for both the image and its number.
+  const index = enlarged === null || !images.length ? null : enlarged % images.length;
   return (
     <div role="group" aria-label="Message media">
       {items.map(item => (
         <Player key={item.path} {...item} crowded={crowded} onEnlarge={() => setEnlarged(images.indexOf(item))} />
       ))}
-      {shown && (
-        <MediaLightbox src={mediaUrl({ kind: "local", value: shown.path })!} alt={fileName(shown.path)}
-          onClose={() => setEnlarged(null)}
-          onDownload={() => downloadDaemonMedia({ kind: "local", value: shown.path })}
+      {index !== null && (
+        <SvgFileLightbox path={images[index].path} onClose={() => setEnlarged(null)}
           gallery={{
-            index: enlarged!, count: images.length,
-            onStep: delta => setEnlarged(at => ((at ?? 0) + delta + images.length) % images.length),
+            index, count: images.length,
+            onStep: delta => setEnlarged((index + delta + images.length) % images.length),
           }} />
       )}
     </div>

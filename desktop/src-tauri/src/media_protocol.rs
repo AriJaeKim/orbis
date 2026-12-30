@@ -19,14 +19,14 @@ fn app_origin(origin: &str) -> bool {
     APP_ORIGINS.contains(&origin) || (cfg!(debug_assertions) && origin == DEV_ORIGIN)
 }
 
-/// Only subresource loads made by the app document itself. A sandboxed frame has an opaque
-/// (`null`) origin, and a frame or navigation is never a media element.
 /// The essence of a `Content-Type`, without parameters.
 pub(crate) fn essence(content_type: &str) -> String {
     let essence = content_type.split(';').next().unwrap_or_default();
     essence.trim().to_ascii_lowercase()
 }
 
+/// Only subresource loads made by the app document itself. A sandboxed frame has an opaque
+/// (`null`) origin, and a frame or navigation is never a media element.
 fn trusted(label: &str, request: &Request<Vec<u8>>) -> bool {
     let value = |name: &str| {
         request
@@ -294,6 +294,36 @@ mod tests {
             assert_eq!(header(name), None, "{name}");
         }
         assert_eq!(header("access-control-allow-origin"), Some(APP));
+    }
+
+    #[test]
+    fn media_protocol_streams_a_locked_partial_pdf() {
+        let url = "orbis-media://localhost/local?path=C%3A%2Fdocs%2Fa.pdf";
+        let headers = [("origin", APP), ("range", "bytes=0-1023")];
+        let response = serve(
+            "main",
+            &request("GET", url, &headers),
+            |method, target, range, _| {
+                assert_eq!(
+                    (method, target, range),
+                    (
+                        "GET",
+                        "/v1/media/local?path=C%3A%2Fdocs%2Fa.pdf",
+                        Some("bytes=0-1023")
+                    )
+                );
+                let head = "Content-Type: application/pdf\r\nContent-Range: bytes 0-7/9000\r\n";
+                Ok(reply(206, head, b"%PDF-1.7"))
+            },
+        );
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.body(), b"%PDF-1.7");
+        assert_eq!(response.headers()["content-type"], "application/pdf");
+        assert_eq!(response.headers()["content-range"], "bytes 0-7/9000");
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "default-src 'none'; sandbox"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { HtmlPreviewCard } from "./HtmlPreviewCard";
+import { HtmlPreviewCard, MAX_PREPARES } from "./HtmlPreviewCard";
 
 const ipc = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ipc);
@@ -80,4 +80,56 @@ it("shows nothing executable when the daemon refuses or weakens the sandbox", as
   const { container } = await act(async () => render(<HtmlPreviewCard path="output/page.html" />));
   expect(container.querySelector("iframe")).toBeNull();
   expect(screen.getByRole("status").textContent).toContain("unavailable");
+});
+
+it("opens only web links reported by its own frame", async () => {
+  ipc.invoke.mockImplementation(accept);
+  const { container } = await act(async () => render(<HtmlPreviewCard html="<p>x</p>" />));
+  const own = container.querySelector("iframe")!.contentWindow;
+  const send = (source: MessageEventSource | null, data: unknown) =>
+    window.dispatchEvent(new MessageEvent("message", { source, data }));
+  const link = (href: unknown) => ({ type: "orbis-preview-link", href });
+  const opened = () => ipc.invoke.mock.calls.filter(([command]) => command === "open_external_url");
+  for (const href of ["javascript:alert(1)", "data:text/html,x", "vbscript:x", "file:///C:/a.txt", "blob:x", "/a", 7]) {
+    send(own, link(href));
+  }
+  send(own, { type: "other", href: "https://example.com/" });
+  send(own, null);
+  send(window, link("https://example.com/"));
+  send(null, link("https://example.com/"));
+  expect(opened()).toEqual([]);
+  send(own, link("https://example.com/a"));
+  expect(opened()).toEqual([["open_external_url", { url: "https://example.com/a" }]]);
+});
+
+it("prepares at most " + MAX_PREPARES + " previews at a time and skips one that left", async () => {
+  const waiting: Array<() => void> = [];
+  ipc.invoke.mockImplementation((_command: string, args: { html: string }) => new Promise(resolve => {
+    waiting.push(() => resolve({ ok: true, sandbox: "allow-scripts", source: args.html }));
+  }));
+  const card = (n: number) => <HtmlPreviewCard key={n} html={"<p>" + n + "</p>"} title={"p" + n} />;
+  const view = await act(async () => render(<>{[1, 2, 3, 4].map(card)}</>));
+  expect(ipc.invoke).toHaveBeenCalledTimes(MAX_PREPARES);
+  view.rerender(<>{[1, 2, 4].map(card)}</>);
+  await act(async () => { waiting[0](); });
+  expect(ipc.invoke.mock.calls.map(([, args]) => args.title)).toEqual(["p1", "p2", "p4"]);
+  await act(async () => { waiting.slice(1).forEach(done => done()); });
+  expect(view.container.querySelectorAll("iframe")).toHaveLength(3);
+});
+
+it("prepares nothing until the card is near the viewport", async () => {
+  let show = (_entries: Array<{ isIntersecting: boolean }>) => {};
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: typeof show) { show = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  ipc.invoke.mockImplementation(accept);
+  const { container } = await act(async () => render(<HtmlPreviewCard html="<p>x</p>" />));
+  await act(async () => show([{ isIntersecting: false }]));
+  expect(ipc.invoke).not.toHaveBeenCalled();
+  await act(async () => show([{ isIntersecting: true }]));
+  expect(ipc.invoke).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("iframe")).toBeTruthy();
+  vi.unstubAllGlobals();
 });

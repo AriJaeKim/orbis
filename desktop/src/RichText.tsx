@@ -1,4 +1,7 @@
-import { Fragment, memo, type ReactNode } from "react";
+import { Fragment, memo, type MouseEvent, type ReactNode } from "react";
+import { followLink, linkTarget, proseTarget, type LinkTarget } from "./linkTargets";
+
+export { isSafeHttpUrl } from "./linkTargets";
 
 export interface RichTextProps {
   text: string;
@@ -6,29 +9,70 @@ export interface RichTextProps {
 }
 
 const MAX_INLINE_DEPTH = 4;
+const MAX_WORD_CHARS = 2048;
 
-/** Allow only http: and https: URLs; reject javascript:, data:, vbscript:, etc. */
-export function isSafeHttpUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
+/** Never lets the web view navigate: a web link opens in the system browser, any other in the app. */
+function TargetLink({ target, children }: { target: LinkTarget; children: ReactNode }) {
+  const open = (event: MouseEvent) => {
+    event.preventDefault();
+    followLink(target);
+  };
+  if (!("url" in target)) {
+    return <button type="button" className="fw-rt-link fw-rt-link-app" onClick={open}>{children}</button>;
   }
+  return (
+    <a
+      className="fw-rt-link"
+      href={target.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={open}
+      onAuxClick={event => { if (event.button === 1) open(event); }}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** Splits a word from the punctuation around it. */
+const WORD = /^([("'<[]*)(.*?)([)\].,;:!?"'>]*)$/;
+
+/** Plain text with its web addresses, file:line names, thread links and backlog IDs made into links. */
+function linkWords(text: string, key: string): ReactNode[] {
+  // Every form of target has one of these, so most text is returned as it is.
+  if (!/:\/\/|:\d|#L\d|BL-\d|[/\\]/.test(text)) return [text];
+  const nodes: ReactNode[] = [];
+  let plain = "";
+  text.split(/(\s+)/).forEach((word, i) => {
+    const [, before, body, after] = (word.length <= MAX_WORD_CHARS && WORD.exec(word)) || [];
+    // A closing bracket belongs to an address that opened one.
+    const bracket = body?.includes("(") && after.startsWith(")") ? ")" : "";
+    const target = body ? proseTarget(body + bracket) : null;
+    if (!target) {
+      plain += word;
+      return;
+    }
+    if (plain + before) nodes.push(plain + before);
+    nodes.push(<TargetLink key={`${key}-${i}`} target={target}>{body + bracket}</TargetLink>);
+    plain = after.slice(bracket.length);
+  });
+  if (plain) nodes.push(plain);
+  return nodes;
 }
 
 /**
- * Tokenize inline Markdown: `code`, [label](url), **bold**, *italic*.
+ * Tokenize inline Markdown: `code`, [label](url), **bold**, *italic*, and bare links.
  * All unmatched text (including raw HTML tags like <script> or <img onerror=...>)
  * is returned as plain React text nodes and escaped by React.
  */
-export function renderInline(input: string, depth: number = 0): ReactNode[] {
+export function renderInline(input: string, depth: number = 0, inLink = false): ReactNode[] {
   if (!input) return [];
   if (depth >= MAX_INLINE_DEPTH) return [input];
 
   const nodes: ReactNode[] = [];
+  const addText = (text: string) => {
+    nodes.push(...(inLink ? [text] : linkWords(text, `rt-word-${depth}-${nodes.length}`)));
+  };
   // Order matters: inline code first (no nested formatting), then links, then **bold**, then *italic*.
   const tokenRe = /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*|\*([^\n*]+)\*/g;
 
@@ -38,45 +82,33 @@ export function renderInline(input: string, depth: number = 0): ReactNode[] {
 
   while ((match = tokenRe.exec(input)) !== null) {
     if (match.index > lastIndex) {
-      nodes.push(input.slice(lastIndex, match.index));
+      addText(input.slice(lastIndex, match.index));
     }
 
     const key = `rt-in-${depth}-${keyIdx++}`;
     if (match[1] !== undefined) {
-      nodes.push(
-        <code key={key} className="fw-rt-code">
-          {match[1]}
-        </code>,
-      );
+      const target = inLink ? null : proseTarget(match[1].trim());
+      const code = <code key={key} className="fw-rt-code">{match[1]}</code>;
+      nodes.push(target ? <TargetLink key={key} target={target}>{code}</TargetLink> : code);
     } else if (match[2] !== undefined && match[3] !== undefined) {
       const label = match[2];
-      const url = match[3];
       // Image syntax stays inert here. Only the transcript's private reader can load previews.
-      if (input[match.index - 1] !== "!" && isSafeHttpUrl(url)) {
-        nodes.push(
-          <a
-            key={key}
-            className="fw-rt-link"
-            href={url.trim()}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {renderInline(label, depth + 1)}
-          </a>,
-        );
+      const target = inLink || input[match.index - 1] === "!" ? null : linkTarget(match[3]);
+      if (target) {
+        nodes.push(<TargetLink key={key} target={target}>{renderInline(label, depth + 1, true)}</TargetLink>);
       } else {
         nodes.push(<Fragment key={key}>{match[0]}</Fragment>);
       }
     } else if (match[4] !== undefined) {
       nodes.push(
         <strong key={key} className="fw-rt-strong">
-          {renderInline(match[4], depth + 1)}
+          {renderInline(match[4], depth + 1, inLink)}
         </strong>,
       );
     } else if (match[5] !== undefined) {
       nodes.push(
         <em key={key} className="fw-rt-em">
-          {renderInline(match[5], depth + 1)}
+          {renderInline(match[5], depth + 1, inLink)}
         </em>,
       );
     }
@@ -85,7 +117,7 @@ export function renderInline(input: string, depth: number = 0): ReactNode[] {
   }
 
   if (lastIndex < input.length) {
-    nodes.push(input.slice(lastIndex));
+    addText(input.slice(lastIndex));
   }
 
   return nodes;
@@ -109,7 +141,7 @@ function isBlockStart(line: string): boolean {
 /**
  * Zero-dependency, safe React Markdown renderer (no dangerouslySetInnerHTML).
  * Supports paragraphs, headings (#..###), **bold**, *italic*, `inline code`,
- * safe https?:// links, bullet lists (- / *), numbered lists (1.), and fenced code blocks.
+ * safe https?://, file, thread and backlog links, bullet lists (- / *), numbered lists (1.), and fenced code blocks.
  */
 export const RichText = memo(function RichText({ text, className }: RichTextProps) {
   const normalized = text.replace(/\r\n?/g, "\n");

@@ -2,6 +2,7 @@
 use crate::daemon_client::media::{self, stream};
 use crate::daemon_client::{DaemonClientError, DaemonErrorCode};
 use fw_contract::media::{HtmlPreviewPrepareResponse, MediaProbeResponse};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -9,6 +10,9 @@ use tauri::Manager;
 
 const MAX_STEM_CHARS: usize = 100;
 const MAX_COLLISIONS: u32 = 100;
+const MAX_EXTERNAL_URL_BYTES: usize = 8 * 1024;
+/// Enough of a PDF to check its header before the whole file is read.
+const PDF_PROBE_RANGE: &str = "bytes=0-1023";
 
 fn failed(code: DaemonErrorCode) -> DaemonClientError {
     DaemonClientError::new(code)
@@ -116,14 +120,27 @@ fn save_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-/// Hand a saved PDF to the system's default viewer. No shell parses the path.
-fn open_with_system(path: &Path) -> std::io::Result<()> {
+/// The shell binary in the Windows folder, so the search path cannot supply another one.
+#[cfg(any(windows, test))]
+fn explorer_path(system_root: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    system_root
+        .map(std::path::PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .map_or_else(|| "explorer.exe".into(), |root| root.join("explorer.exe"))
+}
+
+/// Hand a saved PDF or a checked web address to the system's default handler. No command shell
+/// parses it.
+fn open_with_system(target: &OsStr) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
-        let mut command = Command::new("explorer.exe");
-        // Windows file names cannot contain a quote, so this stays one argument.
-        command.raw_arg(format!("\"{}\"", path.display()));
+        let mut command = Command::new(explorer_path(std::env::var_os("SystemRoot")));
+        // Neither a Windows file name nor `external_url` can hold a quote: this is one argument.
+        let mut quoted = std::ffi::OsString::from("\"");
+        quoted.push(target);
+        quoted.push("\"");
+        command.raw_arg(quoted);
         command
     };
     #[cfg(not(windows))]
@@ -134,10 +151,54 @@ fn open_with_system(path: &Path) -> std::io::Result<()> {
             "xdg-open"
         };
         let mut command = Command::new(opener);
-        command.arg(path);
+        command.arg(target);
         command
     };
     command.spawn().map(drop)
+}
+
+/// A normalized `http` or `https` address without credentials, or nothing.
+fn external_url(raw: &str) -> Option<String> {
+    if raw.len() > MAX_EXTERNAL_URL_BYTES
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = tauri::Url::parse(raw).ok()?;
+    let web = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none();
+    // Keep the address one quoted argument on Windows.
+    let url = url.as_str().replace('"', "%22").replace('\\', "%5C");
+    web.then_some(url)
+}
+
+/// Open a web link in the default browser. The WebView itself never navigates.
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), DaemonClientError> {
+    let url = external_url(&url).ok_or_else(|| failed(DaemonErrorCode::InvalidInput))?;
+    tauri::async_runtime::spawn_blocking(move || open_with_system(OsStr::new(&url)))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| failed(DaemonErrorCode::Unconfigured))
+}
+
+/// Check a PDF by a bounded Range read, the same `206` reply `orbis-media://` streams.
+fn probe_pdf(
+    fetch: impl FnOnce(&str) -> Result<stream::MediaReply, DaemonClientError>,
+) -> Result<(), DaemonClientError> {
+    let reply = fetch(PDF_PROBE_RANGE)?;
+    if reply.status != 206 {
+        return Err(DaemonClientError::from_http_error(reply.status, &[]));
+    }
+    let pdf = reply
+        .header("content-type")
+        .is_some_and(|mime| crate::media_protocol::essence(mime) == "application/pdf");
+    (pdf && reply.header("content-range").is_some() && reply.body.starts_with(b"%PDF-"))
+        .then_some(())
+        .ok_or_else(|| failed(DaemonErrorCode::InvalidInput))
 }
 
 /// Only a PDF, by both the verified type and its own header, may be opened.
@@ -159,6 +220,10 @@ pub async fn daemon_download_media(
         .map_err(|_| failed(DaemonErrorCode::Unconfigured))?;
     crate::blocking_daemon(move |api| {
         let mut target = media::media_target(&kind, &value)?;
+        let open = open == Some(true);
+        if open {
+            probe_pdf(|range| stream::fetch(api, "GET", &target, Some(range), None))?;
+        }
         if kind == "local" {
             target.push_str("&download=1");
         }
@@ -170,14 +235,13 @@ pub async fn daemon_download_media(
             .header("content-type")
             .and_then(|mime| file_name(&value, mime))
             .ok_or_else(|| failed(DaemonErrorCode::MalformedResponse))?;
-        let open = open == Some(true);
         if open && !openable_pdf(&name, &reply.body) {
             return Err(failed(DaemonErrorCode::InvalidInput));
         }
         let saved = save_new(&dir, &name, &reply.body)
             .map_err(|_| failed(DaemonErrorCode::Unconfigured))?;
         if open {
-            open_with_system(&dir.join(&saved))
+            open_with_system(dir.join(&saved).as_os_str())
                 .map_err(|_| failed(DaemonErrorCode::Unconfigured))?;
         }
         Ok(saved)
@@ -188,6 +252,76 @@ pub async fn daemon_download_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_ipc_opens_only_plain_web_addresses() {
+        for (raw, url) in [
+            ("https://example.com", "https://example.com/"),
+            (
+                "HTTP://Example.com:8080/a?b=1&c=2#d",
+                "http://example.com:8080/a?b=1&c=2#d",
+            ),
+            (
+                "https://example.com/a\"&calc?q=\"\\",
+                "https://example.com/a%22&calc?q=%22%5C",
+            ),
+        ] {
+            assert_eq!(external_url(raw).as_deref(), Some(url));
+        }
+        let long = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_BYTES));
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "file:///C:/Windows/win.ini",
+            "blob:https://example.com/1",
+            "orbis-media://localhost/local?path=a",
+            "https://user:pass@example.com/",
+            "https://user@example.com/",
+            "https://",
+            "https://a.example/ b",
+            "java\nscript:alert(1)",
+            "https://a.example/\u{0}",
+            "C:\\Windows\\win.ini",
+            "/select,C:\\",
+            "",
+            &long,
+        ] {
+            assert_eq!(external_url(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn media_ipc_pins_the_windows_shell_binary() {
+        let root = std::env::temp_dir();
+        assert_eq!(
+            explorer_path(Some(root.clone().into())),
+            root.join("explorer.exe")
+        );
+        for unset in [None, Some("".into()), Some("relative".into())] {
+            assert_eq!(explorer_path(unset), Path::new("explorer.exe"));
+        }
+    }
+
+    #[test]
+    fn media_ipc_probes_a_pdf_with_a_bounded_range() {
+        let probe = |status: u16, head: &str, body: &str| {
+            let length = body.len();
+            let wire =
+                format!("HTTP/1.1 {status} X\r\n{head}Content-Length: {length}\r\n\r\n{body}");
+            probe_pdf(|range| {
+                assert_eq!(range, "bytes=0-1023");
+                stream::parse_media_reply("GET", wire.into_bytes())
+            })
+        };
+        let pdf = "Content-Type: application/pdf\r\nContent-Range: bytes 0-7/9000\r\n";
+        assert!(probe(206, pdf, "%PDF-1.7").is_ok());
+        assert!(probe(206, pdf, "MZ").is_err());
+        assert!(probe(206, "Content-Type: application/pdf\r\n", "%PDF-1.7").is_err());
+        let image = "Content-Type: image/png\r\nContent-Range: bytes 0-7/9000\r\n";
+        assert!(probe(206, image, "%PDF-1.7").is_err());
+        assert!(probe(404, "", "{}").is_err());
+    }
 
     #[test]
     fn media_ipc_names_follow_the_verified_type_and_never_escape_or_overwrite() {

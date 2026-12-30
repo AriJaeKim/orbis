@@ -6,7 +6,10 @@ export interface MediaRef {
   kind: Exclude<MediaKind, "image"> | "code";
   path: string;
   line?: number;
+  endLine?: number;
 }
+
+export type LinkedFile = Pick<MediaRef, "path" | "line" | "endLine">;
 
 export type BlockKind = "html" | "svg" | "markdown" | "csv" | "tsv" | "json" | "diff";
 export type Segment =
@@ -19,6 +22,8 @@ const ROOT = /^(?:\/|[a-z]:\/|workspace:\/\/|%userprofile%\/)/i;
 const OUTPUT = /^(?:output|media|artifacts|reports|scratch)\//i;
 const TOKEN = /!?\[[^\[\]]*\]\(([^()]+)\)|`([^`]+)`|"([^"`]+)"|'([^'`]+)'/g;
 const SOURCE_LINE = /^(.+\.[a-z0-9]{1,8}):([1-9]\d{0,6})(?::\d+)?$/i;
+/** The GitHub form: `#L10`, `#L10-L20`, `#L10C2-L20C4`. */
+const LINE_FRAGMENT = /^([^#]+)#L([1-9]\d{0,6})(?:C\d+)?(?:-L?([1-9]\d{0,6})(?:C\d+)?)?$/i;
 const FENCE = /^(`{3,}|~{3,})\s*([a-zA-Z0-9_+-]*)/;
 const BLOCKS: Record<string, BlockKind> = {
   svg: "svg", md: "markdown", markdown: "markdown", csv: "csv", tsv: "tsv", json: "json", diff: "diff", patch: "diff",
@@ -65,21 +70,52 @@ function wholePreview(text: string): Segment | null {
   return previewObject(text);
 }
 
-function toRef(raw: string, explicit: boolean): MediaRef | null {
+/** A local path and the lines after it. A URL is a link, not a local file. */
+function localFile(raw: string): LinkedFile | null {
   let value = raw.trim().replace(/^<(.+)>$/, "$1").replace(/^file:\/\/\//i, "/");
-  // A URL is a link, not a local file.
   if (/^[a-z][a-z0-9+.-]+:\/\//i.test(value) && !/^workspace:\/\//i.test(value)) return null;
   value = value.replace(/\\/g, "/").replace(/^\/(?=[a-z]:\/)/i, "").replace(/^\.\//, "");
-  const located = SOURCE_LINE.exec(value);
+  const fragment = LINE_FRAGMENT.exec(value);
+  const located = fragment ?? SOURCE_LINE.exec(value);
   const path = located ? located[1] : value;
   if (!isLocalReference(path)) return null;
-  const rooted = ROOT.test(path) || OUTPUT.test(path);
-  if (located) {
-    return rooted || path.includes("/") || explicit ? { kind: "code", path, line: Number(located[2]) } : null;
-  }
+  if (!located) return { path };
+  const line = Number(located[2]);
+  const end = Number(fragment?.[3] ?? 0);
+  return { path, line, ...(end > line && { endLine: end }) };
+}
+
+const isRooted = (path: string) => ROOT.test(path) || OUTPUT.test(path);
+
+function toRef(raw: string, explicit: boolean): MediaRef | null {
+  const file = localFile(raw);
+  if (!file) return null;
+  const { path } = file;
+  if (file.line) return isRooted(path) || path.includes("/") || explicit ? { kind: "code", ...file } : null;
   const kind = mediaKindOf(path);
-  if (!kind || kind === "image" || !(rooted || explicit)) return null;
+  if (!kind || kind === "image" || !(isRooted(path) || explicit)) return null;
   return { kind, path };
+}
+
+/** The local file a Markdown link names: any media kind, a line in a file, or a source file in a folder. */
+export function fileLink(href: string): LinkedFile | null {
+  let raw = href.replace(/#(?!L\d).*$/i, "");
+  try {
+    raw = decodeURIComponent(raw);
+  } catch { /* A literal percent sign, as in %USERPROFILE%. */ }
+  const file = localFile(raw);
+  if (!file) return null;
+  const named = file.line || mediaKindOf(file.path)
+    || (/\.[a-z0-9]{1,8}$/i.test(file.path) && (isRooted(file.path) || file.path.includes("/")));
+  return named ? file : null;
+}
+
+/** The same for a bare word or inline code, which must look like a path on its own. */
+export function proseFile(raw: string): LinkedFile | null {
+  const ref = toRef(raw, false);
+  if (!ref) return null;
+  const { kind: _kind, ...file } = ref;
+  return file;
 }
 
 /** References in prose. Fenced code never produces one. */

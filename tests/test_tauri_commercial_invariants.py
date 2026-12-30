@@ -43,6 +43,9 @@ MEDIA_PROTOCOL_DIRECTIVES = ('img-src', 'media-src')
 MEDIA_URL_TS = os.path.join(WEB_SRC, 'daemonMedia.ts')
 # CSP source keywords and local schemes the window may use.
 CSP_LOCAL_SOURCES = frozenset({"'self'", "'none'", 'data:', 'ipc:', 'asset:', 'tauri:', 'blob:'})
+# The one inline script allowed by hash, in script-src only: PREVIEW_LINK_SCRIPT, which reports web links clicked in a
+# sandboxed HTML preview. desktop/src/previewSandbox.test.ts checks that the hash is that script's.
+CSP_PREVIEW_LINK_HASH = "'sha256-GkXn/Jp+hOzM1r5C150RDsg2rPGmL9zTZkJ/U37Afmk='"
 CSP_FORBIDDEN_TOKENS = ("'unsafe-eval'", "'wasm-unsafe-eval'", "'unsafe-hashes'", '*')
 # Directives that load code or send data; every source in them must be local.
 CSP_STRICT_DIRECTIVES = ('default-src', 'script-src', 'script-src-elem', 'script-src-attr', 'connect-src',
@@ -400,6 +403,8 @@ class TauriConfigTests(unittest.TestCase):
         directives = csp_directives(self.csp)
         for name in CSP_STRICT_DIRECTIVES:
             for source in directives.get(name, []):
+                if name == 'script-src' and source == CSP_PREVIEW_LINK_HASH:
+                    continue
                 self.assertTrue(is_local_csp_source(source), f'{name} allows non-local source {source}')
         self.assertNotIn("'unsafe-inline'", directives.get('script-src', directives['default-src']))
 

@@ -1,135 +1,29 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { imageSources } from "../transcriptImagePaths";
-import { readDaemonImage, type DaemonImageSource } from "../daemonThreads";
+import type { DaemonImageSource } from "../daemonThreads";
 import type { TranscriptMedia } from "../threadTranscript";
 import { downloadDaemonMedia } from "../daemonMedia";
+import {
+  acquireImage, clearTranscriptImageCache, dropCachedImage, isTransientError, readCachedImage,
+} from "../transcriptImageQueue";
 import { MediaLightbox, type Gallery } from "./MediaLightbox";
 
-const MAX_READS = 3;
 const IMAGE_BATCH_SIZE = 8;
-const MAX_CACHE_ENTRIES = 32;
 const RETRY_DELAYS_MS = [500, 1500, 4000] as const;
-const RASTER_DATA_URL = /^data:image\/(png|jpeg|webp|gif);base64,/;
 
-interface QueuedRead {
-  key: string;
-  source: DaemonImageSource;
-  promise: Promise<string>;
-  resolve: (url: string) => void;
-  reject: (err: unknown) => void;
-  subscribers: number;
-  started: boolean;
-}
-
-const pending = new Set<QueuedRead>();
-const inflight = new Map<string, QueuedRead>();
-const imageCache = new Map<string, string>();
-let active = 0;
-
-function readCachedImage(key: string): string | undefined {
-  const hit = imageCache.get(key);
-  if (hit === undefined) return undefined;
-  imageCache.delete(key);
-  imageCache.set(key, hit);
-  return hit;
-}
-
-function storeCachedImage(key: string, url: string) {
-  imageCache.delete(key);
-  imageCache.set(key, url);
-  while (imageCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = imageCache.keys().next().value;
-    if (oldest === undefined) break;
-    imageCache.delete(oldest);
-  }
-}
-
-export function clearTranscriptImageCache() {
-  imageCache.clear();
-  inflight.clear();
-  pending.clear();
-}
-
-function isTransientError(err: unknown): boolean {
-  if (err && typeof err === "object" && "code" in err) {
-    const code = (err as { code?: unknown }).code;
-    if (code === "invalid_input" || code === "malformed_response") return false;
-  }
-  return true;
-}
-
-function drain() {
-  while (active < MAX_READS && pending.size) {
-    const job = pending.values().next().value!;
-    pending.delete(job);
-    if (job.subscribers <= 0) {
-      inflight.delete(job.key);
-      continue;
-    }
-    job.started = true;
-    active++;
-    void readDaemonImage(job.source).then(
-      url => {
-        if (RASTER_DATA_URL.test(url)) {
-          storeCachedImage(job.key, url);
-          job.resolve(url);
-        } else {
-          job.reject({ code: "malformed_response" });
-        }
-      },
-      err => job.reject(err),
-    ).finally(() => {
-      inflight.delete(job.key);
-      active--;
-      drain();
-    });
-  }
-}
-
-function acquireImage(source: DaemonImageSource): { promise: Promise<string>; cancel: () => void } {
-  const key = source.kind + ":" + source.value;
-  let job = inflight.get(key);
-  if (!job) {
-    let resolve!: (url: string) => void;
-    let reject!: (err: unknown) => void;
-    const promise = new Promise<string>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    // Prevent unhandled rejection if all subscribers cancel after the read starts.
-    promise.catch(() => {});
-    job = { key, source, promise, resolve, reject, subscribers: 0, started: false };
-    inflight.set(key, job);
-    pending.add(job);
-    // Let StrictMode cleanup cancel the first mount before starting transport.
-    queueMicrotask(drain);
-  }
-  job.subscribers++;
-  const owned = job;
-  let released = false;
-  return {
-    promise: owned.promise,
-    cancel() {
-      if (released) return;
-      released = true;
-      owned.subscribers--;
-      if (!owned.started && owned.subscribers <= 0) {
-        pending.delete(owned);
-        inflight.delete(owned.key);
-      }
-    },
-  };
-}
+export { clearTranscriptImageCache };
 
 function imageLabel({ kind, value }: DaemonImageSource): string {
   return kind === "t3" ? "T3 image" : value.split("/").pop() || "Attached image";
 }
 
 /** The lightbox over a message's images; a neighbour not yet shown is read on demand. */
-function GalleryLightbox({ source, gallery, onClose }: { source: DaemonImageSource; gallery: Gallery; onClose: () => void }) {
+export function GalleryLightbox({ source, gallery, onClose }: { source: DaemonImageSource; gallery?: Gallery; onClose: () => void }) {
   const { kind, value } = source;
   const key = kind + ":" + value;
   const [loaded, setLoaded] = useState<{ key: string; url: string } | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const src = readCachedImage(key) ?? (loaded?.key === key ? loaded.url : undefined);
 
   // eslint-disable-next-line no-restricted-syntax -- read the neighbour, and drop the read on the next step.
@@ -137,14 +31,25 @@ function GalleryLightbox({ source, gallery, onClose }: { source: DaemonImageSour
     if (readCachedImage(key)) return;
     let cancelled = false;
     const { promise, cancel } = acquireImage({ kind, value });
-    void promise.then(url => { if (!cancelled) setLoaded({ key, url }); }, () => {});
+    void promise.then(
+      url => { if (!cancelled) setLoaded({ key, url }); },
+      () => { if (!cancelled) setFailed(key); },
+    );
     return () => {
       cancelled = true;
       cancel();
     };
-  }, [key, kind, value]);
+  }, [key, kind, value, attempt]);
+
+  function retry() {
+    dropCachedImage(key);
+    setLoaded(null);
+    setFailed(null);
+    setAttempt(n => n + 1);
+  }
 
   return <MediaLightbox src={src} alt={imageLabel(source)} onClose={onClose} gallery={gallery}
+    error={!src && failed === key ? "This image is unavailable." : undefined} onRetry={retry}
     onDownload={() => downloadDaemonMedia({ kind, value })} />;
 }
 
@@ -218,7 +123,7 @@ function PrivateImage({ kind, value, onOpen }: DaemonImageSource & { onOpen: () 
       retryTimerRef.current = null;
     }
     retriesRef.current = 0;
-    imageCache.delete(key);
+    dropCachedImage(key);
     setSrc(undefined);
     setFailed(false);
     setAttempt(n => n + 1);
@@ -235,7 +140,7 @@ function PrivateImage({ kind, value, onOpen }: DaemonImageSource & { onOpen: () 
           <img src={src} alt={label} decoding="async" referrerPolicy="no-referrer"
             style={{ maxWidth: "100%", maxHeight: 240, objectFit: "contain" }}
             onError={() => {
-              imageCache.delete(key);
+              dropCachedImage(key);
               setSrc(undefined);
               setFailed(true);
             }} />

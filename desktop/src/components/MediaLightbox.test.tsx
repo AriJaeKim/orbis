@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { saveTextFile } from "../daemonMedia";
-import { MediaLightbox } from "./MediaLightbox";
+import { MediaLightbox, MediaModal } from "./MediaLightbox";
 import { MediaPlayers } from "./MediaPlayers";
 
 const ipc = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn(async () => "clip.mp4") }));
@@ -95,4 +95,138 @@ it("keeps a saved text URL alive long enough for the download to start", () => {
   expect(revoke).toHaveBeenCalledWith("blob:x");
   click.mockRestore();
   vi.useRealTimers();
+});
+
+const pixel = "data:image/png;base64,AA==";
+
+/** jsdom has no PointerEvent, so give fireEvent a mouse event that carries coordinates. */
+function pointer(type: string, target: Element, clientX = 0, clientY = 0) {
+  fireEvent(target, new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX, clientY }));
+}
+
+function openLightbox() {
+  const onClose = vi.fn();
+  render(<MediaLightbox src={pixel} alt="a.png" onClose={onClose} />);
+  const image = screen.getByRole("img");
+  const pane = image.parentElement!;
+  const capture = vi.fn();
+  pane.setPointerCapture = capture;
+  return { onClose, image, pane, capture };
+}
+
+it("pans a zoomed image without closing when the release click lands on the pane", () => {
+  const { onClose, image, pane, capture } = openLightbox();
+  fireEvent.click(screen.getByRole("button", { name: "Actual size" }));
+  pointer("pointerdown", image, 100, 100);
+  pointer("pointermove", image, 60, 90);
+  expect(capture).toHaveBeenCalledTimes(1);
+  expect([pane.scrollLeft, pane.scrollTop]).toEqual([40, 10]);
+  pointer("pointerup", pane, 60, 90);
+  fireEvent.click(pane);
+  expect(onClose).not.toHaveBeenCalled();
+  // A pan that starts on the backdrop does not close either.
+  pointer("pointerdown", pane, 0, 0);
+  pointer("pointermove", pane, 30, 0);
+  pointer("pointerup", pane, 30, 0);
+  fireEvent.click(pane);
+  expect(onClose).not.toHaveBeenCalled();
+  // A plain press on it does.
+  pointer("pointerdown", pane, 0, 0);
+  pointer("pointerup", pane, 2, 0);
+  fireEvent.click(pane);
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a zoomed click open and lets a double-click return to fit", () => {
+  const { onClose, image, capture } = openLightbox();
+  fireEvent.doubleClick(image);
+  expect(image.className).toBe("fw-lightbox-actual");
+  for (let i = 0; i < 2; i++) {
+    pointer("pointerdown", image, 10, 10);
+    pointer("pointermove", image, 13, 10);
+    pointer("pointerup", image, 13, 10);
+    fireEvent.click(image);
+  }
+  fireEvent.doubleClick(image);
+  expect(capture).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  expect(image.className).toBe("fw-lightbox-fit");
+});
+
+it("does not close when a press on the image ends on the backdrop", () => {
+  const { onClose, image, pane } = openLightbox();
+  pointer("pointerdown", image);
+  pointer("pointerup", pane);
+  fireEvent.click(pane);
+  fireEvent.click(pane.parentElement!);
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it("keeps Tab inside the dialog and the app behind it inert", () => {
+  const root = document.body.appendChild(document.createElement("div"));
+  root.id = "root";
+  const behind = root.appendChild(document.createElement("button"));
+  const outer = vi.fn();
+  const view = render(
+    <MediaModal label="outer" onClose={outer}><iframe title="page" /></MediaModal>);
+  expect(root.inert).toBe(true);
+  const close = screen.getByRole("button", { name: "Close" });
+  const frame = screen.getByTitle("page");
+  behind.focus();
+  fireEvent.keyDown(document, { key: "Tab" });
+  expect(document.activeElement).toBe(close);
+  (document.activeElement as HTMLElement).blur();
+  fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+  expect(document.activeElement).toBe(frame);
+  // Tabbing out of the frame sends no key here. Focus lands on the sentinel and goes round.
+  act(() => document.querySelector<HTMLElement>("[data-focus-end]")!.focus());
+  expect(document.activeElement).toBe(close);
+
+  const inner = vi.fn();
+  const nested = render(<MediaModal label="inner" onClose={inner}>x</MediaModal>);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect([inner.mock.calls.length, outer.mock.calls.length]).toEqual([1, 0]);
+  nested.unmount();
+  expect(root.inert).toBe(true);
+  view.unmount();
+  expect(root.inert).toBeFalsy();
+  root.remove();
+});
+
+it("reports an image that cannot be decoded and retries it", () => {
+  const { image } = openLightbox();
+  fireEvent.error(image);
+  expect(screen.getByRole("alert").textContent).toContain("unavailable");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("img")).not.toBe(image);
+});
+
+it("copies and downloads an SVG file, and refuses to copy a partial one", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  let truncated = false;
+  ipc.invoke.mockImplementation((async (command: string) => command === "daemon_read_workspace_file"
+    ? { ok: true, content: "<svg/>", binary: false, truncated } : "logo.svg") as never);
+  render(<MediaPlayers items={[{ kind: "svg", path: "media/logo.svg" }]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Enlarge logo.svg" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy SVG" })); });
+  expect(writeText).toHaveBeenCalledWith("<svg/>");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Download" })); });
+  expect(ipc.invoke).toHaveBeenCalledWith("daemon_download_media", { kind: "local", value: "media/logo.svg" });
+  truncated = true;
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy SVG" })); });
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Copy failed")).toBeTruthy();
+  Reflect.deleteProperty(navigator, "clipboard");
+});
+
+it("numbers the gallery by the image it shows when the list shrinks", () => {
+  const svg = (name: string) => ({ kind: "svg" as const, path: "media/" + name });
+  const view = render(<MediaPlayers items={[svg("a.svg"), svg("b.svg"), svg("c.svg")]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Enlarge c.svg" }));
+  expect(screen.getByText("3 / 3")).toBeTruthy();
+  view.rerender(<MediaPlayers items={[svg("a.svg"), svg("b.svg")]} />);
+  expect(screen.getByRole("dialog", { name: "a.svg" })).toBeTruthy();
+  expect(screen.getByText("1 / 2")).toBeTruthy();
 });

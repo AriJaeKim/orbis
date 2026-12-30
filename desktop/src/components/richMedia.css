@@ -51,6 +51,18 @@
 .fw-preview-note { margin: 0.3rem 0; font-size: 0.8rem; color: var(--warn, inherit); }
 .fw-preview-source,
 .fw-artifact-scroll { max-height: 420px; overflow: auto; margin: 0.4rem 0 0; }
+.fw-source-line { display: block; }
+.fw-source-line::before {
+  content: attr(data-line);
+  display: inline-block;
+  min-width: 3.5em;
+  margin-right: 1em;
+  text-align: right;
+  opacity: 0.6;
+  user-select: none;
+}
+.fw-source-hit { background: color-mix(in srgb, var(--accent, #58f) 25%, transparent); }
+.fw-lightbox-error { display: grid; justify-items: center; gap: 0.5rem; padding: 2rem; }
 .fw-artifact-table { border-collapse: collapse; font-size: 0.85rem; }
 .fw-artifact-table th,
 .fw-artifact-table td {

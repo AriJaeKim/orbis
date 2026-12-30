@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as media from "../daemonMedia";
 import { mediaRefs, transcriptSegments } from "../transcriptMediaPaths";
 import { ArtifactCard, CSV_MAX_COLUMNS, CSV_MAX_ROWS, MessageFiles, parseCsv, RichContent } from "./ArtifactCard";
 
@@ -93,4 +94,56 @@ it("reads a workspace text file through the daemon only when asked", async () =>
   expect(ipc.invoke).toHaveBeenCalledWith("daemon_read_workspace_file", { value: "workspace://demo/out/data.csv" });
   expect(screen.getByRole("table")).toBeTruthy();
   expect(screen.getByRole("note").textContent).toContain("only the start");
+});
+
+describe("path:line contents", () => {
+  const scroll = vi.fn();
+  async function show(text: string, file: { content: string; truncated?: boolean }) {
+    HTMLElement.prototype.scrollIntoView = scroll.mockReset();
+    ipc.invoke.mockReset();
+    ipc.invoke.mockResolvedValue({ ok: true, binary: false, truncated: false, ...file });
+    const view = render(<MessageFiles text={text} />);
+    fireEvent.click(screen.getByRole("button", { name: /^app\.ts:/ }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show contents" })); });
+    return [...view.container.querySelectorAll(".fw-source-hit")].map(node => node.textContent);
+  }
+  const lines = (count: number) => Array.from({ length: count }, (_, i) => "line " + (i + 1)).join("\n");
+
+  it("highlights the line, scrolls to it and can show the whole file", async () => {
+    expect(await show("`src/app.ts:12`", { content: lines(20) })).toEqual(["line 12\n"]);
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect((scroll.mock.contexts[0] as HTMLElement).dataset.line).toBe("12");
+    fireEvent.click(screen.getByRole("button", { name: "Show whole file" }));
+    expect(document.querySelector(".fw-source-hit")).toBeNull();
+  });
+
+  it("highlights a range and draws only the part of a large file around it", async () => {
+    expect(await show("`src/app.ts#L3000-L3002`", { content: lines(6000) }))
+      .toEqual(["line 3000\n", "line 3001\n", "line 3002\n"]);
+    expect(document.querySelectorAll(".fw-source-line").length).toBeLessThan(1100);
+    expect(screen.getByText(/Showing lines 2500 to 3500 of 6000/)).toBeTruthy();
+  });
+
+  it("says when the line is past the end or in the part the daemon left out", async () => {
+    expect(await show("`src/app.ts:99`", { content: "a\nb\n" })).toEqual([]);
+    expect(screen.getByText(/past the end of this file, which has 2 lines/)).toBeTruthy();
+    expect(scroll).not.toHaveBeenCalled();
+    cleanup();
+    expect(await show("`src/app.ts:99`", { content: "a\nb\n", truncated: true })).toEqual([]);
+    expect(screen.getByText(/past the part of this file that the daemon returned/)).toBeTruthy();
+  });
+});
+
+it("offers Copy SVG and Download for an inline SVG", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const save = vi.spyOn(media, "saveTextFile").mockImplementation(() => {});
+  render(<RichContent text={"```svg\n<svg/>\n```"} />);
+  fireEvent.click(screen.getByRole("button", { name: "Enlarge SVG image" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy SVG" })); });
+  expect(writeText).toHaveBeenCalledWith("<svg/>");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Download" })); });
+  expect(save).toHaveBeenCalledWith("image.svg", "<svg/>", "image/svg+xml");
+  save.mockRestore();
+  Reflect.deleteProperty(navigator, "clipboard");
 });

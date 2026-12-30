@@ -12,6 +12,17 @@ export const PREVIEW_SANDBOX = "allow-scripts";
 export const MAX_PREVIEW_CHARS = 2 * 1024 * 1024;
 export const MAX_FILE_PREVIEW_CHARS = 25 * 1024 * 1024;
 
+export const PREVIEW_LINK_MESSAGE = "orbis-preview-link";
+/**
+ * The only script the desktop app's own policy lets run in a preview: tauri.conf.json allows it by
+ * hash, so a change here needs the new hash there. It reads the raw attribute, since a relative
+ * link would resolve against the app, and hands http(s) links to the card. Other links do nothing.
+ */
+export const PREVIEW_LINK_SCRIPT = `addEventListener("click",function(e){`
+  + `var t=e.target,a=t&&t.closest&&t.closest("a[href],area[href]");if(!a)return;`
+  + `var h=a.getAttribute("href").trim();if(h.charAt(0)==="#")return;e.preventDefault();`
+  + `if(/^https?:\\/\\//i.test(h))parent.postMessage({type:"${PREVIEW_LINK_MESSAGE}",href:h},"*")},true);`;
+
 const MARKER_PREFIX = /^\s*(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
 const FULL_DOCUMENT = /^\s*(?:<!doctype\s+html\b|<html\b)/i;
 const FRAGMENT_TAG = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
@@ -38,7 +49,9 @@ export function buildPreviewSrcdoc(raw: string, maxChars: number = MAX_PREVIEW_C
   const meta = doc.createElement("meta");
   meta.setAttribute("http-equiv", "Content-Security-Policy");
   meta.setAttribute("content", PREVIEW_CSP);
-  doc.head.prepend(meta);
+  const links = doc.createElement("script");
+  links.textContent = PREVIEW_LINK_SCRIPT;
+  doc.head.prepend(meta, links);
   return "<!doctype html>" + doc.documentElement.outerHTML;
 }
 

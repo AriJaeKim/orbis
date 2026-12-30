@@ -3,6 +3,7 @@ use crate::daemon_client::{
     build_request, validate_local_api, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BYTES,
 };
 use serde_json::json;
+use std::path::Path;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
@@ -195,7 +196,7 @@ fn rejects_redirects_bad_framing_oversize_and_mislabeled_images() {
 
 #[test]
 fn workspace_reads_split_the_root_and_refuse_traversal() {
-    let target = |value| workspace_target(value).unwrap();
+    let target = |value| workspace_target(value, None).unwrap();
     assert_eq!(
         target("workspace://demo/src/a b.rs"),
         "/v1/workspace/file?root=demo&path=src%2Fa%20b.rs"
@@ -205,6 +206,80 @@ fn workspace_reads_split_the_root_and_refuse_traversal() {
         "/v1/workspace/file?root=&path=C%3A%2Fwork%2Fa%26root%3Dx.md"
     );
     for bad in ["../a.md", "/v1/uploads/att-1.md", "a.md?root=x", ""] {
-        assert!(workspace_target(bad).is_err(), "{bad}");
+        assert!(workspace_target(bad, None).is_err(), "{bad}");
+    }
+}
+
+fn roots(config: Value) -> workspace_paths::Roots {
+    let (skill, home) = (Path::new("C:/skill"), Path::new("C:/Users/me"));
+    workspace_paths::Roots::from_config(&config, skill, Some(home)).unwrap()
+}
+
+#[test]
+fn absolute_workspace_paths_map_to_their_configured_root() {
+    let named = roots(json!({"workspace_roots": {
+        " app ": "C:\\work\\app\\", "nested": "c:/work/app/packages/ui", "unix": "/workspace/repo",
+        "local": "notes", "drive": "D:/"
+    }}));
+    let target = |value| workspace_target(value, Some(&named)).unwrap();
+    for (value, root, path) in [
+        ("C:\\work\\app\\src\\a b.rs", "app", "src%2Fa%20b.rs"),
+        ("C:/work/app/src/main.rs", "app", "src%2Fmain.rs"),
+        ("c:/WORK/App/./src/Main.rs", "app", "src%2FMain.rs"),
+        ("C:/work/app/packages/ui/x.ts", "nested", "x.ts"),
+        ("/workspace/repo/docs/a.md", "unix", "docs%2Fa.md"),
+        ("C:/skill/notes/n.md", "local", "n.md"),
+        ("D:/x/y.txt", "drive", "x%2Fy.txt"),
+        ("workspace://app/src/main.rs", "app", "src%2Fmain.rs"),
+        ("src/main.rs", "", "src%2Fmain.rs"),
+        (
+            "C:/Users/me/.fleet-watch/ARCHITECTURE_MAP.md",
+            "",
+            "C%3A%2FUsers%2Fme%2F.fleet-watch%2FARCHITECTURE_MAP.md",
+        ),
+    ] {
+        let expected = format!("/v1/workspace/file?root={root}&path={path}");
+        assert_eq!(target(value), expected, "{value}");
+    }
+
+    let listed = roots(json!({"workspace_roots": ["C:/work/app", "/workspace/repo/"]}));
+    let target = |value| workspace_target(value, Some(&listed)).unwrap();
+    assert!(target("C:\\work\\app\\a.rs").contains("root=app&path=a.rs"));
+    assert!(target("/workspace/repo/a.rs").contains("root=repo&path=a.rs"));
+}
+
+#[test]
+fn absolute_paths_outside_the_roots_are_refused() {
+    let named = roots(json!({"workspace_roots": {"app": "C:/work/app", "unix": "/workspace/repo"}}));
+    for bad in [
+        "C:/work/other/a.md",
+        "C:/work/application/a.md",
+        "C:\\Windows\\win.ini",
+        "D:/work/app/a.md",
+        "C:/work/app",
+        "C:/work/app/",
+        "/etc/passwd",
+        "/workspace/repository/a.md",
+        "/Workspace/repo/a.md",
+        "C:/work/app/../secret.md",
+        "C:\\work\\app\\..\\secret.md",
+        "/workspace/repo/../a.md",
+        "C:/work/app/a.md\0",
+        "C:/work/app/a.md:stream",
+        "/workspace/repo/a.md:stream",
+        "C:/work/app/.env",
+        "/workspace/repo/.git/config",
+        "//server/work/app/a.md",
+        "C:/Users/me/.fleet-watch/other.md",
+    ] {
+        assert!(workspace_target(bad, Some(&named)).is_err(), "{bad}");
+    }
+    // Explicitly empty or malformed roots allow nothing. An unset key leaves it to the daemon.
+    for config in [json!({"workspace_roots": {}}), json!({"workspace_roots": 1})] {
+        assert!(workspace_target("C:/work/app/a.md", Some(&roots(config))).is_err());
+    }
+    let skill = Path::new("C:/skill");
+    for config in [json!({}), json!({"workspace_roots": null})] {
+        assert!(workspace_paths::Roots::from_config(&config, skill, None).is_none());
     }
 }

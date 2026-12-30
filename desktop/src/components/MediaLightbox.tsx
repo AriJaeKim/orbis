@@ -9,53 +9,84 @@ interface ModalProps {
   children: React.ReactNode;
 }
 
+const FOCUSABLE = "button:enabled, a[href], iframe, [tabindex='0']:not([data-focus-end])";
+/** Open dialogs, innermost last. Only that one takes keys, and the app behind stays inert. */
+const openDialogs: object[] = [];
+let appWasInert = false;
+
+function enterDialog(id: object) {
+  const app = document.getElementById("root");
+  if (!openDialogs.length && app) {
+    appWasInert = app.inert;
+    app.inert = true;
+  }
+  openDialogs.push(id);
+}
+
+function leaveDialog(id: object) {
+  openDialogs.splice(openDialogs.indexOf(id), 1);
+  const app = document.getElementById("root");
+  if (!openDialogs.length && app) app.inert = appWasInert;
+}
+
 /** A full-window dialog: Escape and the backdrop close it, and focus returns to the opener. */
 export function MediaModal({ label, onClose, toolbar, children }: ModalProps) {
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const pressed = useRef<EventTarget | null>(null);
+  /** The click that ends a drag lands on a shared ancestor, so the press must start there too. */
+  const backdrop = (event: React.MouseEvent) => {
+    const start = pressed.current ?? event.currentTarget;
+    pressed.current = null;
+    if (event.target === event.currentTarget && start === event.currentTarget) onClose();
+  };
+  const focusables = () => [...dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []];
 
   // eslint-disable-next-line no-restricted-syntax -- move focus into the dialog and restore it on close.
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
+    const id = {};
+    enterDialog(id);
     close.current?.focus();
     const key = (event: KeyboardEvent) => {
+      if (openDialogs[openDialogs.length - 1] !== id) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         onCloseRef.current();
         return;
       }
-      if (event.key !== "Tab" || !dialog.current) return;
-      const items = [...dialog.current.querySelectorAll<HTMLElement>("button:enabled, iframe, [tabindex='0']")];
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
+      if (event.key !== "Tab") return;
+      const items = focusables();
+      const edge = event.shiftKey ? items[0] : items[items.length - 1];
+      const inside = items.includes(document.activeElement as HTMLElement);
+      if (inside && document.activeElement !== edge) return;
+      event.preventDefault();
+      (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
     };
     document.addEventListener("keydown", key, true);
     return () => {
       document.removeEventListener("keydown", key, true);
+      // An inert app cannot take focus.
+      leaveDialog(id);
       opener?.focus?.();
     };
   }, []);
 
   return createPortal(
     <div ref={dialog} className="fw-modal" role="dialog" aria-modal="true" aria-label={label}
-      onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      onPointerDownCapture={event => { pressed.current = event.target; }} onClick={backdrop}>
       <div className="fw-modal-bar">
         <span className="fw-media-name">{label}</span>
         {toolbar}
         <button ref={close} type="button" onClick={onClose}>Close</button>
       </div>
-      <div className="fw-modal-body" onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="fw-modal-body" onClick={backdrop}>
         {children}
       </div>
+      {/* Keys pressed inside a frame never reach this document. Tabbing out of one lands here. */}
+      <span tabIndex={0} data-focus-end="" onFocus={() => focusables()[0]?.focus()} />
     </div>,
     document.body,
   );
@@ -73,12 +104,19 @@ interface LightboxProps {
   alt: string;
   onClose: () => void;
   onDownload?: () => Promise<string> | string;
+  /** Copies the markup of an SVG that `src` does not itself carry, and returns the status to show. */
+  onCopySvg?: () => Promise<string>;
+  /** Shown in place of the image, with Retry. */
+  error?: string;
+  onRetry?: () => void;
   gallery?: Gallery;
 }
 
 const ZOOM_MIN = 50;
 const ZOOM_MAX = 400;
 const ZOOM_STEP = 25;
+/** A press that moves less than this is a click, not a pan. */
+const PAN_THRESHOLD_PX = 4;
 const SVG_DATA = /^data:image\/svg\+xml[^,]*,/i;
 
 const clampZoom = (zoom: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom));
@@ -97,18 +135,34 @@ function copyRaster(image: HTMLImageElement): Promise<void> {
   return navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
 }
 
+interface View {
+  src?: string;
+  zoom: number | null;
+  width: number;
+  height: number;
+  status: string;
+  /** The image element could not load or decode `src`. */
+  broken: boolean;
+  attempt: number;
+}
+const FRESH: View = { zoom: null, width: 0, height: 0, status: "", broken: false, attempt: 0 };
+
 /** Images, including SVG, render only through <img>, so their markup never runs. */
-export function MediaLightbox({ src, alt, onClose, onDownload, gallery }: LightboxProps) {
+export function MediaLightbox({ src, alt, onClose, onDownload, onCopySvg, error, onRetry, gallery }: LightboxProps) {
   // Zoom, size and status belong to one image; a gallery step starts afresh.
-  const [view, setView] = useState<{ src?: string; zoom: number | null; width: number; height: number; status: string }>(
-    { src, zoom: null, width: 0, height: 0, status: "" });
-  const { zoom, width, height, status } = view.src === src ? view : { zoom: null, width: 0, height: 0, status: "" };
-  const update = (change: Partial<typeof view>) =>
-    setView(old => ({ ...(old.src === src ? old : { src, zoom: null, width: 0, height: 0, status: "" }), ...change }));
+  const [view, setView] = useState<View>({ ...FRESH, src });
+  const { zoom, width, height, status, broken, attempt } = view.src === src ? view : FRESH;
+  const update = (change: Partial<View>) =>
+    setView(old => ({ ...(old.src === src ? old : { ...FRESH, src }), ...change }));
+  const message = error ?? (broken ? "This image is unavailable." : null);
   const zoomBy = (delta: number) => update({ zoom: clampZoom((zoom ?? 100) + delta) });
   const pane = useRef<HTMLDivElement>(null);
   const image = useRef<HTMLImageElement>(null);
-  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  /** The last press: `held` while it can pan, kept until the click it causes has been judged. */
+  const press = useRef<{
+    x: number; y: number; left: number; top: number; onPane: boolean; held: boolean; panned: boolean;
+  } | null>(null);
+  const release = () => { if (press.current) press.current.held = false; };
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   const wheel = useRef<(event: WheelEvent) => void>(() => {});
   keys.current = event => {
@@ -148,6 +202,8 @@ export function MediaLightbox({ src, alt, onClose, onDownload, gallery }: Lightb
     }
   }
   const svg = src && SVG_DATA.test(src) ? src.replace(SVG_DATA, "") : null;
+  const copySvg = onCopySvg ?? (svg === null ? undefined
+    : () => navigator.clipboard.writeText(decodeURIComponent(svg)).then(() => "Copied"));
 
   return (
     <MediaModal label={alt} onClose={onClose} toolbar={<>
@@ -165,32 +221,55 @@ export function MediaLightbox({ src, alt, onClose, onDownload, gallery }: Lightb
           onClick={() => update({ zoom: zoom === 100 ? null : 100 })}>1:1</button>
       </div>
       {width > 0 && <span className="fw-badge">{width} × {height}</span>}
-      <button type="button" disabled={!src} onClick={() => void run(
+      <button type="button" disabled={!src || message !== null} onClick={() => void run(
         () => copyRaster(image.current!).then(() => "Copied"), "Copy failed")}>Copy image</button>
-      {svg !== null && <button type="button" onClick={() => void run(
-        () => navigator.clipboard.writeText(decodeURIComponent(svg)).then(() => "Copied"), "Copy failed")}>Copy SVG</button>}
+      {copySvg && <button type="button" onClick={() => void run(copySvg, "Copy failed")}>Copy SVG</button>}
       {onDownload && <button type="button" onClick={() => void run(onDownload, "Download failed")}>Download</button>}
       {status && <span role="status">{status}</span>}
     </>}>
       <div ref={pane} className={zoom === null ? "fw-lightbox-pane" : "fw-lightbox-pane fw-lightbox-pan"}
-        onClick={event => { if (event.target === event.currentTarget) onClose(); }}
+        onClick={event => {
+          const start = press.current;
+          press.current = null;
+          if (event.target !== event.currentTarget || (start && (!start.onPane || start.panned))) return;
+          onClose();
+        }}
         onPointerDown={event => {
-          if (zoom === null || event.button !== 0) return;
           const { scrollLeft: left, scrollTop: top } = event.currentTarget;
-          drag.current = { x: event.clientX, y: event.clientY, left, top };
-          event.currentTarget.setPointerCapture?.(event.pointerId);
+          press.current = {
+            x: event.clientX, y: event.clientY, left, top, panned: false,
+            onPane: event.target === event.currentTarget, held: zoom !== null && event.button === 0,
+          };
         }}
         onPointerMove={event => {
-          if (!drag.current) return;
-          event.currentTarget.scrollLeft = drag.current.left - (event.clientX - drag.current.x);
-          event.currentTarget.scrollTop = drag.current.top - (event.clientY - drag.current.y);
+          const start = press.current;
+          if (!start?.held) return;
+          const dx = event.clientX - start.x;
+          const dy = event.clientY - start.y;
+          if (!start.panned) {
+            if (Math.hypot(dx, dy) <= PAN_THRESHOLD_PX) return;
+            start.panned = true;
+            // Capture sends the click to the pane, so a plain press must not take it.
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+          }
+          event.currentTarget.scrollLeft = start.left - dx;
+          event.currentTarget.scrollTop = start.top - dy;
         }}
-        onPointerUp={() => { drag.current = null; }}
-        onPointerCancel={() => { drag.current = null; }}>
-        {src ? (
-          <img ref={image} key={src} src={src} alt={alt} draggable={false} crossOrigin={MEDIA_CORS}
+        onPointerUp={release} onPointerCancel={release}
+        onPointerLeave={() => { if (!press.current?.panned) release(); }}>
+        {message !== null ? (
+          <div className="fw-lightbox-error">
+            <p role="alert">{message}</p>
+            <button type="button" onClick={() => {
+              update({ broken: false, attempt: attempt + 1 });
+              onRetry?.();
+            }}>Retry</button>
+          </div>
+        ) : src ? (
+          <img ref={image} key={src + "#" + attempt} src={src} alt={alt} draggable={false} crossOrigin={MEDIA_CORS}
             className={zoom === null ? "fw-lightbox-fit" : "fw-lightbox-actual"}
             style={zoom === null ? undefined : { width: width ? width * zoom / 100 : zoom + "%" }}
+            onError={() => update({ broken: true })}
             onDoubleClick={() => update({ zoom: zoom === null ? 100 : null })}
             onLoad={event => update({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
         ) : <span>Loading image…</span>}

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { html as dashboardHtml } from "./webDashboardFixture";
-import { buildPreviewSrcdoc, previewDocument, PREVIEW_CSP, PREVIEW_SANDBOX } from "./previewSandbox";
+import tauriConfig from "../src-tauri/tauri.conf.json";
+import { buildPreviewSrcdoc, previewDocument, PREVIEW_CSP, PREVIEW_LINK_SCRIPT, PREVIEW_SANDBOX } from "./previewSandbox";
 
 // Behavioral containment tests for the shipping inline HTML preview sandbox in web/index.html.
 type Sandbox = {
@@ -166,4 +167,37 @@ it("strips the preview marker and wraps only bare fragments", () => {
     .toBe('<!doctype html><html><head><meta charset="utf-8"></head><body><p>x</p></body></html>');
   expect(previewDocument("\uFEFF<!DOCTYPE html><html></html>")).toBe("<!DOCTYPE html><html></html>");
   expect(previewDocument("just words")).toBe("just words");
+});
+
+describe("preview link script", () => {
+  it("is the one inline script the desktop policy allows, by hash", async () => {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PREVIEW_LINK_SCRIPT));
+    const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+    const scripts = tauriConfig.app.security.csp.split(";").find(part => part.trim().startsWith("script-src "));
+    expect(scripts!.trim()).toBe(`script-src 'self' 'sha256-${hash}'`);
+  });
+
+  it("follows the policy and precedes author content", () => {
+    const doc = parse(buildPreviewSrcdoc("<html><head><script>mine()</script></head><body></body></html>"));
+    const [policy, script] = doc.head.children;
+    expect(policy.matches(CSP_SELECTOR)).toBe(true);
+    expect(script.textContent).toBe(PREVIEW_LINK_SCRIPT);
+  });
+
+  it("reports http(s) links only, and stops every other navigation", () => {
+    const sent: unknown[] = [];
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = `<a href="https://a.test/x"><b>1</b></a><a href="HTTP://b.test">2</a>
+      <a href="javascript:alert(1)">3</a><a href="file:///C:/a">4</a><a href="/rel">5</a><a href="#here">6</a><i>7</i>`;
+    new Function("addEventListener", "parent", PREVIEW_LINK_SCRIPT)(
+      page.addEventListener.bind(page), { postMessage: (...args: unknown[]) => sent.push(args) });
+    const allowed = [...page.querySelectorAll("b, a:not(:first-child), i")].map(node =>
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+    expect(sent).toEqual([
+      [{ type: "orbis-preview-link", href: "https://a.test/x" }, "*"],
+      [{ type: "orbis-preview-link", href: "HTTP://b.test" }, "*"],
+    ]);
+    // The in-page anchor and the plain text keep their default action.
+    expect(allowed).toEqual([false, false, false, false, false, true, true]);
+  });
 });

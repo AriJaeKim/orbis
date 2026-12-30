@@ -55,7 +55,7 @@ export function rememberRoute(route: Route) {
   try { getBrowserStorage()?.setItem(LAST_ROUTE, route); } catch { /* Storage can be disabled. */ }
 }
 
-const WorkPanel = lazy(async () => {
+export const WorkPanel = lazy(async () => {
   const { findWorkbenchPanel, WorkbenchPanelHost } = await import("./panelWorkbench/panelRegistry");
   return { default: ({ id }: { id: string }) => {
     const panel = findWorkbenchPanel(id);

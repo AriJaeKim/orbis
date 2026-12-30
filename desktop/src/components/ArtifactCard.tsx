@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   canOpenMedia, isSvgMarkup, openDaemonPdf, probeDaemonMedia, readWorkspaceFile, saveTextFile,
   type MediaProbe, type WorkspaceFile,
@@ -8,6 +8,7 @@ import { mediaRefs, transcriptSegments, type BlockKind, type MediaRef } from "..
 import { HtmlPreviewCard } from "./HtmlPreviewCard";
 import { MediaLightbox } from "./MediaLightbox";
 import { DownloadButton, fileName, formatSize, MediaPlayers } from "./MediaPlayers";
+import { SourceLines } from "./SourceLines";
 import "./richMedia.css";
 
 export const CSV_MAX_ROWS = 200;
@@ -169,8 +170,9 @@ const EXTENSION_KINDS: Record<string, ArtifactKind> = {
   md: "markdown", markdown: "markdown", csv: "csv", tsv: "tsv", json: "json", diff: "diff", patch: "diff",
 };
 
-/** Workspace text, read only when asked for. */
-function FileContents({ path }: { path: string }) {
+/** Workspace text, read only when asked for: by a button here, or by the link that opened the card. */
+function FileContents({ path, line, endLine, auto }: Omit<MediaRef, "kind"> & { auto: boolean }) {
+  const [whole, setWhole] = useState(false);
   const [file, setFile] = useState<WorkspaceFile | null>(null);
   const [status, setStatus] = useState("");
   async function read() {
@@ -182,6 +184,10 @@ function FileContents({ path }: { path: string }) {
       setStatus("The file is unavailable.");
     }
   }
+  // eslint-disable-next-line no-restricted-syntax -- a followed link reads its file at once.
+  useEffect(() => {
+    if (auto) void read();
+  }, []);
   if (!file) {
     return (
       <>
@@ -194,7 +200,12 @@ function FileContents({ path }: { path: string }) {
   const kind = EXTENSION_KINDS[path.slice(path.lastIndexOf(".") + 1).toLowerCase()];
   return (
     <>
-      {kind ? <ArtifactBody kind={kind} content={file.content} />
+      {line !== undefined && (
+        <button type="button" onClick={() => setWhole(!whole)}>{whole ? "Show line " + line : "Show whole file"}</button>
+      )}
+      {line !== undefined && !whole
+        ? <SourceLines content={file.content} line={line} endLine={endLine} truncated={file.truncated} />
+        : kind ? <ArtifactBody kind={kind} content={file.content} />
         : <pre className="fw-artifact-scroll" tabIndex={0}><code>{file.content}</code></pre>}
       {file.truncated && <p role="note">The daemon returned only the start of this file.</p>}
     </>
@@ -219,11 +230,12 @@ function OpenPdfButton({ path }: { path: string }) {
 }
 
 /** A file named in a message: closed until asked, with metadata, text or PDF actions. */
-export function FileArtifactCard({ reference }: { reference: MediaRef }) {
-  const { path, line, kind } = reference;
+export function FileArtifactCard({ reference, open = false }: { reference: MediaRef; open?: boolean }) {
+  const { path, line, endLine, kind } = reference;
   const [probe, setProbe] = useState<MediaProbe | null>(null);
   const [status, setStatus] = useState("");
-  const location = line ? `${path}:${line}` : path;
+  const suffix = line ? ":" + line + (endLine ? "-" + endLine : "") : "";
+  const location = path + suffix;
   async function details() {
     setStatus("Reading…");
     try {
@@ -234,7 +246,7 @@ export function FileArtifactCard({ reference }: { reference: MediaRef }) {
     }
   }
   return (
-    <Collapsible title={fileName(path) + (line ? ":" + line : "")} open={false} actions={<>
+    <Collapsible title={fileName(path) + suffix} open={open} actions={<>
       <CopyButton text={location} label="Copy path" />
       {kind === "pdf" && <>
         {canOpenMedia() && <OpenPdfButton path={path} />}
@@ -249,7 +261,7 @@ export function FileArtifactCard({ reference }: { reference: MediaRef }) {
         <button type="button" onClick={() => void details()}>Show details</button>
       )}
       {status && <p role="status">{status}</p>}
-      {kind !== "pdf" && <FileContents path={path} />}
+      {kind !== "pdf" && <FileContents path={path} line={line} endLine={endLine} auto={open} />}
     </Collapsible>
   );
 }
@@ -262,7 +274,11 @@ function SvgBlock({ code }: { code: string }) {
       <button type="button" className="fw-media-zoom" aria-label="Enlarge SVG image" onClick={() => setOpen(true)}>
         <img src={src} alt="SVG image" />
       </button>
-      {open && <MediaLightbox src={src} alt="SVG image" onClose={() => setOpen(false)} />}
+      {open && <MediaLightbox src={src} alt="SVG image" onClose={() => setOpen(false)}
+        onDownload={() => {
+          saveTextFile("image.svg", code, "image/svg+xml");
+          return "Download started";
+        }} />}
     </figure>
   );
 }

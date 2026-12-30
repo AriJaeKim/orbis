@@ -11,6 +11,8 @@ use std::time::Duration;
 
 #[path = "media_stream.rs"]
 pub(crate) mod stream;
+#[path = "workspace_paths.rs"]
+mod workspace_paths;
 
 const ROUTE_ATTACHMENTS: &str = "/v1/attachments";
 const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
@@ -315,19 +317,19 @@ pub(crate) fn protocol_target(path: &str, query: Option<&str>) -> Option<String>
         .then_some(target)
 }
 
-/// `workspace://root/rel` names a root; any other reference goes through as the path.
-fn workspace_target(value: &str) -> Result<String, DaemonClientError> {
+/// `workspace://root/rel` names a root, and an absolute path must sit inside a configured one.
+fn workspace_target(
+    value: &str,
+    roots: Option<&workspace_paths::Roots>,
+) -> Result<String, DaemonClientError> {
     if !valid_reference(value) || value.replace('\\', "/").starts_with("/v1/") {
         return Err(invalid());
     }
-    let (root, path) = value
-        .strip_prefix("workspace://")
-        .and_then(|rest| rest.split_once('/'))
-        .unwrap_or(("", value));
+    let (root, path) = workspace_paths::locate(value, roots)?;
     let mut url = tauri::Url::parse("http://127.0.0.1/").map_err(|_| invalid())?;
     url.query_pairs_mut()
-        .append_pair("root", root)
-        .append_pair("path", path);
+        .append_pair("root", &root)
+        .append_pair("path", &path);
     let query = url.query().ok_or_else(invalid)?.replace('+', "%20");
     let target = format!("{ROUTE_WORKSPACE_FILE}?{query}");
     if target.len() > MAX_TARGET_BYTES {
@@ -337,7 +339,8 @@ fn workspace_target(value: &str) -> Result<String, DaemonClientError> {
 }
 
 pub(crate) fn workspace_file(api: &LocalApi, value: &str) -> Result<Value, DaemonClientError> {
-    let target = workspace_target(value)?;
+    let roots = workspace_paths::Roots::configured();
+    let target = workspace_target(value, roots.as_ref())?;
     let exchange = exchange_with_stage_deadline(
         api,
         "GET",
