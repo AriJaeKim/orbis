@@ -110,7 +110,10 @@ impl ScheduleStore {
                     run.summary = summary;
                     run.tool_calls_attempted = tool_calls_attempted;
                     let number = run.run_number;
-                    record.last_outcome = Some(cleaned.clone());
+                    // Late receipts still settle history and publish their own output.
+                    if number == record.run_count {
+                        record.last_outcome = Some(cleaned.clone());
+                    }
                     stall::terminal(record, number, status, &cleaned);
                     retry_ladder::terminal(record, retry_ladder::Finished {
                         run_number: number,

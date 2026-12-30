@@ -114,6 +114,82 @@ fn a_cadence_run_due_first_replaces_the_retry() {
 }
 
 #[test]
+fn schedule_output_late_failure_preserves_newer_completion() {
+    for manual in [true, false] {
+        let store = ScheduleStore::in_memory();
+        let mut request = interval_req("late", SIX_HOURS_SECS);
+        request.max_iterations = Some(2);
+        request.provider = Some("auto".into());
+        request.compute = Some(Default::default());
+        let id = store.create(request, NOW_MS).unwrap().id;
+        let first = store.tick_due(NOW_MS + SIX_HOURS_MS).unwrap().remove(0);
+        let at = NOW_MS + 2 * SIX_HOURS_MS;
+        let latest = if manual {
+            store.run_now(&id, at).unwrap().1.occurrence_id
+        } else {
+            store.tick_due(at).unwrap().remove(0).occurrence_id
+        };
+        let success = DispatchedOccurrenceOutcome {
+            schedule_id: id.clone(),
+            occurrence_id: latest,
+            status: OccurrenceStatus::Succeeded,
+            outcome: "new success".into(),
+            finished_at_ms: at,
+            tool_calls_attempted: Some(1),
+            no_change: false,
+        };
+        store.record_tick_outcomes(std::slice::from_ref(&success)).unwrap();
+        let completed = store.get(&id).unwrap().unwrap();
+        assert_eq!(completed.status, ScheduleStatus::Completed);
+        assert_eq!(completed.last_outcome.as_deref(), Some("new success"));
+        let late = DispatchedOccurrenceOutcome {
+            occurrence_id: first.occurrence_id,
+            status: OccurrenceStatus::Failed,
+            outcome: "late failure".into(),
+            finished_at_ms: at + 1,
+            tool_calls_attempted: Some(0),
+            ..success
+        };
+        store.record_tick_outcomes(&[late]).unwrap();
+        let saved = store.get(&id).unwrap().unwrap();
+        assert_eq!(saved.run_history[0].status, OccurrenceStatus::Failed);
+        assert_eq!(saved.run_history[0].tool_calls_attempted, Some(0));
+        assert_eq!(saved.last_outcome, completed.last_outcome);
+        assert_eq!(saved.compute, completed.compute);
+        assert_eq!(saved.status, ScheduleStatus::Completed);
+        assert_eq!(saved.counted_runs(), 2);
+        assert_eq!((saved.retry, saved.next_run_at_ms), (None, None));
+    }
+}
+
+#[test]
+fn last_iteration_retries_escalate_to_a_stalled_incident() {
+    use fw_contract::schedule_incidents::ScheduleIncidentKind;
+    use fw_core::policy_eval::compute::{REPLAN_STALL_COUNT, RESCUE_STALL_COUNT};
+
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let mut request = interval_req("compute", SIX_HOURS_SECS);
+    request.max_iterations = Some(1);
+    request.provider = Some("auto".into());
+    request.compute = Some(Default::default());
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    let mut at = NOW_MS + SIX_HOURS_MS;
+    for (count, kind) in [
+        (RESCUE_STALL_COUNT, ScheduleIncidentKind::Failure),
+        (REPLAN_STALL_COUNT, ScheduleIncidentKind::Stalled),
+    ] {
+        dispatcher.then(REFUSED, Some(0));
+        assert_eq!(service.tick(at).failed, 1);
+        let row = record(&service, &id);
+        assert_eq!(row.status, ScheduleStatus::Active);
+        assert_eq!(row.counted_runs(), 0);
+        assert_eq!(row.compute.unwrap().stall_count, count);
+        assert_eq!(service.store().incidents().unwrap()[0].kind, kind);
+        at = row.retry.unwrap().retry_at_ms;
+    }
+}
+
+#[test]
 fn retries_do_not_use_up_max_iterations() {
     let (service, dispatcher) = service(ScheduleStore::in_memory());
     let mut request = interval_req("once", SIX_HOURS_SECS);

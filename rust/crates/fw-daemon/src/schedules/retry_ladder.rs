@@ -68,12 +68,13 @@ impl ScheduleRecord {
 }
 
 pub(super) fn terminal(record: &mut ScheduleRecord, run: Finished) {
-    // A manual run says nothing about the cadence, and a late result must not
-    // move a schedule whose newer cadence run already owns the next fire.
-    if record.run_history.iter().any(|entry| {
-        !entry.manual && entry.run_number > run.run_number
-            || entry.manual && entry.run_number == run.run_number
-    }) {
+    // Manual runs also consume iterations. Only the current scheduled run
+    // can refund its iteration or change the retry ladder.
+    if run.run_number != record.run_count
+        || record.run_history.iter().any(|entry| {
+            entry.manual && entry.run_number == run.run_number
+        })
+    {
         return;
     }
     let attempt = record

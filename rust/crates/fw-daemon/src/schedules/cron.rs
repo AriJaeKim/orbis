@@ -69,7 +69,14 @@ impl CronField {
                         "cron value out of bounds: {part}"
                     )));
                 }
-                if part.contains('/') { (v, max) } else { (v, v) }
+                if part.contains('/') {
+                    // Sunday 7 is an alias, not an extra day in an open-ended
+                    // weekday step. Explicit ranges may still end at 7.
+                    let end = if (min, max) == (0, 7) && v < 7 { 6 } else { max };
+                    (v, end)
+                } else {
+                    (v, v)
+                }
             };
 
             let mut cur = start;

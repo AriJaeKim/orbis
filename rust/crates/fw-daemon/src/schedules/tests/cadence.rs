@@ -9,13 +9,20 @@ fn cron_expands_weekday_ranges_and_steps_before_folding_sunday() {
         ("7-7", [4, 11, 18, 25]),
         ("1,7", [4, 5, 11, 12]),
         ("5-7", [2, 3, 4, 9]),
+        ("5-7/2", [2, 4, 9, 11]),
+        ("7/1", [4, 11, 18, 25]),
+        ("1/2", [2, 5, 7, 9]),
+        ("5/2", [2, 9, 16, 23]),
+        ("1/3", [5, 8, 12, 15]),
+        ("0-6", [2, 3, 4, 5]),
+        ("*/1", [2, 3, 4, 5]),
         ("*/7", [4, 11, 18, 25]),
         ("0-7/2", [3, 4, 6, 8]),
         ("1-7/2", [2, 4, 5, 7]),
     ] {
         assert_january_fires(&format!("0 9 * * {field}"), &days);
     }
-    for field in ["8", "1,8", "5-8", "7-1", "*/8", "0-7/0"] {
+    for field in ["8", "1,8", "5-8", "7-1", "7-5", "*/8", "0-7/0"] {
         assert!(
             ParsedCron::parse(&format!("0 9 * * {field}")).is_err(),
             "{field}"
@@ -35,6 +42,7 @@ fn assert_january_fires(expression: &str, days: &[u32]) {
 
 #[test]
 fn cron_unions_restricted_days_and_intersects_wildcards() {
+    assert_january_fires("0 9 1-31 * 1", &[2, 3, 4, 5]);
     assert_january_fires("0 9 15 * 1", &[5, 12, 15, 19]);
     assert_january_fires("0 9 15 * *", &[15]);
     assert_january_fires("0 9 * * 1", &[5, 12, 19]);
