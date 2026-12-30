@@ -43,6 +43,34 @@ pub(crate) fn thread_binding(dir: &Path, id: &str, mode: DeliveryMode) -> Option
     Some(selected)
 }
 
+type PageBindings = std::collections::HashMap<String, Option<(String, String)>>;
+
+/// Keep payloads out of the page aggregate. Parse the original bytes one at
+/// a time on the same read snapshot, so duplicate JSON keys remain visible.
+pub(super) fn page_bindings(
+    db: &rusqlite::Connection,
+    ids: &[&str],
+) -> rusqlite::Result<PageBindings> {
+    let mut bindings = PageBindings::new();
+    if ids.is_empty() {
+        return Ok(bindings);
+    }
+    let mut stmt = db.prepare(
+        "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
+         WHERE thread_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = stmt.query([serde_json::json!(ids).to_string()])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, String>(0)?;
+        // Reject ambiguous projection IDs too, even on a damaged database.
+        bindings
+            .entry(id)
+            .and_modify(|v| *v = None)
+            .or_insert_with(|| row.get_ref(1).ok()?.as_str().ok().and_then(binding));
+    }
+    Ok(bindings)
+}
+
 pub(super) fn binding(raw: &str) -> Option<(String, String)> {
     // Preserve duplicate keys for strict validation, including the top-level instance.
     let payload = fw_core::json::parse_strict(raw.as_bytes(), Default::default()).ok()?;

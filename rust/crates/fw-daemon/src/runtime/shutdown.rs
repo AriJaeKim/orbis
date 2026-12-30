@@ -131,7 +131,7 @@ pub(super) struct Exit<'a> {
 /// sent only here, once the process is certain to exit.
 pub(super) fn finish<T: Send + 'static>(
     exit: Exit<'_>,
-    // The coach worker, then the HTTP dispatch pool; tuples drop in that order.
+    // Join refill, then Coach, then the HTTP dispatch pool, in tuple drop order.
     serving: T,
     workers: Workers,
 ) -> RunOutcome {

@@ -33,6 +33,7 @@ use std::{
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
     pub(super) listing: std::sync::Arc<std::sync::Mutex<super::listing::ListingCache>>,
+    pub(super) snapshots: std::sync::Arc<super::listing::Snapshots>,
     pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
     pub(super) delegate_cache: super::delegates::DelegateCache,
@@ -79,6 +80,7 @@ impl ThreadStore {
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
             listing: Default::default(),
+            snapshots: Default::default(),
             logs: Default::default(),
             threads_dir,
             delegate_cache: Default::default(),

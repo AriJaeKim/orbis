@@ -60,6 +60,12 @@ impl RefillChecks {
         self.remaining == 0 || self.time_left.is_zero()
     }
 
+    /// Skip absent paths before spending a classification. A positive result
+    /// never replaces the checkout verification after routing or at claim time.
+    pub(crate) fn missing(path: &std::path::Path) -> bool {
+        matches!(validation::validate_existing_safe_dir(path, "worktree"), Err(WorktreeError::NotFound(_)))
+    }
+
     pub(crate) fn checkout(&mut self, path: &std::path::Path) -> Option<String> {
         if self.exhausted() {
             return None;

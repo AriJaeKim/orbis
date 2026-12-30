@@ -6,6 +6,85 @@ use crate::{
     runner::SessionService,
 };
 
+// Dispatch uses task ID order, while the scan resumes by priority and sequence.
+#[derive(Default)]
+pub(super) struct HeldCursor {
+    max_held: Option<(String, i64)>,
+}
+
+impl HeldCursor {
+    pub(super) fn record(&mut self, position: &(String, i64)) {
+        self.max_held = self.max_held.take().max(Some(position.clone()));
+    }
+
+    pub(super) fn continuation(&self, launched: usize, exhausted: bool) -> Option<(String, i64)> {
+        if launched == 0 && exhausted { self.max_held.clone() } else { None }
+    }
+}
+
+type Reading = (std::sync::Arc<Value>, Option<f64>);
+
+/// Only the heartbeat publishes here. Direct synchronous callers use their
+/// own status. An invalid newer observation always closes admission.
+#[derive(Clone, Default)]
+pub(crate) struct MeterUpdates(std::sync::Arc<std::sync::Mutex<Option<Reading>>>);
+
+impl MeterUpdates {
+    pub(crate) fn publish(&self, status: &Value, observed: Option<f64>) {
+        let reading = (std::sync::Arc::new(status.clone()), observed);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
+    }
+
+    pub(super) fn current(&self) -> Result<Option<std::sync::Arc<Value>>, &'static str> {
+        match self.0.lock().map_err(|_| "provider_held")?.clone() {
+            None => Ok(None),
+            Some((status, Some(at))) if (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at)) => {
+                Ok(Some(status))
+            }
+            _ => Err("provider_held"),
+        }
+    }
+}
+
+// Reserve separate work for fresh claim-time classification. The refresh
+// shares the planning allowance so it cannot double inference load.
+pub(super) const CLASSIFICATIONS_PER_PHASE: usize = 8;
+
+#[derive(Default)]
+pub(super) struct Classifications {
+    policy: Option<AutoPolicy>,
+    entries: BTreeMap<String, (String, blake3::Hash, crate::auto_policy::AutoClassification)>,
+}
+
+impl Classifications {
+    fn classify(
+        &mut self,
+        left: &mut usize,
+        item: (&str, &str, &str),
+        policy: &AutoPolicy,
+        store: &AutoPolicyStore,
+    ) -> Option<crate::auto_policy::AutoClassification> {
+        let (id, revision, prompt) = item;
+        if self.policy.as_ref() != Some(policy) {
+            self.entries.clear();
+            self.policy = Some(policy.clone());
+        }
+        let digest = blake3::hash(prompt.as_bytes());
+        if let Some((saved, hash, result)) = self.entries.get(id)
+            && saved == revision && *hash == digest
+        {
+            return Some(result.clone());
+        }
+        *left = left.checked_sub(1)?;
+        let result = policy.classify_for_auto(Some(store), prompt, &[]);
+        if self.entries.len() >= MAX_POOL_ROWS {
+            self.entries.clear();
+        }
+        self.entries.insert(id.to_owned(), (revision.to_owned(), digest, result.clone()));
+        Some(result)
+    }
+}
+
 pub(super) struct Selection {
     pub category: String,
     pub model: String,
@@ -25,6 +104,9 @@ pub(super) struct Routes<'a> {
     pub providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
+    pub classifications: Classifications,
+    planning_left: usize,
+    pub deferred: bool,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
     pub selected: BTreeMap<String, Selection>,
@@ -87,6 +169,9 @@ impl<'a> Routes<'a> {
             providers,
             sample_heavy: jobs::sample,
             rows_left: MAX_SCAN_ROWS,
+            classifications: Default::default(),
+            planning_left: CLASSIFICATIONS_PER_PHASE,
+            deferred: false,
             sessions,
             checks: Default::default(),
             selected: BTreeMap::new(),
@@ -108,7 +193,7 @@ impl<'a> Routes<'a> {
         let provider = target.as_str();
         self.sessions.is_none_or(|svc| {
             svc.delegate_policy(Some(provider)).is_ok()
-                && svc.thread_store().lock().is_ok_and(|store| {
+                && svc.read_store().is_ok_and(|store| {
                     SessionService::check_stream_limits(&store, self.toggles, provider, None).is_ok()
                 })
         })
@@ -121,8 +206,7 @@ impl<'a> Routes<'a> {
         let Some(svc) = self.sessions else {
             return;
         };
-        let store_lock = svc.thread_store();
-        let Ok(store) = store_lock.lock() else {
+        let Ok(store) = svc.read_store() else {
             return;
         };
         let _ = store.all_delegates(
@@ -147,21 +231,26 @@ impl<'a> Routes<'a> {
 
     pub fn admission(&self, toggles: &ToggleState, prompt: &str) -> Option<AutoRoutePolicy> {
         // Reload mutable grants while retaining the startup-frozen security flags.
-        self.classify_with(toggles, &self.store.load().ok()?, prompt)
+        let admitted = self.store.load().ok()?;
+        self.allowed(toggles, &admitted, prompt)?;
+        let classified = admitted.classify_for_auto(Some(&self.store), prompt, &[]);
+        Self::route_policy(toggles, &admitted, prompt, classified)
     }
 
-    fn classify(&self, admitted: &AutoPolicy, prompt: &str) -> Option<AutoRoutePolicy> {
-        self.classify_with(self.toggles, admitted, prompt)
-    }
-
-    fn classify_with(&self, t: &ToggleState, admitted: &AutoPolicy, prompt: &str) -> Option<AutoRoutePolicy> {
+    fn allowed(&self, t: &ToggleState, admitted: &AutoPolicy, prompt: &str) -> Option<()> {
         if t.auto_delegation.as_ref().is_some_and(|d| !d.enabled)
             || admitted.auto_delegate_mode == AutoDelegateMode::Off
             || self.store.frozen_security_flags().requires_confirmation(prompt, &[]).ok()?
         {
             return None;
         }
-        let classified = admitted.classify_for_auto(Some(&self.store), prompt, &[]);
+        Some(())
+    }
+
+    fn route_policy(
+        t: &ToggleState, admitted: &AutoPolicy, prompt: &str,
+        classified: crate::auto_policy::AutoClassification,
+    ) -> Option<AutoRoutePolicy> {
         let mut policy = AutoRoutePolicy::from_classification(admitted, classified, None);
         policy.sync_ml_isolation(Some(t));
         policy.set_task_context(prompt, &[]);
@@ -183,7 +272,14 @@ impl<'a> Routes<'a> {
     ) -> Option<String> {
         let t = self.toggles;
         let admitted = self.policy.as_ref()?;
-        let mut policy = self.classify(admitted, prompt)?;
+        self.allowed(t, admitted, prompt)?;
+        let Some(classified) = self.classifications.classify(
+            &mut self.planning_left, (id, &revision, prompt), admitted, &self.store,
+        ) else {
+            self.deferred = true;
+            return None;
+        };
+        let mut policy = Self::route_policy(t, admitted, prompt, classified)?;
         let task = policy.task.take()?;
         let now = chrono::Utc::now();
         if admitted.auto_adjust_capabilities {
@@ -326,8 +422,43 @@ impl<'a> Routes<'a> {
 }
 
 #[cfg(test)]
-mod catch_up_burn_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn slot_refill_held_cursor_uses_scan_order_only_without_launches() {
+        let mut held = HeldCursor::default();
+        // BL-10000 sorts before BL-9999 by task ID, after it by sequence.
+        held.record(&("P0".into(), 10000));
+        held.record(&("P0".into(), 9999));
+        assert_eq!(held.continuation(1, true), None);
+        assert_eq!(held.continuation(0, false), None);
+        assert_eq!(held.continuation(0, true), Some(("P0".into(), 10000)));
+    }
+
+    #[test]
+    fn planning_cache_is_bounded_and_revalidates_content_revision_and_policy() {
+        let root = crate::storage::tests::TempDir::new("refill-classifications");
+        let store = AutoPolicyStore::new(root.path());
+        let mut policy = AutoPolicy::default();
+        let mut cache = Classifications::default();
+        let mut left = CLASSIFICATIONS_PER_PHASE;
+        for i in 0..CLASSIFICATIONS_PER_PHASE {
+            assert!(cache.classify(&mut left, (&i.to_string(), "r1", "docs"), &policy, &store).is_some());
+        }
+        assert_eq!(left, 0);
+        assert!(cache.classify(&mut left, ("new", "r1", "docs"), &policy, &store).is_none());
+        let mut next = CLASSIFICATIONS_PER_PHASE;
+        let mut check = |rev, prompt, policy: &AutoPolicy| {
+            cache.classify(&mut next, ("0", rev, prompt), policy, &store).unwrap();
+            CLASSIFICATIONS_PER_PHASE - next
+        };
+        assert_eq!(check("r1", "docs", &policy), 0);
+        assert_eq!(check("r1", "new notes", &policy), 1);
+        assert_eq!(check("r2", "new notes", &policy), 2);
+        policy.high_risk_rules[0].patterns.push("new notes".into());
+        assert_eq!(check("r2", "new notes", &policy), 3);
+    }
 
     #[test]
     fn refill_routing_honors_saved_catch_up_and_keeps_the_latch() {

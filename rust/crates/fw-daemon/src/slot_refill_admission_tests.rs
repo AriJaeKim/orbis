@@ -153,6 +153,28 @@ fn slot_refill_preserves_persisted_parent_when_launch_query_fails() {
 }
 
 #[test]
+fn slot_refill_new_meter_hold_during_planning_prevents_launch() {
+    let root = crate::storage::tests::TempDir::new("refill-meter-update");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut held = normal();
+    held["meters"]["codex"]["hold"] = json!(true);
+    let updates = runtime.meters.clone();
+    let mut samples = 0;
+    super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || {
+        samples += 1;
+        if samples == 2 { updates.publish(&held, Some(epoch_now())); }
+        Some(0)
+    }, Some(&svc), || Some(40.)).unwrap();
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(summary(&dir)["dispatch_status"], "provider_held");
+}
+
+#[test]
 fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     let root = crate::storage::tests::TempDir::new("refill-probes");
     let dir = root.path().join("daemon");
@@ -180,6 +202,19 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     };
     assert!(scan(&mut denied).is_empty());
     assert_eq!(denied.checks.remaining_probes(), 8);
+    assert!(denied.deferred);
+    let mut next = Routes::new(&dir, &t, &status, None);
+    next.cursor = denied.cursor.take();
+    assert_eq!(next.cursor.as_ref().unwrap().1, routing::CLASSIFICATIONS_PER_PHASE as i64);
+    next.classifications = denied.classifications;
+    assert!(scan(&mut next).is_empty());
+    assert!(!next.deferred);
+    assert!(next.cursor.is_none());
+    // A full re-scan now fits only because both prior batches are cached.
+    let mut warm = Routes::new(&dir, &t, &status, None);
+    warm.classifications = next.classifications;
+    assert!(scan(&mut warm).is_empty());
+    assert!(!warm.deferred);
     let checks = denied.checks;
     t.default_schedule_model = None;
     let mut allowed = Routes::new(&dir, &t, &status, None);
@@ -495,17 +530,6 @@ fn slot_refill_resumes_after_approval_held_project_batch() {
     assert_eq!(svc.get_thread(&runs[0].parent_thread_id).unwrap().title, format!("Backlog {id}"));
     assert_eq!(db.query_row("SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_failed'",
         [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-}
-
-#[test]
-fn slot_refill_held_cursor_uses_scan_order_only_without_launches() {
-    let mut held = HeldCursor::default();
-    // BL-10000 sorts before BL-9999 by task ID, after it by sequence.
-    held.record(&("P0".into(), 10000));
-    held.record(&("P0".into(), 9999));
-    assert_eq!(held.continuation(1, true), None);
-    assert_eq!(held.continuation(0, false), None);
-    assert_eq!(held.continuation(0, true), Some(("P0".into(), 10000)));
 }
 
 #[test]

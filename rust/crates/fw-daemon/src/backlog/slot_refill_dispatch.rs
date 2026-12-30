@@ -13,11 +13,10 @@ impl SessionService {
     pub(crate) fn refill_delegate_count(&self, item: Option<&str>) -> Option<usize> {
         let key = item.map(|id| format!("refill-{id}"));
         let mut active = 0;
-        let complete = self
-            .thread_store()
-            .lock()
-            .ok()?
-            .all_delegates(
+        // Only advisory counts may run outside the session mutex. Keep
+        // item-specific duplicate and occupancy checks serialized at claim.
+        let mut scan = |store: &crate::threads::ThreadStore| {
+            store.all_delegates(
                 || true,
                 |run| {
                     if !run.state.is_terminal() {
@@ -31,8 +30,13 @@ impl SessionService {
                     }
                     true
                 },
-            )
-            .ok()?;
+            ).ok()
+        };
+        let complete = if item.is_some() {
+            scan(&*self.thread_store().lock().ok()?)?
+        } else {
+            scan(&self.read_store().ok()?)?
+        };
         complete.then_some(())?;
         self.refill_occupancy(active, false)
     }

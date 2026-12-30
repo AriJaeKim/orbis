@@ -212,6 +212,7 @@ fn backlog(
             }, provision, verify.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project, refill_mode)))
         }).ok()?;
     let mut skipped_for_capacity = false;
+    routes.deferred = false;
     let mut last_position = None;
     for row in rows {
         if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES || routes.rows_left == 0 {
@@ -226,7 +227,7 @@ fn backlog(
             continue;
         };
         routes.rows_left -= 1;
-        last_position = Some(position.clone());
+        let previous = last_position.replace(position.clone());
         if !crate::backlog::retry_allowed(&tx, &candidate.task_id, chrono::Utc::now()).ok()? {
             continue;
         }
@@ -235,6 +236,10 @@ fn backlog(
         let path = candidate.conflict_key.as_deref().map(Path::new);
         if !candidate.remote_eligible {
             let Some(path) = path else { continue };
+            if !provision && crate::worktrees::RefillChecks::missing(path) {
+                if let Some(budget) = &budget { budget.rest_task(&candidate.task_id); }
+                continue;
+            }
             let Some(normalized) = normalize_conflict_key(path.to_str()?) else { continue };
             if planner_keys.contains(&normalized) {
                 continue;
@@ -248,6 +253,11 @@ fn backlog(
         }
         // Revalidate at claim time too, since a checkout can disappear after planning.
         let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot, refill_mode) else {
+            if routes.deferred {
+                complete = false;
+                last_position = previous;
+                break;
+            }
             continue;
         };
         if automatic
@@ -296,7 +306,7 @@ fn backlog(
     }
     // Even rejected rows consume the tick budget, including during refresh,
     // unless a higher-priority valid candidate was skipped solely for capacity.
-    if routes.rows_left == 0 && input.candidates.is_empty() && !skipped_for_capacity {
+    if (routes.deferred || routes.rows_left == 0) && input.candidates.is_empty() && !skipped_for_capacity {
         routes.cursor = last_position;
     }
     routes.budget = budget;
@@ -381,23 +391,12 @@ fn candidate_capacity(
     if snapshot.serial_providers.contains(provider) { cap.min(1) } else { cap }
 }
 
-// Dispatch uses task ID order, while the scan resumes by priority and sequence.
-#[derive(Default)]
-struct HeldCursor {
-    max_held: Option<(String, i64)>,
-}
-
-impl HeldCursor {
-    fn record(&mut self, position: &(String, i64)) {
-        self.max_held = self.max_held.take().max(Some(position.clone()));
-    }
-
-    fn continuation(&self, launched: usize, exhausted: bool) -> Option<(String, i64)> {
-        if launched == 0 && exhausted { self.max_held.clone() } else { None }
-    }
-}
+pub(crate) use routing::MeterUpdates;
+use routing::HeldCursor;
 
 pub(crate) struct SlotRefillRuntime {
+    pub(crate) meters: MeterUpdates,
+    classifications: routing::Classifications,
     controller: burn::Controller,
     peers: peer::Pending,
     pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
@@ -426,6 +425,8 @@ impl SlotRefillRuntime {
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
         Self {
+            meters: Default::default(),
+            classifications: Default::default(),
             controller: Default::default(),
             peers: Default::default(),
             failover: None,
@@ -464,7 +465,7 @@ pub(crate) fn tick(
     crate::execution_journal::reconcile(dir)?;
     runtime.peers.refresh(dir, runtime.failover.as_deref(), sessions)?;
     if let Some(svc) = sessions {
-        let store = svc.thread_store().lock().map_err(|_| io::Error::other("store poisoned"))?.clone();
+        let store = svc.read_store().map_err(io::Error::other)?;
         if crate::backlog::reconcile_refills(&store)?.interrupted {
             svc.recover_completions().map_err(io::Error::other)?;
         }
@@ -485,6 +486,7 @@ pub(crate) fn tick(
     });
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, &config, status, &runtime.providers, sessions);
+    routes.classifications = std::mem::take(&mut runtime.classifications);
     routes.sample_heavy = runtime.sample_heavy;
     routes.resting = runtime.resting.clone();
     if automatic {
@@ -562,8 +564,9 @@ pub(crate) fn tick(
                 checks.repos = runtime.repos.clone();
                 let mut held = HeldCursor::default();
                 let mut stopped_early = false;
+                let mut approvals = 0;
                 for candidate in &all_candidates {
-                    if checks.exhausted() || launched >= planned {
+                    if checks.exhausted() || launched >= planned || approvals >= routing::CLASSIFICATIONS_PER_PHASE {
                         break;
                     }
                     let allowance = if let Some(pool) = &mut budget {
@@ -606,6 +609,9 @@ pub(crate) fn tick(
                                     if pools::saved_pools(settings) != pools::saved_pools(&t) {
                                         return Err("project_budget");
                                     }
+                                    // The heartbeat may have reported a hold or failed during planning.
+                                    let latest = runtime.meters.current()?;
+                                    let status = latest.as_deref().unwrap_or(status);
                                     let modes = pacing_modes(status, &config, settings);
                                     if pacing_gate_with_toggles(status, &modes, Some(settings), &candidate.provider)
                                         != ProviderGateDecision::Allow
@@ -663,6 +669,7 @@ pub(crate) fn tick(
                             runtime.failover.as_deref(),
                             peer::Launch::new(&batch, candidate, runtime, status).as_ref().map(|p| p as &dyn peer::PeerLaunch),
                             |prompt, settings| {
+                                approvals += 1;
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)
                                         && (!policy.claude_ml_context_isolation
@@ -700,7 +707,9 @@ pub(crate) fn tick(
                     None
                 } else {
                     held.continuation(
-                        launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
+                        launched,
+                        routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0
+                            || routes.deferred || approvals >= routing::CLASSIFICATIONS_PER_PHASE,
                     )
                 };
                 if launched > 0 && matches!(outcome, "conflict" | "peer_refill_unavailable" | "stream_limit" | "provider_held" | "project_budget" | crate::managed::MODE_DENIED) {
@@ -737,6 +746,7 @@ pub(crate) fn tick(
     } else {
         (snapshot, candidates)
     };
+    runtime.classifications = routes.classifications;
     // A stop can also be observed during a claim or the post-claim refresh.
     let estop_blocked = dispatch_status == crate::estop::BLOCKED || crate::estop::active(dir);
     let (dispatch_status, candidates, planned) = if estop_blocked {

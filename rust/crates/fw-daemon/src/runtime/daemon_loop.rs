@@ -640,6 +640,12 @@ where
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
+    let refill_meters = refill.meters.clone();
+    let mut refill_worker = (!options.shared_state).then(|| {
+        super::slot_refill_worker::Worker::start(
+            gate.clone(), refill, refill_web.clone(), sessions.clone().filter(|_| has_runner),
+        )
+    }).transpose()?;
     let mut next = Instant::now();
     let mut next_lease_poll = next;
     let mut next_refill = next;
@@ -688,6 +694,9 @@ where
             // Heartbeat updated_at also advances on errors. Never renew refill
             // evidence from a failed poll or from the previous on-disk status.
             status_observed_at = slot_refill_publisher::live::poll_observation(&status, valid, observed_at);
+            if refill_worker.is_some() {
+                refill_meters.publish(&status, status_observed_at);
+            }
             let poll_duration = started.elapsed();
             if let Some(snapshot) = status.as_object_mut() {
                 snapshot.remove("cache_warming");
@@ -743,18 +752,8 @@ where
             next = Instant::now() + interval;
         }
         // Only the primary dispatches. Re-read settings even when disabled at startup.
-        if !options.shared_state && Instant::now() >= next_refill {
-            if let Ok(_permit) = gate.try_enter(WorkKind::Refill)
-                && let Err(e) = slot_refill_publisher::live::tick(
-                &mut refill,
-                &status,
-                status_observed_at,
-                || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
-                sessions.as_deref().filter(|_| has_runner),
-                || crate::host::sample_memory().map(|m| m.used_percent),
-            ) {
-                eprintln!("refill tick failed: {e}");
-            }
+        if let Some(worker) = &mut refill_worker && Instant::now() >= next_refill {
+            worker.submit(&status, status_observed_at)?;
             next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
         }
         // Every daemon, primary or peer, honors cancels recorded for children it owns.
@@ -792,5 +791,5 @@ where
     let handoff = failover.filter(|_| !options.shared_state);
     let (sessions, http) = (sessions.as_ref(), http.as_ref());
     let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
-    Ok(shutdown::finish(exit, (coach_worker, dispatch), workers))
+    Ok(shutdown::finish(exit, (refill_worker, coach_worker, dispatch), workers))
 }
