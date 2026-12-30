@@ -1446,7 +1446,8 @@ mod tests {
             json!({"id": 2, "lesson_id": "L000010", "seq": 2, "kind": "verified", "actor": "M", "payload": {"pinned":true}}).to_string(),
             json!({"id": 3, "lesson_id": "L000010", "seq": 3, "kind": "classified", "actor":"coach","payload":{"level":"L3"}}).to_string(),
             json!({"id": 4, "lesson_id": "L000010", "seq": 4, "kind": "active", "actor": "coach", "payload": {}}).to_string(),
-            json!({"id": 5, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
+            json!({"id": 5, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N",
+                "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
         ];
         fs::write(&store, lines.join("\n")).unwrap();
 
