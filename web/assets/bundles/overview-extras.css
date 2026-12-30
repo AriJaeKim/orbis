@@ -233,3 +233,4 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 @media (prefers-reduced-motion: reduce) {
   #tab-home :is(.fw-hc-quick-btn, .fw-hc-fill) { transition: none; }
 }
+[data-mode="default"] #backlogPanel.is-hc-revealed { display: block !important; }

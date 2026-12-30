@@ -252,15 +252,26 @@
   }
 
   /* ── High-Signal Home Operational Cockpit (fail-closed, XSS-safe DOM) ── */
-  const HOME_COCKPIT_AUX_TTL_MS = 15000;
-  const HOME_COCKPIT_POLL_MS = 30000;
-  const HOME_COCKPIT_HIDDEN_POLL_MS = 120000;
-  const HOME_COCKPIT_TIMEOUT_MS = 8000;
+  const HOME_COCKPIT_AUX_TTL_MS = 15000, HOME_COCKPIT_POLL_MS = 30000;
+  const HOME_COCKPIT_HIDDEN_POLL_MS = 120000, HOME_COCKPIT_TIMEOUT_MS = 8000;
   const homeAuxState = (window.__fwHomeCockpitAux = window.__fwHomeCockpitAux || {
     peers: null, approvals: null, delegates: null, colab: null, localLlm: null, doctor: null, fetchedAtMs: 0,
   });
   let homeAuxInFlight = null;
+  const HOME_ACTIVE_DELEGATE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
+  const HOME_TERMINAL_DELEGATE_STATES = new Set(["completed", "blocked", "no_change", "failed", "cancelled", "continued"]);
   function fwHomeCount(v) { return Array.isArray(v) ? v.length : (typeof v === "number" && Number.isFinite(v) ? v : null); }
+  function fwHomeActiveDelegates(value) {
+    if (!Array.isArray(value)) return typeof value === "number" && Number.isFinite(value) ? value : null;
+    let count = 0;
+    for (const entry of value) {
+      const raw = entry && typeof entry === "object" ? (entry.state ?? entry.status) : null;
+      const st = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (HOME_ACTIVE_DELEGATE_STATES.has(st)) count += 1;
+      else if (!HOME_TERMINAL_DELEGATE_STATES.has(st)) return null;
+    }
+    return count;
+  }
   function fwHomePct(v) { return typeof v === "number" && Number.isFinite(v) ? Math.round(v * 10) / 10 : null; }
   function fwHomeReset(iso, leftS) {
     if (leftS != null && Number.isFinite(Number(leftS))) return "Resets in " + fmtDurShort(Math.max(0, Math.round(Number(leftS))));
@@ -278,10 +289,11 @@
     return s != null || w != null ? { label: "ON PACE", tone: "ok" } : { label: "Unknown", tone: "unknown" };
   }
   function fwHomeCockpitModel(live, aux, connected) {
+    const liveAux = connected && aux && typeof aux === "object" ? aux : null;
+    const liveColabRt = connected ? window.__fwColabRuntime || null : null;
     const provs = connected && live && live.providers ? live.providers : {};
     const providers = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"]].map(([id, label]) => {
-      const row = provs[id] && typeof provs[id] === "object" ? provs[id] : null;
-      const ok = Boolean(connected && row && row.ok);
+      const row = provs[id] && typeof provs[id] === "object" ? provs[id] : null, ok = Boolean(connected && row && row.ok);
       const sPct = ok ? fwHomePct(row.session_pct) : null, wPct = ok ? fwHomePct(row.weekly_pct) : null;
       const hasAny = sPct != null || wPct != null, pace = fwHomePace(row, id === "claude" ? provs.level : null);
       const valText = !ok || !hasAny ? "Unknown" : [sPct != null ? "5h " + sPct + "%" : null, wPct != null ? "7d " + wPct + "%" : null].filter(Boolean).join(" · ");
@@ -291,7 +303,7 @@
     const hw = connected && live && live.hardware ? live.hardware : {};
     const ramPct = hw.ram && Number.isFinite(Number(hw.ram.used_pct)) ? fwHomePct(Number(hw.ram.used_pct)) : null;
     const cpuPct = hw.cpu_pct != null && Number.isFinite(Number(hw.cpu_pct)) ? fwHomePct(Number(hw.cpu_pct)) : null;
-    const pData = aux && aux.peers, peerList = pData && Array.isArray(pData.peers) ? pData.peers : null;
+    const pData = liveAux && liveAux.peers, peerList = pData && Array.isArray(pData.peers) ? pData.peers : null;
     const peersOnline = peerList ? peerList.filter((p) => p && p.status === "online").length : null;
     const syncRaw = pData && pData.config_sync && typeof pData.config_sync.status === "string" ? pData.config_sync.status : null;
     const syncMap = { in_sync: "In sync", fallback_active: "Fallback", stale: "Stale", unconfigured: "Not set up", offline: "Offline", refused: "Refused" };
@@ -305,53 +317,54 @@
     const gateRun = gqAvail ? (Array.isArray(gq.running) ? gq.running.length : 0) : null;
     const gateQ = gqAvail ? (Array.isArray(gq.queued) ? gq.queued.length : 0) : null;
     const activePrompts = connected && live ? fwHomeCount(live.active_prompts) : null;
-    const auxDels = aux && aux.delegates && Array.isArray(aux.delegates.delegates) ? aux.delegates.delegates.length : fwHomeCount(aux && aux.delegates);
-    const delegates = (connected && live ? fwHomeCount(live.delegates) : null) ?? auxDels;
-    const reqs = aux && aux.approvals && Array.isArray(aux.approvals.requests) ? aux.approvals.requests : null;
-    const approvals = reqs ? reqs.filter((r) => r && r.state === "waiting_for_input").length : null;
+    const liveDelRaw = connected && live && live.delegates != null ? live.delegates : null, auxDelObj = liveAux && liveAux.delegates;
+    const auxDelRaw = auxDelObj != null ? (Array.isArray(auxDelObj.delegates) ? auxDelObj.delegates : auxDelObj) : null;
+    const delegates = liveDelRaw != null ? fwHomeActiveDelegates(liveDelRaw) : (auxDelRaw != null ? fwHomeActiveDelegates(auxDelRaw) : null);
+    const appData = liveAux && liveAux.approvals && typeof liveAux.approvals === "object" ? liveAux.approvals : null;
+    const reqs = appData && Array.isArray(appData.requests) ? appData.requests : null;
+    const baseApprovals = reqs ? reqs.filter((r) => r && r.state === "waiting_for_input").length : null;
+    const secretsList = connected && typeof window.__fwGetPendingSecrets === "function"
+      ? window.__fwGetPendingSecrets() : (appData && Array.isArray(appData.secrets) ? appData.secrets : null);
+    const secretsCount = Array.isArray(secretsList) ? secretsList.length : null;
+    const t3Sec = appData && appData.t3 && typeof appData.t3 === "object" ? appData.t3 : null;
+    const t3Unknown = Boolean(t3Sec && t3Sec.status !== "ok");
+    const t3Count = t3Sec && t3Sec.status === "ok" && Array.isArray(t3Sec.items) ? t3Sec.items.length : null;
+    const hasAppSrc = baseApprovals != null || secretsCount != null || t3Count != null;
+    const approvals = t3Unknown || !hasAppSrc ? null : (baseApprovals || 0) + (secretsCount || 0) + (t3Count || 0);
     const prSnap = connected && live && live.open_prs && typeof live.open_prs === "object" ? live.open_prs : null;
     const prOk = Boolean(prSnap && prSnap.ok === true && Array.isArray(prSnap.items)), prView = prOk ? openPrView(prSnap) : null;
     const prConflicts = prOk ? prView.conflicts.length : null, prDrafts = prOk ? prView.recent.filter((p) => p && p.isDraft).length : null;
-    const colabRt = (aux && aux.colab) || window.__fwColabRuntime || null;
+    const colabRt = (liveAux && liveAux.colab) || liveColabRt || null;
     const colabSt = colabRt && typeof colabRt.status === "string" ? colabRt.status.trim().toLowerCase() : "";
-    const colabMap = { running: ["Running", "ok"], starting: ["Starting", "warn"], stopping: ["Stopping", "warn"], stopped: ["Stopped", "unknown"], idle: ["Idle", "unknown"] };
-    const colabEntry = colabMap[colabSt];
+    const colabEntry = { running: ["Running", "ok"], starting: ["Starting", "warn"], stopping: ["Stopping", "warn"], stopped: ["Stopped", "unknown"], idle: ["Idle", "unknown"] }[colabSt];
     const colabTier = colabRt && colabRt.gpu_tier ? " · " + String(colabRt.gpu_tier).toUpperCase() : "";
-    const llm = aux && aux.localLlm && typeof aux.localLlm === "object" ? aux.localLlm : null;
+    const llm = liveAux && liveAux.localLlm && typeof liveAux.localLlm === "object" ? liveAux.localLlm : null;
     const llmSt = llm && typeof llm.status === "string" ? llm.status.trim().toLowerCase() : "";
     const llmEntry = { running: ["Running", "ok"], starting: ["Starting", "warn"], stopped: ["Stopped", "unknown"] }[llmSt];
-    const doc = aux && aux.doctor && typeof aux.doctor === "object" ? aux.doctor : null;
+    const doc = liveAux && liveAux.doctor && typeof liveAux.doctor === "object" ? liveAux.doctor : null;
     const docLevels = doc ? ["memory", "disk"].map((k) => doc[k] && doc[k].level).filter(Boolean) : [];
     const docTone = docLevels.includes("critical") ? "danger" : docLevels.includes("warning") ? "warn" : (doc ? "ok" : "unknown");
     return {
       providers,
       fleet: {
         ramText: ramPct != null ? ramPct + "%" + (hw.ram.total_gb != null ? " (" + hw.ram.used_gb + "/" + hw.ram.total_gb + "G)" : "") : "Unknown",
-        cpuText: cpuPct != null ? cpuPct + "%" : "Unknown",
-        peersText, syncText: syncRaw ? (syncMap[syncRaw] || syncRaw) : "Unknown", tone: hostTone,
+        cpuText: cpuPct != null ? cpuPct + "%" : "Unknown", peersText, syncText: syncRaw ? (syncMap[syncRaw] || syncRaw) : "Unknown", tone: hostTone,
         peersTone: peerList ? (peersOnline > 0 ? "ok" : "unknown") : (tailNodes ? (tailOnline > 0 ? "ok" : "unknown") : "unknown"),
       },
       workers: {
-        activePrompts, delegates, approvals,
-        promptsText: activePrompts != null ? String(activePrompts) : "Unknown",
-        delegatesText: delegates != null ? String(delegates) : "Unknown",
-        approvalsText: approvals != null ? String(approvals) : "Unknown",
+        activePrompts, delegates, approvals, promptsText: activePrompts != null ? String(activePrompts) : "Unknown",
+        delegatesText: delegates != null ? String(delegates) : "Unknown", approvalsText: approvals != null ? String(approvals) : "Unknown",
       },
       prsGate: {
-        prText: prOk ? prView.label + " open" : "Unavailable",
-        prSub: prOk ? prConflicts + " conflicts · " + prDrafts + " drafts" : "PR telemetry unavailable",
-        prTone: !prOk ? "unknown" : (prConflicts > 0 ? "danger" : "ok"),
-        gateText: gqAvail ? gateRun + " running · " + gateQ + " queued" : "Unavailable",
+        prText: prOk ? prView.label + " open" : "Unavailable", prSub: prOk ? prConflicts + " conflicts · " + prDrafts + " drafts" : "PR telemetry unavailable",
+        prTone: !prOk ? "unknown" : (prConflicts > 0 ? "danger" : "ok"), gateText: gqAvail ? gateRun + " running · " + gateQ + " queued" : "Unavailable",
         gateSub: gqAvail && gq.counts && typeof gq.counts.passed === "number" ? gq.counts.passed + " passed" : (gqAvail ? "Queue reachable" : "CORE gate unavailable"),
         gateTone: !gqAvail ? "unknown" : (gateRun > 0 ? "accent" : (gateQ > 0 ? "warn" : "ok")),
       },
       compute: {
-        colabText: colabEntry ? (colabEntry[0] + (colabSt === "running" ? colabTier : "")) : "Unavailable",
-        colabTone: colabEntry ? colabEntry[1] : "unknown",
-        llmText: llmEntry ? (llmEntry[0] + (llm.model_name ? " · " + llm.model_name : "")) : "Unavailable",
-        llmTone: llmEntry ? llmEntry[1] : "unknown",
-        docText: docTone === "danger" ? "Critical pressure" : docTone === "warn" ? "Pressure warning" : (doc ? "Ready" : "Unavailable"),
-        docTone,
+        colabText: colabEntry ? (colabEntry[0] + (colabSt === "running" ? colabTier : "")) : "Unavailable", colabTone: colabEntry ? colabEntry[1] : "unknown",
+        llmText: llmEntry ? (llmEntry[0] + (llm.model_name ? " · " + llm.model_name : "")) : "Unavailable", llmTone: llmEntry ? llmEntry[1] : "unknown",
+        docText: docTone === "danger" ? "Critical pressure" : docTone === "warn" ? "Pressure warning" : (doc ? "Ready" : "Unavailable"), docTone,
       },
     };
   }
@@ -363,8 +376,8 @@
   }
   function fwHomeIcon(d) {
     const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), p = document.createElementNS(ns, "path");
-    Object.entries({ viewBox: "0 0 24 24", width: "16", height: "16", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" })
-      .forEach(([k, v]) => svg.setAttribute(k, v));
+    const attrs = { viewBox: "0 0 24 24", width: "16", height: "16", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round" };
+    Object.entries(attrs).forEach(([k, v]) => svg.setAttribute(k, v));
     svg.setAttribute("aria-hidden", "true"); p.setAttribute("d", d); svg.appendChild(p); return svg;
   }
   function fwHomeBadge(text, tone) { return fwHomeEl("span", "fw-hc-badge mono is-" + (tone || "unknown"), text); }
@@ -374,76 +387,57 @@
     return row;
   }
   function fwHomeCard(title, sub, bodyNodes) {
-    const card = fwHomeEl("article", "panel fw-hc-card");
-    const head = fwHomeEl("div", "fw-hc-card-head");
+    const card = fwHomeEl("article", "panel fw-hc-card"), head = fwHomeEl("div", "fw-hc-card-head");
     head.append(fwHomeEl("h2", "fw-hc-card-title", title));
     if (sub) head.append(fwHomeEl("span", "fw-hc-card-sub mono", sub));
-    card.append(head, ...bodyNodes);
-    return card;
+    card.append(head, ...bodyNodes); return card;
   }
   function renderHomeCockpit(data) {
     const root = $("homeCockpit");
     if (!root || state.tab !== "home") return;
     const connected = Boolean(data && !liveFetchErr && !liveUsingCachedSnapshot && !fwDemoActive());
-    const model = fwHomeCockpitModel(data, homeAuxState, connected);
-    const updated = $("homeCockpitUpdated");
+    const model = fwHomeCockpitModel(data, connected ? homeAuxState : null, connected), updated = $("homeCockpitUpdated");
     if (updated) {
       updated.textContent = fwDemoActive() ? "Demo mode" : liveFetchErr ? "Offline · retry pending"
         : (connected && data.generated_at ? "Updated " + fmtClockShort(data.generated_at) : "Waiting for live data");
     }
-    const quickSec = fwHomeEl("section", "fw-hc-section");
+    const quickSec = fwHomeEl("section", "fw-hc-section"), quickGrid = fwHomeEl("div", "fw-hc-quick-grid");
     quickSec.setAttribute("aria-label", "Quick access");
-    const quickGrid = fwHomeEl("div", "fw-hc-quick-grid");
     HOME_QUICK_ACCESS.forEach((item) => {
-      const btn = fwHomeEl("button", "fw-hc-quick-btn");
-      btn.type = "button";
-      btn.setAttribute("data-home-nav", item.id);
-      const ico = fwHomeEl("span", "fw-hc-quick-ico");
-      ico.appendChild(fwHomeIcon(item.icon));
-      const copy = fwHomeEl("span", "fw-hc-quick-copy");
+      const btn = fwHomeEl("button", "fw-hc-quick-btn"), ico = fwHomeEl("span", "fw-hc-quick-ico"), copy = fwHomeEl("span", "fw-hc-quick-copy");
+      btn.type = "button"; btn.setAttribute("data-home-nav", item.id); ico.appendChild(fwHomeIcon(item.icon));
       copy.append(fwHomeEl("span", "fw-hc-quick-label", item.label), fwHomeEl("span", "fw-hc-quick-desc", item.desc));
       btn.append(ico, copy);
       if (item.id === "approvals" && model.workers.approvals > 0) btn.appendChild(fwHomeBadge(String(model.workers.approvals), "warn"));
-      btn.addEventListener("click", () => navigateHomeTarget(item.id));
-      quickGrid.appendChild(btn);
+      btn.addEventListener("click", () => navigateHomeTarget(item.id)); quickGrid.appendChild(btn);
     });
     quickSec.append(fwHomeEl("h2", "fw-hc-section-title", "Quick access"), quickGrid);
     const provBody = model.providers.map((p) => {
       const wrap = fwHomeEl("div", "fw-hc-meter"), top = fwHomeEl("div", "fw-hc-meter-top");
+      const track = fwHomeEl("div", "fw-hc-track"), fill = fwHomeEl("div", "fw-hc-fill is-" + p.tone), meta = fwHomeEl("div", "fw-hc-meter-meta mono");
       top.append(fwHomeEl("span", "fw-hc-meter-name", p.label), fwHomeBadge(p.pace, p.tone));
-      const track = fwHomeEl("div", "fw-hc-track"), fill = fwHomeEl("div", "fw-hc-fill is-" + p.tone);
-      fill.style.width = p.primaryPct != null ? Math.max(2, Math.min(100, p.primaryPct)) + "%" : "0%";
-      track.appendChild(fill);
-      const meta = fwHomeEl("div", "fw-hc-meter-meta mono");
-      meta.append(fwHomeEl("span", "", p.valText), fwHomeEl("span", "", p.resetText));
-      wrap.append(top, track, meta);
-      return wrap;
+      fill.style.width = p.primaryPct != null ? Math.max(2, Math.min(100, p.primaryPct)) + "%" : "0%"; track.appendChild(fill);
+      meta.append(fwHomeEl("span", "", p.valText), fwHomeEl("span", "", p.resetText)); wrap.append(top, track, meta); return wrap;
     });
-    const pulseGrid = fwHomeEl("section", "fw-hc-pulse-grid");
-    pulseGrid.setAttribute("aria-label", "Operational pulse");
+    const pulseGrid = fwHomeEl("section", "fw-hc-pulse-grid"); pulseGrid.setAttribute("aria-label", "Operational pulse");
     pulseGrid.append(
       fwHomeCard("Provider meters", "5h / 7d", provBody),
       fwHomeCard("Fleet & peer sync", "Hosts", [
-        fwHomeRow("Host RAM", model.fleet.ramText, model.fleet.tone),
-        fwHomeRow("Host CPU", model.fleet.cpuText, model.fleet.tone),
-        fwHomeRow("Peers", model.fleet.peersText, model.fleet.peersTone),
-        fwHomeRow("Config sync", model.fleet.syncText, model.fleet.peersTone),
+        fwHomeRow("Host RAM", model.fleet.ramText, model.fleet.tone), fwHomeRow("Host CPU", model.fleet.cpuText, model.fleet.tone),
+        fwHomeRow("Peers", model.fleet.peersText, model.fleet.peersTone), fwHomeRow("Config sync", model.fleet.syncText, model.fleet.peersTone),
       ]),
       fwHomeCard("Workers & approvals", "Live", [
         fwHomeRow("Active prompts", model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : "neutral"),
-        fwHomeRow("Delegates", model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : "neutral"),
+        fwHomeRow("Delegates", model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : (model.workers.delegates === 0 ? "neutral" : "unknown")),
         fwHomeRow("Pending approvals", model.workers.approvalsText, model.workers.approvals > 0 ? "warn" : (model.workers.approvals === 0 ? "ok" : "unknown")),
       ]),
       fwHomeCard("PRs & CORE gate", "Queue", [
-        fwHomeRow("Open PRs", model.prsGate.prText, model.prsGate.prTone),
-        fwHomeRow("PR health", model.prsGate.prSub, model.prsGate.prTone),
-        fwHomeRow("CORE gate", model.prsGate.gateText, model.prsGate.gateTone),
-        fwHomeRow("Gate summary", model.prsGate.gateSub, model.prsGate.gateTone),
+        fwHomeRow("Open PRs", model.prsGate.prText, model.prsGate.prTone), fwHomeRow("PR health", model.prsGate.prSub, model.prsGate.prTone),
+        fwHomeRow("CORE gate", model.prsGate.gateText, model.prsGate.gateTone), fwHomeRow("Gate summary", model.prsGate.gateSub, model.prsGate.gateTone),
       ]),
       fwHomeCard("Colab & local LLM", "Compute", [
         fwHomeRow("Colab GPU", model.compute.colabText, model.compute.colabTone),
-        fwHomeRow("Local LLM", model.compute.llmText, model.compute.llmTone),
-        fwHomeRow("Host Doctor", model.compute.docText, model.compute.docTone),
+        fwHomeRow("Local LLM", model.compute.llmText, model.compute.llmTone), fwHomeRow("Host Doctor", model.compute.docText, model.compute.docTone),
       ]),
     );
     root.replaceChildren(quickSec, pulseGrid);
@@ -451,8 +445,7 @@
   async function fwHomeFetchJson(url) {
     const opts = { cache: "no-store", credentials: "same-origin" };
     if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") opts.signal = AbortSignal.timeout(HOME_COCKPIT_TIMEOUT_MS);
-    const res = await fetch(url, opts);
-    return res.ok ? res.json().catch(() => null) : null;
+    const res = await fetch(url, opts); return res.ok ? res.json().catch(() => null) : null;
   }
   async function refreshHomeCockpitAux(force) {
     if (document.hidden || state.tab !== "home" || fwDemoActive()) return null;
@@ -462,13 +455,12 @@
       const skipColab = !force && window.__fwColabRuntime && window.__fwColabRuntime.status && window.__fwColabRuntime.status !== "unknown";
       const r = await import("/assets/generated/v1-routes.js").then((m) => m.V1_ROUTES).catch(() => ({}));
       const needDelegates = !Array.isArray(liveData && liveData.delegates);
+      const fetchRoute = (url) => (url ? fwHomeFetchJson(url) : Promise.resolve(null));
       const [peers, approvals, delegates, colab, localLlm, doctor] = await Promise.allSettled([
-        fwHomeFetchJson(r.getPeers || "/v1/peers"),
-        fwHomeFetchJson(r.getRuntimeRequests || "/v1/runtime-requests"),
-        needDelegates ? fwHomeFetchJson(r.getDelegates || "/v1/delegates") : Promise.resolve(null),
-        skipColab ? Promise.resolve(window.__fwColabRuntime) : fwHomeFetchJson(r.getColabStatus || "/v1/colab/status"),
-        fwHomeFetchJson(r.getLocalLlmStatus || "/v1/local-llm/status"),
-        fwHomeFetchJson(r.getDoctor || "/v1/doctor"),
+        fetchRoute(r.getPeers), fetchRoute(r.getRuntimeRequests),
+        needDelegates ? fetchRoute(r.getDelegates) : Promise.resolve(null),
+        skipColab ? Promise.resolve(window.__fwColabRuntime) : fetchRoute(r.getColabStatus),
+        fetchRoute(r.getLocalLlmStatus), fetchRoute(r.getDoctor),
       ]);
       homeAuxState.peers = peers.status === "fulfilled" ? peers.value : null;
       homeAuxState.approvals = approvals.status === "fulfilled" ? approvals.value : null;
@@ -476,8 +468,7 @@
       homeAuxState.colab = colab.status === "fulfilled" ? colab.value : null;
       homeAuxState.localLlm = localLlm.status === "fulfilled" ? localLlm.value : null;
       homeAuxState.doctor = doctor.status === "fulfilled" ? doctor.value : null;
-      homeAuxState.fetchedAtMs = Date.now();
-      return homeAuxState;
+      homeAuxState.fetchedAtMs = Date.now(); return homeAuxState;
     })().finally(() => { homeAuxInFlight = null; renderHomeCockpit(liveData); });
     return homeAuxInFlight;
   }

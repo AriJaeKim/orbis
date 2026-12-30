@@ -423,7 +423,15 @@
       return true;
     };
     if (targetId === "chats" || targetId === "fleet" || targetId === "usage") { switchTab(targetId); return true; }
-    if (targetId === "backlog") { switchTab("work"); return reveal("backlogPanel", false); }
+    if (targetId === "backlog") {
+      switchTab("work");
+      const panel = $("backlogPanel");
+      if (!panel) return false;
+      const isDefaultMode = state.mode === "default" || document.documentElement?.getAttribute?.("data-mode") === "default";
+      if (isDefaultMode) panel.classList?.add?.("is-hc-revealed");
+      panel.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      return true;
+    }
     if (targetId === "schedules") {
       switchTab("fleet");
       if (typeof switchFleetSub === "function") switchFleetSub("schedules");

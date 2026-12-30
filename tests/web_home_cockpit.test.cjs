@@ -21,6 +21,7 @@ const HC_JS_17_MARKER = "  /* ── High-Signal Home Operational Cockpit";
 function createFakeEl(tag, id = "") {
   const listeners = new Map();
   const attrs = new Map();
+  const classes = new Set();
   const children = [];
   return {
     tagName: String(tag || "DIV").toUpperCase(),
@@ -34,6 +35,11 @@ function createFakeEl(tag, id = "") {
     children,
     scrolled: false,
     clicked: false,
+    classList: {
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      contains: (n) => classes.has(n),
+    },
     get firstChild() { return children[0] || null; },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
@@ -78,9 +84,14 @@ function loadCockpit(options = {}) {
   const calls = { switchTab: [], switchFleetSub: [], openSettings: [], openSetup: 0, fetch: [] };
   const docListeners = new Map();
   const winListeners = new Map();
-  const state = { tab: options.tab ?? "home" };
+  const state = { tab: options.tab ?? "home", mode: options.mode ?? "engineer" };
+  const docElAttrs = new Map(options.dataMode ? [["data-mode", options.dataMode]] : []);
   const document = {
     hidden: Boolean(options.hidden),
+    documentElement: {
+      getAttribute: (k) => (docElAttrs.has(k) ? docElAttrs.get(k) : null),
+      setAttribute: (k, v) => docElAttrs.set(k, String(v)),
+    },
     createElement: (tag) => createFakeEl(tag),
     createElementNS: (_ns, tag) => createFakeEl(tag),
     getElementById: (id) => elements.get(id) || null,
@@ -280,5 +291,122 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     }
     assert.match(css, /@media\s*\(\s*forced-colors:\s*active\s*\)/);
     assert.match(css, /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)/);
+  });
+
+  it("filters delegates by active states and fails closed to Unknown on unknown or missing states", () => {
+    const { api } = loadCockpit();
+    const filtered = api.buildModel(
+      {},
+      {
+        delegates: {
+          delegates: [
+            { state: "starting" },
+            { state: "queued" },
+            { state: "running" },
+            { state: "working" },
+            { state: "pending" },
+            { state: "in_progress" },
+            { state: "completed" },
+            { state: "failed" },
+            { state: "cancelled" },
+            { state: "blocked" },
+            { state: "no_change" },
+            { state: "continued" },
+          ],
+        },
+      },
+      true,
+    );
+    assert.equal(filtered.workers.delegates, 6);
+    assert.equal(filtered.workers.delegatesText, "6");
+
+    const unknownState = api.buildModel({}, { delegates: { delegates: [{ state: "running" }, { state: "mystery" }] } }, true);
+    assert.equal(unknownState.workers.delegates, null);
+    assert.equal(unknownState.workers.delegatesText, "Unknown");
+
+    const missingState = api.buildModel({}, { delegates: { delegates: [{ state: "working" }, {}] } }, true);
+    assert.equal(missingState.workers.delegates, null);
+    assert.equal(missingState.workers.delegatesText, "Unknown");
+  });
+
+  it("clears aux telemetry and __fwColabRuntime to Unknown/Unavailable when disconnected or in demo mode", () => {
+    const auxData = {
+      peers: { peers: [{ status: "online" }], config_sync: { status: "in_sync" } },
+      approvals: { requests: [{ state: "waiting_for_input" }] },
+      delegates: { delegates: [{ state: "running" }] },
+      colab: { status: "running", gpu_tier: "a100" },
+      localLlm: { status: "running", model_name: "qwen" },
+      doctor: { memory: { level: "ok" }, disk: { level: "ok" } },
+    };
+    for (const opts of [{ liveFetchErr: new Error("offline") }, { cached: true }, { demo: true }]) {
+      const { api, ctx, elements } = loadCockpit(opts);
+      Object.assign(ctx.__fwHomeCockpitAux, auxData);
+      ctx.__fwColabRuntime = { status: "running", gpu_tier: "l4" };
+      ctx.__fwGetPendingSecrets = () => [{ id: "sec-1" }];
+      api.render({ generated_at: "2026-12-30T10:15:00Z" });
+      const text = collectText(elements.get("homeCockpit"));
+      assert.ok(!text.includes("A100"), "stale colab tier leaked when disconnected");
+      assert.ok(!text.includes("L4"), "stale __fwColabRuntime tier leaked when disconnected");
+      assert.ok(!text.includes("qwen"), "stale local LLM model leaked when disconnected");
+      assert.ok(!text.includes("1/1 linked"), "stale peers leaked when disconnected");
+    }
+
+    const direct = loadCockpit();
+    direct.ctx.__fwColabRuntime = { status: "running", gpu_tier: "l4" };
+    const m = direct.api.buildModel({}, auxData, false);
+    assert.equal(m.fleet.peersText, "Unavailable");
+    assert.equal(m.workers.delegatesText, "Unknown");
+    assert.equal(m.workers.approvalsText, "Unknown");
+    assert.equal(m.compute.colabText, "Unavailable");
+    assert.equal(m.compute.llmText, "Unavailable");
+    assert.equal(m.compute.docText, "Unavailable");
+  });
+
+  it("aligns pending approvals count with pending secrets and T3 approvals without fabricating 0", () => {
+    const { api, ctx } = loadCockpit();
+    ctx.__fwGetPendingSecrets = () => [{ id: "s1" }, { id: "s2" }];
+    const combined = api.buildModel(
+      {},
+      {
+        approvals: {
+          requests: [{ state: "waiting_for_input" }, { state: "approved" }],
+          t3: { status: "ok", items: [{ id: "t1" }] },
+        },
+      },
+      true,
+    );
+    assert.equal(combined.workers.approvals, 4);
+    assert.equal(combined.workers.approvalsText, "4");
+
+    const t3Unavailable = api.buildModel(
+      {},
+      {
+        approvals: {
+          requests: [{ state: "waiting_for_input" }],
+          t3: { status: "unavailable", items: [] },
+        },
+      },
+      true,
+    );
+    assert.equal(t3Unavailable.workers.approvals, null);
+    assert.equal(t3Unavailable.workers.approvalsText, "Unknown");
+  });
+
+  it("reveals Backlog panel cleanly when navigated from Home in default mode", () => {
+    const { api, elements, calls } = loadCockpit({ mode: "default", dataMode: "default" });
+    const panel = elements.get("backlogPanel");
+    assert.equal(panel.classList.contains("is-hc-revealed"), false);
+    assert.equal(api.navigate("backlog"), true);
+    assert.deepEqual(calls.switchTab, ["work"]);
+    assert.equal(panel.classList.contains("is-hc-revealed"), true);
+    assert.equal(panel.scrolled, true);
+    assert.match(OVERVIEW_CSS, /\[data-mode="default"\]\s+#backlogPanel\.is-hc-revealed\s*\{\s*display:\s*block\s*!important;\s*\}/);
+  });
+
+  it("contains zero raw /v1/ or /api/ route literals in the Home Cockpit code", () => {
+    const slice16 = PART_16.slice(PART_16.indexOf(HC_JS_16_MARKER));
+    const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+    assert.doesNotMatch(slice16, /["'`]\/(?:v1|api)\//, "raw route literal found in 16-render-companion-widget.js cockpit slice");
+    assert.doesNotMatch(slice17, /["'`]\/(?:v1|api)\//, "raw route literal found in 17-render-overview-status.js cockpit slice");
   });
 });
