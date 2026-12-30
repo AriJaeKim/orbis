@@ -141,7 +141,7 @@ def contract_types(spec, routes):
             pools += definition
             module = "v1-pools"
         elif re.match(r"(Claim|ClaimNext|Complete|Heartbeat|Release)BacklogRequest$"
-                      r"|Backlog(Heartbeat|Lease)|SliceChild|SplitSlice", name):
+                      r"|Backlog(Heartbeat|Lease|Proposal|Promotion|Dismissal|ReviewResponse|MutationResponse)|SliceChild|SplitSlice", name):
             backlog += definition
             module = "v1-backlog"
         elif name in DELEGATION_TYPES:
@@ -347,23 +347,23 @@ export function v1Route(operation, id, itemId, query) {
 }
 """
     client = HEADER + "".join(f'import {{ {name}Client }} from "./v1-{module}";\n' for name, module in (
-        ("onboarding", "onboarding"), ("authoring", "authoring"), ("backlog", "backlog"), ("schedule", "schedules")))
+        ("onboarding", "onboarding"), ("backlog", "backlog"), ("schedule", "schedules")))
+    client += 'import { authoringClient, bind } from "./v1-authoring";\n'
     client += 'import { threadClient, withQuery, type V1Queries } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-
-const bind = (path: string, id: string, project = false): string => {
+"""
+    authoring = HEADER + """export const bind = (path: string, id: string, project = false): string => {
   const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
   if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
 """
-    threads += "export type V1Queries = {\n" + "".join(
-        f"  {name}: {value};\n" for name, value in queries.items()
-    ) + "};\n"
+    query_fields = "".join(f"  {name}: {value};\n" for name, value in queries.items())
+    threads += "export type V1Queries = {\n" + query_fields + "};\n"
     def client_header(name, params=""):
         return f"""type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{params}) {{
@@ -373,7 +373,7 @@ export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{p
     threads += route_helpers(True) + client_header("thread", bind)
     onboarding += "\n" + client_header("onboarding")
     backlog += "\n" + client_header("backlog", bind)
-    authoring = HEADER + client_header("authoring", ",\n  bind: (path: string, id: string, project?: boolean) => string")
+    authoring += client_header("authoring")
     schedules += """
 type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
@@ -388,7 +388,7 @@ export function scheduleClient(
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
-  ...authoringClient(V1_ROUTES, bind),
+  ...authoringClient(V1_ROUTES),
   ...backlogClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():

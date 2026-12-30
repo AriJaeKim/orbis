@@ -1,8 +1,12 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+export const bind = (path: string, id: string, project = false): string => {
+  const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
+  if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
+  return path.replace(project ? "{project_id}" : "{id}", id);
+};
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
-  bind: (path: string, id: string, project?: boolean) => string) {
+export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
   return {
     async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
       return request("GET", V1_ROUTES.getAgentRules); },

@@ -124,6 +124,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<ThreadPatched>(schemas),
         ),
         ("DELETE", "/v1/threads/{id}") => read(content::<ThreadDeleted>(schemas)),
+        ("POST", "/v1/backlog/propose") => write(
+            content::<BacklogProposal>(schemas),
+            content::<BacklogProposalResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/promote") => write(
+            content::<BacklogPromotion>(schemas),
+            content::<BacklogReviewResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/dismiss") => write(
+            content::<BacklogDismissal>(schemas),
+            content::<BacklogReviewResponse>(schemas),
+        ),
         ("POST", "/v1/backlog/{id}/close") => write(
             content::<CloseBacklogRequest>(schemas),
             content::<BacklogClosed>(schemas),
@@ -412,6 +424,9 @@ fn main() {
                 | "/v1/rag/engine"
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
+                | "/v1/backlog/propose"
+                | "/v1/backlog/{id}/promote"
+                | "/v1/backlog/{id}/dismiss"
                 | "/v1/backlog/{id}/close"
                 | "/v1/approvals"
                 | "/v1/backlog/split-slice"
@@ -470,7 +485,9 @@ fn main() {
                     "content": content::<RefusedMessageResponse>(&mut schemas)
                 });
             }
-            if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
+            if matches!(route.path, "/v1/backlog/propose" | "/v1/backlog/{id}/promote" | "/v1/backlog/{id}/dismiss") {
+                responses["409"] = json!({"description": "Capacity or review status conflict", "content": error});
+            } else if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
                 responses["409"] = json!({
                     "description": "The lease was refused. No task changed owner.",
                     "content": content::<BacklogLeaseConflict>(&mut schemas)
@@ -572,7 +589,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/estop" | "/v1/peers/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+            let required = !matches!(route.path, "/v1/backlog/{id}/promote" | "/v1/estop" | "/v1/peers/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
                 | PREVIEW_SNAPSHOT
                 | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(

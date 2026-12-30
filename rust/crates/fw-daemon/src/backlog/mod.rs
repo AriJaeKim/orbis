@@ -8,6 +8,9 @@ pub(crate) mod fencing;
 pub use fencing::StaleFenceEpoch;
 pub(crate) use distributed_claims::is_lease_path;
 pub(crate) mod file_scope;
+mod intake;
+#[cfg(test)]
+mod intake_tests;
 mod queue;
 pub(crate) mod replication;
 #[cfg(test)]
@@ -83,6 +86,7 @@ fn active(s: &str) -> bool {
         "orphan_no_pr"
             | "in_progress"
             | "in_review"
+            | "proposed"
             | "todo"
             | "blocked"
             | "pr_closed_unmerged"
@@ -377,7 +381,7 @@ impl Ledger {
             let changed = tx.execute(
                 "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3,
                  claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL
-                 WHERE id=?4 AND terminal_receipt_json IS NULL",
+                 WHERE id=?4 AND terminal_receipt_json IS NULL AND status!='proposed'",
                 params![c.status, receipt, now, id],
             )?;
             if changed == 0 {
@@ -437,7 +441,32 @@ fn validate_entry(e: &Entry) -> Result<String> {
     }
     Ok(repo)
 }
+fn admit_active(tx: &Transaction) -> Result<()> {
+    // The immediate transaction serializes this count and the insert, including scheduled work.
+    let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
+    let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
+    let queued: i64 = tx.query_row(
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL AND status!='proposed'",
+        [], |row| row.get(0),
+    )?;
+    if queued >= MAX_ACTIVE_BACKLOG_ITEMS
+        || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
+    // Only intake can create proposals. Generic upserts must never bypass review.
+    if e.status.as_deref() == Some("proposed") {
+        return Err(Error::Invalid);
+    }
+    merge_with_intake(tx, e, now, kind, None)
+}
+fn merge_with_intake(
+    tx: &Transaction, e: &Entry, now: &str, kind: &str, metadata: Option<&intake::Metadata>,
+) -> Result<String> {
     let repo = validate_entry(e)?;
     let scope = file_scope::store(&file_scope::normalize(&e.file_scope)?)?;
     // Taking a reserved key would leave an unconfirmed completion impossible to undo.
@@ -493,17 +522,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         )?;
         id
     } else {
-        // The immediate transaction serializes this count and the insert, including scheduled work.
-        let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
-        let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
-        let queued: i64 = tx.query_row(
-            "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
-            [], |row| row.get(0),
-        )?;
-        if queued >= MAX_ACTIVE_BACKLOG_ITEMS
-            || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
-        {
-            return Err(Error::Conflict);
+        if metadata.is_some() {
+            intake::admit_proposal(tx)?;
+        } else {
+            admit_active(tx)?;
         }
         if let Some(parent) = &e.parent_id {
             // An active parent would be worked on twice, once by its own holder.
@@ -515,8 +537,8 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         }
         tx.query_row(
             "INSERT INTO backlog_items(repo,title,priority,status,owner,source,branch,worktree,
-             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope,identity_hash)
-             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16)
+             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope,identity_hash,dedupe_key,tags,routine)
+             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15,?16,?17,?18,?19)
              RETURNING id",
             params![
                 repo,
@@ -534,7 +556,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 e.slice_id,
                 e.parent_id,
                 scope,
-                replication::digest(&repo, &e.title)
+                replication::digest(&repo, &e.title),
+                metadata.map(|m| &m.key),
+                metadata.and_then(|m| m.tags.as_ref()),
+                metadata.and_then(|m| m.routine)
             ],
             |r| r.get(0),
         )?

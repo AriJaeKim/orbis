@@ -298,10 +298,11 @@ pub(super) fn digest(repo: &str, title: &str) -> String {
 }
 
 /// What an item ID means: the digest of its repository and title at creation.
+/// A proposal has no claim identity until reviewed, even if a peer has matching work.
 /// Retitling keeps it. A row from before the column gets it on first use.
 fn identity(tx: &Transaction, id: &str) -> Result<Option<String>> {
     let found: Option<(Option<String>, String, String)> = tx
-        .query_row("SELECT identity_hash,repo,title FROM backlog_items WHERE id=?", [id], |r| {
+        .query_row("SELECT identity_hash,repo,title FROM backlog_items WHERE id=? AND status!='proposed'", [id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
@@ -625,6 +626,9 @@ pub(crate) fn pending_records(dir: &Path, term: u64) -> Result<Vec<(String, Clai
 }
 
 /// A test acts here as a concurrent takeover would.
+#[cfg(test)]
+mod intake_tests;
+
 #[cfg(test)]
 pub(crate) mod seam {
     #[derive(Clone, Copy, PartialEq, Eq)]

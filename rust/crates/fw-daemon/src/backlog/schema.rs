@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS backlog_items (
  repo TEXT NOT NULL, title TEXT NOT NULL,
  priority TEXT NOT NULL CHECK(priority IN ('P0','P1','P2','P3')),
  status TEXT NOT NULL CHECK(status IN ('orphan_no_pr','in_progress','in_review','todo','blocked',
- 'pr_closed_unmerged','worktree_missing','done','dropped')),
+ 'pr_closed_unmerged','worktree_missing','proposed','done','dropped')),
+ dedupe_key TEXT, tags TEXT CHECK(tags IS NULL OR json_valid(tags)), routine INTEGER,
  owner TEXT, source TEXT, branch TEXT, worktree TEXT, pr_number INTEGER CHECK(pr_number>0),
  head_sha TEXT, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  terminal_receipt_json TEXT,
@@ -22,6 +23,8 @@ CREATE TABLE IF NOT EXISTS backlog_items (
  claim_owner_host TEXT, claim_worker_id TEXT, claim_lease_id TEXT UNIQUE,
  claim_expires_at INTEGER, claim_pr_url TEXT,
  claim_fence_epoch INTEGER NOT NULL DEFAULT 0,
+ CHECK (status!='proposed' OR (source IS NOT NULL AND source IN ('polymath','triage','online_research','manual')
+   AND dedupe_key IS NOT NULL AND claim_lease_id IS NULL)),
  CHECK ((claim_lease_id IS NULL) = (claim_expires_at IS NULL)
    AND (claim_lease_id IS NULL) = (claim_owner_host IS NULL)
    AND (claim_lease_id IS NULL) = (claim_worker_id IS NULL)),
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS backlog_items (
        WHEN 'dropped' THEN json_extract(terminal_receipt_json,'$.kind') IN ('dropped_by_owner','dropped_by_ariel','superseded_by') END
  ),0))
 );
+CREATE INDEX IF NOT EXISTS idx_backlog_dedupe ON backlog_items(dedupe_key);
 CREATE UNIQUE INDEX IF NOT EXISTS active_pr ON backlog_items(repo,pr_number)
  WHERE terminal_receipt_json IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS active_branch ON backlog_items(repo,branch)
@@ -193,10 +197,10 @@ pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
 
 pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
-    // The newest receipt kind marks a current table. Older ones lack lease columns too.
+    // Both terminal receipt kinds and proposal status are constrained by table CHECKs.
     let legacy = || {
         conn.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE name='backlog_items' AND instr(sql,'completed_by_claim')=0",
+            "SELECT 1 FROM sqlite_schema WHERE name='backlog_items' AND (instr(sql,'completed_by_claim')=0 OR instr(sql,'proposed')=0 OR instr(sql,'dedupe_key')=0)",
         )?.exists([])
     };
     if !legacy()? {
@@ -208,18 +212,32 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", false)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if legacy()? {
+        // Preserve all shared writable columns, including leases, fencing and immutable
+        // identities. The generated id is reconstructed from the original seq.
+        let identity_guard: Option<String> = tx.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='keep_identity'",
+            [], |row| row.get(0),
+        ).optional()?;
         tx.execute_batch(
             "CREATE TEMP TABLE saved_items AS SELECT * FROM backlog_items;
              DROP TABLE backlog_items;",
         )?;
         tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(
-            "INSERT INTO backlog_items(seq,repo,title,priority,status,owner,source,branch,worktree,pr_number,
-                   head_sha,notes,created_at,updated_at,terminal_receipt_json)
-            SELECT seq,repo,title,priority,status,owner,source,branch,worktree,pr_number,
-                   head_sha,notes,created_at,updated_at,terminal_receipt_json FROM saved_items;
-            DROP TABLE saved_items;",
+        if tx.prepare("SELECT 1 FROM pragma_table_info('saved_items') WHERE name='identity_hash'")?.exists([])? {
+            tx.execute_batch("ALTER TABLE backlog_items ADD COLUMN identity_hash TEXT")?;
+            if let Some(sql) = identity_guard {
+                tx.execute_batch(&sql)?;
+            }
+        }
+        let columns: String = tx.query_row(
+            "SELECT group_concat(name) FROM pragma_table_info('backlog_items')
+             WHERE name IN (SELECT name FROM pragma_table_info('saved_items'))",
+            [], |row| row.get(0),
         )?;
+        tx.execute_batch(&format!(
+            "INSERT INTO backlog_items({columns}) SELECT {columns} FROM saved_items;
+             DROP TABLE saved_items;"
+        ))?;
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(rusqlite::Error::InvalidQuery);
         }
