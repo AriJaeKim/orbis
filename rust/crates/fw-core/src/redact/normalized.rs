@@ -58,6 +58,7 @@ impl View {
         // Bound greedy header matches to one parameter before running the regex.
         // A decoded space or ampersand is data, never a wire delimiter.
         let mut quoted_end = 0;
+        let mut parameters = Vec::new();
         let mut queries: Vec<Range<usize>> = Vec::new();
         let mut start = None;
         let mut path = true;
@@ -90,7 +91,9 @@ impl View {
                     let part = &s[from..i];
                     for caps in rule.captures_iter(part) {
                         if let Some(value) = credential_value(gate, &caps) {
-                            record(from + value.start..i, &mut quoted_end);
+                            let range = from + value.start..i;
+                            parameters.push(range.clone());
+                            record(range, &mut quoted_end);
                             break;
                         }
                     }
@@ -109,9 +112,8 @@ impl View {
                 path = false;
             }
         }
-        // Preserve complete matches crossing a query boundary. Only a match
-        // starting in a query is restricted to its wire parameter. The segmented
-        // pass below also recovers matches swallowed by a greedy query header.
+        // A query may end between a key and its value. Prefer wire boundaries
+        // only when the parameter pass actually recorded an overlapping value.
         quoted_end = 0;
         let mut pending = queries.iter().peekable();
         for caps in rule.captures_iter(s) {
@@ -119,11 +121,16 @@ impl View {
             while pending.peek().is_some_and(|q| q.end <= pos) {
                 pending.next();
             }
-            if pending.peek().is_none_or(|q| pos < q.start)
-                && let Some(value) = credential_value(gate, &caps)
-            {
-                record(value, &mut quoted_end);
+            let Some(value) = credential_value(gate, &caps) else {
+                continue;
+            };
+            if pending.peek().is_some_and(|q| pos >= q.start) {
+                let next = parameters.partition_point(|p| p.end <= value.start);
+                if parameters.get(next).is_some_and(|p| p.start < value.end) {
+                    continue;
+                }
             }
+            record(value, &mut quoted_end);
         }
         if queries.is_empty() {
             return;
@@ -318,6 +325,31 @@ mod tests {
     }
 
     #[test]
+    fn query_keys_with_values_after_whitespace_are_masked() {
+        for (input, expected) in [
+            (
+                "GET /cb?x=1,token: hunter2zz sk-abcdefghijklmnop a%20b",
+                "GET /cb?x=1,token: <redacted> <redacted> a%20b",
+            ),
+            (
+                r#"https://h.test/cb?x=1,"password": "two hunter2zz" token%3Dabc"#,
+                r#"https://h.test/cb?x=1,"password": <redacted> token%3D<redacted>"#,
+            ),
+            (
+                "https://h.test/cb?x=1;Authorization: Token SECRETVAL next a%20b password%3Dq",
+                "https://h.test/cb?x=1;Authorization: <redacted>",
+            ),
+            (
+                "Why?password: hunter2zz pass%77ord=abc",
+                "Why?password: <redacted> pass%77ord=<redacted>",
+            ),
+        ] {
+            assert_eq!(scrub_secrets_only_cow(input), expected);
+            assert_eq!(scrub_for_export_cow(input, None), expected);
+        }
+    }
+
+    #[test]
     fn query_values_use_wire_boundaries() {
         for (key, value) in [
             ("password", "ab%26SECRETTAIL"),
@@ -386,6 +418,33 @@ mod tests {
                 "{s}"
             );
             assert_eq!(scrub_secrets_only_cow(s), s);
+        }
+    }
+
+    #[test]
+    fn truncated_and_prefixed_basic_credentials_are_masked() {
+        for input in [
+            "got Basic dXNlcjpwYXNzd [truncated]",
+            "Basic .dXNlcjpwYXNzd29yZA==",
+            "Basic ~dXNlcjpwYXNzd29yZA==",
+            "Basic ...dXNlcjpwYXNzd29yZA==",
+            r#"{"h":"Basic \"dXNlcjpwYXNzd29yZA==\""}"#,
+            r"Basic \'dXNlcjpwYXNzd29yZA==\'",
+        ] {
+            assert!(secret(input, false), "{input}");
+            assert!(
+                crate::secrets::looks_like_raw_secret(input, false),
+                "{input}"
+            );
+            for out in [
+                scrub_secrets_only_cow(input),
+                scrub_for_export_cow(input, None),
+            ] {
+                assert!(
+                    out.contains("<redacted>") && !out.contains("dXNlcj"),
+                    "{out}"
+                );
+            }
         }
     }
 

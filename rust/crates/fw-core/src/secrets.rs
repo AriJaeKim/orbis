@@ -54,7 +54,7 @@ static AUTH: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:authorization[ \t]*:[ \t]*(?:",
         r"(?P<scheme>(?:bearer|basic|token|negotiate)[ \t]+\S+|digest[ \t]+[^\r\n]+)",
         r"|(?P<header>[a-z0-9._~+/=-]+))",
-        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>\x22[a-z0-9._~+/=-]+[ \t]*\x22|'[a-z0-9._~+/=-]+[ \t]*'|[a-z0-9._~+/=-]+))",
+        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>\\+[\x22'][a-z0-9._~+/=-]+\\+[\x22']|\x22[a-z0-9._~+/=-]+[ \t]*\x22|'[a-z0-9._~+/=-]+[ \t]*'|[a-z0-9._~+/=-]+))",
     ))
     .unwrap()
 });
@@ -155,6 +155,7 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
         word
     };
     let word = word
+        .trim_start_matches(['.', '~', '\\', '"', '\''])
         .split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c))
         .next()
         .unwrap_or_default();
@@ -171,6 +172,10 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
         .trim_end_matches('=')
         .replace('-', "+")
         .replace('_', "/");
+    // A dangling sextet supplies no complete byte after truncation.
+    if encoded.len() > 1 && encoded.len() % 4 == 1 {
+        encoded.pop();
+    }
     encoded.extend(std::iter::repeat_n('=', (4 - encoded.len() % 4) % 4));
     if let Ok(bytes) = DECODER.decode(encoded)
         && let Some(i) = bytes.iter().position(|&b| b == b':')
