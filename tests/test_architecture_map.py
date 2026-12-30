@@ -1,4 +1,5 @@
 """Contract tests for the checked-in source map."""
+import io
 import json
 from pathlib import Path
 import re
@@ -213,6 +214,170 @@ class ArchitectureMapTests(unittest.TestCase):
             """, encoding="utf-8")
             _, _, count = atlas_inventory.tauri_ipc_summary(root, atlas.production)
             self.assertEqual(count, 3)
+
+    def test_fragments_exist_and_assemble_deterministically(self):
+        frags_dir = ROOT / "docs/fragments/architecture_map"
+        expected = [
+            "01-topology.md", "02-workspace.md", "03-http-api.md",
+            "04-cli-mcp.md", "05-web-ui.md", "06-desktop-mobile.md",
+            "07-rag-storage.md", "08-test-suites.md", "09-continuous-updates.md",
+        ]
+        for name in expected:
+            path = frags_dir / name
+            self.assertTrue(path.is_file(), f"Missing fragment {path}")
+            raw = path.read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"Fragment must use LF line endings: {name}")
+            self.assertEqual(list(findings(raw, f"docs/fragments/architecture_map/{name}".encode("utf-8"))), [])
+        for rel in ("static/03-typed-v1-payloads.md", "static/07-rag-notes.md"):
+            path = frags_dir / rel
+            self.assertTrue(path.is_file(), f"Missing static sub-fragment {path}")
+            self.assertNotIn(b"\r\n", path.read_bytes())
+        assembled = atlas.assemble_map(atlas.section_fragments()).encode("utf-8")
+        self.assertEqual(assembled, MAP.read_bytes())
+
+    def test_fragment_drift_and_mirror_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            frags = tmp / "frags"
+            out = tmp / "ARCHITECTURE_MAP.md"
+            res = generate("--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out.read_bytes(), MAP.read_bytes())
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            # Drift in a single generated fragment is caught by --check.
+            target = frags / "04-cli-mcp.md"
+            target.write_bytes(b"drifted\n")
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fragment drift", res.stderr)
+            # Missing generated fragment is caught by --check.
+            target.unlink()
+            res = generate("--check", "--out", out, "--fragments-dir", frags)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fragment missing", res.stderr)
+            # Mirror mode (--out only) writes exact map bytes without touching fragments.
+            mirror_dir = tmp / "mirror"
+            mirror = mirror_dir / "ARCHITECTURE_MAP.md"
+            res = generate("--out", mirror)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(mirror.read_bytes(), MAP.read_bytes())
+            self.assertEqual(list(mirror_dir.iterdir()), [mirror])
+
+    def test_out_never_replaces_canonical_authored_sources(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(atlas.atlas_output, "publish") as publish, \
+                mock.patch.object(atlas, "render", return_value="map"), \
+                mock.patch.object(atlas, "section_fragments", return_value=[]):
+            for name in atlas.AUTHORED:
+                source = atlas.FRAGMENTS_DIR / name
+                for extra in ([], ["--fragments-dir", directory],
+                              ["--fragments-dir", str(atlas.FRAGMENTS_DIR)]):
+                    argv = ["atlas", "--out", str(source), *extra]
+                    with self.subTest(argv=argv), mock.patch.object(sys, "argv", argv), \
+                            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                        self.assertEqual(atlas.main(), 1)
+                        self.assertIn("separate from its fragments", stderr.getvalue())
+                        publish.assert_not_called()
+
+    def test_custom_fragments_require_explicit_map_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = generate("--check", "--fragments-dir", directory)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("requires --out", result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        result = generate("--check", "--fragments-dir", atlas.FRAGMENTS_DIR.relative_to(ROOT))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_complete_custom_sources_include_both_embedded_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "static").mkdir()
+            for name in atlas.AUTHORED:
+                (root / name).write_text(f"override {name}\n", encoding="utf-8")
+            out = root / "map.md"
+            result = generate("--out", out, "--fragments-dir", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            body = out.read_text(encoding="utf-8")
+            for name in atlas.AUTHORED:
+                self.assertEqual(body.count(f"override {name}"), 1)
+            for name, target in zip(atlas.EMBEDDED_FRAGMENTS, ("03-http-api.md", "07-rag-storage.md")):
+                self.assertIn(f"override {name}", (root / target).read_text(encoding="utf-8"))
+            result = generate("--check", "--out", out, "--fragments-dir", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_incomplete_custom_sources_leave_all_outputs_untouched(self):
+        for names in (atlas.STATIC_FRAGMENTS, atlas.EMBEDDED_FRAGMENTS, atlas.AUTHORED[1:]):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "static").mkdir()
+                for name in (*names, "map.md", "02-workspace.md"):
+                    (root / name).write_bytes(b"original")
+                before = {p: p.read_bytes() for p in root.rglob("*.md")}
+                result = generate("--out", root / "map.md", "--fragments-dir", root)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Incomplete architecture map sources", result.stderr)
+                self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*.md")})
+
+    def test_interrupted_publication_restores_previous_batch_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new, out = (root / name for name in ("old.md", "new.md", "map.md"))
+            old.write_bytes(b"original")
+            out.write_bytes(b"previous")
+            replace = atlas.atlas_output.os.replace
+
+            def interrupt(source, destination):
+                self.assertEqual(Path(source).parent, destination.parent)
+                if destination == out:
+                    self.assertEqual(old.read_bytes(), b"changed")
+                    self.assertTrue(new.is_file())
+                    raise KeyboardInterrupt
+                replace(source, destination)
+
+            with mock.patch.object(atlas.atlas_output.os, "replace", side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    atlas.atlas_output.publish({old: b"changed", new: b"created", out: b"map"})
+            self.assertEqual({p: p.read_bytes() for p in root.iterdir()}, {old: b"original", out: b"previous"})
+
+    def test_second_writer_waits_for_publication_lock(self):
+        script = ("from tools.atlas_output import output_lock\n"
+                  "print('ready', flush=True)\n"
+                  "with output_lock(): print('acquired', flush=True)")
+        with atlas.atlas_output.output_lock():
+            child = subprocess.Popen([sys.executable, "-B", "-c", script], cwd=ROOT,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(child.kill)
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=0.25)
+        stdout, stderr = child.communicate(timeout=15)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertEqual(stdout.strip(), "acquired")
+
+    def test_zero_conflict_structure_invariants(self):
+        doc = MAP.read_text(encoding="utf-8")
+        # Volatile counts removed from workspace, settings, stores, and hook-shim.
+        self.assertNotIn("| Module files |", doc)
+        self.assertNotRegex(doc, r"\*\*\d+ settings groups\*\*")
+        self.assertNotRegex(doc, r"\(\d+ active entries\)")
+        self.assertNotRegex(doc, r"`--module` \(\d+\):")
+        # One asset and one global contract per bullet line (no packed multi-item rows).
+        assets_block = doc.split("### Dashboard assets in document order\n")[1].split("\n### Named scripts")[0].strip()
+        asset_lines = [line for line in assets_block.splitlines() if line.strip()]
+        self.assertGreater(len(asset_lines), 10)
+        for line in asset_lines:
+            self.assertRegex(line, r"^- `assets/[^`]+`$")
+        contracts_block = doc.split("### Global contracts\n")[1].split("\n## Desktop")[0].strip()
+        contract_lines = [line for line in contracts_block.splitlines() if line.startswith("- ")]
+        self.assertGreater(len(contract_lines), 50)
+        for line in contract_lines:
+            self.assertRegex(line, r"^- `__fw\w+`$")
+        # Storage table rows are deterministically sorted by path.
+        rag_section = doc.split("## RAG & Storage Architecture\n")[1].split("\n## Test Suites")[0]
+        store_paths = re.findall(r"(?m)^\| `([^`]+)` \| (?:state_dir|external) \|", rag_section)
+        self.assertGreater(len(store_paths), 50)
+        self.assertEqual(store_paths, sorted(store_paths))
 
     def test_privacy(self):
         self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])

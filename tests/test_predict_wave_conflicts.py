@@ -117,6 +117,28 @@ class WavePreflightTests(unittest.TestCase):
         self.assertEqual(pair["merge_conflicts"], sorted([MAP, CLIENT]))
         self.assertEqual(pair["generated_artifacts"], sorted([MAP, CLIENT]))
 
+    def test_only_exact_architecture_outputs_are_regenerable(self):
+        root = "docs/fragments/architecture_map/"
+        generated = [root + name for name in (
+            "02-workspace.md", "03-http-api.md", "04-cli-mcp.md", "05-web-ui.md",
+            "06-desktop-mobile.md", "07-rag-storage.md",
+        )]
+        authored = [root + name for name in (
+            "01-topology.md", "08-test-suites.md", "09-continuous-updates.md",
+            "README.md", "static/03-typed-v1-payloads.md", "static/07-rag-notes.md",
+            "02-workspace.md.bak", "03-other.md",
+        )]
+        pair = self.run_plan(scopes={"a": generated, "b": generated})["pairs"][0]
+        self.assertEqual(pair["status"], "generated_only")
+        self.assertEqual(pair["generated_artifacts"], generated)
+        pair = self.run_plan(scopes={"a": authored, "b": authored}, code=1)["pairs"][0]
+        self.assertEqual(pair["hard_source"], sorted(authored))
+        policy = json.loads(SCRIPT.with_name("conflict_policy.json").read_text(encoding="utf-8"))
+        commands = policy["regenerators"]
+        self.assertEqual([p for p in commands if p.startswith(root)], generated)
+        self.assertEqual({commands[p] for p in [MAP, *generated]},
+                         {"python -I -B -X utf8 tools/generate_architecture_map.py"})
+
     def test_clean_merge_still_blocks_overlapping_source_ownership(self):
         pair = self.run_plan("first", "last", code=1)["pairs"][0]
         self.assertEqual(pair["merge_conflicts"], [])
