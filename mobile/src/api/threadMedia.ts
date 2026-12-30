@@ -77,7 +77,6 @@ const THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const PREVIEW_MARKER_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
 const FULL_HTML_DOC_RE = /^\s*(?:\uFEFF)?(?:<!doctype\s+html\b|<html\b)/i;
 const FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
-const URL_LIKE_LABEL_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.[a-z0-9.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|app|gov|edu|co|ai|gg|me|xyz|info|biz)(?:[/:?#]|$))/i;
 
 function trimBareUrl(raw: string): string {
   let url = raw.replace(/[.,;:!?]+$/, '');
@@ -95,17 +94,13 @@ export function formatExternalLinkLabel(url: string, rawLabel?: string): string 
   const label = rawLabel?.trim() || '';
   if (!safe) return (label || url).slice(0, 80);
   const destHost = new URL(safe).host.toLowerCase();
-  if (!label) return safe.slice(0, 80);
-  if (URL_LIKE_LABEL_RE.test(label)) {
-    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(label) ? label : 'https://' + label;
-    try {
-      const labelHost = new URL(candidate).host.toLowerCase();
-      if (labelHost && labelHost !== destHost) return `${destHost} (${label})`.slice(0, 80);
-    } catch {
-      return destHost.slice(0, 80);
-    }
+  const display = label || safe;
+  // Extraction and rendering both format links. Keep the host prefix stable.
+  if (display === destHost || display.startsWith(`${destHost} (`)) return display.slice(0, 80);
+  if (!display.includes('@') && (display === safe || display === url.trim())) {
+    return display.slice(0, 80);
   }
-  return label.slice(0, 80);
+  return `${destHost} (${display})`.slice(0, 80);
 }
 
 export function resolveThreadLinkId(

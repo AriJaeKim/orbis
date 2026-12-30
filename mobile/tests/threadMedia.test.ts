@@ -64,7 +64,7 @@ test('extracts video, audio, PDF, SVG, HTML, and workspace artifacts with folder
       ['diff', null, 'output/fix.diff', null],
     ],
   );
-  assert.deepEqual(rich.externalLinks, [{ url: 'https://example.org/docs', label: 'Orbis Docs' }]);
+  assert.deepEqual(rich.externalLinks, [{ url: 'https://example.org/docs', label: 'example.org (Orbis Docs)' }]);
   assert.deepEqual(rich.threadLinks, [{ threadId: 't3_abc123', label: 'Other thread', scheme: 't3' }]);
 });
 
@@ -387,8 +387,8 @@ test('resolves t3-thread:// prefixes, guards unknown threads, handles balanced-p
   );
   assert.match(rich.externalLinks[2].label, /^evil\.com\b/);
   assert.match(rich.externalLinks[3].label, /^evil\.com\b/);
-  assert.equal(rich.externalLinks[4].label, 'README.md');
-  assert.equal(rich.externalLinks[5].label, 'https://example.org');
+  assert.equal(rich.externalLinks[4].label, 'github.com (README.md)');
+  assert.equal(rich.externalLinks[5].label, 'example.org (https://example.org)');
   assert.match(formatExternalLinkLabel('https://evil.com', 'https://bank.com'), /^evil\.com\b/);
 });
 
@@ -427,4 +427,21 @@ test('mobile rich media wiring keeps package.json exclusions, nested scrolls, li
   assert.doesNotMatch(mediaSrc, /Authenticated download/);
   assert.match(mediaSrc, /Verify & Open in Orbis Web/);
   assert.match(mediaSrc, /downloadMedia\(item\.path, \{ signal: controller\.signal \}\)/);
+});
+
+test('external link labels show the destination once across extraction and rendering', () => {
+  const url = 'https://evil.test/a';
+  for (const label of [
+    'google.com', 'paypal.de', 'google.co.uk', 'google.com.', '//google.com',
+    'google.com login', 'https://google.com@evil.test',
+  ]) {
+    const formatted = formatExternalLinkLabel(url, label);
+    assert.equal(formatted, `evil.test (${label})`);
+    assert.equal(formatExternalLinkLabel(url, formatted), formatted);
+  }
+  assert.equal(formatExternalLinkLabel('https://example.org/docs', 'docs.example.jp'), 'example.org (docs.example.jp)');
+  assert.equal(formatExternalLinkLabel(url, url), url);
+  assert.equal(formatExternalLinkLabel(url, ' evil.test '), 'evil.test');
+  const userInfo = 'https://google.com@evil.test/';
+  assert.equal(formatExternalLinkLabel(userInfo, userInfo), `evil.test (${userInfo})`);
 });
