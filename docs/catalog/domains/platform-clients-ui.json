@@ -206,7 +206,7 @@
     {
       "id": "rich-media-and-previews",
       "status": "Live & Wired",
-      "summary": "**Rich media, HTML previews & artifact cards** · {status}. The daemon probes and streams verified local images, audio, video, PDFs and documents through /v1/media/probe and /v1/media/local, prepares sandboxed HTML previews through /v1/preview/html/prepare, and serves bounded workspace text previews (up to 128 KiB) through the contracted /v1/workspace/file route. Web chat and Expo mobile render image galleries with a lightbox, media players and attachment cards, sandboxed HTML preview cards, and workspace artifact cards.",
+      "summary": "**Rich media, HTML previews & artifact cards** · {status}. The daemon probes and streams verified local images, audio, video, PDFs and documents through /v1/media/probe and /v1/media/local, prepares sandboxed HTML previews through /v1/preview/html/prepare, and serves workspace text previews up to 128 KiB through /v1/workspace/file. Web chat, Desktop and Expo mobile render image galleries with a lightbox, media players, attachment cards, sandboxed HTML preview cards and workspace artifact cards. Desktop streams media through Tauri’s orbis-media:// protocol with HTTP Range requests.",
       "title": "Rich media, HTML previews & artifact cards",
       "wiring_checks": [
         [
@@ -236,6 +236,42 @@
         [
           "web/assets/artifact_cards.js",
           "window.fwArtifacts ="
+        ],
+        [
+          "desktop/src-tauri/src/lib.rs",
+          ".register_asynchronous_uri_scheme_protocol(media_protocol::SCHEME, media_protocol::handle)"
+        ],
+        [
+          "desktop/src-tauri/src/media_protocol.rs",
+          "stream::fetch(api, method, target, range, if_range)"
+        ],
+        [
+          "desktop/src/components/MediaLightbox.tsx",
+          "<MediaModal label={alt}"
+        ],
+        [
+          "desktop/src/components/HtmlPreviewCard.tsx",
+          "prepareHtmlPreview(input)"
+        ],
+        [
+          "desktop/src/components/ArtifactCard.tsx",
+          "<MediaLightbox src={src}"
+        ],
+        [
+          "desktop/src/components/ArtifactCard.tsx",
+          "<HtmlPreviewCard key={i}"
+        ],
+        [
+          "desktop/src/components/ArtifactCard.tsx",
+          "<ArtifactCard key={i}"
+        ],
+        [
+          "desktop/src/components/T3ThreadTranscript.tsx",
+          "<RichContent text="
+        ],
+        [
+          "desktop/src/components/T3ThreadTranscript.tsx",
+          "<MessageFiles text="
         ],
         [
           "mobile/src/api/daemonClient.ts",

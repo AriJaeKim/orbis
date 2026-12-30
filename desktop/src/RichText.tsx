@@ -44,9 +44,20 @@ function linkWords(text: string, key: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   let plain = "";
   text.split(/(\s+)/).forEach((word, i) => {
-    const [, before, body, after] = (word.length <= MAX_WORD_CHARS && WORD.exec(word)) || [];
+    const match = word.length <= MAX_WORD_CHARS && WORD.exec(word);
+    if (!match) {
+      plain += word;
+      return;
+    }
+    const [, before, core, suffix] = match;
+    // Only a matching emphasis delimiter can take stars out of a URL or path.
+    const opening = before.match(/\*+$/)?.[0];
+    const closing = opening ? suffix.lastIndexOf(opening) : -1;
+    const literalEnd = (closing < 0 ? suffix : suffix.slice(0, closing)).lastIndexOf("*") + 1;
+    const body = core + suffix.slice(0, literalEnd);
+    const after = suffix.slice(literalEnd);
     // A closing bracket belongs to an address that opened one.
-    const bracket = body?.includes("(") && after.startsWith(")") ? ")" : "";
+    const bracket = body.includes("(") && after.startsWith(")") ? ")" : "";
     const target = body ? proseTarget(body + bracket) : null;
     if (!target) {
       plain += word;

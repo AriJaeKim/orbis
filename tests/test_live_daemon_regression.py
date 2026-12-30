@@ -489,5 +489,15 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/healthz", auth=False)[0], 200)
 
 
+def load_tests(loader, tests, pattern):
+    # Include the named matrix in test_*.py discovery and the native Windows Smoke shard.
+    if __package__:
+        from . import rich_media_security_matrix
+    else:
+        import rich_media_security_matrix
+    tests.addTests(loader.loadTestsFromModule(rich_media_security_matrix))
+    return tests
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

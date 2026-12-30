@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { isSafeHttpUrl, RichText } from "./RichText";
+import { isSafeHttpUrl, LinkedText, RichText } from "./RichText";
 import { OrchestratorPageView } from "./components/orchestrator-page/OrchestratorPage";
 import { formatEntryTimestamp, type StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 
@@ -18,6 +18,16 @@ describe("isSafeHttpUrl", () => {
     expect(isSafeHttpUrl("file:///etc/passwd")).toBe(false);
     expect(isSafeHttpUrl("")).toBe(false);
   });
+});
+
+it("keeps literal trailing stars and removes only matching emphasis from links", () => {
+  const text = "https://a.test/*. **https://b.test/***, *src/app.rs:42* src/a.rs:3* **/app.rs:42";
+  const { container } = render(<LinkedText text={text} />);
+  expect(container.textContent).toBe(text);
+  expect([...container.querySelectorAll("a")].map(a => a.getAttribute("href")))
+    .toEqual(["https://a.test/*", "https://b.test/*"]);
+  expect([...container.querySelectorAll("button")].map(b => b.textContent))
+    .toEqual(["src/app.rs:42", "**/app.rs:42"]);
 });
 
 describe("RichText", () => {
