@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "step_down_store.rs"]
 mod store;
-use store::with_ladder;
+use store::{with_ladder, with_slot};
 
 pub(crate) const HYSTERESIS_PCT: f64 = 3.0;
 
@@ -116,7 +116,10 @@ impl Ladder {
     }
 
     fn forget(&mut self, provider: ProviderKind) {
-        self.0.remove(provider.as_str());
+        if let Some(bands) = self.0.get_mut(provider.as_str()) {
+            bands.used = Band::Normal;
+            bands.gap = Band::Normal;
+        }
     }
 }
 
@@ -147,11 +150,11 @@ pub(super) fn holds(
     else {
         return false;
     };
+    if !enabled(toggles, kind) {
+        with_slot(|slot, path| slot.forget_disabled(path, now, [kind]));
+        return false;
+    }
     with_ladder(now, |ladder| {
-        if !enabled(toggles, kind) {
-            ladder.forget(kind);
-            return false;
-        }
         let MeterReading::Known {
             session, weekly, ..
         } = read_cloud_meter(status, kind, now)
@@ -373,6 +376,11 @@ fn apply_as(
     policy: &AutoRoutePolicy,
     now: DateTime<Utc>,
 ) {
+    let providers = decision.considered_providers.iter().map(|row| row.provider);
+    if !providers.clone().any(|kind| enabled(toggles, kind)) {
+        with_slot(|slot, path| slot.forget_disabled(path, now, providers));
+        return;
+    }
     let bands: BTreeMap<&str, Band> = with_ladder(now, |ladder| {
         let mut bands = BTreeMap::new();
         for row in &decision.considered_providers {

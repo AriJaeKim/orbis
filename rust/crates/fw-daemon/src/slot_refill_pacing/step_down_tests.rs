@@ -522,7 +522,12 @@ fn step_down_band_survives_a_restart_until_its_release_point() {
 
     let mut third = Process::start(&path);
     assert_eq!(third.observe(20.0, 5_000), Normal);
-    assert_eq!(saved()["providers"], json!({}));
+    assert_eq!(
+        saved()["providers"]["claude"],
+        json!({
+            "used": "normal", "gap": "normal", "entered_at_ms": 5_000, "last_transition_ms": 5_000
+        })
+    );
     assert_eq!(Process::start(&path).observe(76.0, 6_000), EffortDrop);
 }
 
@@ -648,3 +653,88 @@ fn step_down_warns_about_and_keeps_an_unknown_saved_provider() {
     assert_eq!(saved["providers"]["someone-else"], theirs);
     assert_eq!(saved["providers"]["claude"]["used"], "effort_drop");
 }
+
+#[test]
+fn step_down_transient_read_failure_preserves_peer_band_until_reload() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-read");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut local = Process::start(&path);
+    let mut peer = Process::start(&path);
+    assert_eq!(local.observe(70.0, 1), EffortDrop);
+    let codex = |process: &mut Process, pct, ms| {
+        process.0.update(
+            Some(path.clone()),
+            DateTime::from_timestamp_millis(ms).unwrap(),
+            |ladder| ladder.observe(Codex, pct, None),
+        )
+    };
+    assert_eq!(codex(&mut peer, 86.0, 2), HardHold);
+    let before = std::fs::read(&path).unwrap();
+    local.0.fail_read = true;
+    assert_eq!(local.observe(82.0, 3), ModelDowngrade);
+    assert_eq!(local.observe(86.0, 4), HardHold);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 5), HardHold);
+    assert_eq!(peer.observe(83.0, 6), HardHold);
+    assert_eq!(codex(&mut peer, 83.0, 7), HardHold);
+}
+
+#[test]
+fn step_down_failed_first_read_cannot_replace_a_peer_hold() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-first-read");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut peer = Process::start(&path);
+    assert_eq!(peer.observe(86.0, 1), HardHold);
+    let saved = std::fs::read(&path).unwrap();
+    let mut local = Process::start(&path);
+    // Bind before injecting the error so path initialization cannot reset the hook.
+    local.0.path = Some(path.clone());
+    local.0.fail_read = true;
+    assert_eq!(local.observe(83.0, 2), ModelDowngrade);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 3), HardHold);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(peer.observe(83.0, 4), HardHold);
+}
+
+#[test]
+fn step_down_rebuild_keeps_steady_holds_across_peer_writes() {
+    for malformed in [false, true] {
+        let dir = crate::storage::tests::TempDir::new("fw-step-down-rebuild");
+        let path = dir.path().join(store::FILE_NAME);
+        let mut local = Process::start(&path);
+        assert_eq!(local.observe(86.0, 1), HardHold);
+        if malformed {
+            std::fs::write(&path, "{").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(local.observe(83.0, 2), HardHold);
+        let mut peer = Process::start(&path);
+        peer.0.update(Some(path.clone()), Utc::now(), |ladder| {
+            ladder.observe(Codex, 86.0, None)
+        });
+        assert_eq!(local.observe(83.0, 4), HardHold);
+        assert_eq!(peer.observe(83.0, 5), HardHold);
+    }
+}
+
+#[test]
+fn step_down_newer_release_beats_an_unsaved_hold() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-release");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut local = Process::start(&path);
+    let mut peer = Process::start(&path);
+    assert_eq!(local.observe(70.0, 1), EffortDrop);
+    local.0.fail_read = true;
+    assert_eq!(local.observe(86.0, 2), HardHold);
+    assert_eq!(peer.observe(86.0, 3), HardHold);
+    assert_eq!(peer.observe(20.0, 4), Normal);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 5), ModelDowngrade);
+    assert_eq!(peer.observe(83.0, 6), ModelDowngrade);
+}
+
+#[path = "step_down_disabled_tests.rs"]
+mod disabled;
