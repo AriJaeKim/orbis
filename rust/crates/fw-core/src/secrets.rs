@@ -1,7 +1,5 @@
 //! Canonical credential detection shared by the CLI provider registry and the
 //! daemon's loopback read API. One denylist, one raw-secret pattern set.
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -50,13 +48,13 @@ static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // Explicit authorization schemes can carry even very short opaque values.
-// Outside a header, "basic" is also ordinary prose and needs a decoded check.
+// Outside a header, "basic" is also ordinary prose and has a narrow prose exemption.
 static AUTH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:authorization[ \t]*:[ \t]*(?:",
         r"(?P<scheme>(?:bearer|basic|token|negotiate)[ \t]+\S+|digest[ \t]+[^\r\n]+)",
         r"|(?P<header>[a-z0-9._~+/=-]+))",
-        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>[a-z0-9+/=]{3,}))",
+        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>[a-z0-9._~+/=-]+))",
     ))
     .unwrap()
 });
@@ -131,22 +129,27 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
         || FORBIDDEN_SUFFIXES.iter().any(|s| norm.ends_with(s))
 }
 
-pub(crate) fn is_basic_credential(token: &str) -> bool {
-    let engine = if token.ends_with('=') {
-        &STANDARD
+// Damaged padding, truncated tokens and non-UTF8 passwords still need masking.
+pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
+    let word = token.trim_end_matches('.').to_ascii_lowercase();
+    if basic {
+        matches!(
+            word.as_str(),
+            "plan"
+                | "usage"
+                | "setup"
+                | "checks"
+                | "javascript"
+                | "authentication"
+                | "validation"
+                | "\"hello world\""
+        )
     } else {
-        &STANDARD_NO_PAD
-    };
-    let Ok(bytes) = engine.decode(token) else {
-        return false;
-    };
-    let Ok(decoded) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    decoded
-        .split_once(':')
-        .is_some_and(|(user, password)| !user.is_empty() || !password.is_empty())
-        && !decoded.chars().any(char::is_control)
+        matches!(
+            word.as_str(),
+            "token" | "tokens" | "auth" | "authentication" | "credentials"
+        )
+    }
 }
 
 fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -155,14 +158,8 @@ fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>>
         while let Some(caps) = AUTH.captures_at(value, offset) {
             let token = caps.iter().skip(1).flatten().next().unwrap();
             let text = token.as_str();
-            let credential = if caps.name("basic").is_some() {
-                is_basic_credential(text)
-            } else if caps.name("bearer").is_some() {
-                // A reference to the scheme itself is common in security rules.
-                !matches!(
-                    text.trim_end_matches('.').to_ascii_lowercase().as_str(),
-                    "token" | "tokens" | "auth" | "authentication" | "credentials"
-                )
+            let credential = if caps.name("basic").is_some() || caps.name("bearer").is_some() {
+                !auth_prose(caps.name("basic").is_some(), text)
             } else {
                 // A heading such as "Authorization: require review" is not a header.
                 caps.name("scheme").is_some()
@@ -203,7 +200,11 @@ pub fn redact_rule(value: &str) -> String {
 /// also rejects any `=` and short token prefixes, for fields that must hold an
 /// environment variable name.
 pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
-    if TOKEN_SHAPES.iter().chain(ASSIGNMENTS.iter()).any(|r| r.is_match(value)) {
+    if TOKEN_SHAPES
+        .iter()
+        .chain(ASSIGNMENTS.iter())
+        .any(|r| r.is_match(value))
+    {
         return true;
     }
     if auth_credentials(value).next().is_some() {
@@ -341,20 +342,20 @@ mod tests {
         for rule in [
             "Run basic checks before merging",
             "Use basic JavaScript examples",
-            "Basic Og==",   // : alone
-            "Basic dToK",   // u: followed by a newline
-            "Basic dTr/",   // invalid UTF-8
-            "Basic dTpw==", // invalid padding
             "Use basic authentication",
             "Run basic validation",
         ] {
             assert_eq!(redact_string(rule), rule);
         }
         for credential in [
-            "Basic OnB3", // :pw
-            "Basic dXM6", // us:
-            "Basic OnA",  // :p without padding
-            "Basic dTo",  // u: without padding
+            "Basic Og==",   // : alone
+            "Basic dToK",   // u: followed by a newline
+            "Basic dTr/",   // invalid UTF-8
+            "Basic dTpw==", // invalid padding
+            "Basic OnB3",   // :pw
+            "Basic dXM6",   // us:
+            "Basic OnA",    // :p without padding
+            "Basic dTo",    // u: without padding
             "Use Authorization: Bearer exampleCredential123",
             "Use Authorization: Basic dXNlcjpwYXNz",
             "Use Bearer exampleCredential123",

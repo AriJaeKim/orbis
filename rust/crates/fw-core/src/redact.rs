@@ -331,7 +331,7 @@ fn may_match_unix_home(text: &str, sig: u16) -> bool {
 
 // Also applied at registry ingestion, before constructing any error containing a key.
 // `(?-u:\b)` is an ASCII word boundary: Unicode `\b` finds no boundary between CJK or accented
-// letters and a token glued to them (`密钥是sk-...`), which let such tokens through unredacted.
+// letters and a token glued to them (`å¯†é’¥æ˜¯sk-...`), which let such tokens through unredacted.
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"sk-ant-[A-Za-z0-9_-]{8,}|(?-u:\b)sk-[A-Za-z0-9_-]{12,}|(?-u:\b)(?:AIza|GOCSPX-)[A-Za-z0-9_-]{16,}|",
@@ -357,10 +357,9 @@ static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 // Include reserved tag code points too, even when Unicode still assigns them Cn.
 static FORMAT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\p{Cf}\x{E0000}-\x{E007F}]+").unwrap());
-static AUTH_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)[\p{Cf}\x{E0000}-\x{E007F}]+").unwrap()
-});
+    LazyLock::new(|| Regex::new(r"[\p{Cf}\x{E0000}-\x{E007F}\x{FE00}-\x{FE0F}\x{034F}]+").unwrap());
+static AUTH_SEPARATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)\z").unwrap());
 
 fn credential_value(gate: RuleGate, caps: &regex::Captures<'_>) -> Option<std::ops::Range<usize>> {
     let full = caps.get(0)?;
@@ -373,6 +372,11 @@ fn credential_value(gate: RuleGate, caps: &regex::Captures<'_>) -> Option<std::o
         RuleGate::CredentialKv => {
             let key = caps.get(1)?;
             let value = &full.as_str()[key.len()..];
+            if key.as_str().trim_end().eq_ignore_ascii_case("password:")
+                && value.eq_ignore_ascii_case("required")
+            {
+                return None;
+            }
             if key.as_str().eq_ignore_ascii_case("byte-token:")
                 && value
                     .strip_suffix(['b', 'B'])
@@ -384,10 +388,7 @@ fn credential_value(gate: RuleGate, caps: &regex::Captures<'_>) -> Option<std::o
         }
         RuleGate::AuthScheme => {
             let token = caps.get(2)?;
-            if caps[1].eq_ignore_ascii_case("basic")
-                && !token.as_str().starts_with(['"', '\''])
-                && !crate::secrets::is_basic_credential(token.as_str())
-            {
+            if crate::secrets::auth_prose(caps[1].eq_ignore_ascii_case("basic"), token.as_str()) {
                 return None;
             }
             token.range()
@@ -431,7 +432,12 @@ static RULES: LazyLock<[(RuleGate, Regex, &str); 7]> = LazyLock::new(|| {
     // Up to the last `@` before the path, so a raw `@` in the password cannot split it.
     (RuleGate::UrlUserinfo, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(?:[^\s/?#@]*@)+", "${1}<redacted>@"),
     (RuleGate::HeaderKv, r#"(?i)(?-u:\b)((?:proxy-)?authorization|x-api-key|cookie|set-cookie)((?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)[^\r\n]+"#, "${1}${2}<redacted>"),
-    (RuleGate::AuthScheme, r#"(?im)(?-u:\b)(Bearer|Basic)[\s\p{Cf}]+("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\r?$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\r?$)|[A-Za-z0-9._~+/=-]+)"#, "$1 <redacted>"),
+    (RuleGate::AuthScheme, concat!(
+        r#"(?im)(?-u:\b)(Bearer|Basic)[\s\p{Cf}]+("#,
+        r#"\\+"[^"\r\n]*"?|\\+'[^'\r\n]*'?|"#,
+        r#""(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?\r?$)|"#,
+        r#"'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?\r?$)|[A-Za-z0-9._~+/=-]+)"#,
+    ), "$1 <redacted>"),
     // Any key ending in a credential word (`db_password`, `accessToken`, `PGPASSWORD`), quoted,
     // backslash-escaped (JSON inside a string) or bare, with format characters around `:`/`=`.
     (RuleGate::CredentialKv, r#"(?im)(?-u:\b)([a-z0-9_-]*(?:api[_-]?key|private[_-]?key|password|passwd|secret(?:[_-]?(?:access[_-]?)?key)?|token)(?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\r?$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\r?$)|\\+"(?:[^"\r\n]|"[^,}\]\s])*"?|[^\s"',;&]+)"#, "${1}<redacted>"),
@@ -460,7 +466,7 @@ fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
     }
     for (gate, rule, replacement) in RULES.iter() {
         if gate.may_match(out, sig) {
-            if matches!(gate, RuleGate::AuthScheme) {
+            if matches!(gate, RuleGate::AuthScheme | RuleGate::CredentialKv) {
                 let mut masked = String::new();
                 let mut copied = 0;
                 for caps in rule.captures_iter(out) {
@@ -501,18 +507,16 @@ pub fn scrub_google_oauth_cow(text: &str) -> Cow<'_, str> {
 /// authenticated local display; exports, telemetry and anything that leaves the machine use
 /// [`scrub_for_export_cow`].
 pub fn scrub_secrets_only_cow(text: &str) -> Cow<'_, str> {
-    let mut out = normalized::scrub_formats(text);
+    let mut out = normalized::scrub(text);
     let sig = scan_signals(out.as_bytes());
     scrub_secret_rules(&mut out, sig);
-    normalized::scrub(&mut out);
     out
 }
 
 pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
-    let mut out = normalized::scrub_formats(text);
+    let mut out = normalized::scrub(text);
     let sig = scan_signals(out.as_bytes());
     scrub_secret_rules(&mut out, sig);
-    normalized::scrub(&mut out);
     if let Some(h) = home
         .map(|s| s.trim_end_matches(['\\', '/']))
         .filter(|h| h.len() >= MIN_HOME_LEN)

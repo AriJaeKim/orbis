@@ -36,10 +36,7 @@ impl View {
                         i += 3 * chunk.invalid().len();
                     }
                 }
-            } else if AUTH_SEPARATOR
-                .find_at(&self.text[..m.end()], m.start().saturating_sub(6))
-                .is_some_and(|auth| auth.end() == m.end())
-            {
+            } else if AUTH_SEPARATOR.is_match_at(&text, text.len().saturating_sub(6)) {
                 text.push(' ');
                 source.push(self.source[m.start()]);
             }
@@ -61,8 +58,20 @@ impl View {
         for (gate, rule, _) in RULES.iter() {
             if !matches!(gate, RuleGate::Email | RuleGate::SessionKv) && gate.may_match(s, sig) {
                 for caps in rule.captures_iter(s) {
-                    if let Some(value) = credential_value(*gate, &caps) {
-                        record(caps.get(0).unwrap().range(), value);
+                    if let Some(mut value) = credential_value(*gate, &caps) {
+                        let mut full = caps.get(0).unwrap().range();
+                        if matches!(gate, RuleGate::HeaderKv | RuleGate::CredentialKv)
+                            && s[..full.start]
+                                .rsplit(char::is_whitespace)
+                                .next()
+                                .is_some_and(|word| word.contains('?'))
+                            && let Some(n) =
+                                s[value.clone()].find(|c: char| c == '&' || c.is_whitespace())
+                        {
+                            value.end = value.start + n;
+                            full.end = value.end;
+                        }
+                        record(full, value);
                     }
                 }
             }
@@ -105,19 +114,10 @@ pub(super) fn hidden_ranges(text: &str) -> Vec<Range<usize>> {
     ranges_for(text, 4)
 }
 
-pub(super) fn scrub_formats(text: &str) -> Cow<'_, str> {
+pub(super) fn scrub(text: &str) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(text);
-    if !text.is_ascii() && FORMAT.is_match(text) {
-        mask(&mut out, ranges_for(text, 0));
-    }
+    mask(&mut out, hidden_ranges(text));
     out
-}
-
-pub(super) fn scrub(out: &mut Cow<'_, str>) {
-    if out.contains('%') {
-        let ranges = hidden_ranges(out);
-        mask(out, ranges);
-    }
 }
 
 fn mask(out: &mut Cow<'_, str>, mut ranges: Vec<Range<usize>>) {
@@ -142,6 +142,45 @@ fn mask(out: &mut Cow<'_, str>, mut ranges: Vec<Range<usize>>) {
 mod tests {
     use super::*;
     #[test]
+    fn incomplete_and_encoded_credentials_are_masked_in_both_views() {
+        for (input, leak) in [
+            ("use Basic dXNlcjpwYXNzd29yZA==. then retry", "dXN"),
+            (r#"curl -H "Basic dXNlcjpwYXNzd29yZA=""#, "dXN"),
+            ("Basic dXNlcjpwYXNzd29yZDEyM", "dXN"),
+            ("Basic dXNlcjrk9vw=", "dXN"),
+            ("Basic dXNlcjpww6TDpA-_", "dXN"),
+            (r#"{"h":"Bearer \"two secret words\""}"#, "words"),
+            ("Bearer \"two secret words\\", "words"),
+            ("Basic \"two secret words\\\r\nok", "words"),
+            ("Bearer abcdef%2BSECRETTAIL123", "SECRET"),
+            ("sk-abcdefghijklmnop%2D1234567890SECRET", "SECRET"),
+            ("Bear\u{200b}er\u{200b}abcdefSECRET", "SECRET"),
+            ("Bea\u{fe0f}rer abc\u{034f}SECRET", "SECRET"),
+        ] {
+            assert!(secret(input, false), "{input}");
+            for out in [
+                scrub_secrets_only_cow(input),
+                scrub_for_export_cow(input, None),
+            ] {
+                assert!(out.contains("<redacted>") && !out.contains(leak), "{out}");
+            }
+        }
+        for s in [
+            "password: required",
+            "use a bearer token here",
+            "basic \"hello world\" example",
+            "basic setup",
+            "Basic Plan",
+            "Basic%20Usage",
+            "a\u{fe00}\u{034f}b",
+        ] {
+            assert!(!secret(s, false), "{s}");
+            assert_eq!(scrub_secrets_only_cow(s), s);
+            assert_eq!(scrub_for_export_cow(s, None), s);
+        }
+    }
+
+    #[test]
     fn benign_joiners_and_encoded_context_survive() {
         let prose = "\u{1f469}\u{200d}\u{1f4bb} \u{645}\u{6cc}\u{200c}\u{631}\u{648}\u{645}";
         for s in [
@@ -158,6 +197,14 @@ mod tests {
             assert!(!secret(s, false), "{s}");
         }
         for (input, expected) in [
+            (
+                "GET /cb?set-cookie%3Dyes&lang=en HTTP/1.1 200 done",
+                "GET /cb?set-cookie%3D<redacted>&lang=en HTTP/1.1 200 done",
+            ),
+            (
+                "https://user:pw@host/a%20b",
+                "https://<redacted>@host/a%20b",
+            ),
             ("session_id=abc123 a%20b", "session_id=<session> a%20b"),
             ("Bearer abc\u{200c}def ok", "Bearer <redacted> ok"),
             ("Basic dTpw a%20b", "Basic <redacted> a%20b"),
