@@ -114,6 +114,7 @@ mod command_regressions_r8;
 #[cfg(test)]
 mod command_regressions_r9;
 mod commands;
+mod literal;
 mod comments;
 mod deobfuscate;
 mod desktop;
@@ -678,6 +679,12 @@ pub(crate) fn run_with_reader_env(
 }
 
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
+    let mut data = Vec::new();
+    unwinding(|| read_guard(cli, reader, &mut data))
+        .unwrap_or_else(|| crate::event::prefix(&data).0.line(ask(&cli.module)))
+}
+
+fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
     let overlay = desktop::load(cli);
     if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
         return ALLOW.to_owned();
@@ -696,7 +703,6 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         }
         Ok((cfg, overlay))
     });
-    let mut data = Vec::new();
     let scanner = cli.module == write_security_scan::MODULE_NAME;
     let require_bloom = scanner && require_bloom_for_runner();
     let (cfg, overlay) = match cfg {
@@ -704,8 +710,8 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
         Err(_) => {
-            let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
-            let (wire, submit) = crate::event::prefix(&data);
+            let _ = reader.take(MAX_INPUT as u64).read_to_end(data);
+            let (wire, submit) = crate::event::prefix(data);
             let reply = if scanner {
                 write_security_scan::not_scanned(
                     "invalid settings",
@@ -741,15 +747,15 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     };
     let read = reader
         .take((cfg.input_limit + 1) as u64)
-        .read_to_end(&mut data);
+        .read_to_end(data);
     if read.is_err() || data.len() > cfg.input_limit {
-        return input_error(crate::event::prefix(&data));
+        return input_error(crate::event::prefix(data));
     }
-    let Ok(event) = parse(&data) else {
+    let Ok(event) = parse(data) else {
         return if !scanner && cfg.opts["on_error"] == "allow" {
             ALLOW.to_owned()
         } else {
-            input_error(crate::event::prefix(&data))
+            input_error(crate::event::prefix(data))
         };
     };
     let wire = crate::event::Wire::detect(&event);

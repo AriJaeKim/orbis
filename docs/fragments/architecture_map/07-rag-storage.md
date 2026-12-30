@@ -110,6 +110,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `sessions/profiles/*` | state_dir | CanonicalJson | `threads::profile` |
 | `sessions/restart-runs/*` | state_dir | CanonicalJson | `threads::store` |
 | `sessions/threads/*` | state_dir | CanonicalJson | `threads::store` |
+| `skills_provenance.json` | state_dir | CanonicalJson | `shared_skills` |
 | `slots/slot-*/*` | state_dir | StagedMedia | `service::slots` |
 | `status.json` | state_dir | ProjectionReadOnly | `runtime::daemon_loop` |
 | `steer/steer-reservation-<hash>.lock` | state_dir | LockOrLog | `web_host_routes::steer_journal` |

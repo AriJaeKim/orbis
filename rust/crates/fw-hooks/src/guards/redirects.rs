@@ -1,440 +1,270 @@
-//! Leaves redirects out of a command, as a shell does before it runs the command.
+//! Shell redirections as the lexer reports them.
+//!
+//! The lexer marks every unquoted redirection operator and moves each one, with its target,
+//! behind the plain words of its command. A shell accepts redirections anywhere, so this keeps
+//! `</dev/null rm`, `bash 2>x -c` and `rm >x` identical to every later check, while a quoted
+//! `'>'` stays an ordinary argument.
+#![forbid(unsafe_code)]
 
-use super::bash_quotes::heredoc_end;
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use super::command_policy::glob_match;
 
-mod frame;
-mod quoted;
-mod reading;
-use frame::{Frame, Target};
-use quoted::backticks;
-pub(super) use reading::Reading;
+/// Starts each operator word: `MARK`, the file descriptor digits, then the operator. The lexer
+/// drops this character from its input, so text that is joined and split again keeps its meaning.
+pub(super) const MARK: char = '\u{2}';
+/// Stands for the `<` of a `<(...)` process substitution, which is an operand.
+pub(super) const PROCESS: &str = "\u{2}(";
 
-/// Two of these may overlap, so the longer one comes first.
-const OPERATORS: [&str; 12] = [
-    "&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">>", ">&", ">|", "<", ">",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Redirect {
+    Output,
+    Append,
+    Input,
+    ReadWrite,
+    Duplicate,
+    HereString,
+    HereDoc,
+}
 
-/// Stands for a `<<<` that has no quotes. The next word is its text. No other text keeps
-/// this character, so `'<<<'` is a plain word.
-pub(super) const HERE_STRING: &str = "\u{e000}";
+impl Redirect {
+    const ALL: [(Self, &'static str); 7] = [
+        (Self::Output, ">"),
+        (Self::Append, ">>"),
+        (Self::HereString, "<<<"),
+        (Self::HereDoc, "<<"),
+        (Self::ReadWrite, "<>"),
+        (Self::Duplicate, "<&"),
+        (Self::Input, "<"),
+    ];
 
-/// How deep commands are read, as in `>"$(a >"$(b)")"`, and heredocs in the lines of others.
-/// What is nested deeper counts as unclear.
-const NESTING: usize = 8;
-
-/// How many bytes all the readers of a command may read together, for each byte that it has.
-/// Some read a part again, and so do the ones for the parts of that. The rest counts as unclear.
-const PASSES: usize = 64;
-
-/// The operator at the start of `text`.
-fn operator(text: &str) -> Option<&'static str> {
-    // Most characters start none.
-    if !text.starts_with(['<', '>', '&']) {
-        return None;
+    pub(super) fn output(appends: bool) -> Self {
+        if appends {
+            Self::Append
+        } else {
+            Self::Output
+        }
     }
-    let mut operators = OPERATORS.into_iter();
-    operators.find(|operator| text.starts_with(operator))
+
+    pub(super) fn word(self, fd: &str) -> String {
+        let text = Self::ALL
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map_or("", |(_, text)| text);
+        format!("{MARK}{fd}{text}")
+    }
+
+    pub(super) fn writes(self) -> bool {
+        matches!(self, Self::Output | Self::Append | Self::ReadWrite)
+    }
+
+    pub(super) fn reads_file(self) -> bool {
+        matches!(self, Self::Input | Self::ReadWrite)
+    }
 }
 
-const BREAKS: &str = " \t\r\n;|&()<>";
-
-/// The bytes that a quote, an escape or one character takes at the start of `text`.
-fn unit(text: &str) -> usize {
-    let mut chars = text.chars();
-    let Some(c) = chars.next() else {
-        return 0;
-    };
-    let rest = chars.as_str();
-    let end = match c {
-        '\\' => rest.chars().next().map(char::len_utf8),
-        '\'' => rest.find('\'').map(|end| end + 1),
-        '"' => unescaped(rest, '"').map(|end| end + 1),
-        _ => Some(0),
-    };
-    end.map_or(text.len(), |end| c.len_utf8() + end)
+fn parse(word: &str) -> Option<(&str, Redirect)> {
+    let rest = word.strip_prefix(MARK)?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (fd, text) = rest.split_at(digits);
+    Redirect::ALL
+        .iter()
+        .find(|(_, op)| *op == text)
+        .map(|(kind, _)| (fd, *kind))
 }
 
-/// Where the first `end` without a backslash is.
-fn unescaped(text: &str, end: char) -> Option<usize> {
-    let mut escaped = false;
-    text.find(|c| {
-        let ends = c == end && !escaped;
-        escaped = c == '\\' && !escaped;
-        ends
+pub(super) fn is_operator(word: &str) -> bool {
+    parse(word).is_some()
+}
+
+/// Whether the operator acts on standard input.
+fn on_stdin(fd: &str) -> bool {
+    fd.bytes().all(|b| b == b'0')
+}
+
+/// Move redirections behind the plain words. Their relative order is unchanged.
+pub(super) fn order(words: Vec<String>) -> Vec<String> {
+    if !words.iter().any(|w| is_operator(w)) {
+        return words;
+    }
+    let mut plain = Vec::with_capacity(words.len());
+    let mut tail = Vec::new();
+    let mut words = words.into_iter().peekable();
+    while let Some(word) = words.next() {
+        if is_operator(&word) {
+            tail.push(word);
+            tail.extend(words.next_if(|target| !is_operator(target)));
+        } else {
+            plain.push(word);
+        }
+    }
+    plain.append(&mut tail);
+    plain
+}
+
+/// The words of an ordered command before its redirections.
+pub(super) fn plain<S: AsRef<str>>(words: &[S]) -> &[S] {
+    let end = words.iter().position(|w| is_operator(w.as_ref()));
+    &words[..end.unwrap_or(words.len())]
+}
+
+/// Each redirection of an ordered command with its descriptor and target.
+fn all<S: AsRef<str>>(words: &[S]) -> impl Iterator<Item = (&str, Redirect, &str)> {
+    words.windows(2).filter_map(|pair| {
+        let (fd, kind) = parse(pair[0].as_ref())?;
+        let target = pair[1].as_ref();
+        (!is_operator(target)).then_some((fd, kind, target))
     })
 }
 
-/// The lines of heredocs that were read, by the places where they start and end, and whether
-/// all of them were read.
-type Bodies = RefCell<HashMap<(usize, usize), (String, bool)>>;
-
-struct Reader<'a> {
-    text: &'a str,
-    at: usize,
-    frames: Vec<Frame>,
-    depth: usize,
-    reading: Reading,
-    /// Whether the text follows a `$(`, so that a `)` ends it.
-    inner: bool,
-    /// Whether `a[...]` and `${...}` may hold blanks.
-    brackets: bool,
-    /// How many heredocs this text stands in.
-    heredocs: usize,
-    bodies: &'a Bodies,
-    /// How many more bytes may be read here and in the texts within.
-    left: &'a Cell<usize>,
-    /// How many more steps the search for the ends of heredocs may take.
-    steps: usize,
-    closed: bool,
-    whole: bool,
+/// Files that a command opens for writing.
+pub(super) fn outputs<S: AsRef<str>>(words: &[S]) -> impl Iterator<Item = &str> {
+    all(words)
+        .filter(|(_, kind, _)| kind.writes())
+        .map(|(_, _, target)| target)
 }
 
-/// What a reader found.
-#[derive(Default)]
-struct Read {
-    /// The text without redirects.
-    text: String,
-    /// The bytes that were read.
-    len: usize,
-    /// Whether Bash and Dash would find an end for all that starts in it.
-    closed: bool,
-    /// Whether all of it was read, rather than only what the limits allow.
-    whole: bool,
+/// Files that a command opens for writing and does not append to.
+pub(super) fn overwrites<S: AsRef<str>>(words: &[S]) -> impl Iterator<Item = &str> {
+    all(words)
+        .filter(|(_, kind, _)| kind.writes() && *kind != Redirect::Append)
+        .map(|(_, _, target)| target)
 }
 
-fn read_within(
-    text: &str,
-    inner: bool,
-    (depth, heredocs): (usize, usize),
-    reading: Reading,
-    left: &Cell<usize>,
-) -> Read {
-    if depth > NESTING || heredocs > NESTING || left.get() == 0 {
-        return Read {
-            text: text.to_owned(),
-            len: text.len(),
-            closed: false,
-            whole: false,
-        };
+/// The file that a command reads as standard input.
+pub(super) fn stdin_file<S: AsRef<str>>(words: &[S]) -> Option<&str> {
+    all(words)
+        .filter(|(fd, kind, _)| on_stdin(fd) && kind.reads_file())
+        .map(|(_, _, target)| target)
+        .last()
+}
+
+/// The text that a command reads from `<<<`.
+pub(super) fn here_string<S: AsRef<str>>(words: &[S]) -> Option<&str> {
+    all(words)
+        .filter(|(fd, kind, _)| on_stdin(fd) && *kind == Redirect::HereString)
+        .map(|(_, _, target)| target)
+        .last()
+}
+
+/// Whether `source` with these arguments runs its input. The folders of `-p` are those of the file,
+/// and a file without a folder is also looked for in `PATH`.
+pub(super) fn sources_stdin<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut args = args.iter().map(AsRef::as_ref).peekable();
+    if args.clone().any(is_stdin_path) {
+        return true;
     }
-    let bodies = Bodies::default();
-    let read = |brackets| {
-        let reader = Reader {
-            text,
-            at: 0,
-            frames: vec![Frame::new(false, reading)],
-            depth,
-            reading,
-            inner,
-            brackets,
-            heredocs,
-            bodies: &bodies,
-            left,
-            steps: text.len().saturating_mul(16),
-            closed: true,
-            whole: true,
-        };
-        reader.run()
+    let mut folders = "/dev";
+    while let Some(option) = args.next_if(|x| x.starts_with('-') && x.len() > 1) {
+        match option.strip_prefix("-p") {
+            Some("") => folders = args.next().unwrap_or(""),
+            Some(glued) => folders = glued,
+            None if option == "--" => break,
+            None => {}
+        }
+    }
+    let Some(file) = args.next().filter(|x| !x.starts_with('/')) else {
+        return false;
     };
-    // A bracket without an end is a plain one.
-    [true, false].into_iter().find_map(read).unwrap_or_default()
+    let can_be_input = |x: &str| x.starts_with("fd/") || x.bytes().all(|b| b.is_ascii_digit());
+    let is_input = file.ends_with("stdin") || can_be_input(file) || file.contains(['$', '`']);
+    folders
+        .split(':')
+        .any(|folder| match folder.contains(['$', '`']) {
+            true => is_input,
+            false => is_stdin_path(&format!("{}/{file}", folder.trim_end_matches('/'))),
+        })
 }
 
-impl Reader<'_> {
-    fn top(&mut self) -> &mut Frame {
-        self.frames.last_mut().expect("the text itself never ends")
+/// Paths that name the standard input a command already has, also when a pattern such as
+/// `/dev/std?n` finds it. Another descriptor can be a copy of it, so all of them count.
+pub(super) fn is_stdin_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
     }
-
-    /// Nothing if a bracket has no end.
-    fn run(mut self) -> Option<Read> {
-        while let Some(c) = self.text[self.at..].chars().next() {
-            if self.plain() || self.name(c) {
-                continue;
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
             }
-            if self.step(c) {
-                break;
-            }
-        }
-        self.left.set(self.left.get().saturating_sub(self.at));
-        let open = |frame: &Frame| {
-            frame.is_open("]") || frame.target.as_ref().is_some_and(|name| name.braces > 0)
-        };
-        if self.brackets && self.frames.iter().any(open) {
-            return None;
-        }
-        let typed = self.reading == Reading::Typed;
-        let mut closed = typed || self.frames.len() == 1;
-        loop {
-            self.end_name();
-            self.top().end_word();
-            if self.frames.len() == 1 {
-                let frame = self.frames.pop()?;
-                closed &= typed || !frame.is_broken();
-                return Some(Read {
-                    text: frame.finish(),
-                    len: self.at,
-                    closed: closed && self.closed,
-                    whole: self.whole,
-                });
-            }
-            self.end_frame();
+            _ => parts.push(part),
         }
     }
-
-    /// Reads `text`, which stands within this one, without its redirects. Returns also the bytes
-    /// that were read.
-    fn read(&mut self, text: &str, inner: bool, depth: usize) -> (String, usize) {
-        let read = read_within(text, inner, (depth, 0), self.reading, self.left);
-        self.closed &= read.closed;
-        self.whole &= read.whole;
-        (read.text, read.len)
+    let is = |part: &str, name: &str| {
+        part == name || (part.contains(GLOB) && glob_match(&one_character(part), name.as_bytes()))
+    };
+    let number = |text: &str| {
+        let digit = |b: &u8| b.is_ascii_digit() || GLOB.contains(&char::from(*b));
+        !text.is_empty() && one_character(text).iter().all(digit)
+    };
+    let process = |text: &str| {
+        number(text) || is(text, "self") || is(text, "thread-self") || text.starts_with('$')
+    };
+    let mut parts = &parts[..];
+    // The root directory of a process is the usual one.
+    while let [proc, id, root, rest @ ..] = parts {
+        if !(is(proc, "proc") && process(id) && is(root, "root")) {
+            break;
+        }
+        parts = rest;
     }
-
-    /// Adds commands from the name of a file. The shell runs them before the command with
-    /// the redirect, but it does not wait for the ones in `>(...)`.
-    fn add(&mut self, commands: String, process: bool) {
-        if commands.trim().is_empty() {
-            return;
+    match parts {
+        [dev, stdin] => is(dev, "dev") && is(stdin, "stdin"),
+        [dev, fd, descriptor] => is(dev, "dev") && is(fd, "fd") && number(descriptor),
+        [proc, id, fd, descriptor] => {
+            is(proc, "proc") && process(id) && is(fd, "fd") && number(descriptor)
         }
-        let outermost = self.frames.len() == 1 && self.depth == 0;
-        let top = self.top();
-        if process && outermost {
-            top.later.push('\n');
-            top.later.push_str(&commands);
-        }
-        top.added.push((top.start, commands));
-    }
-
-    fn end_frame(&mut self) {
-        if let Some(mut frame) = self.frames.pop() {
-            let process = frame.process;
-            self.top().keep_heredocs(std::mem::take(&mut frame.pending));
-            self.add(frame.finish(), process);
-        }
-    }
-
-    /// Ends the name of a file. Quotes in it may hold commands, too.
-    fn end_name(&mut self) {
-        let Some(name) = self.top().target.take() else {
-            return;
-        };
-        self.quoted_commands(&name.text);
-        let typed = self.reading == Reading::Typed;
-        let top = self.top();
-        top.word = top.out.len();
-        if let Some(operator) = name.heredoc.filter(|_| !typed && !name.text.is_empty()) {
-            top.pending.push((operator, heredoc_end(&name.text)));
-        }
-    }
-
-    /// Reads letters and digits in a command, if there are any here. They have no meaning.
-    fn plain(&mut self) -> bool {
-        let bytes = self.text[self.at..].bytes();
-        let len = bytes.take_while(u8::is_ascii_alphanumeric).count();
-        if len == 0 || self.top().target.is_some() {
-            return false;
-        }
-        let from = self.at;
-        self.at += len;
-        let word = &self.text[from..self.at];
-        self.top().out.push_str(word);
-        true
-    }
-
-    /// Reads `c` in the name of a file. Returns false if it is not part of one.
-    fn name(&mut self, c: char) -> bool {
-        let rest = &self.text[self.at..];
-        let (at, brackets) = (self.at, self.brackets);
-        let (depth, reading) = (self.depth + 1, self.reading);
-        let top = self.top();
-        if top.target.is_none() {
-            return false;
-        }
-        let in_backticks = top.is_open("`");
-        let Some(name) = &mut top.target else {
-            return false;
-        };
-        let next = rest[c.len_utf8()..].chars().next();
-        let mut len = c.len_utf8();
-        match (c, next) {
-            // It ends the `...` that the redirect stands in.
-            ('`', _) if in_backticks => {
-                self.end_name();
-                return false;
-            }
-            ('$' | '<' | '>', Some('(')) => {
-                len = 2;
-                self.frames
-                    .push(Frame::new(matches!(c, '<' | '>'), reading));
-            }
-            ('$', Some('{')) if brackets => {
-                len = 2;
-                name.braces += 1;
-            }
-            ('}', _) if name.braces > 0 => name.braces -= 1,
-            ('`', _) => {
-                let commands;
-                (commands, len) = backticks(rest, &['`', '\\', '$']);
-                let (commands, _) = self.read(&commands, false, depth);
-                self.add(commands, false);
-            }
-            ('\'' | '"', _) => {
-                len = unit(rest);
-                let text = &rest[1..len];
-                let text = text.strip_suffix(c).unwrap_or(text);
-                // An expansion starts or ends here, as in `'a''$(b)'`.
-                let before =
-                    (c == '\'' && name.quoted == at).then(|| std::mem::take(&mut name.text));
-                name.text.push_str(text);
-                if c == '\'' {
-                    name.quoted = at + len;
-                }
-                if let Some(before) = before {
-                    self.quoted_commands(&before);
-                }
-            }
-            ('\\', _) => {
-                len = unit(rest);
-                name.text.push_str(&rest[..len]);
-            }
-            _ if name.braces == 0 && BREAKS.contains(c) => {
-                self.end_name();
-                return false;
-            }
-            _ => name.text.push(c),
-        }
-        self.at += len;
-        true
-    }
-
-    /// Reads `c` in a command. Returns whether the text ends there.
-    fn step(&mut self, c: char) -> bool {
-        let rest = &self.text[self.at..];
-        let brackets = self.brackets && self.reading == Reading::Bash;
-        let nested = self.frames.len() > 1;
-        let inner = self.inner || nested;
-        let typed = self.reading == Reading::Typed;
-        let top = self.top();
-        let mut len = c.len_utf8();
-        if matches!(c, '\\' | '\'' | '"') {
-            len = unit(rest);
-            top.out.push_str(&rest[..len]);
-        } else if c == '`' {
-            if top.is_open("`") {
-                top.backtick();
-            } else {
-                top.nest(c, "`");
-            }
-        } else if c == '[' && (top.closer() == "]" || (brackets && top.takes_subscript())) {
-            top.nest(c, "]");
-        } else if top.closer() == "]" {
-            match c {
-                ']' => top.close(c),
-                '(' if top.out.ends_with('$') => top.nest(c, ")"),
-                _ if c == '#' || BREAKS.contains(c) => top.out.extend(['\'', c, '\'']),
-                _ => top.out.push(c),
-            }
-        } else if c == '#' && top.word == top.out.len() {
-            len = rest.find('\n').unwrap_or(rest.len());
-            top.out.push_str(&rest[..len]);
-        } else if (c == '<' || (c == '>' && !typed)) && rest[1..].starts_with('(') {
-            top.out.push(c);
-        } else if let Some(operator) = operator(rest) {
-            self.redirect(operator);
-            return false;
-        } else {
-            match c {
-                '(' => top.nest(c, ")"),
-                ')' if top.parenthesis() => {
-                    if inner {
-                        self.at += len;
-                        if nested {
-                            self.top().end_word();
-                            self.end_frame();
-                        }
-                        return !nested;
-                    }
-                    top.close(c);
-                    top.begin();
-                    top.words.end_pattern();
-                }
-                ')' => {}
-                ' ' | '\t' | '\r' => {
-                    top.end_word();
-                    top.out.push(c);
-                    top.word = top.out.len();
-                }
-                '\n' | ';' | '|' | '&' => {
-                    top.separator(c);
-                    if c == '\n' {
-                        self.at += len;
-                        self.heredoc_lines();
-                        return false;
-                    }
-                }
-                _ => top.out.push(c),
-            }
-        }
-        self.at += len;
-        false
-    }
-
-    fn redirect(&mut self, operator: &'static str) {
-        self.at += operator.len();
-        let (text, reading) = (self.text, self.reading);
-        let top = self.top();
-        if !operator.starts_with('&') && reading.takes_descriptor(&top.out[top.word..]) {
-            let word = top.out.split_off(top.word);
-            if word.starts_with("{_[") {
-                self.subscript(&word[1..word.len() - 1]);
-            }
-        }
-        let top = self.top();
-        top.end_word();
-        top.words.redirect();
-        top.out.push(' ');
-        if operator == "<<<" {
-            top.out.push_str(HERE_STRING);
-            top.out.push(' ');
-            top.input = true;
-        } else {
-            let heredoc = operator.starts_with("<<").then_some(operator);
-            top.target = Some(Target {
-                heredoc,
-                ..Target::default()
-            });
-        }
-        top.word = top.out.len();
-        while let Some(blank) = [" ", "\t", "\\\n"]
-            .into_iter()
-            .find(|blank| text[self.at..].starts_with(blank))
-        {
-            self.at += blank.len();
-        }
+        _ => false,
     }
 }
 
-/// Writes `text` without redirects such as `2>&1` and `>file`. The text of `<<<` stays,
-/// since a shell may run it. Commands in the name of a file stand before the command with
-/// the redirect. Also returns whether all of it was read, and all that Bash or Dash would see
-/// open has an end.
-pub(super) fn drop_redirects(text: &str, reading: Reading) -> (String, bool) {
-    let text = text.replace(HERE_STRING, "\u{fffd}");
-    if !text.contains(['<', '>']) {
-        return (text, true);
+const GLOB: [char; 4] = ['*', '?', '[', ']'];
+
+/// The pattern with `?` for each set such as `[a-z]` or `[[:alpha:]]`.
+fn one_character(pattern: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = pattern;
+    while let Some((before, set)) = rest.split_once('[') {
+        let Some(end) = set_end(set) else {
+            break;
+        };
+        out.extend(before.bytes().chain(*b"?"));
+        rest = &set[end..];
     }
-    let left = Cell::new(text.len().saturating_mul(PASSES));
-    let read = read_within(&text, false, (0, 0), reading, &left);
-    (read.text, read.closed && read.whole)
+    out.extend(rest.bytes());
+    out
 }
 
-/// Takes the texts of `<<<` out of `words`.
-pub(super) fn take_here_strings(words: &mut Vec<String>) -> Vec<String> {
-    let mut texts = Vec::new();
-    while let Some(at) = words.iter().position(|word| word == HERE_STRING) {
-        texts.extend(words.drain(at..words.len().min(at + 2)).skip(1));
+/// The offset after the `]` of the set whose `[` is before the text.
+fn set_end(set: &str) -> Option<usize> {
+    let bytes = set.as_bytes();
+    let mut i = usize::from(set.starts_with(['!', '^']));
+    let first = i;
+    while let Some(&b) = bytes.get(i) {
+        // `[:alpha:]`, `[=a=]`, and `[.a.]` are parts of the set.
+        let class = bytes.get(i + 1).filter(|c| b == b'[' && b":=.".contains(c));
+        let class = class.and_then(|&c| set[i + 2..].find(&format!("{}]", char::from(c))));
+        i += match (b, class) {
+            (_, Some(length)) => length + 4,
+            (b'\\', _) => 2,
+            // A `]` directly after the start is a part of the set too.
+            (b']', _) if i > first => return Some(i + 1),
+            _ => 1,
+        };
     }
-    texts
+    None
+}
+
+/// Whether a redirection takes standard input away from a pipe.
+pub(super) fn replaces_stdin<S: AsRef<str>>(words: &[S]) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        parse(word.as_ref()).is_some_and(|(fd, kind)| {
+            on_stdin(fd)
+                && !matches!(
+                    kind,
+                    Redirect::Output | Redirect::Append | Redirect::Duplicate
+                )
+                && !words.get(i + 1).is_some_and(|t| is_stdin_path(t.as_ref()))
+        })
+    })
 }

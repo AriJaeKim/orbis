@@ -20,7 +20,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Hook modes | 15 |
 | Curated loops | 16 |
 | Mobile shells and screens | 8 |
-| Daemon stores (registered) | 128 |
+| Daemon stores (registered) | 129 |
 
 Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
 
@@ -42,10 +42,10 @@ Found client requests for **266 of 270** distinct literals or dynamic prefixes a
 | Tauri commands | 72 | 0 | 0 | 0 | 72 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 34 | 0 | 1 | 0 | 35 |
-| Hook modes | 15 | 0 | 0 | 0 | 15 |
+| Hook modes | 9 | 6 | 0 | 0 | 15 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 7 | 1 | 0 | 0 | 8 |
-| **Total** | 390 | 3 | 7 | 0 | 400 |
+| **Total** | 384 | 9 | 7 | 0 | 400 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -64,7 +64,8 @@ Found client requests for **266 of 270** distinct literals or dynamic prefixes a
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AccountWatch`, `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `TurnEvents`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
-| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan` |
+| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `rag_inject`, `usage_hook`, `usage_statusline` |
+| Hook modes | Built / Unwired | `guard_commands`, `guard_paths`, `guard_protected_branches`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
@@ -84,6 +85,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `ProPowerPanel` | [oss_reuse.rs](../rust/crates/fw-daemon/src/oss_reuse.rs) · Worktree scans, pruning, updater controls and the air-gap preference are live. air_gap_mode restricts the oss_reuse search directive to local only (oss_reuse.rs) and does not block cloud provider dispatch. Build rollback is a preview. |
+| Hook modes | `guard_commands`, `guard_paths`, `guard_protected_branches`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan` | Missing or inconsistent evidence for matching config consumer. |
 
 ### Known scope limits & local-only controls
 
@@ -237,6 +239,8 @@ The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves 
 **Auto routing (Live & Wired).** Dispatch and scheduled work check model offers, supported effort and minimum capability before ranking. Catch Up prioritizes eligible providers behind pace. Legacy burn settings apply to successor models. Auto prompts check saved models against discovery and use the effort admitted for that model. Scheduled Console preserves Gemini effort suffixes. Direct Auto keeps a supported requested effort on the first attempt. Unpinned Codex research uses Astra 6.3.
 
 **Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
+
+**Shared skills & threat patterns (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. `fw-core::threat_patterns` is the single canonical threat-pattern registry shared across [skills_guard](../rust/crates/fw-core/src/skills_guard.rs) and [fw-hooks](../rust/crates/fw-hooks/src/guards/literal/threats.rs). `PUT /v1/skills` screens custom and enabled installed skills fail-closed before activation, records SHA-256 provenance digests and external trust tiers in the sibling `skills_provenance.json`, and returns redacted findings and verdicts. The desktop and web editors preserve trust tiers. A blocked saved skill is excluded from staging individually. The manifest covers only stageable files. Shell hooks request approval for standalone authentication headers sent outside loopback and block persistence writes to agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `SKILL.md`) and credential-store exfiltration. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.
 
 **Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.
 

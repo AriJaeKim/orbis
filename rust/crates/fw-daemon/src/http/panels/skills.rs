@@ -122,6 +122,8 @@ mod tests {
             if_match: None,
             if_none_match: None,
             if_modified_since: None,
+            range: None,
+            if_range: None,
             authorization: None,
             cookie: None,
             accept: None,

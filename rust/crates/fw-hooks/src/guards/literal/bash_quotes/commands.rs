@@ -2,9 +2,9 @@
 
 use super::written::plain;
 use super::{ends_word, Heredocs, Kind, Piece, Reader};
-use crate::guards::bash_escapes::unescape;
-use crate::guards::git_names::{names_git, names_interpreter, runs_text, starts_programs};
-use crate::guards::heredocs::heredoc;
+use crate::guards::literal::bash_escapes::unescape;
+use crate::guards::literal::git_names::{names_git, names_interpreter, runs_text, starts_programs};
+use crate::guards::literal::heredocs::heredoc;
 
 /// Whether a `}` in `text` ends something that starts before it.
 fn ends_brace(text: &str) -> bool {

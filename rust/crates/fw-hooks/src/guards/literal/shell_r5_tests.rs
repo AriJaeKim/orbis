@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::r4::{CONFIG, REPO, TRANSFER, allows, denies};
-use crate::guards::{COMMANDS, GuardCli, run_with_reader};
+use crate::guards::literal::{COMMANDS, GuardCli, run_with_reader};
 use serde_json::Value;
 use std::io::{self, Read};
 
@@ -114,7 +114,7 @@ fn r5_p0_a_panic_asks_even_when_errors_are_allowed() {
     let broken = run_with_reader(&cli, &b"{"[..]);
     let panicked = run_with_reader(&cli, Panics);
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(broken, crate::guards::ALLOW);
+    assert_eq!(broken, crate::guards::literal::ALLOW);
     let out = &serde_json::from_str::<Value>(&panicked).unwrap()["hookSpecificOutput"];
     assert_eq!(out["permissionDecision"], "ask");
     let reason = out["permissionDecisionReason"].as_str().unwrap();

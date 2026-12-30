@@ -2,7 +2,7 @@
 //! split array assignments, and programs that start Git.
 use super::r11::{all_denied, asks};
 use super::r4::{allows, denies, READ, REPO};
-use crate::guards::{protected_branches, ALLOW};
+use crate::guards::literal::{protected_branches, ALLOW};
 use serde_json::json;
 
 /// The decision of the guard for protected branches.

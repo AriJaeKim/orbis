@@ -3,8 +3,8 @@
 //! still counts when the text is read again. Also covers where keywords, labels and members
 //! may stand, and line breaks after a backtick.
 use super::r17::pushes;
-use crate::guards::bash_quotes::{requote, Heredocs, Rules};
-use crate::guards::redirects::{drop_redirects, Reading};
+use crate::guards::literal::bash_quotes::{requote, Heredocs, Rules};
+use crate::guards::literal::redirects::{drop_redirects, Reading};
 
 const DASHES: [&str; 4] = ["-", "\u{2013}", "\u{2014}", "\u{2015}"];
 

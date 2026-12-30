@@ -2,7 +2,7 @@
 //! hides the rest of its line, or too little. Also covers what may push in a text that it cannot
 //! read, and in the input of a shell.
 use super::r17::pushes;
-use crate::guards::protected_branches::evaluate;
+use crate::guards::literal::protected_branches::evaluate;
 use serde_json::json;
 
 /// What stands at the end of a line that must not be hidden.

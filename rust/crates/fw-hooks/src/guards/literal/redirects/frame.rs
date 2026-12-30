@@ -1,8 +1,8 @@
 //! The commands that a reader of redirects is in.
 
 use super::Reading;
-use crate::guards::bash_quotes::is_name;
-use crate::guards::keywords::{Keywords, Role, Syntax};
+use crate::guards::literal::bash_quotes::is_name;
+use crate::guards::literal::keywords::{Keywords, Role, Syntax};
 
 /// The heredocs whose lines have not started yet, each with its operator and its end.
 type Pending = Vec<(&'static str, String)>;

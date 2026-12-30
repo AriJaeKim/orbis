@@ -2,7 +2,7 @@
 
 use super::statement::Link;
 use super::{is_dash, UNKNOWN};
-use crate::guards::cmd;
+use crate::guards::literal::cmd;
 
 /// Whether PowerShell may stop to parse at a `--%` in quotes. It does so after the name of a
 /// command, and after a parameter that follows such an argument. No real command needs this.

@@ -1,8 +1,8 @@
 //! Reads the commands that stand in quotes, and the lines of heredocs.
 
 use super::{read_within, unescaped, unit, Reader, Reading, NESTING};
-use crate::guards::bash_escapes::unescape;
-use crate::guards::bash_quotes::{first_expansion, requote_all, strip_quotes, Heredocs, Rules};
+use crate::guards::literal::bash_escapes::unescape;
+use crate::guards::literal::bash_quotes::{first_expansion, requote_all, strip_quotes, Heredocs, Rules};
 
 /// With only these after a `$(`, as in `a['$(']`, it runs nothing.
 const ENDS: [char; 5] = ['\'', '"', ')', ']', '}'];

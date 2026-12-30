@@ -102,7 +102,7 @@
     {
       "id": "shared-skills-threat-patterns",
       "status": "Live & Wired",
-      "summary": "**Shared skills & threat patterns ({status}).** Fleet > Skills manages sharing via /v1/skills. `fw-core::threat_patterns` is the single canonical threat-pattern registry shared across [skills_guard](../rust/crates/fw-core/src/skills_guard.rs) and [fw-hooks](../rust/crates/fw-hooks/src/guards/threats.rs). `PUT /v1/skills` screens custom and enabled installed skills fail-closed before activation, records SHA-256 provenance digests and external trust tiers in the sibling `skills_provenance.json`, and returns redacted findings and verdicts. The desktop and web editors preserve trust tiers. A blocked saved skill is excluded from staging individually. The manifest covers only stageable files. Shell hooks request approval for standalone authentication headers sent outside loopback and block persistence writes to agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `SKILL.md`) and credential-store exfiltration. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
+      "summary": "**Shared skills & threat patterns ({status}).** Fleet > Skills manages sharing via /v1/skills. `fw-core::threat_patterns` is the single canonical threat-pattern registry shared across [skills_guard](../rust/crates/fw-core/src/skills_guard.rs) and [fw-hooks](../rust/crates/fw-hooks/src/guards/literal/threats.rs). `PUT /v1/skills` screens custom and enabled installed skills fail-closed before activation, records SHA-256 provenance digests and external trust tiers in the sibling `skills_provenance.json`, and returns redacted findings and verdicts. The desktop and web editors preserve trust tiers. A blocked saved skill is excluded from staging individually. The manifest covers only stageable files. Shell hooks request approval for standalone authentication headers sent outside loopback and block persistence writes to agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `SKILL.md`) and credential-store exfiltration. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
       "title": "Shared skills & threat patterns",
       "wiring_checks": [
         [
@@ -114,15 +114,15 @@
           "sha256_manifest("
         ],
         [
-          "rust/crates/fw-hooks/src/guards/threats.rs",
+          "rust/crates/fw-hooks/src/guards/literal/threats.rs",
           "threat_patterns::scan_shell_command_after("
         ],
         [
-          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "rust/crates/fw-hooks/src/guards/literal/shell.rs",
           "threat_patterns::is_agent_persistence_target("
         ],
         [
-          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "rust/crates/fw-hooks/src/guards/literal/shell.rs",
           "threats::inspect_executable_commands("
         ],
         [

@@ -2,14 +2,20 @@
 //! escaped names of Git actions and branches, and readings that fail.
 use super::r11::{all_denied, asks};
 use super::r4::{allows, denies, READ};
-use crate::guards::{protected_branches, ALLOW};
+use crate::guards::literal::{protected_branches, ALLOW};
 use serde_json::json;
 
 /// The decision of the guard for protected branches.
 pub(super) fn pushes(command: &str) -> &'static str {
     let opts =
         json!({"branches": ["main"], "action": "deny", "unqualified_push": "allow", "message": ""});
-    match protected_branches::evaluate(command, &opts).as_deref() {
+    let literal = protected_branches::evaluate(command, &opts);
+    if literal.is_err() && command.len() <= 4096 {
+        // A computed branch must not become an allow when both readers run.
+        let live = crate::guards::protected_branches::evaluate(command, &opts, false);
+        assert_ne!(live.as_deref().ok(), Some(ALLOW), "{command:?}");
+    }
+    match literal.as_deref() {
         Ok(ALLOW) => "allow",
         Ok(text) if text.contains("protected-") => "deny",
         _ => "unclear",

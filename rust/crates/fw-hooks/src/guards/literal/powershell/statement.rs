@@ -2,7 +2,7 @@
 
 use super::{expression, is_dash, is_name, is_quote, keyword, names_member, native, stream};
 use super::{runners, Block, Read, Stop, UNKNOWN};
-use crate::guards::git_names::{is_git, ESCAPES};
+use crate::guards::literal::git_names::{is_git, ESCAPES};
 
 pub(super) use super::parts::{Kind, Link, Mode, Place};
 

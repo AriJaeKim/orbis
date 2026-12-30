@@ -1,8 +1,8 @@
 //! What the arguments of `git` do to a protected branch.
 
 use super::{expands, Branch, Checked, Guard, Invalid, MAX_DEPTH};
-use crate::guards::git_names::mentions_git;
-use crate::guards::powershell::{write_words, UNKNOWN};
+use crate::guards::literal::git_names::mentions_git;
+use crate::guards::literal::powershell::{write_words, UNKNOWN};
 
 /// Where a command goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,7 +389,11 @@ pub(super) fn switches_to<'a>(verb: &str, args: &'a [String]) -> Target<'a> {
             let name = name.unwrap_or(long);
             // Git takes the start of a name for the name if no other one starts like that.
             let is = |full: &str, least: usize| name.len() >= least && full.starts_with(name);
-            tracks |= is("track", 1) || is("no-track", 4);
+            if is("no-track", 4) {
+                tracks = false;
+            } else if is("track", 1) {
+                tracks = true;
+            }
             files |= checkout
                 && (is("patch", 4)
                     || is("ours", 2)

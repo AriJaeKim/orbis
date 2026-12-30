@@ -1,6 +1,6 @@
 //! The ways in which shells read a text.
 
-use crate::guards::keywords::Syntax;
+use crate::guards::literal::keywords::Syntax;
 
 /// How to read a text.
 #[derive(Clone, Copy, PartialEq)]

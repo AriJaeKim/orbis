@@ -2,8 +2,8 @@
 
 use super::{is_dash, is_double, is_quote, keyword, native, Numbers, Read, Reader, Stop};
 use super::{NESTING, UNKNOWN};
-use crate::guards::git_names::{adds_git, is_git, names_git};
-use crate::guards::protected_branches::{shell_command, skip_options};
+use crate::guards::literal::git_names::{adds_git, is_git, names_git};
+use crate::guards::literal::protected_branches::{shell_command, skip_options};
 use fw_core::threat_patterns::shell::PARAM_PREFIX;
 use fw_core::threat_patterns::shell_args::{
     is_posix_shell, is_powershell, powershell_args, shell_args, PowerShellSource, ShellSource,
