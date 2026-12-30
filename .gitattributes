@@ -15,6 +15,7 @@ web/assets/bundles/ux-polish-wave/01-is-safe-media-url.js whitespace=cr-at-eol
 web/index.html whitespace=cr-at-eol
 
 # These dashboard bundle parts are checked in with CRLF.
+web/assets/bundles/wave-abc-logo/02-sync-rag-engine-controls.js -text whitespace=cr-at-eol
 web/assets/bundles/w4-controls-suite/01-version.js -text whitespace=cr-at-eol
 web/assets/bundles/w4-controls-suite/03-build-pacing-providers.js -text whitespace=cr-at-eol
 

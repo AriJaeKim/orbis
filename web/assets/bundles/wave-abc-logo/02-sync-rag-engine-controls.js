@@ -107,18 +107,20 @@
     if (engRagCustomFields) engRagCustomFields.hidden = !showCustom;
   }
 
-  function hydrateRagEngineFields(data) {
-    const setBoth = (a, b, val) => {
-      if (val == null) return;
-      if (a) a.value = String(val);
-      if (b) b.value = String(val);
+  function hydrateRagEngineFields(data, before) {
+    const setBoth = (a, b, val, fallback = "") => {
+      if (val === undefined) return;
+      const value = val == null || val === "" ? fallback : String(val);
+      for (const field of [a, b]) {
+        if (field && field.value === before.get(field)) field.value = value;
+      }
     };
-    if (data.external_url) setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
-    if (data.external_adapter) setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter);
-    if (data.external_collection) setBoth(ragExternalCollection, engRagExternalCollection, data.external_collection);
-    if (data.external_api_key_env) setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
-    if (data.external_timeout_ms != null) setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
-    if (data.bge_model_dir) setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
+    setBoth(ragCustomUrl, engRagCustomUrl, data.external_url);
+    setBoth(ragExternalAdapter, engRagExternalAdapter, data.external_adapter, "generic");
+    setBoth(ragExternalCollection, engRagExternalCollection, data.external_collection);
+    setBoth(ragExternalApiKeyEnv, engRagExternalApiKeyEnv, data.external_api_key_env);
+    setBoth(ragExternalTimeoutMs, engRagExternalTimeoutMs, data.external_timeout_ms);
+    setBoth(ragBgeModelDir, engRagBgeModelDir, data.bge_model_dir);
     if (data.bge_status && typeof data.bge_status === "object") {
       const ready = !!data.bge_status.ready;
       if (ragBgeBadge) {
@@ -134,6 +136,16 @@
     }
   }
 
+  // Each panel can be edited independently while a GET or POST is in flight.
+  function snapshotRagEngineFields() {
+    const fields = [
+      ragCustomUrl, engRagCustomUrl, ragExternalAdapter, engRagExternalAdapter,
+      ragExternalCollection, engRagExternalCollection, ragExternalApiKeyEnv, engRagExternalApiKeyEnv,
+      ragExternalTimeoutMs, engRagExternalTimeoutMs, ragBgeModelDir, engRagBgeModelDir
+    ];
+    return new Map(fields.filter(Boolean).map(field => [field, field.value]));
+  }
+
   var ragEngineLive = false;
   var ragEngineShown = false;
   var ragEngineLoad = null;
@@ -143,13 +155,15 @@
   }
 
   async function fetchRagEngine() {
+    const before = snapshotRagEngineFields();
+    const selection = selectedRagEngine;
     const res = await apiJsonLive("/v1/rag/engine");
     ragEngineLive = !!res.ok;
     if (res.ok && res.data && typeof res.data === "object") {
       const eng = res.data.engine || res.data.active_engine || res.data.type || null;
       activeRagEngine = eng ? String(eng) : null;
-      selectedRagEngine = activeRagEngine || selectedRagEngine;
-      hydrateRagEngineFields(res.data);
+      if (selectedRagEngine === selection && activeRagEngine) selectedRagEngine = activeRagEngine;
+      hydrateRagEngineFields(res.data, before);
       const label = RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine || "—";
       const unavailable = ragEngineUnavailable(activeRagEngine);
       const msg = unavailable
@@ -202,6 +216,7 @@
       if (bgeDir) payload.bge_model_dir = bgeDir;
     }
     try {
+      const before = snapshotRagEngineFields();
       const res = await apiJson("/v1/rag/engine", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -209,7 +224,7 @@
       });
       if (res.ok && res.data && res.data.ok === true && res.data.engine === engine) {
         activeRagEngine = res.data.engine;
-        hydrateRagEngineFields(res.data);
+        hydrateRagEngineFields(res.data, before);
         const okMsg = "Active RAG engine updated: " + (RAG_ENGINE_LABELS[activeRagEngine] || activeRagEngine);
         setStatus(ragStatus, okMsg, "is-ok");
         setStatus(engRagStatus, okMsg, "is-ok");
