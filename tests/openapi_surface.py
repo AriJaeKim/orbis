@@ -1,6 +1,13 @@
 """Expected daemon operations used in contract compatibility tests."""
 
 # Pin the daemon surface independently of the generated OpenAPI and clients.
+LOGOUT = "/v1/auth/logout"
+APPROVALS = "/v1/approvals/{id}"
+# A bearer must never be documented for these.
+OWNER_ONLY = {"/v1/peers/pairing-code", APPROVALS + "/respond", APPROVALS + "/check",
+              "/v1/secrets/pending", "/v1/secrets/{id}/submit", "/v1/secrets/{id}/cancel"}
+SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
+
 T3 = "/v1/integrations/t3"
 MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {

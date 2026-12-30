@@ -19,20 +19,10 @@ finally:
 
 COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo.toml",
            "-p", "fw-contract", "--example", "openapi"]
-
-
-LOGOUT = "/v1/auth/logout"
-APPROVALS = "/v1/approvals/{id}"
-# A bearer must never be documented for these.
-OWNER_ONLY = {"/v1/peers/pairing-code", APPROVALS + "/respond", APPROVALS + "/check",
-              "/v1/secrets/pending", "/v1/secrets/{id}/submit", "/v1/secrets/{id}/cancel"}
-SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
-
-
 if __package__:
-    from .openapi_surface import MEDIA, SESSION_OR_BEARER, T3, THREAD_READ
+    from .openapi_surface import APPROVALS, LOGOUT, MEDIA, OWNER_ONLY, SESSION_OR_BEARER, SESSION_SCHEMES, T3, THREAD_READ
 else:
-    from openapi_surface import MEDIA, SESSION_OR_BEARER, T3, THREAD_READ
+    from openapi_surface import APPROVALS, LOGOUT, MEDIA, OWNER_ONLY, SESSION_OR_BEARER, SESSION_SCHEMES, T3, THREAD_READ
 
 
 class NestedRouteTests(unittest.TestCase):
