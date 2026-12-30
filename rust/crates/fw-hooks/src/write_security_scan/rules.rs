@@ -398,6 +398,14 @@ pub const RULES: [Rule; RULE_COUNT] = [
     },
 ];
 
+/// Dynamic shell-policy findings share the existing write warning format.
+pub(super) const SUPPLY_CHAIN: Rule = Rule {
+    id: "unsafe_install_command",
+    advice: "Review the lifecycle or hook command before running it. Verify downloads before execution.",
+    files: Files::Any,
+    checks: &[],
+};
+
 /// Static rule metadata for keyed-MAC Bloom privacy findings.
 ///
 /// Kept outside `RULES` (`RULE_COUNT = 24`) so the 24 static SAST rules exposed by

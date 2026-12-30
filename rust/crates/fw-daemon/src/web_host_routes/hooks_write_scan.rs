@@ -2,8 +2,8 @@
 use super::hooks_config::{lock_for_edit, read_object};
 use super::*;
 use fw_hooks::write_security_scan::{
-    MAX_STORE_BYTES, MAX_WAIVERS, RULES, STORE_FILE_NAME, STORE_SCHEMA, Waiver, checked_waivers,
-    parse_store,
+    MAX_STORE_BYTES, MAX_WAIVERS, STORE_FILE_NAME, STORE_SCHEMA, Waiver, checked_waivers,
+    parse_store, waivable_rules,
 };
 
 const UNAVAILABLE: &str = "write_scan_unavailable";
@@ -14,8 +14,7 @@ const LIMITS: Limits = Limits {
 };
 
 fn list(waivers: &[Waiver]) -> Response {
-    let rules: Vec<_> = RULES
-        .iter()
+    let rules: Vec<_> = waivable_rules()
         .map(|rule| json!({"id": rule.id, "advice": rule.advice}))
         .collect();
     json_response(

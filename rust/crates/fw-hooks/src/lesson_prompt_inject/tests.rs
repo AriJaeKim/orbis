@@ -18,7 +18,7 @@ fn bm25_min_score_rejects_single_word_noise_and_dedups_within_session() {
                     "claim": "Always run cargo clippy with locked dependencies before pushing",
                     "category": "engineering",
                     "op": "add_check_step",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["clippy-gate"]
                 },
                 {
@@ -26,7 +26,7 @@ fn bm25_min_score_rejects_single_word_noise_and_dedups_within_session() {
                     "claim": "Verify rollback checksum before headless rollout",
                     "category": "ops",
                     "op": "annotate",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["rollout"]
                 }
             ]
@@ -111,14 +111,14 @@ fn dedup_filters_before_top_n_limit_and_avoids_id_substring_collision() {
                     "id": "L10",
                     "claim": "Always run cargo clippy locked checks before push",
                     "category": "engineering",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["clippy-gate"]
                 },
                 {
                     "id": "L1",
                     "claim": "Run cargo clippy checks on modified crates",
                     "category": "engineering",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["clippy"]
                 }
             ]
@@ -216,7 +216,7 @@ fn durable_session_dedup_persists_across_two_separate_os_processes() {
                 "claim": "Verify rollback checksum before headless rollout",
                 "category": "ops",
                 "op": "annotate",
-                "state": "active",
+                "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                 "nodes": ["rollout"]
             }]
         }))
@@ -289,7 +289,7 @@ fn a_spill_placeholder_does_not_spend_the_lesson() {
         daemon.join("coach-lessons.json"),
         serde_json::to_vec(&json!({"schema_version": 1, "available": true, "lessons": [{
             "id": "L000101", "claim": "Always run cargo clippy before pushing",
-            "category": "engineering", "op": "annotate", "state": "active",
+            "category": "engineering", "op": "annotate", "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
         }]}))
         .unwrap(),
     )
@@ -332,7 +332,7 @@ fn a_lesson_cut_to_fit_is_offered_again() {
         daemon.join("coach-lessons.json"),
         serde_json::to_vec(&json!({"schema_version": 1, "available": true, "lessons": [{
             "id": "L000102", "claim": claim,
-            "category": "engineering", "op": "annotate", "state": "active",
+            "category": "engineering", "op": "annotate", "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
         }]}))
         .unwrap(),
     )

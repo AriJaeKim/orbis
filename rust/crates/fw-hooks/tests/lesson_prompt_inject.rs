@@ -18,7 +18,7 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
                     "claim": "Fix the failing unit test and run targeted cargo clippy checks before opening a PR",
                     "category": "engineering",
                     "op": "add_check_step",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["clippy-gate"]
                 },
                 {
@@ -33,7 +33,7 @@ fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
                     "claim": "Refresh the deployment manifest and validate staging artifacts",
                     "category": "engineering",
                     "op": "add_check_step",
-                    "state": "active",
+                    "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                     "nodes": ["deployment"]
                 }
             ]
