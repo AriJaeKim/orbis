@@ -428,6 +428,16 @@ fn replay_enforces_l3_classification_pinning_actor_provider_supersede_and_migrat
         json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "\u{200B} ", "payload": {"pinned": true, "provider": "openai"}}),
     ];
     assert!(snapshot_from_event_values(&empty_verifier_actor, None).is_err());
+
+    let invisible_proposer_actor = vec![
+        base_propose(1, "L000001", "\u{200B}", json!({"pinned": true, "provider": "anthropic"})),
+    ];
+    assert!(snapshot_from_event_values(&invisible_proposer_actor, None).is_err());
+
+    let invisible_provider = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "\u{200B} "})),
+    ];
+    assert!(snapshot_from_event_values(&invisible_provider, None).is_err());
 }
 
 #[test]

@@ -366,9 +366,10 @@ created_at REAL NOT NULL,
 UNIQUE (lesson_id, seq)
 );
 INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
-('L000001', 1, 'proposed', 'N', '{"category":"tool-op","claim":"Keep active lesson claim concise","nodes":["n1"]}', 1.0),
-('L000001', 2, 'verified', 'TC', '{"verdict":{"note":"verified"}}', 2.0),
-('L000001', 3, 'active', 'coach', '{"pruned":[]}', 3.0),
+('L000001', 1, 'proposed', 'N', '{"category":"tool-op","claim":"Keep active lesson claim concise","nodes":["n1"],"pinned":true}', 1.0),
+('L000001', 2, 'verified', 'TC', '{"verdict":{"note":"verified"},"pinned":true}', 2.0),
+('L000001', 3, 'classified', 'coach', '{"level":"L3"}', 2.5),
+('L000001', 4, 'active', 'coach', '{"pruned":[]}', 3.0),
 ('L000002', 1, 'proposed', 'N', '{"category":"safety","claim":"Require operator signoff for L2"}', 4.0),
 ('L000002', 2, 'verified', 'TC', '{"verdict":{"note":"l2"}}', 5.0),
 ('L000002', 3, 'l2_pending', 'coach', '{"reasons":["policy"]}', 6.0),
@@ -451,9 +452,10 @@ fn live_route_includes_33_plus_live_lessons_without_truncation() {
         let lid = format!("L{i:06}");
         sql.push_str(&format!(
             "INSERT INTO events (lesson_id, seq, kind, actor, payload, created_at) VALUES
-            ('{lid}', 1, 'proposed', 'N', '{{\"category\":\"tool-op\",\"claim\":\"Active L3 lesson {i}\"}}', {i}.0),
-            ('{lid}', 2, 'verified', 'TC', '{{}}', {i}.1),
-            ('{lid}', 3, 'active', 'coach', '{{}}', {i}.2);\n"
+            ('{lid}', 1, 'proposed', 'N', '{{\"category\":\"tool-op\",\"claim\":\"Active L3 lesson {i}\",\"pinned\":true}}', {i}.0),
+            ('{lid}', 2, 'verified', 'TC', '{{\"pinned\":true}}', {i}.1),
+            ('{lid}', 3, 'classified', 'coach', '{{\"level\":\"L3\"}}', {i}.15),
+            ('{lid}', 4, 'active', 'coach', '{{}}', {i}.2);\n"
         ));
     }
     for i in 6..=33 {

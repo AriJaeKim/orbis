@@ -52,7 +52,10 @@ fn optional_provider(payload: &Map<String, Value>) -> io::Result<Option<String>>
         Some(Value::String(s)) => {
             let cleaned = strip_invisible(s);
             let trimmed = cleaned.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            if trimmed.is_empty() {
+                return Err(invalid("coach event provider must not be empty"));
+            }
+            Ok(Some(trimmed.to_owned()))
         }
         Some(_) => Err(invalid("coach event provider must be a string or null")),
     }
@@ -155,6 +158,9 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                 if lessons.contains_key(&lid) {
                     return Err(invalid("duplicate proposed event for lesson"));
                 }
+                let proposer = actor
+                    .clone()
+                    .ok_or_else(|| invalid("proposed event missing actor"))?;
                 let raw_claim = payload
                     .get("claim")
                     .and_then(Value::as_str)
@@ -196,7 +202,7 @@ pub(super) fn replay_events(events: &[Value]) -> io::Result<Vec<CoachLessonView>
                         nodes,
                         note: None,
                         events: 1,
-                        proposer: actor,
+                        proposer: Some(proposer),
                         proposer_pinned,
                         proposer_provider,
                         verifier: None,
