@@ -79,10 +79,10 @@
   transition-delay: 0ms;
 }
 :root[data-design-theme="glass"] .fw-auto-tip {
-  background: rgba(15, 20, 34, 0.92);
-  border-color: rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+  border-color: var(--line-strong);
+  backdrop-filter: var(--fw-glass-blur, blur(16px));
+  -webkit-backdrop-filter: var(--fw-glass-blur, blur(16px));
 }
 .fw-auto-wrap:hover .fw-auto-tip,
 .fw-auto-wrap.is-open .fw-auto-tip {
