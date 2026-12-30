@@ -55,6 +55,16 @@ impl ConfigSync {
         create: bool,
         apply: impl FnOnce(&mut State) -> Result<(), Code>,
     ) -> Result<Option<State>, Code> {
+        self.change_then(create, |state| apply(state).map(|()| || Ok(())))
+    }
+
+    /// Like [`Self::change`], with a second step that `apply` returns. It runs under the
+    /// same lock, only after the new state is saved. If it fails, the old state is restored.
+    fn change_then<F: FnOnce() -> Result<(), Code>>(
+        &self,
+        create: bool,
+        apply: impl FnOnce(&mut State) -> Result<F, Code>,
+    ) -> Result<Option<State>, Code> {
         storage::verify_dir_no_reparse(&self.root).map_err(|_| UNAVAILABLE)?;
         let path = self.root.join(FILE);
         let _guard =
@@ -72,13 +82,29 @@ impl ConfigSync {
                 last_sync_at_ms: None,
             },
         };
-        apply(&mut next)?;
-        if old.as_ref() != Some(&next) {
+        let then = apply(&mut next)?;
+        let changed = old.as_ref() != Some(&next);
+        if changed {
             let bytes = serde_json::to_vec(&next).map_err(|_| UNAVAILABLE)?;
             if !next.valid() {
                 return Err(UNAVAILABLE);
             }
             storage::atomic_private(&path, &bytes).map_err(|_| UNAVAILABLE)?;
+        }
+        let done = then();
+        if changed && done.is_err() {
+            let restored = match &old {
+                Some(state) => serde_json::to_vec(state)
+                    .ok()
+                    .and_then(|bytes| storage::atomic_private(&path, &bytes).ok()),
+                None => std::fs::remove_file(&path).ok(),
+            };
+            // A same-size write within one clock tick leaves the file stamp unchanged.
+            *locked(&self.viewed) = None;
+            restored.ok_or(UNAVAILABLE)?;
+        }
+        done?;
+        if changed {
             if let Some(previous) = old.and_then(|state| state.snapshot)
                 && next.role != PeerRole::Worker
                 && next.snapshot.as_ref().is_some_and(|s| {
@@ -128,14 +154,15 @@ impl ConfigSync {
         })
     }
 
-    /// Verify, apply, then record a snapshot. Nothing changes if a check fails.
+    /// Verify, record, then apply a snapshot. Nothing changes if a check or a write fails.
+    /// A stop between the two writes is repaired by the next cycle, which applies it again.
     fn accept(
         &self,
         next: Snapshot,
         trusted: impl FnOnce(&State) -> bool,
     ) -> Result<Option<State>, Code> {
         let now = Utc::now().timestamp_millis();
-        let state = self.change(false, |state| {
+        let state = self.change_then(false, |state| {
             // Roles may have changed while the request was in flight.
             if !trusted(state) {
                 return Err("peer_not_main");
@@ -144,13 +171,12 @@ impl ConfigSync {
                 .map_err(|e| e.code())?;
             let config =
                 SyncableConfigSnapshot::decode(&next.config).ok_or("unsupported_config_field")?;
-            // Applying an unchanged snapshot also undoes local edits to shared settings.
-            self.toggles().apply_synced(&config, now)?;
             if state.snapshot.as_ref() != Some(&next) {
                 state.snapshot = Some(next);
                 state.last_sync_at_ms = Some(now);
             }
-            Ok(())
+            // Applying an unchanged snapshot also undoes local edits to shared settings.
+            Ok(move || self.toggles().apply_synced(&config, now))
         })?;
         locked(&self.live).synced = Some(now);
         Ok(state)
