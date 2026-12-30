@@ -12,6 +12,7 @@ rust/store-policy/legacy.json -text whitespace=cr-at-eol
 web/assets/bundles/dashboard.js whitespace=cr-at-eol
 web/assets/bundles/dashboard/*.js whitespace=cr-at-eol
 web/assets/bundles/ux-polish-wave/01-is-safe-media-url.js whitespace=cr-at-eol
+web/assets/t3_visuals_and_secrets.js whitespace=cr-at-eol
 web/index.html whitespace=cr-at-eol
 
 # These dashboard bundle parts are checked in with CRLF.

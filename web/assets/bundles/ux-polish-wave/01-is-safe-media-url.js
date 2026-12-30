@@ -5,7 +5,7 @@
     if (!u || /[\s"'<>`\\\u0000-\u001f]/.test(u)) return false;
     const uploadMatch = /^\/(?:api|v1)\/uploads\/(.+)$/.exec(u);
     if (uploadMatch) {
-      return /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i.test(uploadMatch[1]);
+      return /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf)$/i.test(uploadMatch[1]);
     }
     const localMatch = /^\/v1\/media\/local\?(.+)$/.exec(u);
     if (localMatch) {
@@ -16,7 +16,7 @@
       if (!mediaPath || /[\u0000-\u001f]/.test(mediaPath)) return false;
       const norm = mediaPath.replace(/\\/g, "/");
       if (norm.startsWith("//") || norm.split("/").includes("..")) return false;
-      return /\.(?:png|jpe?g|gif|webp)$/i.test(norm);
+      return /\.(?:png|jpe?g|gif|webp|svg)$/i.test(norm);
     }
     if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(u)) {
       return true;
@@ -103,7 +103,7 @@
     if (PREVIEW_FULL_DOC_RE.test(cleaned)) {
       if (typeof DOMParser === "function") {
         const doc = new DOMParser().parseFromString(cleaned, "text/html");
-        doc.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
+        doc.querySelectorAll('base,meta[http-equiv="Content-Security-Policy" i]').forEach((m) => m.remove());
         const meta = doc.createElement("meta");
         meta.setAttribute("http-equiv", "Content-Security-Policy");
         meta.setAttribute("content", sandboxCsp);
@@ -112,7 +112,7 @@
       }
       return "<!doctype html><html><head>" + cspMeta + "</head><body></body></html>";
     }
-    const safeFragment = cleaned.replace(PREVIEW_CSP_META_RE, "");
+    const safeFragment = cleaned.replace(PREVIEW_CSP_META_RE, "").replace(/<base\b[^>]*>/gi, "");
     return (
       "<!doctype html><html><head><meta charset=\"utf-8\">" +
       cspMeta +
@@ -149,28 +149,36 @@
     }
     const candidateHtml = preparePreviewHtmlForValidation(rawHtml);
     try {
-      // Standalone visual cards can also run outside the dashboard.
-      const prepare = typeof window.fwPrivateFetch === "function";
       let response;
-      if (prepare) {
+      if (window.fwPrivateFetch) {
+        if (!window.fwHtmlPreview) await import("/assets/html_preview_card.js");
         const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
         response = await window.fwPrivateFetch(V1_ROUTES.postPreviewHtmlPrepare, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
+          method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ html: candidateHtml, title: card.querySelector(".fw-visual-title").textContent })
         });
-      } else {
-        response = await fetch("/v1/preview/html/validate", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-          body: candidateHtml
-        });
+      }
+      const validateOnly = !response || response.status === 404 || response.status === 501;
+      if (validateOnly) {
+        const path = "/v1/preview/html/validate";
+        const init = {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "text/plain; charset=utf-8" }, body: candidateHtml
+        };
+        response = window.fwPrivateFetch ? await window.fwPrivateFetch(path, init) : await fetch(path, init);
       }
       const result = await response.json();
-      if (response.ok && result.ok === true && (!prepare ||
-          (result.sandbox === "allow-scripts" && typeof result.srcdoc === "string" && result.srcdoc))) {
-        iframe.srcdoc = prepare ? result.srcdoc : buildSandboxedSrcdoc(rawHtml);
+      if (response.ok && result.ok === true) {
+        if (validateOnly) {
+          iframe.srcdoc = window.fwHtmlPreview
+            ? window.fwHtmlPreview.buildSandboxedSrcdoc(candidateHtml)
+            : buildSandboxedSrcdoc(rawHtml);
+        } else if (result.sandbox === "allow-scripts" && window.fwHtmlPreview.locked(result)) {
+          iframe.srcdoc = result.srcdoc;
+        } else {
+          status.textContent = "HTML preview could not be validated.";
+          return;
+        }
         iframe.hidden = !source.parentElement.hidden;
         status.hidden = true;
         return;
@@ -186,63 +194,24 @@
   function createSandboxedVisualCardEl(spec) {
     const card = document.createElement("div");
     card.className = "fw-visual-card";
-    const header = document.createElement("div");
-    header.className = "fw-visual-header";
-    const titleWrap = document.createElement("span");
-    titleWrap.className = "fw-visual-title";
-    titleWrap.textContent = spec.title || "HTML Preview";
-    const badge = document.createElement("span");
-    badge.className = "fw-visual-badge";
-    badge.textContent = "Sandboxed";
-    const left = document.createElement("div");
-    left.className = "fw-visual-header-left";
-    left.append(titleWrap, badge);
-    const toggleBtn = document.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = "fw-visual-toggle-btn";
-    toggleBtn.setAttribute("aria-pressed", "false");
-    toggleBtn.textContent = "View source";
-    header.append(left, toggleBtn);
-
-    const iframe = document.createElement("iframe");
-    iframe.className = "fw-visual-iframe";
-    iframe.setAttribute("sandbox", "allow-scripts");
-    iframe.setAttribute("referrerpolicy", "no-referrer");
-    iframe.setAttribute("loading", "lazy");
-    iframe.setAttribute("title", spec.title || "Sandboxed HTML Visual");
-    const boundedHeight = clampVisualHeight(spec.height);
-    if (boundedHeight !== null) {
-      iframe.style.height = boundedHeight + "px";
+    if (window.fwHtmlPreview) window.fwHtmlPreview.render(card, spec);
+    else {
+      card.textContent = "Loading preview…";
+      import("/assets/html_preview_card.js").then(() => window.fwHtmlPreview.render(card, spec))
+        .catch(() => { card.textContent = "Preview unavailable."; });
     }
-    iframe.hidden = true;
-
-    const status = document.createElement("p");
-    status.className = "fw-visual-status";
-    status.setAttribute("role", "status");
-    status.textContent = "Checking HTML preview...";
-
-    const sourcePre = document.createElement("pre");
-    sourcePre.className = "fw-visual-source";
-    sourcePre.hidden = true;
-    const sourceCode = document.createElement("code");
-    sourceCode.textContent = spec.html;
-    sourcePre.appendChild(sourceCode);
-
-    card.append(header, status, iframe, sourcePre);
-    loadSandboxedVisual(card);
     return card;
   }
 
   window.__fwIsSafeMediaUrl = isSafeMediaUrl;
   window.__fwIsValidThreadLinkId = isValidThreadLinkId;
   window.__fwExtractVisualSpec = extractVisualSpec;
-  window.__fwBuildSandboxedSrcdoc = buildSandboxedSrcdoc;
   window.__fwCreateSandboxedVisualCardEl = createSandboxedVisualCardEl;
-  window.__fwLoadSandboxedVisual = loadSandboxedVisual;
 
   function appendInlineRich(parent, text) {
     const src = String(text || "");
-    const localPathSrc = window.fwRichMarkdown?.LOCAL_PATH_LINK_SOURCE || /(?:file:\/\/\/|[A-Za-z]:[\\/]|%[A-Za-z_][A-Za-z0-9_]*%[\\/]|~[\\/]|\$HOME[\\/]|\.{1,2}[\\/]|\/(?!\/))[^)\n]+/.source;
+    const localPathSrc = /workspace:\/\/[^)\n]+|/.source + (window.fwRichMarkdown?.LOCAL_PATH_LINK_SOURCE ||
+      /(?:file:\/\/\/|[A-Za-z]:[\\/]|%[A-Za-z_][A-Za-z0-9_]*%[\\/]|~[\\/]|\$HOME[\\/]|\.{1,2}[\\/]|\/(?!\/))[^)\n]+/.source);
     const pattern = new RegExp("(" + [
       /`[^`\n]+?`|!\[([^\]\n]*)\]\(([^)\n]+)\)/.source,
       "\\[([^\\]\\n]+)\\]\\((orbis-thread:\\/\\/([A-Za-z0-9][\\w.:-]{0,95})|https?:\\/\\/[^\\s)]+|" + localPathSrc + ")\\)",
@@ -330,7 +299,7 @@
   // The lightweight Markdown renderer and the no-asset fallback use plain img tags.
   // Upload links name managed files. Only the media handler serves their bytes.
   function mediaImageSource(url) {
-    const upload = /^\/(?:api|v1)\/uploads\/(att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp))$/i.exec(url);
+    const upload = /^\/(?:api|v1)\/uploads\/(att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf))$/i.exec(url);
     if (!upload) return url;
     const apiVersion = "/v1";
     const path = apiVersion + "/uploads/" + upload[1];
@@ -375,6 +344,15 @@
         const visualSpec = extractVisualSpec(fenceLang, blockBody);
         if (visualSpec) {
           container.appendChild(createSandboxedVisualCardEl(visualSpec));
+        } else if (/^(?:diff|patch|csv|tsv|json|md|markdown)$/i.test(fenceLang) && (window.fwThreadDocuments?.rich || window.fwArtifacts)) {
+          window.fwThreadDocuments.mountCard(container, node => {
+            if (window.fwArtifacts) window.fwArtifacts.inline(node, fenceLang.toLowerCase(), blockBody);
+            else {
+              const pre = document.createElement("pre");
+              pre.append(Object.assign(document.createElement("code"), { textContent: blockBody }));
+              node.append(pre);
+            }
+          });
         } else {
           const pre = document.createElement("pre");
           const code = document.createElement("code");
@@ -442,6 +420,29 @@
       container.appendChild(p);
     }
   };
+
+  // 1. Delegated interaction handlers for clickable thread chips
+  document.addEventListener?.("click", (ev) => {
+    // Static cards emitted by renderVisualCardHtml have no module-bound controls.
+    const toggle = ev.target?.closest?.(".fw-visual-header .fw-visual-toggle-btn");
+    if (toggle) {
+      const card = toggle.closest(".fw-visual-card");
+      const source = card.querySelector(".fw-visual-source"), frame = card.querySelector("iframe");
+      source.hidden = !source.hidden;
+      toggle.setAttribute("aria-pressed", String(!source.hidden));
+      toggle.textContent = source.hidden ? "View source" : "Show preview";
+      frame.hidden = !source.hidden || !frame.hasAttribute("srcdoc");
+      if (source.hidden && frame.hidden) loadSandboxedVisual(card);
+      return;
+    }
+    const threadChip = ev.target?.closest?.(".fw-md-thread-chip[data-fw-thread-id]");
+    if (threadChip) {
+      const tid = String(threadChip.getAttribute("data-fw-thread-id") || "").trim();
+      if (!tid || (typeof window.__fwIsValidThreadLinkId === "function" && !window.__fwIsValidThreadLinkId(tid))) return;
+      ev.preventDefault();
+      if (typeof window.__fwLoadChatThread === "function") window.__fwLoadChatThread(tid);
+    }
+  });
 
   // 1. Compact Auto pill: tap on mobile toggles explanation; hover on desktop works via CSS
   const autoWrap = document.getElementById("composerAutoWrap");

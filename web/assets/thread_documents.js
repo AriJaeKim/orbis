@@ -1,8 +1,33 @@
 // Read-only document links in chat. The caller supplies the shared preview controls.
 (function () {
   "use strict";
+  const ready = document.currentScript && Promise.all([
+    import("./media_lightbox.js"), import("./media_players.js"),
+    import("./html_preview_card.js"), import("./artifact_cards.js")
+  ]).catch(() => false);
+  if (ready) document.head.append(Object.assign(document.createElement("link"), {
+    rel: "stylesheet", href: "/assets/styles/rich_media_cards.css"
+  }));
+
+  function mountCard(parent, render, uploadId) {
+    const slot = document.createElement("span");
+    slot.textContent = "Loading preview…";
+    if (uploadId) slot.dataset.fwUploadId = uploadId;
+    parent.appendChild(slot);
+    const mount = () => {
+      try { slot.textContent = ""; render(slot); }
+      catch { slot.textContent = "Preview unavailable."; }
+    };
+    if (ready) ready.then(mount);
+    else mount();
+    return true;
+  }
+
   function parseDocument(raw) {
+    if (typeof raw !== "string") return null;
     let path = raw;
+    if ((ready || window.fwPlayers) && /\.(?:mp4|mov|webm|wav|mp3|ogg|oga|opus|m4a|pdf)$/i.test(path)
+        && window.fwThreadMedia?.canRender(path)) return { path, media: true };
     if (/^file:\/\/\//i.test(path) || /^\/?[a-z]:\//i.test(path)) {
       try { path = decodeURIComponent(path.replace(/^file:\/\//i, "")); } catch { return null; }
     }
@@ -10,40 +35,56 @@
     const match = /:([1-9]\d{0,7})$/.exec(path);
     if (match) path = path.slice(0, match.index);
     const mirror = /[\\/]\.fleet-watch[\\/]ARCHITECTURE_MAP\.md$/.test(path);
-    if (!/^(?:[a-z]:[\\/]|\/(?![\\/]))/i.test(path) ||
-        /[\x00-\x1f:]/.test(path.replace(/^[a-z]:/i, "")) ||
+    if (!/^(?:workspace:\/\/[a-z0-9_-]+\/(?=[^/])|[a-z]:[\\/]|\/(?![\\/])|(?:output|artifacts|reports|scratch|media)\/)/i.test(path) ||
+        /[\x00-\x1f:]/.test(path.replace(/^(?:workspace:|[a-z]:)/i, "")) ||
         path.split(/[\\/]/).some(part => part.startsWith(".") && !(mirror && part === ".fleet-watch")) ||
-        !/\.(?:md|mdx|txt|rst|rs|py|[cm]?[jt]sx?|css|html|toml|json|ya?ml|csv|log|sql|sh|ps1|go|java|kt|swift|cpp|c|h)$/i.test(path)) return null;
+        !/\.(?:md|mdx|markdown|txt|rst|rs|py|[cm]?[jt]sx?|css|html?|diff|patch|tsv|toml|json|ya?ml|csv|log|sql|sh|ps1|go|java|kt|swift|cpp|c|h)$/i.test(path)) return null;
     return { path, line: match ? Number(match[1]) : null };
+  }
+
+  function fetchDocument(path, signal) {
+    const scoped = /^workspace:\/\/([a-z0-9_-]+)\/(.+)$/i.exec(path);
+    return window.fwFetchWorkspaceFile(scoped ? scoped[2] : path, scoped?.[1] || null, signal);
   }
 
   async function viewDocument(button, { path, line }, { previewDialog, showPreview }) {
     const dialog = previewDialog(path);
     const controller = new AbortController();
-    const body = document.createElement("pre");
+    let body = document.createElement("pre");
     body.className = "fw-document-preview";
     body.textContent = "Loading…";
     dialog.append(document.createTextNode(path), body);
     showPreview(button, dialog, () => controller.abort());
     try {
-      const response = await window.fwFetchWorkspaceFile(path, null, controller.signal);
+      const response = await fetchDocument(path, controller.signal);
       if (controller.signal.aborted) return;
       if (!response.ok) throw new Error();
       const data = await response.json();
       if (controller.signal.aborted) return;
       if (!data.ok || data.binary || typeof data.content !== "string") throw new Error();
-      const lines = data.content.split("\n");
+      if (ready) await ready;
+      if (controller.signal.aborted) return;
       body.textContent = "";
+      if (window.fwArtifacts) {
+        const container = document.createElement("div");
+        container.className = body.className;
+        body.replaceWith(container);
+        body = container;
+        window.fwArtifacts.documentCard(body, path, line, data, { expanded: true });
+        return;
+      }
+      const pre = body;
+      const lines = data.content.split("\n");
       if (line && line <= lines.length) {
         const mark = document.createElement("mark");
         mark.textContent = lines[line - 1] || " ";
-        body.append(lines.slice(0, line - 1).join("\n") + (line > 1 ? "\n" : ""),
+        pre.append(lines.slice(0, line - 1).join("\n") + (line > 1 ? "\n" : ""),
           mark, "\n" + lines.slice(line).join("\n"));
         mark.scrollIntoView({ block: "center" });
       } else {
-        body.textContent = (line ? "Line outside preview\n" : "") + data.content;
+        pre.textContent = (line ? "Line outside preview\n" : "") + data.content;
       }
-      if (data.truncated) body.append("\n[Preview truncated]");
+      if (data.truncated) pre.append("\n[Preview truncated]");
     } catch {
       if (controller.signal.aborted) return;
       body.textContent = "Document unavailable or blocked by file policy.";
@@ -62,15 +103,15 @@
         const send = typeof window.fwPrivateFetch === "function" ? window.fwPrivateFetch
           : (typeof fwPrivateFetch === "function" ? fwPrivateFetch : fetch);
         const response = url.startsWith("data:") ? await fetch(url)
-          : await send(url, { cache: "no-store" });
+          : await send((ready || window.fwLightbox) && url.startsWith(window.fwThreadMedia.localMediaUrl("")) ? url + "&download=1" : url, { cache: "no-store" });
         if (!response.ok) throw new Error("Image unavailable");
         const blob = await response.blob();
-        const type = /^image\/(png|jpeg|gif|webp)$/i.exec(blob.type);
+        const type = /^image\/(png|jpeg|gif|webp|svg\+xml)$/i.exec(blob.type.split(";")[0]);
         if (!type) throw new Error("Unsupported image");
         const base = name.split(/[\\/]/).pop().replace(imageRe, "")
           .replace(/[^\p{L}\p{N} _-]/gu, "_").trim().slice(0, 100);
         const link = document.createElement("a");
-        link.download = (base || "image") + "." + type[1].toLowerCase().replace("jpeg", "jpg");
+        link.download = (base || "image") + "." + type[1].toLowerCase().replace("jpeg", "jpg").replace("svg+xml", "svg");
         link.href = URL.createObjectURL(blob);
         try {
           document.body.append(link);
@@ -137,6 +178,7 @@
   }
 
   function zoom(button, image, url, name, imageRe) {
+    if (window.fwLightbox) return window.fwLightbox.open(button, image, url, name);
     const dialog = previewDialog(image.alt || "Image preview");
     dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
     dialog.append(downloadButton(url, name, imageRe), image);
@@ -202,6 +244,10 @@
   function documentLink(parent, raw, label, controls) {
     const doc = parseDocument(raw);
     if (!doc) return false;
+    if (doc.media) return window.fwThreadMedia.append(parent, raw, label);
+    if (!controls && (ready || window.fwArtifacts)) {
+      return mountCard(parent, node => window.fwArtifacts.workspace(node, doc, label));
+    }
     const ui = controls || { miniButton, previewDialog, showPreview };
     const button = ui.miniButton(label);
     button.title = raw;
@@ -213,12 +259,19 @@
   document.addEventListener?.("click", event => {
     const button = event.target?.closest?.("button[data-fw-doc]");
     if (!button) return;
+    if (ready || window.fwArtifacts) {
+      const slot = document.createElement("span");
+      const raw = button.dataset.fwDoc;
+      if (window.fwThreadMedia?.append(slot, raw, button.textContent) ||
+          documentLink(slot, raw, button.textContent)) button.replaceWith(slot);
+      return;
+    }
     const doc = parseDocument(button.dataset.fwDoc);
     if (doc) viewDocument(button, doc, { previewDialog, showPreview });
   });
 
   window.fwThreadDocuments = Object.freeze({
-    parseDocument, viewDocument, documentLink, miniButton, downloadButton,
+    rich: Boolean(ready), mountCard, parseDocument, fetchDocument, viewDocument, documentLink, miniButton, downloadButton,
     previewDialog, showPreview, zoom, outputPaths, shellText
   });
 })();

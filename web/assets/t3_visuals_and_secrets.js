@@ -1,30 +1,6 @@
 (() => {
   "use strict";
 
-  // 1. Delegated interaction handlers for sandboxed visual source toggles and clickable thread chips
-  document.addEventListener("click", (ev) => {
-    const toggleBtn = ev.target?.closest?.(".fw-visual-toggle-btn");
-    if (toggleBtn) {
-      const card = toggleBtn.closest(".fw-visual-card");
-      const iframe = card?.querySelector(".fw-visual-iframe");
-      const source = card?.querySelector(".fw-visual-source");
-      if (!iframe || !source) return;
-      const showingSource = !source.hidden;
-      source.hidden = showingSource;
-      iframe.hidden = !showingSource || !iframe.hasAttribute("srcdoc");
-      toggleBtn.setAttribute("aria-pressed", String(!showingSource));
-      toggleBtn.textContent = showingSource ? "View source" : "Show preview";
-      return;
-    }
-    const threadChip = ev.target?.closest?.(".fw-md-thread-chip[data-fw-thread-id]");
-    if (threadChip) {
-      const tid = String(threadChip.getAttribute("data-fw-thread-id") || "").trim();
-      if (!tid || (typeof window.__fwIsValidThreadLinkId === "function" && !window.__fwIsValidThreadLinkId(tid))) return;
-      ev.preventDefault();
-      if (typeof window.__fwLoadChatThread === "function") window.__fwLoadChatThread(tid);
-    }
-  });
-
   // 2. Secure request_secret modal + coalesced pending secrets poller
   const MIN_POLL_GAP_MS = 1800;
   const IDLE_POLL_GAP_MS = 60000;
@@ -59,33 +35,25 @@
 
   function ensureSecretModal() {
     if (modalRefs) return modalRefs;
+    const element = (tag, className) => Object.assign(document.createElement(tag), { className });
     const backdrop = document.createElement("div");
     backdrop.id = "fwSecretPromptBackdrop";
     backdrop.className = "fw-secret-backdrop";
     backdrop.setAttribute("role", "dialog");
     backdrop.setAttribute("aria-modal", "true");
     backdrop.setAttribute("aria-labelledby", "fwSecretModalTitle");
-
-    const modal = document.createElement("form");
-    modal.className = "fw-secret-modal";
+    const modal = element("form", "fw-secret-modal");
     modal.autocomplete = "off";
-
-    const head = document.createElement("div");
-    head.className = "fw-secret-head";
+    const head = element("div", "fw-secret-head");
     const title = document.createElement("h3");
     title.id = "fwSecretModalTitle";
     title.className = "fw-secret-title";
     title.textContent = "Secret Required";
-    const pill = document.createElement("span");
-    pill.className = "fw-secret-pill";
+    const pill = element("span", "fw-secret-pill");
     head.append(title, pill);
-
-    const hint = document.createElement("p");
-    hint.className = "fw-secret-hint";
+    const hint = element("p", "fw-secret-hint");
     hint.hidden = true;
-
-    const inputRow = document.createElement("div");
-    inputRow.className = "fw-secret-input-row";
+    const inputRow = element("div", "fw-secret-input-row");
     const input = document.createElement("input");
     input.type = "password";
     input.className = "fw-secret-input";
@@ -97,18 +65,12 @@
     input.setAttribute("data-1p-ignore", "true");
     input.setAttribute("data-lpignore", "true");
     input.setAttribute("aria-label", "Secret value");
-
-    const revealBtn = document.createElement("button");
-    revealBtn.type = "button";
-    revealBtn.className = "fw-secret-btn";
-    revealBtn.textContent = "Show";
+    const revealBtn = Object.assign(element("button", "fw-secret-btn"), { type: "button", textContent: "Show" });
     revealBtn.setAttribute("aria-label", "Hold to reveal");
     revealBtn.setAttribute("aria-pressed", "false");
-
     const hideSecret = () => { input.type = "password"; revealBtn.textContent = "Show"; revealBtn.setAttribute("aria-pressed", "false"); };
     const showSecret = () => { if (!activeRequest) return; input.type = "text"; revealBtn.textContent = "Hide"; revealBtn.setAttribute("aria-pressed", "true"); };
     const wipeInput = () => { input.value = ""; hideSecret(); };
-
     for (const evt of ["pointerdown", "mousedown"]) revealBtn.addEventListener(evt, showSecret);
     for (const evt of ["pointerup", "pointerleave", "pointercancel", "mouseup", "blur"]) revealBtn.addEventListener(evt, hideSecret);
     revealBtn.addEventListener("keydown", (ev) => { if (ev.key === " " || ev.key === "Enter") showSecret(); });
@@ -117,36 +79,21 @@
     window.addEventListener("blur", () => { if (activeRequest) wipeInput(); });
     document.addEventListener("visibilitychange", () => { if (document.hidden && activeRequest) wipeInput(); });
     inputRow.append(input, revealBtn);
-
-    const note = document.createElement("p");
-    note.className = "fw-secret-note";
+    const note = element("p", "fw-secret-note");
     note.textContent = "Delivered securely to the local daemon. Never logged or saved to chat history.";
-
-    const errEl = document.createElement("p");
-    errEl.className = "fw-secret-err";
+    const errEl = element("p", "fw-secret-err");
     errEl.setAttribute("role", "alert");
-
-    const actions = document.createElement("div");
-    actions.className = "fw-secret-actions";
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "fw-secret-btn";
-    cancelBtn.textContent = "Cancel";
-    const submitBtn = document.createElement("button");
-    submitBtn.type = "submit";
-    submitBtn.className = "fw-secret-btn is-primary";
-    submitBtn.textContent = "Submit";
+    const actions = element("div", "fw-secret-actions");
+    const cancelBtn = Object.assign(element("button", "fw-secret-btn"), { type: "button", textContent: "Cancel" });
+    const submitBtn = Object.assign(element("button", "fw-secret-btn is-primary"), { type: "submit", textContent: "Submit" });
     actions.append(cancelBtn, submitBtn);
-
     modal.append(head, hint, inputRow, note, errEl, actions);
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
-
     function setSubmitting(busy) {
       if (busy && (document.activeElement === cancelBtn || document.activeElement === submitBtn)) input.focus();
       submitting = submitBtn.disabled = cancelBtn.disabled = busy;
     }
-
     function clearAndClose() {
       wipeInput();
       errEl.textContent = "";
@@ -156,7 +103,6 @@
       if (opener?.isConnected) opener.focus?.();
       opener = null;
     }
-
     async function handleCancel() {
       if (!activeRequest || submitting) return;
       const reqId = activeRequest.request_id;
@@ -186,7 +132,6 @@
         setSubmitting(false);
       }
     }
-
     cancelBtn.addEventListener("click", handleCancel);
     // Handle the top prompt before the script preview's document capture listener.
     window.addEventListener("keydown", (ev) => {
@@ -201,7 +146,6 @@
         controls[ev.shiftKey ? controls.length - 1 : 0].focus();
       }
     }, true);
-
     modal.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (!activeRequest || submitting) return;
@@ -242,7 +186,6 @@
         setSubmitting(false);
       }
     });
-
     modalRefs = { backdrop, title, pill, hint, input, revealBtn, errEl, clearAndClose };
     return modalRefs;
   }
