@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn cron_expands_weekday_ranges_and_steps_before_folding_sunday() {
+    // January 1, 2026 is Thursday. Compare successive fires, including rollover.
+    for (field, days) in [
+        ("7", [4, 11, 18, 25]),
+        ("0,7", [4, 11, 18, 25]),
+        ("7-7", [4, 11, 18, 25]),
+        ("1,7", [4, 5, 11, 12]),
+        ("5-7", [2, 3, 4, 9]),
+        ("5-7/2", [2, 4, 9, 11]),
+        ("7/1", [4, 11, 18, 25]),
+        ("1/2", [2, 5, 7, 9]),
+        ("5/2", [2, 9, 16, 23]),
+        ("1/3", [5, 8, 12, 15]),
+        ("0-6", [2, 3, 4, 5]),
+        ("*/1", [2, 3, 4, 5]),
+        ("*/7", [4, 11, 18, 25]),
+        ("0-7/2", [3, 4, 6, 8]),
+        ("1-7/2", [2, 4, 5, 7]),
+    ] {
+        assert_january_fires(&format!("0 9 * * {field}"), &days);
+    }
+    for field in ["8", "1,8", "5-8", "7-1", "7-5", "*/8", "0-7/0"] {
+        assert!(
+            ParsedCron::parse(&format!("0 9 * * {field}")).is_err(),
+            "{field}"
+        );
+    }
+}
+
+fn assert_january_fires(expression: &str, days: &[u32]) {
+    let cron = ParsedCron::parse(expression).unwrap();
+    let mut after = rfc3339_ms("2026-01-01T09:00:00Z");
+    for day in days {
+        after = cron.next_after_ms(after).unwrap();
+        let expected = rfc3339_ms(&format!("2026-01-{day:02}T09:00:00Z"));
+        assert_eq!(after, expected, "{expression} on January {day}");
+    }
+}
+
+#[test]
+fn cron_unions_restricted_days_and_intersects_wildcards() {
+    assert_january_fires("0 9 1-31 * 1", &[2, 3, 4, 5]);
+    assert_january_fires("0 9 15 * 1", &[5, 12, 15, 19]);
+    assert_january_fires("0 9 15 * *", &[15]);
+    assert_january_fires("0 9 * * 1", &[5, 12, 19]);
+    assert_january_fires("0 9 * * *", &[2, 3, 4]);
+    assert_january_fires("0 9 */2 * 1", &[5, 19]);
+    assert_january_fires("0 9 4,5 * */7", &[4]);
+}
+
+#[test]
 fn cron_step_matches_quarter_hour_boundaries() {
     let cron = ParsedCron::parse("*/15 * * * *").expect("valid cron");
     // 2026-12-07T15:01:30Z -> next is 15:15:00Z

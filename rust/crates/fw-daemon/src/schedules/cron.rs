@@ -69,7 +69,14 @@ impl CronField {
                         "cron value out of bounds: {part}"
                     )));
                 }
-                if part.contains('/') { (v, max) } else { (v, v) }
+                if part.contains('/') {
+                    // Sunday 7 is an alias, not an extra day in an open-ended
+                    // weekday step. Explicit ranges may still end at 7.
+                    let end = if (min, max) == (0, 7) && v < 7 { 6 } else { max };
+                    (v, end)
+                } else {
+                    (v, v)
+                }
             };
 
             let mut cur = start;
@@ -108,6 +115,7 @@ pub struct ParsedCron {
     day: CronField,
     month: CronField,
     weekday: CronField,
+    either_day_matches: bool,
 }
 
 impl ParsedCron {
@@ -118,12 +126,17 @@ impl ParsedCron {
                 "cron expression must have exactly 5 fields".into(),
             ));
         }
+        // Expand ranges and steps before folding Sunday 7 into Sunday 0.
+        let mut weekday = CronField::parse(fields[4], 0, 7)?;
+        weekday.allowed[0] |= weekday.matches(7);
         Ok(Self {
             minute: CronField::parse(fields[0], 0, 59)?,
             hour: CronField::parse(fields[1], 0, 23)?,
             day: CronField::parse(fields[2], 1, 31)?,
             month: CronField::parse(fields[3], 1, 12)?,
-            weekday: CronField::parse(fields[4], 0, 6)?,
+            weekday,
+            // Vixie cron treats a leading star (including */n) as a wildcard.
+            either_day_matches: !fields[2].starts_with('*') && !fields[4].starts_with('*'),
         })
     }
 
@@ -141,10 +154,14 @@ impl ParsedCron {
                 break;
             };
             let dow = date.weekday().num_days_from_sunday();
-            if !self.month.matches(date.month())
-                || !self.day.matches(date.day())
-                || !self.weekday.matches(dow)
-            {
+            let dom_matches = self.day.matches(date.day());
+            let dow_matches = self.weekday.matches(dow);
+            let day_matches = if self.either_day_matches {
+                dom_matches || dow_matches
+            } else {
+                dom_matches && dow_matches
+            };
+            if !self.month.matches(date.month()) || !day_matches {
                 continue;
             }
 

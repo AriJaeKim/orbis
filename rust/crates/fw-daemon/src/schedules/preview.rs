@@ -217,7 +217,7 @@ fn parse_fixed_offset(raw: &str) -> Option<(Offset, String)> {
             return None;
         }
         (h, m)
-    } else if digits.len() == 4 {
+    } else if digits.len() == 4 && digits.is_ascii() {
         digits.split_at(2)
     } else if (digits.len() == 1 || digits.len() == 2) && raw.len() > rest.len() {
         (digits, "00")
