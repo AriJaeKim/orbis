@@ -84,3 +84,24 @@ test("Agents Scheduled matches tagged titles, fallback names and schedule metada
   assert.equal(matches({title: "Discuss [Sched] filter"}), false);
   assert.equal(matches({title: "Main orchestrator"}), false);
 });
+
+test("thread and message timestamps reuse the two local formats", () => {
+  let created = 0;
+  const start = html.indexOf("let threadClock, threadDay;");
+  const ctx = { Intl: { DateTimeFormat: class extends Intl.DateTimeFormat {
+    constructor(...args) { super(...args); created++; }
+  } } };
+  vm.runInNewContext(html.slice(start, html.indexOf("function isScheduledNode(", start)), ctx);
+  assert.equal(ctx.fmtTime("invalid"), "");
+  assert.equal(ctx.fmtThreadTime({}), "");
+  assert.equal(created, 0);
+  const today = new Date();
+  const clock = d => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  assert.equal(ctx.fmtThreadTime({ updated_at: today }), clock(today));
+  for (const d of [new Date(2001, 0, 1, 0, 5), new Date(2001, 6, 4, 15, 23)]) {
+    const day = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    assert.equal(ctx.fmtTime(d.toISOString()), clock(d));
+    assert.equal(ctx.fmtThreadTime({ created_at: d }), day + " \u00b7 " + clock(d));
+  }
+  assert.equal(created, 2);
+});
