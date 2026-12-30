@@ -154,7 +154,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 resolved_model_override = cli_request.model.clone();
             }
             let (provider_program, mut args, prompt) =
-                build_cli_stdin_command_spec_for_mode(&cli_request, stream_json)?;
+                build_cli_stdin_command_spec_for_runner(self, &cli_request, stream_json)?;
             program = provider_program;
             // Keep the prompt on stdin, including for native executables. It must
             // never be parsed as an override of the endpoint or auth mode.
@@ -209,7 +209,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 (cmd, None)
             } else {
                 let (provider_program, direct_args) =
-                    build_cli_command_spec_for_mode(request, stream_json)?;
+                    build_cli_command_spec_for_runner(self, request, stream_json)?;
                 program = provider_program;
                 let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                     return Err(PromptError::Unavailable("cli_not_found".into()));
@@ -229,7 +229,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     #[cfg(windows)]
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
-                            build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                            build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
                         let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                         cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
@@ -237,7 +237,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             }
         } else {
-            let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
+            let (provider_program, mut direct_args) = build_cli_command_spec_for_runner(self, request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
             if live.is_some() {
@@ -277,7 +277,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
-                        build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                        build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
                     } else if !codex_mcp_args.is_empty() {

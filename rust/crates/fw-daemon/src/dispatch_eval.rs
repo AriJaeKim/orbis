@@ -809,7 +809,7 @@ fn pre_reset_burn_active(
     pre_reset_burn_active_with_toggles(status, None, provider, reading, now)
 }
 
-fn pre_reset_burn_active_with_toggles(
+pub(crate) fn pre_reset_burn_active_with_toggles(
     status: &Value,
     toggles: Option<&ToggleState>,
     provider: ProviderKind,

@@ -26,7 +26,7 @@ type Reading = (std::sync::Arc<Value>, Option<f64>);
 
 /// Only the heartbeat publishes here. Direct synchronous callers use their
 /// own status. An invalid newer observation always closes admission.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MeterUpdates(std::sync::Arc<std::sync::Mutex<Option<Reading>>>);
 
 impl MeterUpdates {
@@ -35,7 +35,7 @@ impl MeterUpdates {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
     }
 
-    pub(super) fn current(&self) -> Result<Option<std::sync::Arc<Value>>, &'static str> {
+    pub(crate) fn current(&self) -> Result<Option<std::sync::Arc<Value>>, &'static str> {
         match self.0.lock().map_err(|_| "provider_held")?.clone() {
             None => Ok(None),
             Some((status, Some(at))) if (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at)) => {

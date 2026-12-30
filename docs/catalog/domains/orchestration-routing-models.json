@@ -90,7 +90,7 @@
     {
       "id": "auto-routing-tiers",
       "status": "Live & Wired",
-      "summary": "**Auto routing (Live & Wired).** Dispatch and scheduled work check model offers, supported effort and minimum capability before ranking. Catch Up prioritizes eligible providers behind pace. Legacy burn settings apply to successor models. Auto prompts check saved models against discovery and use the effort admitted for that model. Scheduled Console preserves Gemini effort suffixes. Direct Auto keeps a supported requested effort on the first attempt. Unpinned Codex research uses Astra 6.3.",
+      "summary": "**Auto routing (Live & Wired).** Dispatch and scheduled work check model offers, supported effort and minimum capability before ranking. Catch Up prioritizes eligible providers behind pace. Legacy burn settings apply to successor models. Auto prompts check saved models against discovery and use the effort admitted for that model. Scheduled Console preserves Gemini effort suffixes. Direct Auto keeps a supported requested effort on the first attempt. Unpinned Codex research uses Astra 6.3. The [daemon launch guard](../rust/crates/fw-daemon/src/web_host_routes/cli_prompt_effort.rs) checks explicit, saved and fallback `ultra` and `persistent` efforts before CLI launch and again for the model returned by the app-server. A supported model needs an active Codex pre-reset burn window and fresh five-hour and weekly readings below the configured caps and 85%.",
       "title": "Auto routing tiers"
     },
     {

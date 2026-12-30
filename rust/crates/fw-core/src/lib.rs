@@ -47,6 +47,7 @@ pub mod prompt_compiler;
 pub mod provider_capabilities;
 pub mod providers;
 pub mod pulse_spectrum;
+pub mod quant_risk;
 pub mod quantile_sketch;
 pub mod rag_compact;
 pub mod rag_directory;

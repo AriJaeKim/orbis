@@ -235,10 +235,20 @@ pub(super) fn cli_prompt_with_image_names(
     Ok(prompt)
 }
 
+#[cfg(test)]
 pub(crate) fn build_cli_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>), PromptError> {
+    build_cli_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+}
+
+pub(super) fn build_cli_command_spec_for_runner(
+    runner: &StdCliPromptRunner,
+    request: &ResolvedPromptRequest,
+    stream_json: bool,
+) -> Result<(&'static str, Vec<String>), PromptError> {
+    runner.guard_prompt_effort(request, request.model.as_deref())?;
     let validated_model = validate_cli_prompt_and_model(request)?;
     let effective_prompt = if request.provider == "codex" {
         format_cli_prompt_with_history(&request.prompt, &request.history)
@@ -306,10 +316,20 @@ pub(crate) fn build_cli_stdin_command_spec(
     build_cli_stdin_command_spec_for_mode(request, false)
 }
 
+#[cfg(test)]
 pub(crate) fn build_cli_stdin_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>, String), PromptError> {
+    build_cli_stdin_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+}
+
+pub(super) fn build_cli_stdin_command_spec_for_runner(
+    runner: &StdCliPromptRunner,
+    request: &ResolvedPromptRequest,
+    stream_json: bool,
+) -> Result<(&'static str, Vec<String>, String), PromptError> {
+    runner.guard_prompt_effort(request, request.model.as_deref())?;
     let validated_model = validate_cli_prompt_and_model(request)?;
     let stdin_prompt = if request.provider == "codex" {
         format_cli_prompt_with_history(&request.prompt, &request.history)
@@ -379,8 +399,12 @@ fn prompt_effort_extended_levels_are_model_specific() {
             history: vec![], prompt_id: None, permission_mode: None,
             agy_mode: Default::default(),
         };
-        let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
-        assert!(args.iter().any(|arg| arg.contains(level)));
+        let result = build_cli_command_spec_for_mode(&request, false);
+        if level == "persistent" {
+            assert!(matches!(result, Err(PromptError::InvalidInput(_))));
+        } else {
+            assert!(result.unwrap().1.iter().any(|arg| arg.contains(level)));
+        }
     }
 }
 
@@ -396,6 +420,11 @@ fn prompt_effort_matches_cli_arguments_and_validator() {
             };
             let expected = matches!(level, "low" | "medium" | "high" | "xhigh" | "max");
             assert_eq!(valid_effort(level), expected || level == "auto");
+            if matches!(level, "ultra" | "persistent") {
+                assert!(build_cli_command_spec_for_mode(&request, false).is_err());
+                assert!(build_cli_stdin_command_spec_for_mode(&request, true).is_err());
+                continue;
+            }
             let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
             let (_, stdin, _) = build_cli_stdin_command_spec_for_mode(&request, true).unwrap();
             for argv in [args, stdin] {

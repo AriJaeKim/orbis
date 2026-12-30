@@ -63,6 +63,7 @@ pub struct StdCliPromptRunner {
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
+    pub(super) effort_meters: crate::slot_refill_publisher::live::MeterUpdates,
     pub(super) media_state: Option<PathBuf>,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
@@ -97,6 +98,7 @@ impl StdCliPromptRunner {
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            effort_meters: Default::default(),
             media_state: None,
             codex_api_dir: None,
             trace_store: None,
@@ -131,6 +133,7 @@ impl StdCliPromptRunner {
             schedule_runner::admission::check_scheduled_mode("claude", policy.as_ref())
                 .map_err(|code| PromptError::Unavailable(code.into()))?;
         }
+        self.guard_prompt_effort(request, request.model.as_deref())?;
         let mut launch = request.clone();
         launch.agy_mode = launch.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
         Ok(launch)

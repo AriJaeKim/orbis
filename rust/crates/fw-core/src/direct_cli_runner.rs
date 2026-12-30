@@ -312,9 +312,21 @@ pub fn build_request_with_catalog(
     catalog_efforts: &[String],
     prompt: &str,
 ) -> io::Result<DirectRequest> {
-    build_request_with_env_and_catalog(provider, model, effort, catalog_efforts, prompt, |key| {
-        env::var_os(key)
-    })
+    build_authorized_request(provider, model, effort, catalog_efforts, prompt, None)
+}
+
+/// Authorization must come from trusted policy evidence, never from provider catalog data.
+pub fn build_authorized_request(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
+) -> io::Result<DirectRequest> {
+    build_request_with_env_and_catalog(
+        provider, model, effort, catalog_efforts, prompt, authorization, |key| env::var_os(key),
+    )
 }
 
 fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> String {
@@ -342,7 +354,7 @@ fn build_request_with_env(
 ) -> io::Result<DirectRequest> {
     let discovered =
         catalog_efforts::discover_catalog_efforts(provider, model, effort, &env_lookup);
-    build_request_with_env_and_catalog(provider, model, effort, &discovered, prompt, env_lookup)
+    build_request_with_env_and_catalog(provider, model, effort, &discovered, prompt, None, env_lookup)
 }
 
 fn build_request_with_env_and_catalog(
@@ -351,9 +363,17 @@ fn build_request_with_env_and_catalog(
     effort: Option<&str>,
     catalog_efforts: &[String],
     prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
     efforts::validate_model_and_effort_with_catalog(model, effort, catalog_efforts)?;
+    let (base, suffix_effort) = split_effort_suffix(model);
+    let requested = if provider == Provider::Agy {
+        effort.or(suffix_effort)
+    } else {
+        effort
+    };
+    crate::quant_risk::guard_effort(provider, model, requested, authorization)?;
     if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
         return Err(invalid("invalid prompt"));
     }
@@ -384,9 +404,8 @@ fn build_request_with_env_and_catalog(
             });
         }
     };
-    let (base, suffix_effort) = split_effort_suffix(model);
     let effort = if matches!(provider, Provider::Agy) {
-        agy_effort(base, effort.or(suffix_effort))
+        agy_effort(base, requested)
     } else {
         effort
     };
@@ -479,6 +498,7 @@ fn build_claude_resume_request_with_env(
     let discovered =
         catalog_efforts::discover_catalog_efforts(Provider::Claude, model, effort, &env_lookup);
     efforts::validate_model_and_effort_with_catalog(model, effort, &discovered)?;
+    crate::quant_risk::guard_effort(Provider::Claude, model, effort, None)?;
     if let Some(id) = session_id
         && (id.is_empty()
             || id.len() > MAX_SESSION_ID_BYTES
@@ -833,8 +853,10 @@ mod tests {
             (Provider::Codex, "gpt-6.3-astra", "persistent"),
             (Provider::Claude, "claude-opus-5-5", "ultrathink"),
         ] {
+            let authorization = (provider == Provider::Codex)
+                .then_some(crate::quant_risk::EffortAuthorization::FounderOverride);
             let DirectRequest::Cli { command, .. } =
-                build_request(provider, model, Some(effort), PROMPT).unwrap()
+                build_authorized_request(provider, model, Some(effort), &[], PROMPT, authorization).unwrap()
             else {
                 panic!("expected CLI")
             };
