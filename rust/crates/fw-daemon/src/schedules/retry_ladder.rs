@@ -68,13 +68,15 @@ impl ScheduleRecord {
 }
 
 pub(super) fn terminal(record: &mut ScheduleRecord, run: Finished) {
-    // Manual runs also consume iterations. Only the current scheduled run
-    // can refund its iteration or change the retry ladder.
-    if run.run_number != record.run_count
-        || record.run_history.iter().any(|entry| {
-            entry.manual && entry.run_number == run.run_number
-        })
-    {
+    // Only a newer scheduled run supersedes this run on the ladder.
+    if record.run_history.iter().any(|entry| {
+        !entry.manual && entry.run_number > run.run_number
+            || entry.manual && entry.run_number == run.run_number
+    }) {
+        return;
+    }
+    // A newer manual run can spend the last iteration. Never reopen it.
+    if run.run_number != record.run_count && record.status == ScheduleStatus::Completed {
         return;
     }
     let attempt = record

@@ -113,6 +113,70 @@ fn a_cadence_run_due_first_replaces_the_retry() {
     assert_eq!(row.next_run_at_ms, Some(due + 300_000));
 }
 
+fn finish_after_manual_run(
+    store: &ScheduleStore,
+    id: &str,
+    status: OccurrenceStatus,
+) -> ScheduleRecord {
+    let due = store.get(id).unwrap().unwrap().next_run_at_ms.unwrap();
+    let scheduled = store.tick_due(due).unwrap().remove(0);
+    store.run_now(id, due + 1).unwrap();
+    assert_eq!(
+        store.get(id).unwrap().unwrap().status,
+        ScheduleStatus::Active
+    );
+    let receipt = DispatchedOccurrenceOutcome {
+        schedule_id: id.into(),
+        occurrence_id: scheduled.occurrence_id,
+        status,
+        outcome: format!("{status:?}"),
+        finished_at_ms: due + 2,
+        tool_calls_attempted: Some(0),
+        no_change: status == OccurrenceStatus::Skipped,
+    };
+    store.record_tick_outcomes(&[receipt]).unwrap();
+    store.get(id).unwrap().unwrap()
+}
+
+#[test]
+fn manual_overlap_preserves_first_scheduled_retry() {
+    let store = ScheduleStore::in_memory();
+    let id = six_hourly(&store);
+    let row = finish_after_manual_run(&store, &id, OccurrenceStatus::Failed);
+    assert_eq!(row.retry.unwrap().attempt, 1);
+    assert_eq!(
+        row.next_run_at_ms,
+        Some(NOW_MS + SIX_HOURS_MS + 2 + RUNG_DELAYS_MS[0])
+    );
+}
+
+#[test]
+fn manual_overlap_allows_successful_scheduled_retry_to_clear_ladder() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let id = six_hourly(service.store());
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(NOW_MS + SIX_HOURS_MS);
+    assert_eq!(record(&service, &id).retry.unwrap().attempt, 1);
+    let row = finish_after_manual_run(service.store(), &id, OccurrenceStatus::Succeeded);
+    assert_eq!(row.retry, None);
+}
+
+#[test]
+fn manual_overlap_refunds_unchanged_scheduled_monitor() {
+    let store = ScheduleStore::in_memory();
+    let mut request = interval_req("monitor", SIX_HOURS_SECS);
+    request.monitor = Some(ScheduleMonitor {
+        command: "git".into(),
+        args: vec!["--version".into()],
+        working_dir: None,
+        timeout_ms: None,
+    });
+    let id = store.create(request, NOW_MS).unwrap().id;
+    let row = finish_after_manual_run(&store, &id, OccurrenceStatus::Skipped);
+    assert_eq!(row.run_count, 2);
+    assert_eq!(row.counted_runs(), 1);
+}
+
 #[test]
 fn schedule_output_late_failure_preserves_newer_completion() {
     for manual in [true, false] {

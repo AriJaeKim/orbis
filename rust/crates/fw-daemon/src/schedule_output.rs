@@ -605,7 +605,9 @@ impl ScheduleService {
                                                         && e.status == OccurrenceStatus::Pending
                                                 })
                                         {
-                                            record.last_outcome = Some(text);
+                                            if entry.run_number == record.run_count {
+                                                record.last_outcome = Some(text);
+                                            }
                                             entry.status = OccurrenceStatus::Failed;
                                             entry.finished_at_ms =
                                                 Some(Utc::now().timestamp_millis().max(now_ms));
