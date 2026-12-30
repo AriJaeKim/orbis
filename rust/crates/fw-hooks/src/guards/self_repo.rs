@@ -215,7 +215,7 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
         }
     }
     if cleans && paths.is_empty() {
-        return dir.is_some() && reaches_grants(".", dir.as_deref());
+        return git.uncertain_dir || (dir.is_some() && reaches_grants(".", dir.as_deref()));
     }
     let lower: Vec<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
     let program = if git.verb.eq_ignore_ascii_case("mv") {
@@ -223,7 +223,12 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
     } else {
         "rm"
     };
-    self_repo_guard(program, &lower, &paths, dir.as_deref())
+    let removes_at = |base| self_repo_guard(program, &lower, &paths, base);
+    removes_at(dir.as_deref())
+        || (git.uncertain_dir
+            && [".collab", ".collab/ref", ".claude"]
+                .iter()
+                .any(|base| removes_at(Some(*base))))
 }
 
 /// Whether a path is the folder around the grants folder, or a pattern in it that can match the

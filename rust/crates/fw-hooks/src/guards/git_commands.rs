@@ -9,25 +9,35 @@ use super::{
 };
 
 /// The arguments that `git for-each-repo` with `args` gives to Git.
-pub(super) fn repeated(mut args: &[String]) -> &[String] {
-    while let Some((arg, tail)) = args.split_first().filter(|(arg, _)| arg.starts_with('-')) {
-        args = tail;
-        if arg == "--" {
-            break;
-        }
-        // Git takes the start of a name for the name.
-        if arg.len() > 2 && "--config".starts_with(arg.as_str()) {
-            args = tail.get(1..).unwrap_or_default();
-        }
-    }
-    args
+pub(super) fn repeated(args: &[String]) -> &[String] {
+    wrapper(args).1
 }
 
-/// The verb of a Git command with its arguments, and the directories of its `-C` options.
+fn wrapper(mut args: &[String]) -> (Option<&str>, &[String]) {
+    let mut key = None;
+    while let Some((arg, tail)) = args.split_first().filter(|(arg, _)| arg.starts_with('-')) {
+        args = tail;
+        if matches!(arg.as_str(), "--" | "--end-of-options") {
+            break;
+        }
+        if is_long(arg, "--config", 3) {
+            key = if let Some((_, value)) = arg.split_once('=') {
+                Some(value)
+            } else {
+                args = tail.get(1..).unwrap_or_default();
+                tail.first().map(String::as_str)
+            };
+        }
+    }
+    (key, args)
+}
+
+/// The verb of a Git command with its arguments, and the directories selected by Git.
 pub(super) struct Invocation<'a> {
     pub verb: &'a str,
     pub rest: &'a [String],
     dirs: Vec<&'a str>,
+    pub uncertain_dir: bool,
 }
 
 impl Invocation<'_> {
@@ -78,24 +88,37 @@ pub(super) fn takes_exclusion(arg: &str) -> bool {
 /// `exe` can also be a dashed name such as `git-rm`.
 pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Invocation<'a>> {
     let mut dirs = Vec::new();
+    let mut uncertain_dir = false;
+    let mut configs = std::collections::HashMap::new();
+    let mut wrapped = false;
     if let Some(verb) = exe.strip_prefix("git-") {
         if !verb.eq_ignore_ascii_case("for-each-repo") {
             return Some(Invocation {
                 verb,
                 rest: args,
                 dirs,
+                uncertain_dir,
             });
         }
-        args = repeated(args);
+        wrapped = true;
     } else if exe != "git" {
         return None;
     }
     // Every step consumes at least one word. Inspect all layers without recursing or
     // dropping the innermost verb after a fixed number of wrappers.
-    for _ in 0..args.len() {
+    loop {
+        if wrapped {
+            let (key, inner) = wrapper(args);
+            match key.and_then(|key| configs.get(&key.to_ascii_lowercase())) {
+                Some(Some(path)) => dirs.push(*path),
+                _ => uncertain_dir = true,
+            }
+            args = inner;
+        }
         let (option, tail) = args.split_first()?;
-        if option.eq_ignore_ascii_case("for-each-repo") {
-            args = repeated(tail);
+        wrapped = option.eq_ignore_ascii_case("for-each-repo");
+        if wrapped {
+            args = tail;
             continue;
         }
         if !option.is_empty() && !option.starts_with('-') {
@@ -103,15 +126,23 @@ pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Inv
                 verb: option,
                 rest: tail,
                 dirs,
+                uncertain_dir,
             });
         }
         if option == "-C" {
             dirs.extend(tail.first().map(String::as_str));
+        } else if option == "-c" {
+            if let Some((key, path)) = tail.first()?.split_once('=') {
+                // Multiple values select separate repositories, never a chain of -C options.
+                configs
+                    .entry(key.to_ascii_lowercase())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(path));
+            }
         }
         let skip = usize::from(global_option_takes_value(option));
         args = tail.get(skip..).unwrap_or(&[]);
     }
-    None
 }
 
 /// Commands that `git` runs: `submodule foreach`, `rebase --exec`, `bisect run`, and the filters
@@ -426,6 +457,24 @@ mod tests {
         assert_eq!(git.verb, "rm");
         assert_eq!(git.rest, &args[17..]);
         assert!(!git.removes());
+    }
+
+    #[test]
+    fn inline_repository_precedes_inner_directory_and_repeated_values_are_alternatives() {
+        let args = "-C outer -c R.P=repo for-each-repo --conf r.p -- -C inner status"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let git = invocation("git", &args).unwrap();
+        assert!(!git.uncertain_dir);
+        assert_eq!(
+            git.dir(Some("/src")).as_deref(),
+            Some("/src/outer/repo/inner")
+        );
+
+        let mut many = vec!["-c".to_owned(), "r.p=other".to_owned()];
+        many.extend(args);
+        assert!(invocation("git", &many).unwrap().uncertain_dir);
     }
 
     #[test]

@@ -417,10 +417,27 @@ fn a_test_that_matches_everything_selects_nothing() {
 
 #[test]
 fn repeated_git_commands_are_inspected_by_command_guards() {
+    branches(
+        "deny",
+        &[
+            "git for-each-repo --config=r.p --end-of-options -C x push origin main",
+            "git-for-each-repo --config=r.p push --force origin main",
+            "git-for-each-repo --config=r.p submodule foreach 'git push --force origin main'",
+        ],
+    );
     coded(
         REPO,
         &[
             "git for-each-repo --config=r.p rm -rf .collab",
+            "git for-each-repo --config=r.p --end-of-options -C .collab rm -rf ref",
+            "git for-each-repo --config=r.p --end-of-options -c a.b=c rm -rf .collab",
+            "git -c r.p=.collab for-each-repo --config=r.p rm -rf ref",
+            "git -c R.P=.collab for-each-repo --c r.p -- -C ref rm grants.md",
+            "git for-each-repo --conf=r.p rm -rf ref",
+            "git for-each-repo --config r.p mv grants.md elsewhere",
+            "git for-each-repo --config=r.p clean -fd",
+            "git --shallow-file x rm -rf .collab",
+            "git for-each-repo --config=r.p -- --shallow-file x rm -rf .collab",
             "git for-each-repo --config=r.p clean -fd .collab",
             "git -C .collab for-each-repo --config=r.p -- -C ref rm grants.md",
             "git for-each-repo --config=r.p ls-files .collab | xargs git rm -f",
@@ -430,6 +447,8 @@ fn repeated_git_commands_are_inspected_by_command_guards() {
     coded(
         ROOT,
         &[
+            "git-for-each-repo --config=r.p -- -c alias.x='!rm -rf /' x",
+            "git for-each-repo --config=r.p --end-of-options -c a.b=c submodule foreach 'rm -rf /'",
             "git for-each-repo --config=r.p submodule foreach 'rm -rf /'",
             "git for-each-repo --config=r.p rebase --exec 'rm -rf /' HEAD~2",
             "git for-each-repo --config=r.p bisect run rm -rf /",
@@ -439,6 +458,10 @@ fn repeated_git_commands_are_inspected_by_command_guards() {
     allowed(
         &[
             "git for-each-repo --config=r.p status",
+            "git -c r.p=.collab for-each-repo --config=r.p status",
+            "git -c r.p=.collab for-each-repo --config=r.p rm --dry-run ref",
+            "git for-each-repo --conf r.p rm --cached .collab",
+            "git-for-each-repo --c=r.p log",
             "git for-each-repo --config=r.p rm --dry-run .collab",
         ],
         false,
