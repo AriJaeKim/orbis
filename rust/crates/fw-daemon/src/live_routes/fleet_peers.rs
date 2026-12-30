@@ -255,6 +255,14 @@ pub(super) fn effective_peer_local_llms(sharing: &FleetSharingConfig, peer: &Fle
     sharing.effective(&keys[..len], FleetCapability::LocalLlms)
 }
 
+// Match the peer and the actual TCP target, independent of snapshot ordering.
+fn model_endpoint(peer: &FleetPeer) -> Option<(bool, String, String)> {
+    if !peer.online {
+        return None;
+    }
+    Some((peer.is_self, peer_cache_key(peer), first_tailscale_cgnat_ipv4(peer)?.to_owned()))
+}
+
 #[derive(Default)]
 struct TailscaleCache {
     nodes: Vec<FleetPeer>,
@@ -267,6 +275,29 @@ struct TailscaleCache {
 }
 
 impl TailscaleCache {
+    fn install_nodes(&mut self, mut nodes: Vec<FleetPeer>) {
+        let mut previous = BTreeMap::new();
+        for (i, node) in self.nodes.drain(..).enumerate() {
+            if let Some(key) = model_endpoint(&node) {
+                previous.insert(key, (node.local_llms, self.probed.contains(&i)));
+            }
+        }
+        self.probed.clear();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            if let Some(key) = model_endpoint(node)
+                && let Some((models, done)) = previous.remove(&key)
+            {
+                node.local_llms = models;
+                // Finish an active sweep before starting another one from the top.
+                if self.models_running && done {
+                    self.probed.insert(i);
+                }
+            }
+        }
+        self.nodes = nodes;
+        self.generation += 1;
+    }
+
     fn expire_after_failure(&mut self, ttl: Duration) {
         // Allow one extra refresh interval on failure, measured from success.
         if self.last_failure.is_some()
@@ -443,9 +474,7 @@ impl TailscalePeersBackend {
             return;
         };
         Self::record_peer_relay_state(&nodes);
-        cache.nodes = nodes;
-        cache.generation += 1;
-        cache.probed.clear();
+        cache.install_nodes(nodes);
         cache.last_fetched = Some(Instant::now());
         cache.last_failure = None;
         drop(cache);
@@ -486,6 +515,14 @@ impl TailscalePeersBackend {
                 let found = probe_peer_local_llms(&node, &self.local_llm_ports, self.tcp_probe.as_ref());
                 let mut cache = self.cache();
                 if generation != cache.generation {
+                    // This probe may outlast a refresh. Apply it to the same endpoint
+                    // only, then rebuild the rest of the sweep from the latest list.
+                    if let Some(key) = model_endpoint(&node)
+                        && let Some(index) = cache.nodes.iter().position(|n| model_endpoint(n).as_ref() == Some(&key))
+                    {
+                        cache.nodes[index].local_llms = found;
+                        cache.probed.insert(index);
+                    }
                     break;
                 }
                 cache.nodes[i].local_llms = found;
@@ -520,6 +557,9 @@ impl FleetPeersBackend for TailscalePeersBackend {
         cached
     }
 }
+
+#[cfg(test)]
+mod refresh_tests;
 
 #[cfg(test)]
 mod localapi_tests {

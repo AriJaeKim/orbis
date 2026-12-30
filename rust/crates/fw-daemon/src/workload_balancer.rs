@@ -298,15 +298,6 @@ struct Refresh {
 }
 
 impl PeerCache {
-    fn agents_tag(&self, endpoint: &PeerEndpoint) -> Option<String> {
-        if self.links.get(&endpoint.name) != Some(endpoint) {
-            return None;
-        }
-        self.fresh(&endpoint.name)
-            .filter(|report| !report.agents.is_empty())
-            .map(linked::Report::agents_tag)
-    }
-
     fn refresh_state(&mut self, linked: bool) -> &mut Refresh {
         if linked { &mut self.link_refresh } else { &mut self.fleet_refresh }
     }
@@ -501,15 +492,16 @@ impl WorkloadBalancer {
                 for endpoint in due {
                     let name = endpoint.name.clone();
                     if endpoint.session.is_some() {
-                        let tag = shared_cache
+                        let history = shared_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .agents_tag(&endpoint);
-                        let reply = crate::tailnet_dispatch::report(&store, &endpoint, tag.as_deref());
+                            .agent_history(&endpoint);
+                        let tag = history.as_ref().map(|h| h.tag.as_str());
+                        let reply = crate::tailnet_dispatch::report(&store, &endpoint, tag);
                         let mut cache = shared_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.observe(endpoint, reply);
+                        cache.observe_report(endpoint, reply, history);
                         if cache.observations.contains_key(&name) {
                             cache.backoff.record_success(&name);
                         } else {

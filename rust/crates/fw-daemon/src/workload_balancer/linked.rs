@@ -237,27 +237,8 @@ pub(crate) fn permitted(
             || crate::auto_router::is_verification_category(category))
 }
 
-fn decode(bytes: &[u8], previous: Option<Report>) -> Option<Report> {
-    let mut r: Report = serde_json::from_slice(bytes).ok()?;
-    if let Some(tag) = r.agents_unchanged.take() {
-        let cached = previous?;
-        if !r.agents.is_empty() || cached.agents_tag() != tag {
-            return None;
-        }
-        r.agents = cached.agents;
-    }
-    (r.schema_version == SCHEMA_VERSION
-        && valid_capabilities(&r.capacity.capabilities)
-        && r.agents.len() <= MAX_AGENTS
-        && r.agents.iter().all(Agent::valid)
-        && r.projects.len() <= 64
-        && r.projects.iter().all(SharedProject::valid)
-        && r.models.len() <= MAX_CAPABILITIES
-        && r.models.iter().all(|(p, ids)| {
-            p.len() <= 64 && ids.len() <= MAX_AGENTS && ids.iter().all(|m| m.len() <= 256)
-        }))
-    .then_some(r)
-}
+mod history;
+use history::decode;
 
 pub(crate) fn valid_host(name: &str) -> bool {
     name.contains('.')
@@ -316,12 +297,18 @@ impl PeerCache {
     }
 
     pub(super) fn observe(&mut self, endpoint: PeerEndpoint, reply: Option<(u16, Vec<u8>)>) {
+        self.observe_report(endpoint, reply, None);
+    }
+
+    pub(super) fn observe_report(
+        &mut self, endpoint: PeerEndpoint, reply: Option<(u16, Vec<u8>)>,
+        previous: Option<history::AgentHistory>,
+    ) {
         let name = endpoint.name.clone();
         let Some(link) = self.links.get_mut(&name).filter(|l| **l == endpoint) else {
             return;
         };
-        let previous = self.reports.remove(&name)
-            .filter(|_| self.observations.get(&name).is_some_and(|s| s.endpoint == endpoint));
+        self.reports.remove(&name);
         self.observations.remove(&name);
         match reply {
             Some((401, _)) => {

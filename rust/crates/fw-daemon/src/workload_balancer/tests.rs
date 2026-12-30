@@ -220,7 +220,8 @@ fn conditional_peer_report_reuses_only_matching_history_and_refreshes_capacity()
     balancer.simulated_link();
     let mut cache = balancer.peers.lock().unwrap();
     let peer = cache.links["linked.example.org"].clone();
-    let tag = cache.agents_tag(&peer).unwrap();
+    let history = cache.agent_history(&peer).unwrap();
+    let tag = history.tag.clone();
     let mut report = json!(cache.reports[&peer.name]);
     let agents = report["agents"].take();
     report["agents"] = json!([]);
@@ -228,17 +229,20 @@ fn conditional_peer_report_reuses_only_matching_history_and_refreshes_capacity()
     report["projects"] = json!([]);
     report["agents_unchanged"] = json!(tag);
     let compact = |data: &serde_json::Value| Some((200, serde_json::to_vec(data).unwrap()));
-    cache.observe(peer.clone(), compact(&report));
+    cache.observe_report(peer.clone(), compact(&report), Some(history));
     let refreshed = cache.fresh(&peer.name).unwrap();
     assert_eq!(json!(refreshed.agents), agents);
     assert_eq!(refreshed.capacity.ram_pct, Some(83.0));
     assert!(refreshed.projects.is_empty());
-    assert_eq!(cache.agents_tag(&peer).unwrap(), tag);
+    assert_eq!(cache.agent_history(&peer).unwrap().tag, tag);
 
     let mut replacement = peer.clone();
     replacement.session = Some(Arc::new(crate::http::BearerToken::new(&"b".repeat(48)).unwrap()));
-    assert!(cache.agents_tag(&replacement).is_none());
+    assert!(cache.agent_history(&replacement).is_none());
+    let old_history = cache.agent_history(&peer);
     cache.links.insert(peer.name.clone(), replacement.clone());
+    cache.observe_report(peer.clone(), compact(&report), old_history);
+    assert!(cache.observations[&peer.name].endpoint == peer);
     cache.observe(replacement.clone(), compact(&report));
     assert!(cache.fresh(&peer.name).is_none());
 
@@ -248,7 +252,35 @@ fn conditional_peer_report_reuses_only_matching_history_and_refreshes_capacity()
     assert!(cache.fresh(&peer.name).is_some());
     report["agents"] = json!([]);
     report["agents_unchanged"] = json!("wrong");
-    cache.observe(replacement.clone(), compact(&report));
-    assert!(cache.agents_tag(&replacement).is_none());
+    let history = cache.agent_history(&replacement);
+    cache.observe_report(replacement.clone(), compact(&report), history);
+    assert!(cache.agent_history(&replacement).is_none());
     assert!(cache.fresh(&peer.name).is_none());
+}
+
+#[test]
+fn conditional_report_survives_fleet_sample_expiry_in_flight() {
+    let root = crate::storage::tests::TempDir::new("peer-history-expiry");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    balancer.simulated_link();
+    let mut cache = balancer.peers.lock().unwrap();
+    let peer = cache.links["linked.example.org"].clone();
+    let history = cache.agent_history(&peer).unwrap();
+    let mut reply = json!(cache.reports[&peer.name]);
+    let agents = reply["agents"].take();
+    reply["agents"] = json!([]);
+    reply["agents_unchanged"] = json!(history.tag);
+    reply["capacity"]["ram_pct"] = json!(42.0);
+
+    // The independent fleet sampler prunes the observation after If-None-Match.
+    cache.observations.get_mut(&peer.name).unwrap().at = Instant::now() - MAX_PEER_SAMPLE_AGE;
+    assert!(cache.agent_history(&peer).is_none());
+    cache.observations.retain(|_, sample| sample.at.elapsed() < MAX_PEER_SAMPLE_AGE);
+    assert!(!cache.observations.contains_key(&peer.name));
+
+    let compact = Some((200, serde_json::to_vec(&reply).unwrap()));
+    cache.observe_report(peer.clone(), compact, Some(history));
+    let refreshed = cache.fresh(&peer.name).unwrap();
+    assert_eq!(json!(refreshed.agents), agents);
+    assert_eq!(refreshed.capacity.ram_pct, Some(42.0));
 }
