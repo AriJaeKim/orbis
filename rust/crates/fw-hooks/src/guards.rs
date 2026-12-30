@@ -179,6 +179,7 @@ mod script_tokens;
 mod sed_script;
 mod self_repo;
 mod shell;
+pub(crate) mod supply_chain;
 mod start_process;
 mod streams;
 mod subst_state;

@@ -371,10 +371,62 @@ static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
 static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:sk|rk)[-_][A-Za-z0-9_-]{3,}|(?:AIza|GOCSPX-|gh[pousr]_|github_pat_|xox[abprs]-|hf_|gsk_|r8_|whsec_|pplx-|xai-|csk-)[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)").unwrap()
 });
+// Include reserved tag code points too, even when Unicode still assigns them Cn.
+static FORMAT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Cf}\x{E0000}-\x{E007F}]+").unwrap());
+static AUTH_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)[\p{Cf}\x{E0000}-\x{E007F}]+").unwrap()
+});
+
+fn visible(text: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(text);
+    if !text.is_ascii() && FORMAT.is_match(text) {
+        // A format character can itself be the only separator after a scheme.
+        apply_regex(&mut out, &AUTH_SEPARATOR, "$1 ");
+        apply_regex(&mut out, &FORMAT, "");
+    }
+    out
+}
+
+// Decode only for inspection. Never emit decoded controls or reinterpret benign URL paths.
+fn encoded_secret(text: &str) -> bool {
+    static ESCAPE: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new(r"%[a-fA-F0-9]{2}").unwrap());
+    let mut form = Cow::Borrowed(text);
+    for _ in 0..4 {
+        if !form.contains('%') {
+            break;
+        }
+        let decoded = ESCAPE.replace_all(form.as_bytes(), |m: &regex::bytes::Captures<'_>| {
+            let hex = std::str::from_utf8(&m[0][1..]).unwrap();
+            [u8::from_str_radix(hex, 16).unwrap()].to_vec()
+        });
+        let Cow::Owned(bytes) = decoded else { break };
+        let decoded = String::from_utf8_lossy(&bytes);
+        let next = visible(&decoded);
+        let sig = scan_signals(next.as_bytes());
+        if credential_rule(&next, sig) || url_filter::has_unexcused_token(&next, &TOKEN) {
+            return true;
+        }
+        form = Cow::Owned(next.into_owned());
+    }
+    false
+}
+
+fn credential_rule(s: &str, sig: u16) -> bool {
+    RULES.iter().any(|(gate, rule, _)| {
+        !matches!(gate, RuleGate::Email) && gate.may_match(s, sig) && rule.is_match(s)
+    })
+}
+
 /// Detect credential patterns, optionally including short keys and assignments.
 pub fn secret(s: &str, strict: bool) -> bool {
+    let clean = visible(s);
+    let s = clean.as_ref();
     let sig = scan_signals(s.as_bytes());
-    (may_contain_token(s, sig) && url_filter::has_unexcused_token(s, &TOKEN))
+    encoded_secret(s)
+        || credential_rule(s, sig)
+        || (may_contain_token(s, sig) && url_filter::has_unexcused_token(s, &TOKEN))
         || (may_match_field_dump(s, sig) && field_dumps::has_labelled_field_secret(s))
         || (may_match_secret_assign(s, sig) && SECRET_ASSIGN.is_match(s))
         || strict && ((sig & SIG_EQUALS) != 0 || SHORT_KEY.is_match(s.trim()))
@@ -388,7 +440,7 @@ static RULES: LazyLock<[(RuleGate, Regex, &str); 7]> = LazyLock::new(|| {
     // Up to the last `@` before the path, so a raw `@` in the password cannot split it.
     (RuleGate::UrlUserinfo, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(?:[^\s/?#@]*@)+", "${1}<redacted>@"),
     (RuleGate::HeaderKv, r#"(?i)(?-u:\b)((?:proxy-)?authorization|x-api-key|cookie|set-cookie)((?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)[^\r\n]+"#, "${1}${2}<redacted>"),
-    (RuleGate::AuthScheme, r"(?i)(?-u:\b)(Bearer|Basic)[\s\p{Cf}]+[A-Za-z0-9._~+/=-]+", "${1} <redacted>"),
+    (RuleGate::AuthScheme, r#"(?i)(?-u:\b)(Bearer|Basic)[\s\p{Cf}]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9._~+/=-]+)"#, "${1} <redacted>"),
     // Any key ending in a credential word (`db_password`, `accessToken`, `PGPASSWORD`), quoted,
     // backslash-escaped (JSON inside a string) or bare, with format characters around `:`/`=`.
     (RuleGate::CredentialKv, r#"(?im)(?-u:\b)([a-z0-9_-]*(?:api[_-]?key|private[_-]?key|password|passwd|secret(?:[_-]?(?:access[_-]?)?key)?|token)(?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\r?$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\r?$)|\\+"(?:[^"\r\n]|"[^,}\]\s])*"?|[^\s"',;&]+)"#, "${1}<redacted>"),
@@ -411,6 +463,30 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
     }
 }
 
+fn scrub_encoded_lines(out: &mut Cow<'_, str>) {
+    if out.contains('%') {
+        // A decoded delimiter may split the credential. Mask its original line as a unit.
+        let mut masked = String::new();
+        let mut copied = 0;
+        let mut offset = 0;
+        for line in out.split_inclusive('\n') {
+            if encoded_secret(line) {
+                masked.push_str(&out[copied..offset]);
+                masked.push_str("<redacted>");
+                if line.ends_with('\n') {
+                    masked.push('\n');
+                }
+                copied = offset + line.len();
+            }
+            offset += line.len();
+        }
+        if copied != 0 {
+            masked.push_str(&out[copied..]);
+            *out = Cow::Owned(masked);
+        }
+    }
+}
+
 fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
     if may_match_field_dump(out, sig) {
         field_dumps::redact_labelled_fields_cow(out);
@@ -418,6 +494,10 @@ fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
     for (gate, rule, replacement) in RULES.iter() {
         if gate.may_match(out, sig) {
             apply_regex(out, rule, replacement);
+        }
+        // Preserve host/path context when ordinary userinfo contains escaped bytes.
+        if matches!(gate, RuleGate::UrlUserinfo) {
+            scrub_encoded_lines(out);
         }
     }
     if may_contain_token(out, sig) {
@@ -442,15 +522,15 @@ pub fn scrub_google_oauth_cow(text: &str) -> Cow<'_, str> {
 /// authenticated local display; exports, telemetry and anything that leaves the machine use
 /// [`scrub_for_export_cow`].
 pub fn scrub_secrets_only_cow(text: &str) -> Cow<'_, str> {
-    let sig = scan_signals(text.as_bytes());
-    let mut out = Cow::Borrowed(text);
+    let mut out = visible(text);
+    let sig = scan_signals(out.as_bytes());
     scrub_secret_rules(&mut out, sig);
     out
 }
 
 pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
-    let sig = scan_signals(text.as_bytes());
-    let mut out = Cow::Borrowed(text);
+    let mut out = visible(text);
+    let sig = scan_signals(out.as_bytes());
     scrub_secret_rules(&mut out, sig);
     if let Some(h) = home
         .map(|s| s.trim_end_matches(['\\', '/']))
@@ -487,6 +567,25 @@ pub fn scrub_for_export(text: &str, home: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obfuscated_credentials_are_hidden_in_local_and_export_views() {
+        for s in [
+            "sk\u{200b}-abcdefghijklmnop", "sk-\u{e0000}abcdefghijklmnop",
+            "sk-\u{e007f}abcdefghijklmnop", "sk-\u{13430}abcdefghijklmnop",
+            "sk%252Dabcdefghijklmnop", "pass%77ord%3D%22two%20words%22",
+            r#"Bearer "two words""#, r#""apiKey": "two words""#, "pass\u{ad}word='two words'",
+        ] {
+            assert!(secret(s, false), "{s}");
+            for result in [scrub_for_export_cow(s, None), scrub_secrets_only_cow(s)] {
+                assert!(result.contains("<redacted>"), "{result}");
+                assert!(!result.contains("abcdef") && !result.contains("words"));
+            }
+        }
+        let url = "https://example.test/docs/a%20b?lang=en";
+        assert_eq!(scrub_for_export(url, None), url);
+        assert!(!secret(url, false));
+    }
 
     fn scrub_unfiltered(text: &str, home: Option<&str>) -> String {
         let mut out = text.to_owned();

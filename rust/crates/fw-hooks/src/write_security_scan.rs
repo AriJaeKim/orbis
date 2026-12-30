@@ -143,6 +143,12 @@ fn scan(target: &Target, cwd: Option<&str>, waivers: &[Waiver]) -> Checked<Vec<F
             });
         }
     }
+    let mut lines = crate::guards::supply_chain::lines(&target.path, &target.text);
+    if !lines.is_empty() {
+        let more = lines.len() > MAX_LINES_PER_RULE;
+        lines.truncate(MAX_LINES_PER_RULE);
+        found.push(Finding { rule: &rules::SUPPLY_CHAIN, lines, more });
+    }
     Ok(found)
 }
 

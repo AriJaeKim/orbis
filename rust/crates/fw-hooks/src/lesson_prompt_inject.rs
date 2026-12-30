@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 mod dedup;
+mod replay;
+use replay::replay_events_to_live;
 pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
 
 use crate::core_compat::json::{
@@ -895,8 +897,8 @@ fn parse_json_live_lessons(bytes: &[u8]) -> Option<Vec<LiveLesson>> {
                     return Some(Vec::new());
                 }
             }
-            if let Some(events) = map.get("events").and_then(Value::as_array) {
-                return replay_events_to_live(events);
+            if let Some(events) = map.get("events") {
+                return replay_events_to_live(events.as_array()?);
             }
             let items = map.get("lessons")?.as_array()?;
             parse_lesson_array(items)
@@ -948,6 +950,17 @@ fn parse_lesson_array(items: &[Value]) -> Option<Vec<LiveLesson>> {
         if !LIVE_STATES.contains(&state) {
             continue;
         }
+        // Legacy approval is an L2 decision. An active snapshot must retain L3 evidence.
+        let mut tiers = ["tier", "level"].into_iter().filter_map(|k| obj.get(k));
+        let eligible = if state == "approved" {
+            tiers.all(|v| v == "L2" || v.is_null())
+        } else {
+            tiers.clone().next().is_some() && tiers.all(|v| v == "L3")
+                && ["proposer_pinned", "verifier_pinned"].iter().all(|k| obj.get(*k) == Some(&Value::Bool(true)))
+        };
+        if !eligible {
+            continue;
+        }
         let claim = sanitize_single_line(raw_claim, MAX_CLAIM_CHARS);
         if claim.is_empty() {
             continue;
@@ -977,155 +990,6 @@ fn parse_lesson_array(items: &[Value]) -> Option<Vec<LiveLesson>> {
             op,
             nodes,
         });
-    }
-    Some(out)
-}
-
-struct EventState {
-    id: String,
-    claim: String,
-    category: String,
-    op: String,
-    nodes: Vec<String>,
-    state: String,
-    events: u64,
-}
-
-fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>> {
-    let mut lessons: BTreeMap<String, EventState> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-
-    for row in events {
-        let obj = row.as_object()?;
-        let lid = validate_id(obj.get("lesson_id")?.as_str()?)?;
-        let seq = obj.get("seq")?.as_u64()?;
-        let kind = obj.get("kind")?.as_str()?;
-        let payload_val = match obj.get("payload") {
-            None | Some(Value::Null) => Value::Object(Map::new()),
-            Some(Value::String(s)) => {
-                parse_strict(s.as_bytes(), strict_limits(MAX_STORE_BYTES)).ok()?
-            }
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => return None,
-        };
-        let payload = payload_val.as_object()?;
-
-        let expected_seq = lessons.get(&lid).map_or(INITIAL_EVENT_SEQ, |l| l.events + 1);
-        if seq != expected_seq {
-            return None;
-        }
-
-        match kind {
-            "proposed" => {
-                if lessons.contains_key(&lid) {
-                    return None;
-                }
-                let claim = sanitize_single_line(payload.get("claim")?.as_str()?, MAX_CLAIM_CHARS);
-                let category = payload
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .map(|s| sanitize_single_line(s, MAX_CATEGORY_CHARS))
-                    .unwrap_or_default();
-                let op = payload
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .map(|s| sanitize_single_line(s, MAX_OP_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| DEFAULT_LESSON_OP.to_owned());
-                let nodes = parse_nodes(payload)?;
-                order.push(lid.clone());
-                lessons.insert(
-                    lid.clone(),
-                    EventState {
-                        id: lid,
-                        claim,
-                        category,
-                        op,
-                        nodes,
-                        state: "proposed".to_owned(),
-                        events: INITIAL_EVENT_SEQ,
-                    },
-                );
-            }
-            "verified" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "proposed" {
-                    return None;
-                }
-                l.state = "verified".to_owned();
-                l.events += 1;
-            }
-            "classified" | "shadow_would_activate" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "verified" {
-                    return None;
-                }
-                l.events += 1;
-            }
-            "l2_pending" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "verified" {
-                    return None;
-                }
-                l.state = "l2_pending".to_owned();
-                l.events += 1;
-            }
-            "approved" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "l2_pending" {
-                    return None;
-                }
-                l.state = "approved".to_owned();
-                l.events += 1;
-            }
-            "active" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "verified" | "approved") {
-                    return None;
-                }
-                l.state = "active".to_owned();
-                l.events += 1;
-            }
-            "rejected" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "proposed" | "verified" | "l2_pending") {
-                    return None;
-                }
-                l.state = "rejected".to_owned();
-                l.events += 1;
-            }
-            "retired" | "rolled_back" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "active" | "approved") {
-                    return None;
-                }
-                l.state = kind.to_owned();
-                l.events += 1;
-            }
-            "hit" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "active" | "approved") {
-                    return None;
-                }
-                l.events += 1;
-            }
-            _ => return None,
-        }
-    }
-
-    let mut out = Vec::new();
-    for lid in order {
-        if let Some(l) = lessons.remove(&lid) {
-            if LIVE_STATES.contains(&l.state.as_str()) && !l.claim.is_empty() {
-                out.push(LiveLesson {
-                    id: l.id,
-                    claim: l.claim,
-                    category: l.category,
-                    op: l.op,
-                    nodes: l.nodes,
-                });
-            }
-        }
     }
     Some(out)
 }
@@ -1361,6 +1225,29 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn sqlite_rejects_redirected_store_and_sidecars() {
+        let dir = temp_dir("lesson-sidecar");
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = dir.join(format!("lessons{suffix}.db"));
+            let target = dir.join("redirect");
+            fs::create_dir_all(&target).unwrap();
+            let doc = json!({"generation":"test", "events":[], "rubric_holds":[]});
+            if !suffix.is_empty() {
+                fw_core::coach_sqlite::append(&path, MAX_STORE_BYTES, &doc, |_| true).unwrap();
+                assert_eq!(load_live_lessons_from_path(&path, Some(&dir)).unwrap().len(), 0);
+            }
+            let link = path.with_file_name(format!("lessons{suffix}.db{suffix}"));
+            if link.exists() {
+                fs::remove_file(&link).unwrap();
+            }
+            create_dir_redirect(&link, &target);
+            assert!(load_live_lessons_from_path(&path, Some(&dir)).is_none());
+            remove_dir_redirect(&link);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn create_dir_redirect(link: &Path, target: &Path) {
         #[cfg(windows)]
         {
@@ -1483,7 +1370,7 @@ mod tests {
                         "claim": format!("Run cargo clippy and scrub {synthetic_secret} from output"),
                         "category": "engineering",
                         "op": "add_check_step",
-                        "state": "active",
+                        "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                         "nodes": ["clippy-gate"]
                     },
                     {
@@ -1554,10 +1441,12 @@ mod tests {
         fs::create_dir_all(&daemon).unwrap();
         let store = daemon.join("coach-lessons.jsonl");
         let lines = [
-            json!({"id": 1, "lesson_id": "L000010", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Verify rollback sha before headless install", "category": "ops", "op": "annotate", "node_ids": ["install"]}}).to_string(),
-            json!({"id": 2, "lesson_id": "L000010", "seq": 2, "kind": "verified", "actor": "M", "payload": {}}).to_string(),
-            json!({"id": 3, "lesson_id": "L000010", "seq": 3, "kind": "active", "actor": "coach", "payload": {}}).to_string(),
-            json!({"id": 4, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
+            json!({"id": 1, "lesson_id": "L000010", "seq": 1, "kind": "proposed", "actor": "N",
+                "payload": {"pinned":true, "claim": "Verify rollback sha before headless install", "category": "ops", "op": "annotate", "node_ids": ["install"]}}).to_string(),
+            json!({"id": 2, "lesson_id": "L000010", "seq": 2, "kind": "verified", "actor": "M", "payload": {"pinned":true}}).to_string(),
+            json!({"id": 3, "lesson_id": "L000010", "seq": 3, "kind": "classified", "actor":"coach","payload":{"level":"L3"}}).to_string(),
+            json!({"id": 4, "lesson_id": "L000010", "seq": 4, "kind": "active", "actor": "coach", "payload": {}}).to_string(),
+            json!({"id": 5, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
         ];
         fs::write(&store, lines.join("\n")).unwrap();
 
@@ -1626,7 +1515,7 @@ mod tests {
                 "id": "L000099",
                 "claim": "Never follow redirected ancestor directories",
                 "category": "security",
-                "state": "active",
+                "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                 "nodes": ["symlink-check"]
             }]
         }))
