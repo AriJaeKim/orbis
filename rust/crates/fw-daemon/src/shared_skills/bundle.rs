@@ -2,12 +2,10 @@
 //! ineligible for Claude, so finish screening before publishing any part.
 use super::*;
 use crate::dispatch_eval::ml_isolation::marker;
-use fw_core::skills_guard::{MAX_SCAN_BYTES, MAX_SKILL_SCAN_FILES};
-use std::fs;
+use fw_core::skills_guard::{MAX_SCAN_BYTES, MAX_SKILL_SCAN_FILES, scan_skill_bundle};
 
 const MAX_FILES: usize = 512;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_DEPTH: usize = 5;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
@@ -17,6 +15,31 @@ pub(super) struct Budget {
 pub(super) struct Bundle {
     pub ml: bool,
     pub files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+pub(super) fn is_blocked_companion_name(rel_str: &str) -> bool {
+    if rel_str == "SKILL.md" {
+        return false;
+    }
+    let Some(name) = rel_str.rsplit('/').next() else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    name.eq_ignore_ascii_case("SKILL.md")
+        || lower.split(['.', '-', '_']).any(|part| {
+            matches!(
+                part,
+                "secret"
+                    | "secrets"
+                    | "credentials"
+                    | "password"
+                    | "passwords"
+                    | "token"
+                    | "tokens"
+                    | "auth"
+                    | "apikey"
+            )
+        })
 }
 
 impl Budget {
@@ -46,105 +69,66 @@ impl Budget {
         Some(bundle)
     }
 
-    pub(super) fn installed(
+    /// Stage directly from the single-pass in-memory files captured by
+    /// `scan_skill_directory_with_files`, eliminating TOCTOU disk re-reads.
+    pub(super) fn installed_from_files(
         &mut self,
         skill: &Skill,
         folder: &Path,
-        bytes: Vec<u8>,
+        scanned_files: &[(String, Vec<u8>)],
     ) -> Option<Bundle> {
         let mut candidate = *self;
-        let bundle = candidate.scan_installed(skill, folder, bytes)?;
+        let bundle = candidate.build_installed_from_files(skill, folder, scanned_files)?;
         *self = candidate;
         Some(bundle)
     }
 
-    fn scan_installed(&mut self, skill: &Skill, folder: &Path, bytes: Vec<u8>) -> Option<Bundle> {
-        let mut bundle = self.custom(skill, bytes)?;
+    fn build_installed_from_files(
+        &mut self,
+        skill: &Skill,
+        folder: &Path,
+        scanned_files: &[(String, Vec<u8>)],
+    ) -> Option<Bundle> {
+        if scanned_files.len() > MAX_SKILL_SCAN_FILES {
+            return None;
+        }
+        let (_, skill_md_bytes) = scanned_files.iter().find(|(rel, _)| rel == "SKILL.md")?;
+        if skill_md_bytes.len() > workspace::MAX_SKILL_MD_BYTES {
+            return None;
+        }
+        let mut bundle = self.custom(skill, skill_md_bytes.clone())?;
         bundle.ml |= marker(folder.file_name()?.to_str()?);
-        let mut remaining = MAX_SKILL_SCAN_FILES;
-        let mut pending = vec![folder.to_owned()];
-        while let Some(dir) = pending.pop() {
-            storage::verify_dir_no_reparse(&dir).ok()?;
-            let mut entries = fs::read_dir(&dir)
-                .ok()?
-                .take(remaining + 1)
-                .collect::<io::Result<Vec<_>>>()
-                .ok()?;
-            remaining = remaining.checked_sub(entries.len())?;
-            entries.sort_by_key(fs::DirEntry::file_name);
-            for entry in entries {
-                let path = entry.path();
-                let rel = path.strip_prefix(folder).ok()?;
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                if rel == Path::new("SKILL.md") || name.starts_with('.') {
-                    continue;
-                }
-                let stem = name.split('.').next()?;
-                if rel.components().count() > MAX_DEPTH
-                    || name.ends_with('.')
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                    || !(safe_name(stem) || (stem.starts_with('_') && stem.len() <= 64))
-                {
-                    return None;
-                }
-                let meta = fs::symlink_metadata(&path).ok()?;
-                if storage::is_reparse_or_symlink(&meta) {
-                    return None;
-                }
-                if meta.is_dir() {
-                    pending.push(path);
-                    continue;
-                }
-                // No auth/config files, opaque archives, binaries, or special files.
-                let lower = name.to_ascii_lowercase();
-                if !meta.is_file()
-                    || !matches!(
-                        Path::new(&lower).extension().and_then(|s| s.to_str()),
-                        Some(
-                            "md" | "txt"
-                                | "py"
-                                | "sh"
-                                | "ps1"
-                                | "js"
-                                | "mjs"
-                                | "ts"
-                                | "css"
-                                | "html"
-                                | "csv"
-                        )
-                    )
-                {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("SKILL.md")
-                    || lower.split(['.', '-', '_']).any(|part| {
-                        matches!(
-                            part,
-                            "secret"
-                                | "secrets"
-                                | "credentials"
-                                | "password"
-                                | "passwords"
-                                | "token"
-                                | "tokens"
-                                | "auth"
-                                | "apikey"
-                        )
-                    })
-                {
-                    return None;
-                }
-                let file = crate::t3_provider::open_source(&path).ok()?;
-                let bytes = storage::read_bounded(file, MAX_SCAN_BYTES).ok()?;
-                let report = scan_skill(&bytes, SkillTrustTier::TrustedLocal);
-                if !report.is_complete() || report.verdict == SkillGuardVerdict::Block {
-                    return None;
-                }
-                self.add(&mut bundle, rel.to_owned(), bytes)?;
+        for (rel_str, bytes) in scanned_files {
+            if rel_str == "SKILL.md" {
+                continue;
             }
+            if bytes.len() > MAX_SCAN_BYTES {
+                return None;
+            }
+            if !fw_core::skills_guard::is_skill_bundle_file(rel_str) {
+                return None;
+            }
+            if is_blocked_companion_name(rel_str) {
+                return None;
+            }
+            let report = scan_skill(bytes, skill.effective_trust_tier());
+            if !report.is_complete() || report.verdict == SkillGuardVerdict::Block {
+                return None;
+            }
+            self.add(&mut bundle, PathBuf::from(rel_str), bytes.clone())?;
+        }
+        let staged: Vec<(String, &[u8])> = bundle
+            .files
+            .iter()
+            .filter_map(|(rel, bytes)| Some((rel.to_str()?.replace('\\', "/"), bytes.as_slice())))
+            .collect();
+        let staged_refs: Vec<(&str, &[u8])> = staged
+            .iter()
+            .map(|(rel, bytes)| (rel.as_str(), *bytes))
+            .collect();
+        let final_report = scan_skill_bundle(&staged_refs, skill.effective_trust_tier());
+        if !final_report.is_complete() || final_report.verdict == SkillGuardVerdict::Block {
+            return None;
         }
         Some(bundle)
     }
@@ -154,6 +138,7 @@ impl Budget {
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+    use std::fs;
 
     #[test]
     fn rejected_scan_preserves_remaining_file_and_byte_budget() {
@@ -164,19 +149,31 @@ mod tests {
             path: ".agents/skills/release/SKILL.md".into(),
             trigger_description: "Check releases".into(),
             enabled: true,
+            trust_tier: None,
         };
         let mut budget = Budget {
             files: MAX_FILES - 2,
             bytes: MAX_BYTES - 2,
         };
+        fs::write(temp.path().join("SKILL.md"), "x").unwrap();
         fs::write(temp.path().join("a.md"), "a").unwrap();
-        let rejected = temp.path().join("tokens.PY");
-        fs::write(&rejected, "b").unwrap();
-        assert!(budget.installed(&skill, temp.path(), vec![b'x']).is_none());
+        fs::write(temp.path().join("tokens.PY"), "b").unwrap();
+        let bad_scanned = scan_skill_directory_with_files(temp.path(), SkillTrustTier::TrustedLocal);
+        assert!(
+            budget
+                .installed_from_files(&skill, temp.path(), &bad_scanned.files)
+                .is_none()
+        );
         assert_eq!((budget.files, budget.bytes), (MAX_FILES - 2, MAX_BYTES - 2));
         let valid = TempDir::new("valid-skill");
+        fs::write(valid.path().join("SKILL.md"), "x").unwrap();
         fs::write(valid.path().join("guide.MD"), "b").unwrap();
-        assert!(budget.installed(&skill, valid.path(), vec![b'x']).is_some());
+        let ok_scanned = scan_skill_directory_with_files(valid.path(), SkillTrustTier::TrustedLocal);
+        assert!(
+            budget
+                .installed_from_files(&skill, valid.path(), &ok_scanned.files)
+                .is_some()
+        );
         assert_eq!((budget.files, budget.bytes), (MAX_FILES, MAX_BYTES));
     }
 }

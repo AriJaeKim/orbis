@@ -8,6 +8,21 @@ use super::{
     wrappers::quote_word,
 };
 
+/// The arguments that `git for-each-repo` with `args` gives to Git.
+pub(super) fn repeated(mut args: &[String]) -> &[String] {
+    while let Some((arg, tail)) = args.split_first().filter(|(arg, _)| arg.starts_with('-')) {
+        args = tail;
+        if arg == "--" {
+            break;
+        }
+        // Git takes the start of a name for the name.
+        if arg.len() > 2 && "--config".starts_with(arg.as_str()) {
+            args = tail.get(1..).unwrap_or_default();
+        }
+    }
+    args
+}
+
 /// The verb of a Git command with its arguments, and the directories of its `-C` options.
 pub(super) struct Invocation<'a> {
     pub verb: &'a str,

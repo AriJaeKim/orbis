@@ -40,11 +40,13 @@ library modules.
 
 Portions derived from NousResearch/hermes-agent
 (https://github.com/NousResearch/hermes-agent):
-Orbis adapts repetition detection and draws on deferred tool search
-(tools/deferral.py), tool schema sanitization (tools/schema_sanitizer.py),
-safe tool-argument coercion (tools/arg_coercion.py), cron quota holds
-(cron/quota_hold.py), monitor-mode schedules (cron/monitor.py), the zero-tool
-retry ladder (cron/unreachable_retry.py), per-schedule notes
+Orbis adapts repetition detection, unified skills threat screening and provenance
+digests (tools/skills_guard.py, tools/skills_guard_credentials.py,
+tools/skill_ledger.py), shared threat patterns (approval/threat_patterns.py),
+and draws on deferred tool search (tools/deferral.py), tool schema sanitization
+(tools/schema_sanitizer.py), safe tool-argument coercion (tools/arg_coercion.py),
+cron quota holds (cron/quota_hold.py), monitor-mode schedules (cron/monitor.py),
+the zero-tool retry ladder (cron/unreachable_retry.py), per-schedule notes
 (cron/notepad.py), bot loop guarding (gateway/bot_loop_guard.py),
 two-stage context compression, fail-closed diagnostics redaction
 (hermes_cli/debug_redaction.py, agent/redact.py), labelled field-dump

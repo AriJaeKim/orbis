@@ -2578,6 +2578,7 @@ fn protected_branches_unknown_wrappers_ask_while_benign_git_paths_allow() {
     for known_wrapped in [
         "stdbuf -oL git push origin main",
         "doas git push origin main",
+        "unbuffer git push origin main",
     ] {
         let stdout = run(known_wrapped);
         let doc: Value = serde_json::from_str(&stdout)
@@ -2591,6 +2592,7 @@ fn protected_branches_unknown_wrappers_ask_while_benign_git_paths_allow() {
 
     for wrapped in [
         "find . -exec git push origin main ;",
+        "stdbuf --unknown git push origin main",
         "proxychains git push origin main",
         "custom-wrapper --opt git push origin main",
     ] {

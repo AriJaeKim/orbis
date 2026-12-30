@@ -695,9 +695,17 @@ pub(super) fn check_git_invocation(
     // Settings given for this command. `None` stands for a value read from the environment.
     let mut configs: Vec<(&str, Option<&str>)> = Vec::new();
     let mut alias = None;
+    let mut repo_branch = None;
     while let Some((a, tail)) = args.split_first() {
         if a.is_empty() {
             args = tail;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("for-each-repo") {
+            // Inspect the expanded argv in place. A switch in another repository
+            // must not change the branch tracked for subsequent shell commands.
+            repo_branch.get_or_insert_with(|| current.clone());
+            args = git_commands::repeated(tail);
             continue;
         }
         if !a.starts_with('-') {
@@ -735,6 +743,7 @@ pub(super) fn check_git_invocation(
     }
     let verb = verb.to_ascii_lowercase();
     let config = check_config(&verb, &configs, protected);
+    let current = repo_branch.as_mut().unwrap_or(current);
     let rule = check_verb(&verb, rest, protected, current, unqualified)?;
     Ok(strongest([config, rule, alias]))
 }

@@ -444,7 +444,119 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
             found = other;
         }
     }
-    found
+    if denies(&found) {
+        return found;
+    }
+    // A quoted heredoc can contain prose that looks like a push. Only inspect
+    // executable text, and keep the policy parser's verdict on ambiguous delimiters.
+    let masked = super::heredoc::mask_inert_heredoc_bodies(text)?;
+    if text.contains("<<") && found.is_err() {
+        return found;
+    }
+    let joined = text_readings::collapse_line_continuations(&masked);
+    let literal = super::literal::protected_branches::evaluate(&joined, opts);
+    if denies(&literal) {
+        return literal;
+    }
+    if !matches!(&found, Ok(raw) if raw == ALLOW) {
+        return found;
+    }
+    // A brace can look like the end of a push to the literal reader.
+    if let Some(expanded) = expanded_brace_args(&joined) {
+        let resolved = super::literal::protected_branches::evaluate(&expanded, opts);
+        // Keep the policy verdict for a static pipeline the literal reader
+        // cannot parse in either form.
+        if matches!(
+            (&literal, &resolved),
+            (Err(Failure::Invalid), Err(Failure::Invalid))
+        ) {
+            return found;
+        }
+        if matches!(&literal, Ok(raw) if raw == ALLOW || raw.ends_with(":unqualified-push]\"}}\n"))
+            || matches!(literal, Err(Failure::Invalid))
+            || denies(&resolved)
+        {
+            return resolved;
+        }
+    }
+    match &literal {
+        Err(Failure::Invalid) if resolved_static_args(&joined) || inert_substitution(&joined) => {
+            found
+        }
+        _ => literal,
+    }
+}
+
+fn plain_arg_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " -_./'=".contains(c)
+}
+
+fn resolved_static_args(text: &str) -> bool {
+    if text.chars().all(plain_arg_char) {
+        return true;
+    }
+    // An empty expansion in command position can expose a read-only Git command.
+    if let Some(rest) = text.strip_prefix('$') {
+        if let Some((var, tail)) = rest.split_once(' ') {
+            if !var.is_empty()
+                && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && tail.chars().all(plain_arg_char)
+                && !tail.split_whitespace().any(git_branches::is_git_write_verb)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expanded_brace_args(text: &str) -> Option<String> {
+    if !text.contains('{')
+        || !text
+            .chars()
+            .all(|c| plain_arg_char(c) || "{,}|".contains(c))
+    {
+        return None;
+    }
+    // Keep enclosing script quotes out of the final brace word. Otherwise
+    // expansion duplicates the closing quote on every alternative.
+    let (prefix, text, suffix) = match text.split_once('\'') {
+        Some((before, rest)) if before.ends_with(' ') && rest.contains(' ') => {
+            let (script, after) = rest.split_once('\'')?;
+            if !script.contains('{') || after.contains('\'') {
+                return None;
+            }
+            (format!("{before}'"), script, format!("'{after}"))
+        }
+        _ => (String::new(), text, String::new()),
+    };
+    let words: Vec<_> = text.split_whitespace().map(String::from).collect();
+    let expanded = super::brace_expand::expand(&words).ok()?;
+    (expanded != words && expanded.iter().all(|w| !w.contains(['{', '}', ','])))
+        .then(|| format!("{prefix}{}{suffix}", expanded.join(" ")))
+}
+
+// In Bash a closing parenthesis may immediately follow a quoted delimiter.
+// The policy reader checks the nested command and alternate document endings.
+fn inert_substitution(text: &str) -> bool {
+    let Some((prefix, _)) = text.split_once("<<") else {
+        return false;
+    };
+    let Some(outer) = prefix.trim_end().strip_suffix("\"$(cat") else {
+        return false;
+    };
+    if !outer
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " -_/.".contains(c))
+    {
+        return false;
+    }
+    let Some(op) = super::heredoc::parse_heredoc_operator(text, prefix.len()) else {
+        return false;
+    };
+    op.quoted
+        && text[op.end..].starts_with('\n')
+        && text.ends_with(&format!("\n{})\"", op.delimiter))
 }
 
 fn evaluate_text(text: &str, opts: &Value, ps: bool) -> Checked<String> {

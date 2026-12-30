@@ -24,12 +24,29 @@ pub fn preview_builtin_command_with_shell(
     command: &str,
     powershell: bool,
 ) -> Option<BuiltinPreviewVerdict> {
-    let Some(finding) = unwinding(|| shell::inspect(command, None, powershell)) else {
+    let Some((finding, literal)) = unwinding(|| {
+        (
+            shell::inspect(command, None, powershell),
+            super::literal::commands::inspect(command, None, false, powershell),
+        )
+    }) else {
         return Some(BuiltinPreviewVerdict {
             decision: "require_approval",
             rule_id: "guard_error",
         });
     };
+    if let Some(extra) = literal
+        .filter(|f| finding.is_none() || f.is_deny() && !finding.is_some_and(|v| v.is_deny()))
+    {
+        return Some(BuiltinPreviewVerdict {
+            decision: if extra.is_deny() {
+                "block"
+            } else {
+                "require_approval"
+            },
+            rule_id: extra.details().0,
+        });
+    }
     finding.map(|finding| BuiltinPreviewVerdict {
         decision: if finding.is_deny() {
             "block"

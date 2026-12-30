@@ -345,11 +345,9 @@ def registrations(cli, registry, aliases):
 def consumer(name, guard, cli, registry, hook):
     if guard:
         guards = hook("guards")
-        if "mod desktop;" in guards:
-            guards += "\n" + hook("guards/desktop")
+        guards += "\n" + hook("guards/desktop") if "mod desktop;" in guards else ""
         switch = fn(guards, "load") or fn(guards, "installed_switch")
-        if "= daemon_dir(cli)?" in switch:
-            switch += " " + fn(guards, "daemon_dir")
+        switch += " " + fn(guards, "daemon_dir") if "= daemon_dir(cli)?" in switch else ""
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
@@ -359,7 +357,9 @@ def consumer(name, guard, cli, registry, hook):
             path = (f'("--config", skill.join("{HOOKS_CONFIG_FILE}"))' in fn(cli, "install")
                     and has(switch, f'"{HOOKS_CONFIG_FILE}"', f'bounded_read("{TOGGLES_FILE}",'))
         return (path and ('.get(module)' in switch or '.get(&cli.module)' in switch)
-                and has(fn(guards, "run_with_reader"), "desktop::load(cli)",
+                and "run_with_reader(cli, io::stdin().lock())" in fn(guards, "run")
+                and "unwinding(|| read_guard(cli, reader, &mut data))" in fn(guards, "run_with_reader")
+                and has(fn(guards, "read_guard"), "desktop::load(cli)",
                         "config_with_switch(&doc, &cli.module, overlay.enabled)", "evaluate(&cli.module, &cfg, &event)")
                 and "m.get(module)" in fn(guards, "config_with_switch"))
     path = (has(registry, 'ShimArg::SkillDir => "--skill-dir"', "ShimArg::SkillDir => skill_dir.to_path_buf()")

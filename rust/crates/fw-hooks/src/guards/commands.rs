@@ -174,11 +174,9 @@ pub(super) fn evaluate(
         return Ok(ALLOW.into());
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
-    let finding = if shell {
-        super::shell::inspect(cmd, cwd, powershell)
-    } else {
-        None
-    };
+    let finding = shell
+        .then(|| super::shell::inspect(cmd, cwd, powershell))
+        .flatten();
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
@@ -195,10 +193,18 @@ pub(super) fn evaluate(
             return Ok(reason.response());
         }
     }
+    use super::literal::{commands as literal, shell::Finding};
+    let extra = shell
+        .then(|| literal::inspect(cmd, cwd, tool.name == "Monitor", powershell))
+        .flatten();
+    if let Some(reason @ Finding::SelfRepo) = extra {
+        return Ok(reason.response());
+    }
     let readings = text_readings::others(cmd, powershell).texts;
     let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
-    let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+    let exhausted = finding == Some(super::shell::Finding::ParserBudgetExceeded);
+    let inputs: Vec<&str> = if exhausted {
         windows(cmd).into_iter().map(|(text, _)| text).collect()
     } else {
         readings().collect()
@@ -211,7 +217,7 @@ pub(super) fn evaluate(
         .collect();
     let mut deobf_budget_exceeded = false;
     let mut deobf_variants = Vec::new();
-    if finding != Some(super::shell::Finding::ParserBudgetExceeded) {
+    if !exhausted {
         for text in readings() {
             match deobfuscate::deobfuscated_variants(text, powershell) {
                 Ok(found) => deobf_variants.extend(found),
@@ -225,7 +231,9 @@ pub(super) fn evaluate(
         .chain(variants.iter().map(String::as_str))
         .chain(deobf_variants.iter().map(String::as_str));
     let coach = shell
-        && (coach_owner_request(cmd, 0) || texts.clone().any(|text| coach_owner_request(text, 0)));
+        && std::iter::once(cmd)
+            .chain(texts.clone())
+            .any(|text| coach_owner_request(text, 0) || literal::coach_owner_request(text, 0));
     let owner = || {
         envelope(
             COMMANDS,
@@ -242,7 +250,16 @@ pub(super) fn evaluate(
     let mut budget = SCAN_BUDGET;
     for action in ["deny", "ask"] {
         if action == "ask" {
+            if let Some(reason) = finding.filter(|f| f.is_deny()) {
+                return Ok(reason.response());
+            }
+            if let Some(reason) = extra.filter(|f| f.is_deny()) {
+                return Ok(reason.response());
+            }
             if let Some(reason) = finding {
+                return Ok(reason.response());
+            }
+            if let Some(reason) = extra {
                 return Ok(reason.response());
             }
             if deobf_budget_exceeded {
@@ -265,6 +282,9 @@ pub(super) fn evaluate(
             for &(window, len) in &windows {
                 let Some(remaining) = budget.checked_sub(len) else {
                     if let Some(reason) = finding.filter(|f| f.is_deny()) {
+                        return Ok(reason.response());
+                    }
+                    if let Some(reason) = extra.filter(|f| f.is_deny()) {
                         return Ok(reason.response());
                     }
                     return Ok(ask(COMMANDS));
