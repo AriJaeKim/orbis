@@ -15,7 +15,7 @@ use crate::{
 
 const T3_THREADS_BASE: &str = "/v1/integrations/t3/threads";
 const MAX_BODY: usize = 256 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A full train runs hundreds of short Git probes.
 const MERGE_TRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 

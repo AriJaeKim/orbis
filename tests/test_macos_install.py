@@ -186,6 +186,7 @@ wget() { echo wget >> network.called; return 7; }
 """)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("cannot acquire install lock", result.stderr)
+            self.assertRegex(result.stderr, r"If none is running, remove the leftover lock: rmdir '.*/\.orbis-install\.lock'")
             self.assertFalse((root / "network.called").exists())
             self.assertEqual(list(target.iterdir()), [lock])
             self.assertEqual(list((root / "temp files").iterdir()), [])

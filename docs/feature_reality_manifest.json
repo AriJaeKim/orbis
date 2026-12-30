@@ -283,6 +283,51 @@
       "source": "web/assets/bundles/dashboard/46-target-btn.js",
       "source_token": "max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2",
       "note": "RAM/CPU/heavy-jobs, PQ TLS and Disk/Tailscale persist to the daemon, but compute fleet chips and openPrCap save to localStorage only and auto heavy-jobs coerces to 2."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "request_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner the daemon refuses the request at once with 503 owner_confirmation_unavailable."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/secrets"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner a new prompt is refused with 503 owner_confirmation_unavailable, and nobody can list, answer or cancel one."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/auth"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "POST /v1/auth/init needs OS owner confirmation, which is unavailable in this build. GET /v1/auth/status reports this as owner_confirmation_available, and the login card shows the terminal setup steps. The other auth routes work."
+    },
+    {
+      "surface": "Tauri commands",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "owner_list_approvals",
+        "owner_respond_approval",
+        "owner_check_approval",
+        "owner_list_secrets",
+        "owner_submit_secret",
+        "owner_cancel_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build, so no desktop session can pass the owner gate and these commands are refused."
     }
   ]
 }

@@ -50,9 +50,8 @@ To use a custom installation, pass the same `--skill-dir DIR` to both executable
    The web dashboard is enabled for this run only. This command does not set up remote networking.
 2. For remote access, run `fleet-watch auth --help` on that same computer and use the `auth init`
    command it shows. Save the one-time recovery codes privately. Local use can skip this step.
-   **Enable Login** in **Settings → General → [Login & Remote Access](http://127.0.0.1:39180/#login)**
-   needs a code from `fleet-watch auth confirm-init`. This build has no owner confirmation, so that
-   command reports it as unavailable and the browser form cannot finish setup.
+   This build has no owner confirmation, so the browser cannot turn on Login.
+   **Settings → General → [Login & Remote Access](http://127.0.0.1:39180/#login)** shows these terminal steps.
 3. On the other device, return to the private HTTPS address that opened Orbis.
    Select **Check again** and sign in. The loopback address above always refers to the device using it.
 

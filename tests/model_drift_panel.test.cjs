@@ -41,6 +41,28 @@ test("inspects drift, acknowledges only this incident, and probes without invent
   assert.equal(calls.length, 5);
 });
 
+test("treats blocked or corrupt session storage as nothing acknowledged", async t => {
+  const data = view();
+  const {root, click, tick, win} = await open(t, path => path === "/v1/models/drift/catalog" ? emptyCatalog() : data);
+  // The panel only redraws a card when its data changed.
+  const redraw = async () => { data.models[0].samples++; await tick(); };
+  await click("Acknowledge in this tab");
+  const [key] = Object.keys(win.sessionStorage);
+  win.sessionStorage.setItem(key, "{broken");
+  await redraw();
+  await click("Acknowledge in this tab");
+  assert.match(root.textContent, /Reset acknowledgment/);
+  const denied = () => { throw new win.DOMException("denied", "SecurityError"); };
+  win.Storage.prototype.setItem = denied;
+  await click("Reset acknowledgment");
+  assert.match(root.textContent, /Acknowledgment not saved: browser storage is blocked/);
+  win.Storage.prototype.getItem = denied;
+  await redraw();
+  assert.match(root.textContent, /Acknowledge in this tab/);
+  await click("Acknowledge in this tab");
+  assert.match(root.textContent, /Acknowledgment not saved: browser storage is blocked/);
+});
+
 test("saves only edited thresholds including webhook URL, preserves drafts across polls and submits a measured turn once", async t => {
   const data = view();
   const {calls, input, click, root, tick} = await open(t, (path, method, body) => {

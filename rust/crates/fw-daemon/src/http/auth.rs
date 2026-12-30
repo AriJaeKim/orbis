@@ -221,6 +221,16 @@ pub(super) fn respond(
     };
     result.unwrap_or_else(|_| error(503, "auth_unavailable"))
 }
+
+fn auth_status(enabled: bool, authenticated: bool, lockout_remaining_s: u64) -> serde_json::Value {
+    json!(AuthStatus {
+        enabled,
+        authenticated,
+        lockout_remaining_s,
+        owner_confirmation_available: auth_store::owner::platform_verifier().is_available(),
+    })
+}
+
 fn handle(
     head: &Head<'_>,
     root: Option<&Path>,
@@ -233,7 +243,7 @@ fn handle(
         return Ok(if head.path == STATUS {
             json_response(
                 200,
-                &json!(AuthStatus { enabled: false, authenticated: false, lockout_remaining_s: 0 }),
+                &auth_status(false, false, 0),
             )
         } else {
             error(409, "auth_disabled")
@@ -246,7 +256,7 @@ fn handle(
             let (authenticated, remaining) = auth_store::session(root, environment, source, now, id, false)?;
             json_response(
                 200,
-                &json!(AuthStatus { enabled: true, authenticated, lockout_remaining_s: remaining }),
+                &auth_status(true, authenticated, remaining),
             )
         }
         PAIRING => {

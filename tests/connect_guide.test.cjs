@@ -74,7 +74,7 @@ test("remote setup stays on the serving host across 401, retries and sign-in", a
   const { w, $, status, calls, copies, controller } = env;
   assert.equal(await w.fwRemoteAccess.checkLiveFailure("HTTP 401"), "login-required");
   const panel = $("#fwConnectPanel");
-  assert.equal($("#fwAuthInitForm"), null);
+  assert.equal($("#fwAuthInitCard"), null);
   assert.equal($("#fwAuthLoginOverlay"), null);
   assert.equal($("#fwTailscaleReconnectPill").hidden, true);
   assert.equal(controller.needsLogin(), true);
@@ -166,14 +166,40 @@ test("a daemon health response or a 401 keeps non-Tailscale hosts off the viewer
   }
 });
 
-test("first run opens the existing local form and preserves recovery codes through status refresh", async t => {
-  const { $, w, settings, calls, copies } = await open(t, LOCAL, { auth: { enabled: false } });
+const CONFIRMABLE = { enabled: false, owner_confirmation_available: true };
+
+test("first run shows terminal steps, not the browser form, and follows Login once it is on", async t => {
+  const { $, w, status, settings, calls } = await open(t, LOCAL, { auth: { enabled: false } });
+  assert.match($("#fwConnectPanel").textContent, /Use Orbis on other devices/);
+  assert.equal($("#fwSetupInstructions a").href, LOGIN);
+  $("#fwConnectBtn").click();
+  assert.deepEqual(settings, ["general", "fwLoginSetup"]);
+  assert.equal($("#fwConnectPanel").hidden, true);
+  const card = $("#fwAuthInitCard");
+  assert.equal(card.hidden, false);
+  assert.equal(w.document.activeElement, $("#fwAuthInitCheck"));
+  const terminal = $("#fwAuthInitTerminal");
+  assert.equal(terminal.hidden, false);
+  assert.equal(terminal.querySelector("code").textContent, "fleet-watch auth init");
+  assert.match(terminal.textContent, /cannot turn on Login from the browser/);
+  assert.doesNotMatch(terminal.textContent, /confirm-init|confirmation code/);
+  assert.equal($("#fwAuthInitForm").style.display, "none");
+  status.auth = { enabled: true, authenticated: true };
+  $("#fwAuthInitCheck").click();
+  await tick();
+  assert.equal(card.hidden, true);
+  assert.ok(calls.every(c => c.url.pathname !== "/v1/auth/init"));
+});
+
+test("a build with an owner check opens the local form and preserves recovery codes through status refresh", async t => {
+  const { $, w, settings, calls, copies } = await open(t, LOCAL, { auth: CONFIRMABLE });
   assert.match($("#fwConnectPanel").textContent, /Use Orbis on other devices/);
   assert.equal($("#fwSetupInstructions a").href, LOGIN);
   $("#fwConnectBtn").click();
   assert.deepEqual(settings, ["general", "fwLoginSetup"]);
   assert.equal($("#fwConnectPanel").hidden, true);
   assert.equal($("#fwAuthInitCard").hidden, false);
+  assert.equal($("#fwAuthInitTerminal").hidden, true);
   assert.equal(w.document.activeElement, $("#fwAuthInitCode"));
   assert.match($("#fwAuthInitHostStep").textContent, /fleet-watch auth confirm-init/);
   $("#fwAuthInitCode").value = " abcd-1234 ef-56 ";
@@ -203,7 +229,7 @@ test("first run opens the existing local form and preserves recovery codes throu
 });
 
 test("setup without a host confirmation code sends nothing and keeps no secret", async t => {
-  const { $, calls } = await open(t, LOCAL, { auth: { enabled: false } });
+  const { $, calls } = await open(t, LOCAL, { auth: CONFIRMABLE });
   $("#fwConnectBtn").click();
   $("#fwAuthInitPassword").value = "example-input";
   $("#fwAuthInitConfirm").value = "example-input";

@@ -23,7 +23,7 @@ const LINE_END_BYTES: usize = 2;
 fn terminal_help(command: &str) -> String {
     let browser = if command == "init" {
         "Run this on the computer running Orbis, then sign in at http://127.0.0.1:39180/#login\n\
-         Setup in the browser needs a code from 'fleet-watch auth confirm-init'.\n"
+         This build cannot turn on Login from the browser. Use the terminal.\n"
     } else {
         ""
     };
@@ -185,6 +185,8 @@ mod tests {
             assert!(message.contains("| fleet-watch auth init"));
             assert!(!message.contains("run fleet-watch"));
         }
+        assert!(help.contains("cannot turn on Login from the browser"));
+        assert!(!terminal_help("init").contains("confirm-init"));
         let reset = read_password(io::empty(), true, "reset-password").unwrap_err();
         assert!(
             reset

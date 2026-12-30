@@ -26,6 +26,13 @@ pub(super) struct OwnerEnrollment {
     environment: RuntimeEnvironment,
     session_epoch: u64,
 }
+impl OwnerEnrollment {
+    fn is_current(&self, environment: RuntimeEnvironment, session_epoch: u64) -> bool {
+        self.version == ENROLLMENT_VERSION
+            && self.environment == environment
+            && self.session_epoch == session_epoch
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OwnerOperation {
@@ -64,6 +71,11 @@ pub enum ConfirmError {
 /// username or environment variable is not proof.
 pub trait OwnerVerifier: Send + Sync {
     fn confirm(&self, request: &ConfirmRequest<'_>) -> Result<VerifiedOwner, ConfirmError>;
+
+    /// Whether this verifier can ask anyone. It never proves that a person is present.
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 /// The only verifier in this build.
@@ -71,6 +83,10 @@ pub struct UnavailableVerifier;
 impl OwnerVerifier for UnavailableVerifier {
     fn confirm(&self, _: &ConfirmRequest<'_>) -> Result<VerifiedOwner, ConfirmError> {
         Err(ConfirmError::Unavailable)
+    }
+
+    fn is_available(&self) -> bool {
+        false
     }
 }
 
@@ -396,17 +412,26 @@ pub fn checked_owner(
     }
     Ok(state
         .owner_enrollment
-        .filter(|owner| {
-            owner.version == ENROLLMENT_VERSION
-                && owner.environment == environment
-                && owner.session_epoch == state.session_epoch
-        })
+        .filter(|owner| owner.is_current(environment, state.session_epoch))
         .map(|owner| OwnerSession {
             digest: cookie_digest,
             environment,
             epoch: owner.session_epoch,
             owner_generation: owner.generation,
         }))
+}
+
+/// Whether anyone is, or could become, the confirmed owner here. This grants nothing.
+/// Use it to refuse work that would only wait for an owner who cannot exist.
+pub fn can_have_owner(root: &Path, environment: RuntimeEnvironment) -> io::Result<bool> {
+    if platform_verifier().is_available() {
+        return Ok(true);
+    }
+    if !enabled(root)? {
+        return Ok(false);
+    }
+    let state = Transaction::load(root)?.state;
+    Ok(state.owner_enrollment.is_some_and(|owner| owner.is_current(environment, state.session_epoch)))
 }
 
 fn read_marker(dir: &Path) -> io::Result<Option<Hash>> {

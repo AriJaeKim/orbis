@@ -13,6 +13,7 @@ export type AuthStatus = {
   authenticated: boolean;
   enabled: boolean;
   lockout_remaining_s: number;
+  owner_confirmation_available?: boolean;
 };
 export type ClientHealth = {
   checked: number;
