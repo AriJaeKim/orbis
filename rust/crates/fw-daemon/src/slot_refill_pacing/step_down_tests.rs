@@ -522,7 +522,12 @@ fn step_down_band_survives_a_restart_until_its_release_point() {
 
     let mut third = Process::start(&path);
     assert_eq!(third.observe(20.0, 5_000), Normal);
-    assert_eq!(saved()["providers"], json!({}));
+    assert_eq!(
+        saved()["providers"]["claude"],
+        json!({
+            "used": "normal", "gap": "normal", "entered_at_ms": 5_000, "last_transition_ms": 5_000
+        })
+    );
     assert_eq!(Process::start(&path).observe(76.0, 6_000), EffortDrop);
 }
 
@@ -647,4 +652,75 @@ fn step_down_warns_about_and_keeps_an_unknown_saved_provider() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["providers"]["someone-else"], theirs);
     assert_eq!(saved["providers"]["claude"]["used"], "effort_drop");
+}
+
+#[test]
+fn step_down_transient_read_failure_preserves_peer_band_until_reload() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-read");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut local = Process::start(&path);
+    let mut peer = Process::start(&path);
+    assert_eq!(local.observe(70.0, 1), EffortDrop);
+    let codex = |process: &mut Process, pct, ms| {
+        process.0.update(
+            Some(path.clone()),
+            DateTime::from_timestamp_millis(ms).unwrap(),
+            |ladder| ladder.observe(Codex, pct, None),
+        )
+    };
+    assert_eq!(codex(&mut peer, 86.0, 2), HardHold);
+    let before = std::fs::read(&path).unwrap();
+    local.0.fail_read = true;
+    assert_eq!(local.observe(82.0, 3), ModelDowngrade);
+    assert_eq!(local.observe(86.0, 4), HardHold);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 5), HardHold);
+    assert_eq!(peer.observe(83.0, 6), HardHold);
+    assert_eq!(codex(&mut peer, 83.0, 7), HardHold);
+}
+
+#[test]
+fn step_down_newer_release_beats_an_unsaved_hold() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-release");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut local = Process::start(&path);
+    let mut peer = Process::start(&path);
+    assert_eq!(local.observe(70.0, 1), EffortDrop);
+    local.0.fail_read = true;
+    assert_eq!(local.observe(86.0, 2), HardHold);
+    assert_eq!(peer.observe(86.0, 3), HardHold);
+    assert_eq!(peer.observe(20.0, 4), Normal);
+    local.0.fail_read = false;
+    assert_eq!(local.observe(83.0, 5), ModelDowngrade);
+    assert_eq!(peer.observe(83.0, 6), ModelDowngrade);
+}
+
+#[test]
+fn step_down_disabled_holds_and_apply_skip_an_empty_store() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-disabled");
+    let path = dir.path().join(store::FILE_NAME);
+    let now = Utc::now();
+    with_slot(|slot, _| slot.path = Some(path.clone()));
+    let toggles = ToggleState::default();
+    let status = claude_status(86.0);
+    assert!(!holds(&status, Some(&toggles), "claude", now));
+    let mut choice = decision(&[(Claude, OPUS, High), (Codex, SOL, High)]);
+    apply(
+        &mut choice,
+        &toggles,
+        &crate::http::Snapshot {
+            status: &status,
+            providers: &Value::Null,
+        },
+        &crate::auto_task_routing::default_rules()[0],
+        &AutoRoutePolicy::default(),
+        now,
+    );
+    assert!(!path.with_extension("lock").exists());
+    assert!(!path.exists());
+    // The same disabled gate must still clear a hold saved by another daemon.
+    assert_eq!(Process::start(&path).observe(86.0, 1), HardHold);
+    assert!(!holds(&status, Some(&toggles), "claude", now));
+    assert_eq!(Process::start(&path).observe(83.0, 2), ModelDowngrade);
 }
