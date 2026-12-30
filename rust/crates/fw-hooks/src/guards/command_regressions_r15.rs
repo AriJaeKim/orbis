@@ -436,6 +436,12 @@ fn repeated_git_commands_are_inspected_by_command_guards() {
             "git for-each-repo --conf=r.p rm -rf ref",
             "git for-each-repo --config r.p mv grants.md elsewhere",
             "git for-each-repo --config=r.p clean -fd",
+            "git -c r.p=safe for-each-repo --config=r.p clean -fd",
+            "git -c r.p=safe for-each-repo --config=r.p rm -rf ref",
+            "git -c r.p=.fleet-watch -c r.p=other for-each-repo --config=r.p rm -rf daemon.toml",
+            "git -c r.p=.fleet-watch -c r.p=other for-each-repo --config=r.p ls-files daemon.toml | xargs git rm -f",
+            "git -c r.p=build --config-env=r.p=E for-each-repo --keep-going --config=r.p rm -rf ref",
+            "git -c r.p=safe for-each-repo --config=r.p ls-files ref | xargs git rm -f",
             "git --shallow-file x rm -rf .collab",
             "git for-each-repo --config=r.p -- --shallow-file x rm -rf .collab",
             "git for-each-repo --config=r.p clean -fd .collab",
@@ -458,6 +464,10 @@ fn repeated_git_commands_are_inspected_by_command_guards() {
     allowed(
         &[
             "git for-each-repo --config=r.p status",
+            "git -c r.p=safe for-each-repo --config=r.p status",
+            "git -c r.p=safe for-each-repo --config=r.p rm --dry-run ref",
+            "git -c r.p=safe for-each-repo --config=r.p rm --cached ref",
+            "git -c r.p=safe for-each-repo --config=r.p rm old.txt",
             "git -c r.p=.collab for-each-repo --config=r.p status",
             "git -c r.p=.collab for-each-repo --config=r.p rm --dry-run ref",
             "git for-each-repo --conf r.p rm --cached .collab",

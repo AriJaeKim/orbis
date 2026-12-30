@@ -41,7 +41,7 @@ pub(super) fn target(args: &[String]) -> Option<&str> {
     switch
 }
 
-fn is_absolute(path: &str) -> bool {
+pub(super) fn is_absolute(path: &str) -> bool {
     path.starts_with(['/', '\\', '~', '$', '%']) || path.contains(':')
 }
 
@@ -77,7 +77,7 @@ pub(super) fn normalize(path: &str) -> String {
     out
 }
 
-fn collapse(full: &str) -> String {
+pub(super) fn collapse(full: &str) -> String {
     let mut rooted = full.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in full.split('/') {

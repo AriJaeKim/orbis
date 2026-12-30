@@ -32,21 +32,91 @@ fn wrapper(mut args: &[String]) -> (Option<&str>, &[String]) {
     (key, args)
 }
 
+enum Step<'a> {
+    Change(&'a str),
+    // Snapshot the number of values visible before parsing inner options.
+    Repositories(String, usize),
+}
+
+#[derive(Default)]
+struct Targets<'a> {
+    steps: Vec<Step<'a>>,
+    configs: std::collections::HashMap<String, Vec<&'a str>>,
+}
+
 /// The verb of a Git command with its arguments, and the directories selected by Git.
 pub(super) struct Invocation<'a> {
     pub verb: &'a str,
     pub rest: &'a [String],
-    dirs: Vec<&'a str>,
+    dirs: Targets<'a>,
     pub uncertain_dir: bool,
 }
 
 impl Invocation<'_> {
-    /// The directory that the command reads its paths in.
-    pub(super) fn dir(&self, current: Option<&str>) -> Option<String> {
-        let start = current.map(str::to_owned);
-        self.dirs.iter().fold(start, |dir, to| {
-            Some(directories::resolve(dir.as_deref(), to))
-        })
+    /// Visit each explicit directory, then possible grants locations. Return true on
+    /// a match or when nested multi-valued keys would exhaust the expansion budget.
+    pub(super) fn any_dir(
+        &self,
+        current: Option<&str>,
+        mut check: impl FnMut(Option<&str>) -> bool,
+    ) -> bool {
+        // Nested wrappers form a Cartesian product. Bound total work, including repeated
+        // references to a long config value, without limiting ordinary wrapper depth.
+        const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+        let mut budget = MAX_EXPANDED_BYTES;
+        let base_bytes =
+            current.map_or(0, str::len) + self.rest.iter().map(|arg| arg.len() + 1).sum::<usize>();
+        let mut index = 0;
+        loop {
+            let Some(left) = budget.checked_sub(base_bytes) else {
+                return true;
+            };
+            budget = left;
+            let mut choice = index;
+            // Each key is one digit, with its value count as the radix.
+            let mut combinations = 1usize;
+            let mut path = current.unwrap_or_default().to_owned();
+            let mut known = current.is_some();
+            for step in &self.dirs.steps {
+                let target = match step {
+                    Step::Change(to) => *to,
+                    Step::Repositories(key, count) => {
+                        let value = self.dirs.configs[key][choice % count];
+                        choice /= count;
+                        combinations = combinations.saturating_mul(*count);
+                        value
+                    }
+                };
+                let Some(left) = budget.checked_sub(target.len() + 1) else {
+                    return true;
+                };
+                budget = left;
+                if directories::is_absolute(target) {
+                    path.clear();
+                } else if known {
+                    path.push('/');
+                }
+                path.push_str(target);
+                known = true;
+            }
+            if self.dirs.steps.is_empty() {
+                if check(current) {
+                    return true;
+                }
+            } else if check(Some(&directories::collapse(&path.replace('\\', "/")))) {
+                return true;
+            }
+            index += 1;
+            if index >= combinations {
+                break;
+            }
+        }
+        // Do not assume .fleet-watch, .orbis or c-watchdog for unknown repositories:
+        // those protect every file, including old.txt. Explicit targets were checked above.
+        self.uncertain_dir
+            && [".collab", ".collab/ref", ".claude"]
+                .into_iter()
+                .any(|base| check(Some(base)))
     }
 
     /// Whether the command removes or moves files of the working tree.
@@ -87,9 +157,8 @@ pub(super) fn takes_exclusion(arg: &str) -> bool {
 /// Read the options before the inner Git verb, including those passed through `for-each-repo`.
 /// `exe` can also be a dashed name such as `git-rm`.
 pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Invocation<'a>> {
-    let mut dirs = Vec::new();
+    let mut dirs = Targets::default();
     let mut uncertain_dir = false;
-    let mut configs = std::collections::HashMap::new();
     let mut wrapped = false;
     if let Some(verb) = exe.strip_prefix("git-") {
         if !verb.eq_ignore_ascii_case("for-each-repo") {
@@ -109,9 +178,12 @@ pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Inv
     loop {
         if wrapped {
             let (key, inner) = wrapper(args);
-            match key.and_then(|key| configs.get(&key.to_ascii_lowercase())) {
-                Some(Some(path)) => dirs.push(*path),
-                _ => uncertain_dir = true,
+            // Git also reads config files and --config-env, even with inline values.
+            uncertain_dir = true;
+            if let Some(key) = key.map(str::to_ascii_lowercase) {
+                if let Some(values) = dirs.configs.get(&key) {
+                    dirs.steps.push(Step::Repositories(key, values.len()));
+                }
             }
             args = inner;
         }
@@ -130,14 +202,14 @@ pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Inv
             });
         }
         if option == "-C" {
-            dirs.extend(tail.first().map(String::as_str));
+            dirs.steps.push(Step::Change(tail.first()?));
         } else if option == "-c" {
             if let Some((key, path)) = tail.first()?.split_once('=') {
                 // Multiple values select separate repositories, never a chain of -C options.
-                configs
+                dirs.configs
                     .entry(key.to_ascii_lowercase())
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(path));
+                    .or_default()
+                    .push(path);
             }
         }
         let skip = usize::from(global_option_takes_value(option));
@@ -426,7 +498,22 @@ pub(super) fn sets_alias_variable(words: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::invocation;
+    use super::{invocation, Invocation};
+
+    fn explicit(git: &Invocation) -> Vec<String> {
+        let mut dirs = Vec::new();
+        assert!(!git.any_dir(Some("/src"), |dir| {
+            dirs.push(dir.unwrap().to_owned());
+            false
+        }));
+        if git.uncertain_dir {
+            assert_eq!(
+                dirs.split_off(dirs.len() - 3),
+                [".collab", ".collab/ref", ".claude"]
+            );
+        }
+        dirs
+    }
 
     #[test]
     fn repeated_git_commands_keep_global_options_in_order() {
@@ -453,7 +540,7 @@ mod tests {
         ]
         .map(str::to_owned);
         let git = invocation("git", &args).unwrap();
-        assert_eq!(git.dir(Some("/src")).as_deref(), Some("/src/outer/inner"));
+        assert_eq!(explicit(&git), ["/src/outer/inner"]);
         assert_eq!(git.verb, "rm");
         assert_eq!(git.rest, &args[17..]);
         assert!(!git.removes());
@@ -466,15 +553,64 @@ mod tests {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let git = invocation("git", &args).unwrap();
-        assert!(!git.uncertain_dir);
-        assert_eq!(
-            git.dir(Some("/src")).as_deref(),
-            Some("/src/outer/repo/inner")
-        );
+        assert!(git.uncertain_dir);
+        assert_eq!(explicit(&git), ["/src/outer/repo/inner"]);
 
         let mut many = vec!["-c".to_owned(), "r.p=other".to_owned()];
         many.extend(args);
-        assert!(invocation("git", &many).unwrap().uncertain_dir);
+        let git = invocation("git", &many).unwrap();
+        assert!(git.uncertain_dir);
+        assert_eq!(
+            explicit(&git),
+            ["/src/outer/other/inner", "/src/outer/repo/inner"]
+        );
+    }
+
+    #[test]
+    fn nested_wrappers_use_only_values_visible_at_each_step() {
+        let args = "-c r.p=one -c r.p=two for-each-repo --config=r.p -- \
+                    -c r.p=/reset for-each-repo --config=r.p -- -C inner status"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            explicit(&invocation("git", &args).unwrap()),
+            [
+                "/src/one/one/inner",
+                "/src/two/one/inner",
+                "/src/one/two/inner",
+                "/src/two/two/inner",
+                "/reset/inner",
+                "/reset/inner",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_multi_value_expansion_is_bounded() {
+        let mut args = ["-c", "r.p=a", "-c", "r.p=b"].map(str::to_owned).to_vec();
+        args.extend(
+            ["for-each-repo", "--config=r.p"]
+                .repeat(100)
+                .into_iter()
+                .map(str::to_owned),
+        );
+        args.push("rm".to_owned());
+        assert!(invocation("git", &args).unwrap().any_dir(None, |_| false));
+    }
+
+    #[test]
+    fn ten_thousand_directory_changes_resolve_in_order() {
+        let mut args = ["-C", "a"]
+            .repeat(10_000)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        args.push("status".to_owned());
+        assert_eq!(
+            explicit(&invocation("git", &args).unwrap()),
+            [format!("/src{}", "/a".repeat(10_000))]
+        );
     }
 
     #[test]
