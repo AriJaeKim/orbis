@@ -378,7 +378,7 @@ pub(super) fn extract_quoted_list(list_src: &str) -> String {
 }
 
 pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
-    if exe == "git" {
+    if matches!(exe, "git" | "git-for-each-repo") {
         let aliases = args.windows(2).filter(|a| {
             // Git compares the section and key names without case.
             a[0] == "-c"

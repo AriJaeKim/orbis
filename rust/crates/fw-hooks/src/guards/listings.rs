@@ -268,7 +268,7 @@ impl Listing {
 
     /// The files that a command lists. `piped` tells whether it can read a pipe.
     pub(super) fn of(exe: &str, args: &[String], ps: bool, piped: bool, dir: Option<&str>) -> Self {
-        let paths = |operands: Vec<&str>, dir: Option<&str>| {
+        let paths = |operands: &[&str], dir: Option<&str>| {
             let here = operands.is_empty();
             let at = |path: &str| protected_path(&directories::resolve(dir, path));
             Self {
@@ -292,11 +292,11 @@ impl Listing {
             "get-childitem" | "gci" | "get-item" | "gi" | "resolve-path" | "rvpa"
             | "convert-path" | "cvpa" => Self {
                 root: false,
-                ..paths(win::ps_target_operands(args), dir)
+                ..paths(&win::ps_target_operands(args), dir)
             },
             "ls" | "dir" if ps => Self {
                 root: false,
-                ..paths(win::ps_target_operands(args), dir)
+                ..paths(&win::ps_target_operands(args), dir)
             },
             "ls" | "dir" => {
                 // The width in `ls -w 80` is no path. `ls -T` takes no value on macOS.
@@ -321,10 +321,10 @@ impl Listing {
                     folder.starts_with(['~', '$']) && name.contains('*') && selects(name)
                 };
                 let all: Vec<&str> = operands.iter().copied().filter(|p| !some(p)).collect();
-                let root = (operands.is_empty() || !all.is_empty()) && paths(all, dir).root;
+                let root = (operands.is_empty() || !all.is_empty()) && paths(&all, dir).root;
                 Self {
                     root,
-                    ..paths(operands, dir)
+                    ..paths(&operands, dir)
                 }
             }
             "rg" | "grep" | "egrep" | "fgrep" => {
@@ -345,7 +345,7 @@ impl Listing {
                 }
                 Self {
                     selected: !files,
-                    ..paths(operands, dir)
+                    ..paths(&operands, dir)
                 }
             }
             "fd" | "fdfind" => {
@@ -365,10 +365,10 @@ impl Listing {
                 let selected =
                     pattern.into_iter().any(selects) || value(&["e", "extension"]).next().is_some();
                 let roots = operands.iter().skip(1).copied();
-                let roots = roots.chain(value(&["search-path"])).collect();
+                let roots = roots.chain(value(&["search-path"])).collect::<Vec<_>>();
                 Self {
                     selected,
-                    ..paths(roots, dir.as_deref())
+                    ..paths(&roots, dir.as_deref())
                 }
             }
             _ => match git {
@@ -379,7 +379,16 @@ impl Listing {
                         "exclude-per-directory",
                         "with-tree",
                     ];
-                    paths(parse(git.rest, "xX", &long).1, git.dir(dir).as_deref())
+                    let operands = parse(git.rest, "xX", &long).1;
+                    let mut listed = Self::default();
+                    if git.any_dir(dir, |base| {
+                        listed.add(paths(&operands, base));
+                        listed.grants && listed.root
+                    }) {
+                        listed.grants = true;
+                        listed.root = true;
+                    }
+                    listed
                 }
                 _ => Self::default(),
             },

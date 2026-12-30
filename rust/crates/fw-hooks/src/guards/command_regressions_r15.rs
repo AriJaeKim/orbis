@@ -416,6 +416,85 @@ fn a_test_that_matches_everything_selects_nothing() {
 }
 
 #[test]
+fn chained_git_listings_fail_closed_within_the_expansion_budget() {
+    let invocation = format!(
+        "git -c r.p=a -c r.p=b {}ls-files old.txt | xargs git rm -f",
+        "for-each-repo --config=r.p ".repeat(16)
+    );
+    let chained = vec![invocation.as_str(); 20].join(" && ");
+    let started = std::time::Instant::now();
+    coded(REPO, &[&chained], false);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "chained Git listings took {elapsed:?}"
+    );
+}
+
+#[test]
+fn repeated_git_commands_are_inspected_by_command_guards() {
+    branches(
+        "deny",
+        &[
+            "git for-each-repo --config=r.p --end-of-options -C x push origin main",
+            "git-for-each-repo --config=r.p push --force origin main",
+            "git-for-each-repo --config=r.p submodule foreach 'git push --force origin main'",
+        ],
+    );
+    coded(
+        REPO,
+        &[
+            "git for-each-repo --config=r.p rm -rf .collab",
+            "git for-each-repo --config=r.p --end-of-options -C .collab rm -rf ref",
+            "git for-each-repo --config=r.p --end-of-options -c a.b=c rm -rf .collab",
+            "git -c r.p=.collab for-each-repo --config=r.p rm -rf ref",
+            "git -c R.P=.collab for-each-repo --c r.p -- -C ref rm grants.md",
+            "git for-each-repo --conf=r.p rm -rf ref",
+            "git for-each-repo --config r.p mv grants.md elsewhere",
+            "git for-each-repo --config=r.p clean -fd",
+            "git -c r.p=safe for-each-repo --config=r.p clean -fd",
+            "git -c r.p=safe for-each-repo --config=r.p rm -rf ref",
+            "git -c r.p=.fleet-watch -c r.p=other for-each-repo --config=r.p rm -rf daemon.toml",
+            "git -c r.p=.fleet-watch -c r.p=other for-each-repo --config=r.p ls-files daemon.toml | xargs git rm -f",
+            "git -c r.p=build --config-env=r.p=E for-each-repo --keep-going --config=r.p rm -rf ref",
+            "git -c r.p=safe for-each-repo --config=r.p ls-files ref | xargs git rm -f",
+            "git --shallow-file x rm -rf .collab",
+            "git for-each-repo --config=r.p -- --shallow-file x rm -rf .collab",
+            "git for-each-repo --config=r.p clean -fd .collab",
+            "git -C .collab for-each-repo --config=r.p -- -C ref rm grants.md",
+            "git for-each-repo --config=r.p ls-files .collab | xargs git rm -f",
+        ],
+        false,
+    );
+    coded(
+        ROOT,
+        &[
+            "git-for-each-repo --config=r.p -- -c alias.x='!rm -rf /' x",
+            "git for-each-repo --config=r.p --end-of-options -c a.b=c submodule foreach 'rm -rf /'",
+            "git for-each-repo --config=r.p submodule foreach 'rm -rf /'",
+            "git for-each-repo --config=r.p rebase --exec 'rm -rf /' HEAD~2",
+            "git for-each-repo --config=r.p bisect run rm -rf /",
+        ],
+        false,
+    );
+    allowed(
+        &[
+            "git for-each-repo --config=r.p status",
+            "git -c r.p=safe for-each-repo --config=r.p status",
+            "git -c r.p=safe for-each-repo --config=r.p rm --dry-run ref",
+            "git -c r.p=safe for-each-repo --config=r.p rm --cached ref",
+            "git -c r.p=safe for-each-repo --config=r.p rm old.txt",
+            "git -c r.p=.collab for-each-repo --config=r.p status",
+            "git -c r.p=.collab for-each-repo --config=r.p rm --dry-run ref",
+            "git for-each-repo --conf r.p rm --cached .collab",
+            "git-for-each-repo --c=r.p log",
+            "git for-each-repo --config=r.p rm --dry-run .collab",
+        ],
+        false,
+    );
+}
+
+#[test]
 fn git_does_not_remove_the_grants() {
     coded(
         REPO,

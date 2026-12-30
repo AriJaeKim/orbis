@@ -199,7 +199,6 @@ pub(super) fn self_repo_guard(
 
 /// Whether `git rm`, `git mv`, or `git clean` changes a protected file.
 fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bool {
-    let dir = git.dir(local);
     let cleans = git.verb.eq_ignore_ascii_case("clean");
     let mut paths = Vec::new();
     let mut it = git.rest.iter();
@@ -215,7 +214,8 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
         }
     }
     if cleans && paths.is_empty() {
-        return dir.is_some() && reaches_grants(".", dir.as_deref());
+        return git.uncertain_dir
+            || git.any_dir(local, |dir| dir.is_some() && reaches_grants(".", dir));
     }
     let lower: Vec<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
     let program = if git.verb.eq_ignore_ascii_case("mv") {
@@ -223,7 +223,7 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
     } else {
         "rm"
     };
-    self_repo_guard(program, &lower, &paths, dir.as_deref())
+    git.any_dir(local, |base| self_repo_guard(program, &lower, &paths, base))
 }
 
 /// Whether a path is the folder around the grants folder, or a pattern in it that can match the

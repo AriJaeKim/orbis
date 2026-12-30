@@ -165,7 +165,10 @@ pub(super) fn dashed_verb(exe: &str) -> Option<&str> {
         .strip_suffix(".exe")
         .unwrap_or(exe)
         .strip_prefix("git-")?;
-    let runs_commands = matches!(verb, "submodule" | "bisect" | "filter-branch");
+    let runs_commands = matches!(
+        verb,
+        "submodule" | "bisect" | "filter-branch" | "for-each-repo"
+    );
     (runs_commands || is_git_write_verb(verb)).then_some(verb)
 }
 
@@ -179,6 +182,7 @@ pub(super) fn global_option_takes_value(option: &str) -> bool {
             | "--namespace"
             | "--attr-source"
             | "--super-prefix"
+            | "--shallow-file"
     )
 }
 
