@@ -813,6 +813,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwHandleNlModelRoute`
 - `__fwHasComposerAttachments`
 - `__fwHasOpenOverlay`
+- `__fwHomeCockpitAux`
 - `__fwHooksLoopsController`
 - `__fwIsConnectionOffline`
 - `__fwIsSafeMediaUrl`
