@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SIDECAR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const HELP: &str = concat!(
     "Usage: fleet-watch hooks install --client claude|codex|antigravity ",
@@ -385,6 +385,10 @@ fn host_root(req: &Request) -> BoxResult<PathBuf> {
 }
 
 fn install(args: &[String]) -> BoxResult<String> {
+    install_with(args, |_| {})
+}
+
+fn install_with(args: &[String], before_commit: impl FnOnce(&Path)) -> BoxResult<String> {
     let req = parse(args)?;
     if let Some(worktree) = registry::ephemeral_worktree_root(&std::path::absolute(&req.skill)?) {
         return Err(format!(
@@ -443,49 +447,106 @@ fn install(args: &[String]) -> BoxResult<String> {
         plan.push_str(&format!(" migrated {migrated} legacy registration(s)"));
         copy = legacy_config_copy(&req.skill)?;
     }
-    if let Some((config, _)) = &copy {
-        plan.push_str(&format!(" copied legacy config to {}", config.display()));
-    }
     if req.dry {
+        if let Some((config, _)) = &copy {
+            plan.push_str(&format!(" copied legacy config to {}", config.display()));
+        }
         return Ok(format!("Preview {plan}"));
     }
     if json_strict::parse_strict(&original).ok().as_ref() == Some(&doc) {
         return Ok(format!("Already installed {plan}"));
     }
+    before_commit(&path);
     // Config first: a failed client commit then leaves only an unused copy.
     if let Some((config, bytes)) = copy {
-        match write_private(&config, &bytes) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+        if copy_legacy_config(&config, &bytes)? {
+            plan.push_str(&format!(" copied legacy config to {}", config.display()));
         }
     }
     commit(&path, exists, &original, &doc, &plan)
 }
 
-fn write_backup(path: &Path, original: &[u8]) -> BoxResult<PathBuf> {
+fn validate_canonical_config(config: &Path) -> BoxResult<()> {
+    let (safe, exists) = path_safety::prepare_safe_path(config, false).map_err(|e| e.as_code())?;
+    if !exists {
+        return Err("canonical hooks-config.json missing".into());
+    }
+    let bytes = path_safety::read_bytes_safe(&safe, None, MAX_CLIENT_FILE_BYTES)
+        .map_err(|e| e.as_code())?;
+    json_strict::parse_object_strict(&bytes).map_err(|_| "invalid canonical hooks-config.json")?;
+    Ok(())
+}
+
+/// Atomically create `config` without overwriting an existing file.
+/// Returns `Ok(true)` if newly copied, or `Ok(false)` if a valid file already existed.
+fn copy_legacy_config(config: &Path, bytes: &[u8]) -> BoxResult<bool> {
+    let temp = write_unique_private(config, "tmp", bytes)?;
+    let link = fs::hard_link(&temp, config);
+    let _ = fs::remove_file(&temp);
+    match link {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_canonical_config(config)?;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_unique_private(path: &Path, suffix: &str, bytes: &[u8]) -> BoxResult<PathBuf> {
     let name = path.file_name().and_then(|s| s.to_str()).ok_or("invalid client filename")?;
     let pid = std::process::id();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     for _ in 0..16 {
-        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let backup = path.with_file_name(format!("{name}.{pid}-{nonce}-{seq}.bak"));
-        match write_private(&backup, original) {
-            Ok(()) => return Ok(backup),
+        let seq = SIDECAR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sidecar = path.with_file_name(format!("{name}.{pid}-{nonce}-{seq}.{suffix}"));
+        match write_private(&sidecar, bytes) {
+            Ok(()) => return Ok(sidecar),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    Err("could not create unique backup file".into())
+    Err(format!("could not create unique {suffix} file").into())
+}
+
+fn check_target_unchanged(path: &Path, original: &[u8]) -> BoxResult<()> {
+    let current = match path_safety::read_bytes_safe(path, None, MAX_CLIENT_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.as_code() == "too_large" => return Err("client file changed".into()),
+        Err(e) => return Err(e.as_code().into()),
+    };
+    if current != original {
+        return Err("client file changed".into());
+    }
+    Ok(())
 }
 
 fn commit(path: &Path, exists: bool, original: &[u8], doc: &Value, plan: &str) -> BoxResult<String> {
-    let backup = exists.then(|| write_backup(path, original)).transpose()?;
-    let bytes = serde_json::to_vec_pretty(doc)?;
-    fw_core::daemon_fs::atomic_private(path, &bytes)?;
-    if fs::read(path)? != bytes {
-        return Err("verification failed".into());
+    if exists {
+        check_target_unchanged(path, original)?;
     }
+    let backup = exists.then(|| write_unique_private(path, "bak", original)).transpose()?;
+    let bytes = serde_json::to_vec_pretty(doc)?;
+    let temp = write_unique_private(path, "tmp", &bytes)?;
+    let result = (|| -> BoxResult<()> {
+        if exists {
+            if let Err(e) = check_target_unchanged(path, original) {
+                if let Some(b) = &backup {
+                    let _ = fs::remove_file(b);
+                }
+                return Err(e);
+            }
+            crate::diagnostics::replace_file_atomic(&temp, path)?;
+        } else {
+            fs::hard_link(&temp, path)?;
+        }
+        if fs::read(path)? != bytes {
+            return Err("verification failed".into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&temp);
+    result?;
     let suffix = backup.map(|b| format!(" backup {}", b.display())).unwrap_or_default();
     Ok(format!("Verified {plan}{suffix}"))
 }

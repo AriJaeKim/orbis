@@ -194,6 +194,8 @@ pub(crate) struct ConfigSync {
     viewed: Mutex<Option<(Stamp, Arc<State>)>>,
     #[cfg(test)]
     remote: Mutex<Option<Remotes>>,
+    #[cfg(test)]
+    entered_cycle: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -201,6 +203,18 @@ impl ConfigSync {
     /// Makes every peer unreachable without waiting for a real connection to fail.
     pub(crate) fn simulate_offline(&self) {
         *locked(&self.remote) = Some(Remotes::new());
+    }
+
+    pub(crate) fn arm_cycle_entered(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *locked(&self.entered_cycle) = Some(tx);
+        rx
+    }
+
+    fn notify_cycle_entered(&self) {
+        if let Some(tx) = locked(&self.entered_cycle).take() {
+            let _ = tx.send(());
+        }
     }
 }
 

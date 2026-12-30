@@ -202,3 +202,144 @@ fn dry_run_creates_no_lock_file_or_directory() {
     assert!(!home.exists(), "dry-run must not create host dir or lock file");
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn install_refuses_when_existing_file_changes_externally_mid_install() {
+    let root = scratch("external-modify");
+    let home = root.join("home");
+    let skill = root.join("skill");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+
+    let settings_path = home.join(".claude/settings.json");
+    let original = serde_json::to_vec_pretty(&json!({
+        "hooks": {"PreToolUse": [{"matcher":"Write","hooks":[{"type":"command","command":"orig"}]}]}
+    }))
+    .unwrap();
+    let external = serde_json::to_vec_pretty(&json!({
+        "hooks": {"PreToolUse": [{"matcher":"Write","hooks":[{"type":"command","command":"external-edit"}]}]}
+    }))
+    .unwrap();
+    fs::write(&settings_path, &original).unwrap();
+
+    let args = install_args(&home, &skill, "claude", "usage_hook", false);
+    let err = install_with(&args, |path| {
+        fs::write(path, &external).unwrap();
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("client file changed"), "{err}");
+    assert_eq!(fs::read(&settings_path).unwrap(), external);
+
+    let leftovers: Vec<_> = fs::read_dir(home.join(".claude"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".bak") || n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "unexpected sidecar files left behind: {leftovers:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn install_refuses_when_missing_file_is_created_externally_mid_install() {
+    let root = scratch("external-create");
+    let home = root.join("home");
+    let skill = root.join("skill");
+    fs::create_dir_all(&skill).unwrap();
+
+    let settings_path = home.join(".claude/settings.json");
+    let external = serde_json::to_vec_pretty(&json!({"theme":"dark","hooks":{}})).unwrap();
+
+    let args = install_args(&home, &skill, "claude", "usage_hook", false);
+    let err = install_with(&args, |path| {
+        fs::write(path, &external).unwrap();
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("exist"),
+        "expected AlreadyExists error, got: {err}"
+    );
+    assert_eq!(fs::read(&settings_path).unwrap(), external);
+
+    let leftovers: Vec<_> = fs::read_dir(home.join(".claude"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".bak") || n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "unexpected sidecar files left behind: {leftovers:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn copy_legacy_config_validates_existing_canonical_and_omits_copied_notice() {
+    let root = scratch("legacy-copy-already-exists");
+    let skill = root.join("skill");
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+
+    let canonical_cfg = registry::canonical_config_path(&skill);
+    let legacy_bytes = br#"{"enabled":true,"modules":{"guard_paths":{"enabled":true}}}"#;
+
+    // Fresh copy succeeds and reports true.
+    assert!(copy_legacy_config(&canonical_cfg, legacy_bytes).unwrap());
+    assert_eq!(fs::read(&canonical_cfg).unwrap(), legacy_bytes);
+
+    // Pre-existing valid canonical config is preserved and returns false (not copied).
+    let existing_valid = br#"{"enabled":false,"modules":{}}"#;
+    fs::write(&canonical_cfg, existing_valid).unwrap();
+    assert!(!copy_legacy_config(&canonical_cfg, legacy_bytes).unwrap());
+    assert_eq!(fs::read(&canonical_cfg).unwrap(), existing_valid);
+
+    // Pre-existing corrupt canonical config fails validation instead of silently succeeding.
+    let corrupt = b"{not-json";
+    fs::write(&canonical_cfg, corrupt).unwrap();
+    let err = copy_legacy_config(&canonical_cfg, legacy_bytes).unwrap_err();
+    assert!(err.to_string().contains("invalid canonical hooks-config.json"), "{err}");
+    assert_eq!(fs::read(&canonical_cfg).unwrap(), corrupt);
+
+    // Through install() when a legacy migration hits an already-created canonical config,
+    // output must not claim it copied legacy config.
+    let legacy_cfg = registry::legacy_config_path(&skill);
+    fs::write(&legacy_cfg, legacy_bytes).unwrap();
+    fs::remove_file(&canonical_cfg).unwrap();
+    let legacy_cmd = format!(
+        "{SHIM_BINARY} --module guard_paths --config {}",
+        quoted_path(&legacy_cfg).unwrap()
+    );
+    let settings_path = home.join(".claude/settings.json");
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&json!({
+            "hooks": {"PreToolUse": [{"matcher":"Write","hooks":[{"type":"command","command":legacy_cmd}]}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let args = install_args(&home, &skill, "claude", "guard_paths", false);
+    let out = install_with(&args, |_| {
+        fs::write(&canonical_cfg, existing_valid).unwrap();
+    })
+    .unwrap();
+    assert!(out.starts_with("Verified "), "{out}");
+    assert!(
+        !out.contains("copied legacy config"),
+        "must not claim copied when canonical config already existed: {out}"
+    );
+    assert_eq!(fs::read(&canonical_cfg).unwrap(), existing_valid);
+
+    // Same race with a corrupt canonical config fails install without updating client settings.
+    fs::remove_file(&canonical_cfg).unwrap();
+    let settings_before = serde_json::to_vec_pretty(&json!({
+        "hooks": {"PreToolUse": [{"matcher":"Write","hooks":[{"type":"command","command":legacy_cmd}]}]}
+    }))
+    .unwrap();
+    fs::write(&settings_path, &settings_before).unwrap();
+    let err = install_with(&args, |_| {
+        fs::write(&canonical_cfg, corrupt).unwrap();
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid canonical hooks-config.json"), "{err}");
+    assert_eq!(fs::read(&settings_path).unwrap(), settings_before);
+
+    let _ = fs::remove_dir_all(root);
+}
