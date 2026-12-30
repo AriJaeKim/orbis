@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -166,6 +167,42 @@ class ReleaseAtomicTests(unittest.TestCase):
         self.build("3.0.0", "1.0.0")
         with zipfile.ZipFile(self.out / "patch-1.0.0-to-3.0.0.zip") as patch_zip:
             self.assertEqual(patch_zip.read("fleet-watch"), binary.read_bytes())
+
+    def test_patch_base_streaming_preserves_patch_and_bounds_memory(self):
+        self.out.mkdir()
+        previous = self.out / release.archive_filename("1.0.0")
+        current = self.out / release.archive_filename("2.0.0")
+        block = bytes(range(256)) * 256
+        for path, version, extra in ((previous, b"1.0.0\n", "removed"), (current, b"2.0.0\n", "added")):
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("fleet-watch/VERSION", version)
+                archive.writestr("fleet-watch/" + extra, b"payload")
+                with archive.open("fleet-watch/unchanged", "w") as member:
+                    for _ in range(512):  # 32 MiB uncompressed
+                        member.write(block)
+
+        base = release.file_entry(previous)
+        entries = release.zip_entries(current)
+        # Exclude fixture setup and the new release's intentionally retained payloads.
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+        baseline, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        dest, changed, deleted = release.build_patch(
+            self.out, self.root, "1.0.0", "2.0.0", entries, base)
+        _, peak = tracemalloc.get_traced_memory()
+        self.assertLess(peak - baseline, 1024 * 1024)
+        self.assertEqual(changed, ["VERSION", "added"])
+        self.assertEqual(deleted, ["removed"])
+        expected = {"VERSION": b"2.0.0\n", "added": b"payload"}
+        with zipfile.ZipFile(dest) as archive:
+            self.assertEqual(archive.namelist(), [release.UU.PATCH_JSON, *expected])
+            self.assertEqual({name: archive.read(name) for name in expected}, expected)
+            self.assertEqual(json.loads(archive.read(release.UU.PATCH_JSON)), {
+                "schema": 1, "from": "1.0.0", "to": "2.0.0", "deleted": ["removed"],
+                "files": {name: hashlib.sha256(data).hexdigest() for name, data in expected.items()},
+            })
 
     def test_legacy_history_cannot_retain_a_patch_to_an_unidentified_rebuild(self):
         self.build("1.0.0")
