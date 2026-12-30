@@ -291,7 +291,7 @@ impl Ledger {
         let mut stmt = conn.prepare(
             "SELECT id, title, repo, worktree FROM backlog_items
              WHERE terminal_receipt_json IS NULL
-               AND LOWER(COALESCE(status, 'todo')) NOT IN ('done', 'dropped', 'cancelled', 'completed')",
+               AND LOWER(COALESCE(status, 'todo')) NOT IN ('proposed', 'done', 'dropped', 'cancelled', 'completed')",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveBacklogRow {

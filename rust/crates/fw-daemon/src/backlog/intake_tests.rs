@@ -7,6 +7,20 @@ fn submit(db: &mut Ledger, body: Value) -> Result<(u16, Value)> {
 }
 
 #[test]
+fn project_backlog_counts_only_include_reviewed_proposals() {
+    let dir = TempDir::new("project-backlog-intake");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let (_, created) = submit(&mut db, json!({"title":"Review","source":"manual"})).unwrap();
+    let id = created["item"]["id"].as_str().unwrap();
+    let rows = || Ledger::active_rows_readonly(dir.path(), 100).unwrap();
+    assert!(rows().is_empty());
+    db.promote(id, Default::default()).unwrap();
+    let active = rows();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, id);
+}
+
+#[test]
 fn key_covers_review_open_blocked_and_completed_work() {
     let dir = TempDir::new("intake-key");
     let mut db = Ledger::open(dir.path()).unwrap();

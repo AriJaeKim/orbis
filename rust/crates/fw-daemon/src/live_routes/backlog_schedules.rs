@@ -73,13 +73,13 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
     db.pragma_update(None, "trusted_schema", false)?;
     let tx = db.transaction()?;
     let count: i64 = tx.query_row(
-        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL AND status != 'proposed'",
         [],
         |r| r.get(0),
     )?;
     let mut stmt = tx.prepare(
         "SELECT id,title,status,priority,repo,source FROM backlog_items
-         WHERE terminal_receipt_json IS NULL ORDER BY priority,seq LIMIT ?",
+         WHERE terminal_receipt_json IS NULL AND status != 'proposed' ORDER BY priority,seq LIMIT ?",
     )?;
     let items = stmt.query_map([i64::try_from(MAX_BACKLOG_ITEMS)?], |row| {
         let title: String = row.get(1)?;
@@ -95,6 +95,25 @@ fn sqlite_backlog(dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
         json!({"count":count,"queue_count":count,"staged_count":null,
         "staged_branches":[],"todo_items":items,"queue_items":items}),
     )
+}
+
+#[test]
+fn live_backlog_excludes_proposals_before_limiting_the_queue() {
+    let dir = crate::storage::tests::TempDir::new("live-backlog-intake");
+    let db = rusqlite::Connection::open(dir.path().join("backlog.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE backlog_items(seq INTEGER PRIMARY KEY, id, title, status, priority, repo, source, terminal_receipt_json);
+         INSERT INTO backlog_items VALUES (1,'a','Review','proposed','P0','app','manual',NULL),
+                                          (2,'b','Run','todo','P2','app','manual',NULL);",
+    ).unwrap();
+    let report = live_backlog(Some(dir.path()));
+    for key in ["count", "queue_count"] {
+        assert_eq!(report[key], 1);
+    }
+    for key in ["todo_items", "queue_items"] {
+        assert_eq!(report[key].as_array().unwrap().len(), 1);
+        assert_eq!(report[key][0]["id"], "b");
+    }
 }
 
 fn extract_backlog_status(line: &str) -> String {
