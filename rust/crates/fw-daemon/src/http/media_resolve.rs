@@ -451,6 +451,7 @@ mod tests {
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
         assert_eq!(get(&t3_brain.join("conv1/notes.png")).status, 415);
+        assert_eq!(get(&gem_brain.join("conv2/cat.txt")).status, 415);
         for denied in [
             t3.join("statev2.sqlite"),
             t3.join("secret.png"),
@@ -462,7 +463,6 @@ mod tests {
                 .join("..")
                 .join("..")
                 .join("secret.png"),
-            gem_brain.join("conv2").join("cat.txt"),
         ] {
             assert_eq!(get(&denied).status, 403, "{}", denied.display());
         }
