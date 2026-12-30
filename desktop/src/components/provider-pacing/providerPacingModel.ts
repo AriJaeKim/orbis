@@ -85,8 +85,8 @@ export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderP
   if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
   // The daemon accepts a wider range than the editor. Only validate limits
   // that this patch will write, so a saved alias limit cannot block a hold.
-  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 50 && reserve5hPct <= 99)) {
-    errors.push("5h reserve must be between 50% and 99%.");
+  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 0 && reserve5hPct <= 100)) {
+    errors.push("5h reserve must be between 0% and 100%.");
   }
   if (hardCapPct !== saved?.hardCapPct && !(hardCapPct >= 50 && hardCapPct <= 100)) {
     errors.push("Hard cap must be between 50% and 100%.");

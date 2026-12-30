@@ -230,6 +230,33 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     assert.equal(model.compute.docText, "Pressure warning");
   });
 
+  it("keeps quick buttons mounted on timestamp-only polls and refreshes approval badges", () => {
+    const { api, ctx, elements } = loadCockpit();
+    const root = elements.get("homeCockpit");
+    const approvals = () => collectByAttr(root, "data-home-nav").find((b) => b.getAttribute("data-home-nav") === "approvals");
+    api.render({});
+    const original = approvals();
+    assert.ok(original);
+    api.render({ generated_at: "2026-12-30T10:15:00Z" });
+    assert.equal(approvals(), original);
+    assert.equal(elements.get("homeCockpitUpdated").textContent, "Updated 10:15");
+    ctx.__fwHomeCockpitAux.approvals = { requests: [{ state: "waiting_for_input" }] };
+    api.render({});
+    assert.equal(approvals().children.at(-1).textContent, "1");
+  });
+
+  it("omits incomplete RAM figures and distinguishes missing prompts from zero", () => {
+    const { api, elements } = loadCockpit();
+    const model = api.buildModel({ hardware: { ram: { used_pct: 41, total_gb: 64 } } }, {}, true);
+    assert.equal(model.fleet.ramText, "41%");
+    for (const [data, tone] of [[{}, "unknown"], [{ active_prompts: [] }, "neutral"]]) {
+      api.render(data);
+      const rows = elements.get("homeCockpit").children[1].children.flatMap((card) => card.children);
+      const row = rows.find((node) => node.firstChild?.textContent === "Active prompts");
+      assert.ok(row.children[1].className.includes("is-" + tone));
+    }
+  });
+
   it("wires all 9 quick-access buttons to real navigation targets with zero dead links", () => {
     const { api, elements, calls } = loadCockpit();
     assert.deepEqual(

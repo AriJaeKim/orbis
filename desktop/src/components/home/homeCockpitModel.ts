@@ -308,7 +308,7 @@ export function mergePrGateSummary(
   const gateQueued = fromOrbis?.gateQueued ?? liveSupplement?.gateQueued ?? null;
   const gateFailed = fromOrbis?.gateFailed ?? liveSupplement?.gateFailed ?? null;
   const gateAvailable = fromOrbis?.gateAvailable ?? liveSupplement?.gateAvailable ?? null;
-  if (openPrCount === null && gateAvailable === null && gateRunning === null && gateQueued === null) return null;
+  if (openPrCount === null && gateAvailable === null && gateRunning === null && gateQueued === null && gateFailed === null) return null;
   return { openPrCount, gateRunning, gateQueued, gateFailed, gateAvailable };
 }
 

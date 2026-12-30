@@ -347,7 +347,7 @@
     return {
       providers,
       fleet: {
-        ramText: ramPct != null ? ramPct + "%" + (hw.ram.total_gb != null ? " (" + hw.ram.used_gb + "/" + hw.ram.total_gb + "G)" : "") : "Unknown",
+        ramText: ramPct != null ? ramPct + "%" + (hw.ram.used_gb != null && hw.ram.total_gb != null ? " (" + hw.ram.used_gb + "/" + hw.ram.total_gb + "G)" : "") : "Unknown",
         cpuText: cpuPct != null ? cpuPct + "%" : "Unknown", peersText, syncText: syncRaw ? (syncMap[syncRaw] || syncRaw) : "Unknown", tone: hostTone,
         peersTone: peerList ? (peersOnline > 0 ? "ok" : "unknown") : (tailNodes ? (tailOnline > 0 ? "ok" : "unknown") : "unknown"),
       },
@@ -392,6 +392,7 @@
     if (sub) head.append(fwHomeEl("span", "fw-hc-card-sub mono", sub));
     card.append(head, ...bodyNodes); return card;
   }
+  const homeCockpitFingerprints = new WeakMap();
   function renderHomeCockpit(data) {
     const root = $("homeCockpit");
     if (!root || state.tab !== "home") return;
@@ -401,6 +402,9 @@
       updated.textContent = fwDemoActive() ? "Demo mode" : liveFetchErr ? "Offline · retry pending"
         : (connected && data.generated_at ? "Updated " + fmtClockShort(data.generated_at) : "Waiting for live data");
     }
+    // The model includes the quick-access approval count. Keep the timestamp outside this check.
+    const fingerprint = JSON.stringify(model);
+    if (homeCockpitFingerprints.get(root) === fingerprint) return;
     const quickSec = fwHomeEl("section", "fw-hc-section"), quickGrid = fwHomeEl("div", "fw-hc-quick-grid");
     quickSec.setAttribute("aria-label", "Quick access");
     const quickItems = typeof HOME_QUICK_ACCESS !== "undefined" && Array.isArray(HOME_QUICK_ACCESS) ? HOME_QUICK_ACCESS : [];
@@ -429,7 +433,7 @@
         fwHomeRow("Peers", model.fleet.peersText, model.fleet.peersTone), fwHomeRow("Config sync", model.fleet.syncText, model.fleet.peersTone),
       ]),
       fwHomeCard("Workers & approvals", "Live", [
-        fwHomeRow("Active prompts", model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : "neutral"),
+        fwHomeRow("Active prompts", model.workers.promptsText, model.workers.activePrompts > 0 ? "accent" : (model.workers.activePrompts === 0 ? "neutral" : "unknown")),
         fwHomeRow("Delegates", model.workers.delegatesText, model.workers.delegates > 0 ? "accent" : (model.workers.delegates === 0 ? "neutral" : "unknown")),
         fwHomeRow("Pending approvals", model.workers.approvalsText, model.workers.approvals > 0 ? "warn" : (model.workers.approvals === 0 ? "ok" : "unknown")),
       ]),
@@ -443,6 +447,7 @@
       ]),
     );
     root.replaceChildren(quickSec, pulseGrid);
+    homeCockpitFingerprints.set(root, fingerprint);
   }
   async function fwHomeFetchJson(url) {
     const opts = { cache: "no-store", credentials: "same-origin" };

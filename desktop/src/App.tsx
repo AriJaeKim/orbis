@@ -127,6 +127,7 @@ export const VIEWS = DESTINATIONS;
 export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
+const HOME_COCKPIT_AUX_TTL_MS = 15_000;
 /// The polite live region that carries the data-source reason.
 const SOURCE_REASON_ID = "data-source-reason";
 /// Source badge text when the source was live but the connection runtime says the data is not fresh now.
@@ -194,6 +195,7 @@ export function App(
   // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
   const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const homeRequest = useRef<Promise<HomeCockpitSignals> | null>(null);
   const [homeSignals, setHomeSignals] = useState<HomeCockpitSignals | null>(null);
   const [panelNav, setPanelNav] = useState<{ panelId?: string; seq: number }>({ seq: 0 });
   const [fleetSectionNav, setFleetSectionNav] = useState<{ section: FleetSettingsSectionId; seq: number }>({ section: "all", seq: 0 });
@@ -530,17 +532,27 @@ export function App(
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
   useEffect(() => { // Refresh read-only Home cockpit signals on the shell's visible clock when Home is active.
     if (!live || view !== "overview" || prompter.open) {
-      if (!live) setHomeSignals(null);
+      if (!live) {
+        homeRequest.current = null;
+        setHomeSignals(null);
+      }
       return undefined;
     }
-    let current = true;
-    void loadHomeCockpitSignals({
+    if (homeSignals?.fetchedAtMs != null && now - homeSignals.fetchedAtMs < HOME_COCKPIT_AUX_TTL_MS) return;
+    // A poll can rerun this effect before the previous request settles.
+    if (homeRequest.current) return;
+    const request = loadHomeCockpitSignals({
       live,
       isTauri: isLiveTauri(),
       isBrowserDaemon: isBrowserDaemonActive(),
-    }).then((next) => { if (current) setHomeSignals(next); });
-    return () => { current = false; };
-  }, [live, view, prompter.open, now]);
+    });
+    homeRequest.current = request;
+    void request.then((next) => {
+      if (mounted.current && homeRequest.current === request) setHomeSignals(next);
+    }).finally(() => {
+      if (homeRequest.current === request) homeRequest.current = null;
+    });
+  }, [live, view, prompter.open, now, homeSignals]);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
   const visited = useRef({ prompter: false, workbench: false, subagents: false });

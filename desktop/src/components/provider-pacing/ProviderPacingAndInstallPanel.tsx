@@ -151,7 +151,7 @@ export function ProviderPacingAndInstallPanel({
                 </div>
               </div>
               <label>Keep free (5h) %
-                <input type="number" min={50} max={99} step="any"
+                <input type="number" min={0} max={100} step="any"
                   aria-describedby={reserveWarning ? reserveWarnId : undefined}
                   value={displayNumber(pacing.reserve5hPct)}
                   onChange={(event) => update({ reserve5hPct: event.currentTarget.valueAsNumber })} />

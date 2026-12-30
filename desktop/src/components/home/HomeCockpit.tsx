@@ -204,7 +204,7 @@ export function HomeCockpit({
                   const width = barWidth(pulse.weekPct);
                   const tone = toneForPace(pulse.paceKey);
                   return (
-                    <li key={pulse.source} className="stack" style={{ gap: 3 }}>
+                    <li key={pulse.source} className="stack home-pulse__provider">
                       <div className="home-pulse__row">
                         <strong>{pulse.name}</strong>
                         <span className="home-pulse__pill" data-tone={tone}>{pulse.paceLabel}</span>
