@@ -145,7 +145,10 @@ fn probe_idle_balance(mut cmd: Command, timeout: Duration) -> Option<f64> {
         .stderr(Stdio::null()); // Discard diagnostics without allocating a second pipe.
     let deadline = Instant::now() + timeout;
     let mut child = ChildGuard::spawn_in_tree(&mut cmd).ok()?;
-    let stdout = child.child_mut().stdout.take()?;
+    let Some(stdout) = child.child_mut().stdout.take() else {
+        child.kill_and_report();
+        return None;
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         // Never parse a truncated numeric prefix as an authoritative balance.
@@ -157,22 +160,31 @@ fn probe_idle_balance(mut cmd: Command, timeout: Duration) -> Option<f64> {
             let _ = tx.send(buf);
         }
     });
-    // ChildGuard kills the tree and reaps the child on timeout or poll failure.
-    while Instant::now() < deadline {
-        if let Some(status) = crate::runtime::interrupt::try_wait_exited(&mut child).ok()? {
-            if !status.success() {
-                return None;
-            }
-            drop(child);
-            // Even a descendant retaining stdout cannot extend the probe deadline.
-            let output = rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()?;
-            return output.trim().parse().ok();
-        }
-        thread::sleep(Duration::from_millis(PROCESS_POLL_INTERVAL_MS));
+    if !idle_probe_succeeded(&mut child, deadline) {
+        return None;
     }
-    None
+    drop(child);
+    // Even a descendant retaining stdout cannot extend the probe deadline.
+    let output = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    output.trim().parse().ok()
+}
+
+fn idle_probe_succeeded(child: &mut ChildGuard, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        match crate::runtime::interrupt::try_wait_exited(child) {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => thread::sleep(
+                Duration::from_millis(PROCESS_POLL_INTERVAL_MS)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(_) => break,
+        }
+    }
+    // Arm bounded Drop even if termination stalls while Clear Lock holds service locks.
+    child.kill_and_report();
+    false
 }
 
 impl ColabProcessRunner for StdColabProcessRunner {
@@ -496,6 +508,28 @@ fn idle_probe_times_out_and_terminates_hung_child() {
     assert!((timeout..Duration::from_secs(10)).contains(&start.elapsed()));
     let pid = fs::read_to_string(pid).unwrap().parse().unwrap();
     assert!(!crate::launcher_watch::is_process_alive(pid));
+}
+
+#[test]
+fn idle_probe_cleans_up_before_drop_on_timeout_and_restart() {
+    for interrupted in [false, true] {
+        let gate = crate::runtime::admission::AdmissionGate::default();
+        let _installed = crate::runtime::interrupt::install_scoped(&gate);
+        let mut cmd = test_python_command("import time; time.sleep(60)");
+        let mut child = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
+        let start = Instant::now();
+        let deadline = if interrupted {
+            gate.interrupt();
+            start + IDLE_PROBE_TIMEOUT
+        } else {
+            start
+        };
+        assert!(!idle_probe_succeeded(&mut child, deadline));
+        // Assert cleanup while the guard is still alive, so Drop cannot mask a missed kill.
+        assert!(child.child_mut().try_wait().unwrap().is_some());
+        drop(child);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }
 
 #[test]

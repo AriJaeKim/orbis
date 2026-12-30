@@ -337,6 +337,7 @@ pub(crate) fn clear_stale_locks(
     let mut errors = Vec::new();
     let mut managed = Vec::new();
     let mut receipts = Vec::new();
+    let mut needs_idle_probe = admission.is_some() || marker.is_some();
     for dir in warm_dirs(fw_dir) {
         storage::verify_dir_no_reparse(&dir).map_err(warm_state_error)?;
         if !dir.try_exists().map_err(warm_state_error)? {
@@ -389,6 +390,7 @@ pub(crate) fn clear_stale_locks(
         if let Some((mut doc, _)) = read_strict_json_object(&result).map_err(warm_state_error)?
             && doc.get("status").and_then(Value::as_str) == Some("unverified")
         {
+            needs_idle_probe = true;
             doc.insert("status".into(), Value::from("cleared"));
             updates.push((result, doc));
         }
@@ -398,13 +400,16 @@ pub(crate) fn clear_stale_locks(
         }
     }
     let mut checkpoints = Vec::new();
-    if admission.is_some() || !receipts.is_empty() {
-        let lock = admission.ok_or_else(conflict)?;
+    if !receipts.is_empty() && admission.is_none() {
+        return Err(conflict());
+    }
+    if needs_idle_probe {
         let balance = idle_balance()
             .filter(|b| b.is_finite() && *b >= 0.0)
             .ok_or_else(conflict)?;
         checkpoints = balance_updates(fw_dir, state_dir, balance)?;
         if !managed.is_empty() {
+            let lock = admission.ok_or_else(conflict)?;
             let (token, mut delta) =
                 pool_charge(fw_dir, lock, balance, &mut checkpoints).ok_or_else(conflict)?;
             // One shared account interval, as in pool.settle(). Attribute its full cost to
@@ -474,6 +479,9 @@ pub(crate) fn respond_colab_clear_lock(
         Err(err) => map_colab_error(err),
     }
 }
+
+#[cfg(test)]
+mod orphan_tests;
 
 #[cfg(test)]
 mod tests {
