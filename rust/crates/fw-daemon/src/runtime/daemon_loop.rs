@@ -122,15 +122,12 @@ where
             .phone_pwa
             .phone_pwa_enabled
             .then_some(&options.phone_pwa),
+        || {
+            // Finish the launch record before the descriptor advertises readiness.
+            let message = format!("started pid={}", std::process::id());
+            let _ = super::status::append_daemon_log(dir, log, &message);
+        },
     )?;
-    // Record launches without exposing the bearer or redirecting inherited stderr.
-    if let Ok((mut file, _)) = crate::storage::regular(
-        &dir.join(log),
-        std::fs::OpenOptions::new().create(true).append(true),
-    ) {
-        use std::io::Write;
-        let _ = writeln!(file, "{} started pid={}", Utc::now(), std::process::id());
-    }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());

@@ -236,7 +236,7 @@ pub(crate) fn run(
     let root = DemoRoot::create()?;
     let dir = root.0.join("daemon");
     let (api, http, _) =
-        Api::bind_with_listeners(&dir, "local-api.json", false, Some(options.http.port), None)?;
+        Api::bind_with_listeners(&dir, "local-api.json", false, Some(options.http.port), None, || {})?;
     let mut server = http
         .expect("requested HTTP listener")
         .with_environment(options.environment);

@@ -124,6 +124,8 @@ class HookLoopProofTests(unittest.TestCase):
         service, runtime = "schedules/service", "runtime/daemon_loop"
         ready = []
         result, reasons = self.classify("Curated loops", ready)
+        self.assertTrue(result)
+        self.assertEqual(set(result.values()), {reality.LIVE}, reasons)
         for item in (name, peer):
             self.assertEqual(result[item], reality.LIVE, reasons)
         for file, remove, reason in (
@@ -148,6 +150,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("schedules/service/worker", ".with_modular_choices(", "scheduler attachment"),
             ("schedules/service/worker", "worker_service.tick(", "scheduler attachment"),
             (service, "            dispatcher,", "scheduler attachment"),
+            (service, "catalog.loops.into_iter().enumerate()", "due collection"),
             (service, "!entry.opted_in || ", "due collection"),
             (service, "self.collect_due_catalog_loops(", "due collection"),
             (service, "runs.extend(loop_runs)", "due collection"),
@@ -162,6 +165,8 @@ class HookLoopProofTests(unittest.TestCase):
         ):
             with self.subTest(remove=remove):
                 replacement = "RecordOnlyDispatcher" if file == runtime else ""
+                if remove == "catalog.loops.into_iter().enumerate()":
+                    replacement = "catalog.loops.into_iter().take(0).enumerate()"
                 if remove == "AUDITOR_PROMPT,":
                     replacement = "POLYMATH_PROMPT,"
                 result, reasons = self.classify("Curated loops", [*ready, (file, remove, replacement)])
