@@ -170,7 +170,7 @@ it("reveals successive batches on scroll and reads only intersecting frames", as
   expect(read).not.toHaveBeenCalled();
   await act(async () => observed.get(group.children[8])!(true));
   await reveal();
-  expect(view.queryByRole("button")).toBeNull();
+  expect(view.queryByRole("button", { name: "Show more images" })).toBeNull();
   await act(async () => observed.get(group.children[16])!(true));
   expect(read.mock.calls).toEqual([
     [{ kind: "local", value: "output/8.png" }], [{ kind: "local", value: "output/16.png" }],
@@ -276,4 +276,25 @@ it("retries transient daemon image errors with bounded exponential backoff", asy
   await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
   expect(read).toHaveBeenCalledTimes(3);
   expect(view.getByRole("img").getAttribute("src")).toBe(png);
+});
+
+it("shows a gallery image that failed to load, retries it and still steps", async () => {
+  read.mockImplementation(async source => {
+    if (source.value.endsWith("b.png")) throw Object.assign(new Error("gone"), { http_status: 404 });
+    return png;
+  });
+  const { getByRole, findByRole, queryByRole } = render(
+    <TranscriptImages text={"![a](output/a.png)\n![b](output/b.png)\n![c](output/c.png)"} />);
+  fireEvent.click(await findByRole("button", { name: "Enlarge a.png" }));
+  fireEvent.click(getByRole("button", { name: "Next image" }));
+  expect((await findByRole("alert")).textContent).toContain("unavailable");
+  fireEvent.click(getByRole("button", { name: "Next image" }));
+  expect(getByRole("dialog", { name: "c.png" }).querySelector("img")).toBeTruthy();
+  expect(queryByRole("alert")).toBeNull();
+  fireEvent.click(getByRole("button", { name: "Previous image" }));
+  await findByRole("alert");
+  read.mockResolvedValue(png);
+  fireEvent.click(getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(getByRole("dialog", { name: "b.png" }).querySelector("img")).toBeTruthy());
+  expect(queryByRole("alert")).toBeNull();
 });

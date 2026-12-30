@@ -108,6 +108,7 @@ import {
   AddProviderModal, NewProjectModal, preloadNewProject, BurnModeModelsCard, ColabControlsCard, ProvidersPacing,
   FleetSettingsView, SafetySettingsView,
 } from "./lazyPanels";
+import { LinkHost } from "./components/LinkHost";
 import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
@@ -1510,6 +1511,7 @@ export function App(
           </Suspense>
         </PanelErrorBoundary>
       )}
+      <LinkHost />
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}

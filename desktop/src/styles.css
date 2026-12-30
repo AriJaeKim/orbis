@@ -448,6 +448,15 @@ textarea.token { width: 100%; box-sizing: border-box; resize: vertical; margin-t
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.fw-rt-link-app {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
 .fw-rt-link:hover { color: var(--info); }
 .fw-rt-h1, .fw-rt-h2, .fw-rt-h3 {
   color: var(--text);

@@ -20,7 +20,7 @@ it("validates the entire batch before reading or uploading and allows the exact 
   await expect(uploadComposerFiles([...eight, png()])).rejects.toThrow("8 files");
   await expect(uploadComposerFiles([png(), tooBig])).rejects.toThrow("12 MiB");
   await expect(uploadComposerFiles([new File([], "empty.jpg")])).rejects.toThrow("nonempty");
-  await expect(uploadComposerFiles([new File(["a"], "bad.png", { type: "image/svg+xml" })])).rejects.toThrow("Unsupported");
+  await expect(uploadComposerFiles([new File(["a"], "bad.tiff", { type: "image/tiff" })])).rejects.toThrow("Unsupported");
   await expect(uploadComposerFiles([new File(["a"], "unknown.bin")])).rejects.toThrow("Unsupported");
   expect(upload).not.toHaveBeenCalled();
 });

@@ -36,8 +36,16 @@ TEST_SUFFIXES = ('.test.ts', '.test.tsx')
 
 # Hosts a URL may name: the machine itself and Tauri's own IPC / asset origins.
 LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '[::1]', 'ipc.localhost', 'tauri.localhost', 'asset.localhost'})
+# The private media protocol, which only loads pictures, video and audio: allowed in these CSP directives and in the one
+# web module that builds the element URL, never as a general local host.
+MEDIA_PROTOCOL_SOURCES = frozenset({'orbis-media:', 'http://orbis-media.localhost'})
+MEDIA_PROTOCOL_DIRECTIVES = ('img-src', 'media-src')
+MEDIA_URL_TS = os.path.join(WEB_SRC, 'daemonMedia.ts')
 # CSP source keywords and local schemes the window may use.
 CSP_LOCAL_SOURCES = frozenset({"'self'", "'none'", 'data:', 'ipc:', 'asset:', 'tauri:', 'blob:'})
+# The one inline script allowed by hash, in script-src only: PREVIEW_LINK_SCRIPT, which reports web links clicked in a
+# sandboxed HTML preview. desktop/src/previewSandbox.test.ts checks that the hash is that script's.
+CSP_PREVIEW_LINK_HASH = "'sha256-QJkf3fG1rzCkFINDti6IdPCKsL/PQP8lVcxRCo6z0Ds='"
 CSP_FORBIDDEN_TOKENS = ("'unsafe-eval'", "'wasm-unsafe-eval'", "'unsafe-hashes'", '*')
 # Directives that load code or send data; every source in them must be local.
 CSP_STRICT_DIRECTIVES = ('default-src', 'script-src', 'script-src-elem', 'script-src-attr', 'connect-src',
@@ -225,6 +233,14 @@ def csp_directives(csp):
     return out
 
 
+def without_media_sources(csp):
+    """The CSP with the media protocol dropped from the only directives that may name it."""
+    return '; '.join(
+        ' '.join([name] + [v for v in values
+                           if name not in MEDIA_PROTOCOL_DIRECTIVES or v not in MEDIA_PROTOCOL_SOURCES])
+        for name, values in csp_directives(csp).items())
+
+
 def is_local_csp_source(source):
     if source.lower() in CSP_LOCAL_SOURCES:
         return True
@@ -350,6 +366,12 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(is_local_csp_source('https://cdn.example.com'))
         self.assertFalse(is_local_csp_source('https:'))
         self.assertFalse(is_local_csp_source('*.example.com'))
+        self.assertFalse(is_local_csp_source('http://orbis-media.localhost'))
+
+    def test_media_protocol_is_dropped_only_from_media_directives(self):
+        source = 'http://orbis-media.localhost'
+        csp = without_media_sources(f"img-src 'self' {source}; media-src {source}; connect-src {source}")
+        self.assertEqual(csp, f"img-src 'self'; media-src; connect-src {source}")
 
 
 class TauriConfigTests(unittest.TestCase):
@@ -381,8 +403,15 @@ class TauriConfigTests(unittest.TestCase):
         directives = csp_directives(self.csp)
         for name in CSP_STRICT_DIRECTIVES:
             for source in directives.get(name, []):
+                if name == 'script-src' and source == CSP_PREVIEW_LINK_HASH:
+                    continue
                 self.assertTrue(is_local_csp_source(source), f'{name} allows non-local source {source}')
         self.assertNotIn("'unsafe-inline'", directives.get('script-src', directives['default-src']))
+
+    def test_media_protocol_is_scoped_to_images_and_media(self):
+        for name, values in csp_directives(self.csp).items():
+            if name not in MEDIA_PROTOCOL_DIRECTIVES:
+                self.assertFalse(MEDIA_PROTOCOL_SOURCES.intersection(values), f'{name} names the media protocol')
 
     def test_no_dangerous_csp_or_ipc_overrides(self):
         security = self.conf.get('app', {}).get('security', {})
@@ -400,7 +429,8 @@ class TauriConfigTests(unittest.TestCase):
     def test_no_external_urls_anywhere_in_config(self):
         # `$schema` is editor metadata the app never loads; every other value must stay local.
         self.assertEqual(self.conf.get('$schema'), TAURI_SCHEMA_URL)
-        runtime = {k: v for k, v in self.conf.items() if k != '$schema'}
+        runtime = json.loads(json.dumps({k: v for k, v in self.conf.items() if k != '$schema'}))
+        runtime['app']['security']['csp'] = without_media_sources(self.csp)
         self.assertEqual(external_hosts(json.dumps(runtime)), [], 'tauri.conf.json names a non-local URL')
 
     def test_no_updater_telemetry_or_export_markers(self):
@@ -519,6 +549,8 @@ class ShellSourceHygieneTests(unittest.TestCase):
     def test_web_production_code_names_no_external_url(self):
         for path in self.web_files:
             keep, _ = strip_source(read(path), rust=False)
+            if path == MEDIA_URL_TS:
+                keep = keep.replace('"http://orbis-media.localhost"', '""')
             self.assertEqual(external_hosts(keep), [], f'{rel(path)} names a non-local URL')
         self.assertEqual(external_hosts(read(INDEX_HTML)), [], 'index.html names a non-local URL')
 

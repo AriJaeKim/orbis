@@ -19,7 +19,7 @@ export function isChildLinkId(id: string): boolean {
 }
 
 // Match t3_chat::valid, preserving literal %3A in imported IDs.
-function validT3Link(id: string): boolean {
+export function validT3Link(id: string): boolean {
   if (!id.startsWith("t3:")) return false;
   const raw = id.slice(3);
   return raw.length <= 256 && !raw.includes("..") && /^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(raw.replaceAll("%3A", ":"));

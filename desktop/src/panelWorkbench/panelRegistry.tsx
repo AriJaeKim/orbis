@@ -128,6 +128,11 @@ export const WORKBENCH_GROUPS = [
 
 export type WorkbenchGroupId = typeof WORKBENCH_GROUPS[number]["id"];
 
+export interface WorkbenchPanelProps {
+  /// The item a link named, for panels that list items.
+  itemId?: string;
+}
+
 export interface WorkbenchPanelDef {
   id: string;
   label: string;
@@ -136,7 +141,7 @@ export interface WorkbenchPanelDef {
   summary: string;
   /// Honest caveat shown above the panel when it renders simulated or draft-only content.
   notice?: string;
-  Component: ComponentType;
+  Component: ComponentType<WorkbenchPanelProps>;
   preload: () => void;
 }
 
@@ -215,7 +220,7 @@ function def(
   label: string,
   group: WorkbenchGroupId,
   summary: string,
-  load: () => Promise<{ default: ComponentType }>,
+  load: () => Promise<{ default: ComponentType<WorkbenchPanelProps> }>,
   notice?: string,
 ): WorkbenchPanelDef {
   const { Panel, preload } = lazyPanel(load);
@@ -372,11 +377,11 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
   def("queue-bookmarks", "Queue and bookmarks", "general", "Queued work and bookmarked verdicts by track.",
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
-        default: () => <LiveFeed source="Work queue and bookmarks" load={loadQueue}
+        default: ({ itemId }: WorkbenchPanelProps) => <LiveFeed source="Work queue and bookmarks" load={loadQueue}
           render={(feed, reload, _rev, refreshRev) => feed === null
             ? <p className="muted" role="status" data-testid="queue-feed-unavailable">Work queue or bookmarks unavailable.</p>
             : <BookmarkEditor key={refreshRev} feed={feed}>{bookmarks =>
-              <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks}
+              <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks} initialItemId={itemId}
                 onForceRelease={id => forceReleaseBacklog(id).then(reload)} />}</BookmarkEditor>} />,
       }))),
   def("connectors", "Connectors", "integrations", "Outbound connector configuration with secret-free apply.",
@@ -485,9 +490,9 @@ export const WORKBENCH_CONSOLIDATED: readonly { component: string; reachableVia:
 ];
 
 /// Renders the selected registry entry. The workbench mounts panels only through this host.
-export function WorkbenchPanelHost({ panel }: { panel: WorkbenchPanelDef }) {
+export function WorkbenchPanelHost({ panel, itemId }: { panel: WorkbenchPanelDef } & WorkbenchPanelProps) {
   const Selected = panel.Component;
-  return <Selected />;
+  return <Selected itemId={itemId} />;
 }
 
 export function findWorkbenchPanel(id: string): WorkbenchPanelDef | undefined {

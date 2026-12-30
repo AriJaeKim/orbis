@@ -1,5 +1,9 @@
+import { invoke } from "@tauri-apps/api/core";
+import { isLiveTauri } from "./api";
+import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "./browserDaemonTransport";
 import { V1_ROUTES } from "./generated/v1-client";
 import { isObj } from "./daemonValues";
+import { MAX_PREVIEW_CHARS } from "./previewSandbox";
 
 export interface UploadedAttachment {
   upload_id: string;
@@ -24,7 +28,8 @@ const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp)$/i;
 const RASTER_MIME = /^image\/(?:png|jpeg|gif|webp)$/;
 const OTHER_UPLOAD_MIMES = new Set([
   "video/mp4", "video/webm", "video/quicktime", "application/pdf", "application/json",
-  "application/zip", "text/plain", "text/markdown", "text/csv",
+  "application/zip", "text/plain", "text/markdown", "text/csv", "image/svg+xml",
+  "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg", "audio/mp4", "audio/m4a", "audio/x-m4a",
 ]);
 const MAX_DISPLAY_NAME_CHARS = 120;
 
@@ -44,8 +49,8 @@ export function uploadReceipt(raw: unknown): UploadedAttachment {
   return { upload_id, name, mime, bytes };
 }
 
-function validLocalPath(value: string): boolean {
-  if (!value || value.length > MAX_PATH_LENGTH || value !== value.trim() || !IMAGE_EXT.test(value)
+function validLocalPath(value: string, extension: RegExp = IMAGE_EXT): boolean {
+  if (!value || value.length > MAX_PATH_LENGTH || value !== value.trim() || !extension.test(value)
     || /[\x00-\x1f\x7f?#]|%[a-f0-9]{2}/i.test(value)) return false;
   const path = value.replace(/\\/g, "/");
   if (path.startsWith(MANAGED_UPLOAD_PREFIX)) return isUploadId(path.slice(MANAGED_UPLOAD_PREFIX.length));
@@ -129,4 +134,164 @@ export async function readRasterResponse(response: Response, timeoutMs: number):
     clearTimeout(timer);
     void reader.cancel().catch(() => {});
   }
+}
+
+export type MediaKind = "image" | "svg" | "video" | "audio" | "pdf" | "html" | "document";
+
+const KIND_EXT: ReadonlyArray<readonly [MediaKind, RegExp]> = [
+  ["image", IMAGE_EXT], ["svg", /\.svg$/i], ["video", /\.(?:mp4|m4v|mov|webm)$/i],
+  ["audio", /\.(?:mp3|wav|ogg|oga|opus|m4a)$/i], ["pdf", /\.pdf$/i], ["html", /\.html?$/i],
+  ["document", /\.(?:md|markdown|csv|tsv|json|diff|patch)$/i],
+];
+
+export function mediaKindOf(path: string): MediaKind | null {
+  return KIND_EXT.find(([, extension]) => extension.test(path))?.[0] ?? null;
+}
+
+/** Shape check for any local file reference. The daemon still applies the file policy. */
+export function isLocalReference(value: string): boolean {
+  return validLocalPath(value, /[^/\\]$/);
+}
+
+function invalidReference(): never {
+  throw { code: "invalid_input", next_action: "configure", message: "Invalid daemon media reference." };
+}
+
+function checkedMedia({ kind, value }: DaemonImageSource): DaemonImageSource {
+  const media = kind === "local" && validLocalPath(value, /\.[a-z0-9]+$/i)
+    && !["html", "document", null].includes(mediaKindOf(value));
+  if (!media && !(kind === "t3" && T3_ID.test(value))) invalidReference();
+  return { kind, value };
+}
+
+const inBrowser = () => shouldUseBrowserDaemonTransport(isLiveTauri());
+
+/**
+ * The URL an <img>, <video> or <audio> element loads. In the desktop app the
+ * orbis-media protocol adds the bearer token in Rust; the page never holds it.
+ */
+export function orbisMediaUrl(source: DaemonImageSource): string {
+  const { kind, value } = checkedMedia(source);
+  if (inBrowser()) return imageOrMediaRoute(kind, value);
+  // WebView2 and Android serve custom schemes from an http://<scheme>.localhost origin.
+  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+  const base = /Windows|Android/.test(agent) ? "http://orbis-media.localhost" : "orbis-media://localhost";
+  return base + (kind === "t3" ? "/t3/" + value : "/local?path=" + encodeURIComponent(value));
+}
+
+function imageOrMediaRoute(kind: DaemonImageSource["kind"], value: string): string {
+  if (kind === "t3") return V1_ROUTES.getIntegrationsT3AttachmentsId.replace("{id}", value);
+  return V1_ROUTES.getMediaLocal + "?path=" + encodeURIComponent(value);
+}
+
+export interface MediaProbe {
+  kind: string;
+  mime: string;
+  bytes: number;
+  filename: string;
+  previewable: boolean;
+  width?: number;
+  height?: number;
+  duration_ms?: number;
+  page_count?: number;
+  refusal_reason?: string;
+}
+
+function parseProbe(raw: unknown): MediaProbe {
+  if (!isObj(raw) || raw.ok !== true || typeof raw.kind !== "string" || typeof raw.mime !== "string"
+    || typeof raw.bytes !== "number" || typeof raw.filename !== "string") {
+    throw { code: "malformed_response", next_action: "check_status", message: "Invalid media probe response." };
+  }
+  return raw as unknown as MediaProbe;
+}
+
+export async function probeDaemonMedia(path: string): Promise<MediaProbe> {
+  if (!isLocalReference(path)) invalidReference();
+  if (!inBrowser()) return parseProbe(await invoke<unknown>("daemon_probe_media", { value: path }));
+  return parseProbe(await browserDaemonFetchJson({
+    method: "GET", path: V1_ROUTES.getMediaProbe + "?path=" + encodeURIComponent(path),
+  }));
+}
+
+/** Returns the HTML source only; the caller wraps it in the desktop sandbox policy. */
+export async function prepareHtmlPreview(input: { html?: string; path?: string; title?: string }): Promise<string> {
+  const { html, path, title } = input;
+  if (html === undefined && (!path || !isLocalReference(path) || mediaKindOf(path) !== "html")) invalidReference();
+  if (html !== undefined && new TextEncoder().encode(html).length > MAX_PREVIEW_CHARS) {
+    throw { code: "invalid_input", http_status: 413, message: "Inline HTML is too large." };
+  }
+  const body = html === undefined ? { path, title } : { html, title };
+  const raw: unknown = inBrowser()
+    ? await browserDaemonFetchJson({ method: "POST", path: V1_ROUTES.postPreviewHtmlPrepare, body })
+    : await invoke<unknown>("daemon_prepare_html_preview", body);
+  if (!isObj(raw) || raw.ok !== true || typeof raw.source !== "string" || raw.sandbox !== "allow-scripts") {
+    throw { code: "malformed_response", next_action: "check_status", message: "Invalid HTML preview response." };
+  }
+  return raw.source;
+}
+
+function clickDownload(href: string, name: string): void {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name;
+  link.rel = "noopener";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+export interface WorkspaceFile {
+  content: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+/** Text of a workspace file, redacted and size-bounded by the daemon. */
+export async function readWorkspaceFile(value: string): Promise<WorkspaceFile> {
+  if (!isLocalReference(value) || value.replace(/\\/g, "/").startsWith(MANAGED_UPLOAD_PREFIX)) invalidReference();
+  let raw: unknown;
+  if (inBrowser()) {
+    const workspace = /^workspace:\/\/([^/]+)\/(.+)$/i.exec(value);
+    const query = "root=" + encodeURIComponent(workspace?.[1] ?? "") + "&path=" + encodeURIComponent(workspace?.[2] ?? value);
+    raw = await browserDaemonFetchJson({ method: "GET", path: API_VERSION + "/workspace/file?" + query });
+  } else {
+    raw = await invoke<unknown>("daemon_read_workspace_file", { value });
+  }
+  if (!isObj(raw) || raw.ok !== true || typeof raw.content !== "string") {
+    throw { code: "malformed_response", next_action: "check_status", message: "Invalid workspace file response." };
+  }
+  return { content: raw.content, binary: raw.binary === true, truncated: raw.truncated === true };
+}
+
+export const canOpenMedia = () => !inBrowser();
+
+/** Desktop only: save a PDF to Downloads and hand it to the system viewer. */
+export async function openDaemonPdf(path: string): Promise<string> {
+  const { kind, value } = checkedMedia({ kind: "local", value: path });
+  const name = await invoke<string>("daemon_download_media", { kind, value, open: true });
+  return "Opened " + name;
+}
+
+/** Returns a short status line for the control that asked. */
+export async function downloadDaemonMedia(source: DaemonImageSource): Promise<string> {
+  const { kind, value } = checkedMedia(source);
+  if (!inBrowser()) {
+    const name = await invoke<string>("daemon_download_media", { kind, value });
+    return "Saved " + name + " to Downloads";
+  }
+  const route = imageOrMediaRoute(kind, value);
+  clickDownload(kind === "local" ? route + "&download=1" : route, value.split(/[/\\]/).pop() || "download");
+  return "Download started";
+}
+
+/** Save text the page already holds, such as an inline HTML or CSV block. */
+export function saveTextFile(name: string, text: string, mime: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+  clickDownload(url, name);
+  // The click only queues the download; revoking at once can cancel it.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function isSvgMarkup(text: string): boolean {
+  return /^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--(?:[^-]|-(?!->))*-->\s*)*(?:<!doctype\s+svg[^>]*>\s*)?<svg[\s>/]/i.test(text);
 }
