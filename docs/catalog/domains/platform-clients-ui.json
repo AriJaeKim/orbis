@@ -290,6 +290,54 @@
           "<ArtifactCard"
         ]
       ]
+    },
+    {
+      "id": "desktop-home-cockpit",
+      "status": "Live & Wired",
+      "summary": "**Desktop Home cockpit & 1-click quick access** · {status}. [HomeCockpit](../desktop/src/components/home/HomeCockpit.tsx) renders a high-signal desktop Home overview with live host load, PR gate, local LLM and pacing cards plus 1-click navigation into workbench panels and settings while preserving mount state across Home transitions.",
+      "title": "Desktop Home cockpit & 1-click quick access",
+      "wiring_checks": [
+        [
+          "desktop/src/App.tsx",
+          "loadHomeCockpitSignals({"
+        ],
+        [
+          "desktop/src/App.tsx",
+          "onHomeNavigate={handleHomeNavigate}"
+        ],
+        [
+          "desktop/src/components/home/HomeCockpit.tsx",
+          "export function HomeCockpit({"
+        ],
+        [
+          "desktop/src/components/home/homeCockpitModel.ts",
+          "export function parseDoctorLoad("
+        ],
+        [
+          "desktop/src/components/home/homeCockpitModel.ts",
+          "export function parseOrbisPrGate("
+        ]
+      ]
+    },
+    {
+      "id": "theme-derived-ui-styles",
+      "status": "Live & Wired",
+      "summary": "**Theme-derived UI styles** · {status}. Both [Desktop](../desktop/src/components/glass-theme/interfaceStyle.ts) and [Web](../web/assets/bundles/dashboard/14-apply-theme-palette-vars.js) derive all four interface styles from the active theme palette so switching UI style preserves the selected theme colors and surface tokens.",
+      "title": "Theme-derived UI styles",
+      "wiring_checks": [
+        [
+          "desktop/src/components/glass-theme/interfaceStyle.ts",
+          "export function applyInterfaceStyle("
+        ],
+        [
+          "desktop/src/components/glass-theme/interfaceStyle.ts",
+          "export async function saveInterfaceStyle("
+        ],
+        [
+          "web/assets/bundles/dashboard/14-apply-theme-palette-vars.js",
+          "function applyThemePaletteVars(themeObj)"
+        ]
+      ]
     }
   ],
   "order": 40,

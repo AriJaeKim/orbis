@@ -172,6 +172,42 @@
           "forceReleaseBacklog(id)"
         ]
       ]
+    },
+    {
+      "id": "backlog-proposal-review",
+      "status": "Live & Wired",
+      "summary": "**Research proposal review before runnable backlog** · {status}. `POST /v1/backlog/propose` stages incoming proposals with status `proposed` and deduplicates existing entries; proposals stay out of runnable claims and project queues until reviewed via `POST /v1/backlog/{id}/promote` or `POST /v1/backlog/{id}/dismiss` in [backlog intake](../rust/crates/fw-daemon/src/backlog/intake.rs) and the [Backlog panel](../web/assets/backlog_panel.js).",
+      "title": "Research proposal review before runnable backlog",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.propose(proposal)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.promote(id, change)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.dismiss(id, change)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/intake.rs",
+          "pub(super) fn propose("
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(root + \"/propose\""
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(path + \"/promote\""
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(path + \"/dismiss\""
+        ]
+      ]
     }
   ],
   "order": 30,
