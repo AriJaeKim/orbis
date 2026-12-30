@@ -25,6 +25,8 @@ function loadVisualHelpers(w) {
     .replace("window.__fwIsSafeMediaUrl = isSafeMediaUrl;", "")
     .replace("window.__fwIsValidThreadLinkId = isValidThreadLinkId;", "");
   w.eval(slice);
+  w.routes = { V1_ROUTES: { postPreviewHtmlPrepare: "/v1/preview/html/prepare" } };
+  w.eval(read("assets/html_preview_card.js").replace('import("./generated/v1-routes.js")', "window.routes"));
 }
 
 test("extractVisualSpec parses html_render/html_preview payloads and clamps height", (t) => {
@@ -89,7 +91,7 @@ test("createSandboxedVisualCardEl enforces sandbox=allow-scripts without allow-s
   assert.equal(iframe.style.height, "410px");
   assert.equal(calls.length, 1);
 
-  const hugeCard = w.__fwCreateSandboxedVisualCardEl({ title: "Too Big", html: "<div>" + "a".repeat(512 * 1024 + 64) + "</div>" });
+  const hugeCard = w.__fwCreateSandboxedVisualCardEl({ title: "Too Big", html: "<div>" + "a".repeat(2 * 1024 * 1024 + 64) + "</div>" });
   await tick();
   assert.equal(calls.length, 1);
   assert.equal(hugeCard.querySelector(".fw-visual-iframe").hidden, true);
@@ -98,7 +100,7 @@ test("createSandboxedVisualCardEl enforces sandbox=allow-scripts without allow-s
 test("visual source toggle switches between sandboxed iframe and raw source", async (t) => {
   const w = dom(t);
   loadVisualHelpers(w);
-  w.fetch = async () => reply({ ok: true, schema_version: 1 });
+  w.fetch = async () => reply({ ok: true, sandbox: "allow-scripts", srcdoc: w.__fwBuildSandboxedSrcdoc("<p>ok</p>") });
   w.eval(read("assets/t3_visuals_and_secrets.js"));
   const card = w.__fwCreateSandboxedVisualCardEl({ title: "Toggle Test", html: "<div>ok</div>" });
   w.document.body.appendChild(card);
@@ -122,13 +124,13 @@ test("dashboard uses prepared HTML only under the fixed sandbox", async (t) => {
   let sandbox = "allow-scripts";
   w.fwPrivateFetch = async (url, options) => {
     calls.push([url, options.method, JSON.parse(options.body)]);
-    return reply({ ok: true, sandbox, srcdoc: "<html>locked</html>" });
+    return reply({ ok: true, sandbox, srcdoc: w.__fwBuildSandboxedSrcdoc("<html>locked</html>") });
   };
   const spec = { title: "Demo", html: "<html>original</html>" };
   const card = w.__fwCreateSandboxedVisualCardEl(spec);
   await tick();
   assert.deepEqual(calls, [["/prepare", "POST", spec]]);
-  assert.equal(card.querySelector("iframe").srcdoc, "<html>locked</html>");
+  assert.equal(card.querySelector("iframe").srcdoc, w.__fwBuildSandboxedSrcdoc("<html>locked</html>"));
   assert.equal(card.querySelector("code").textContent, spec.html);
   sandbox = "allow-scripts allow-same-origin";
   const refused = w.__fwCreateSandboxedVisualCardEl(spec);
