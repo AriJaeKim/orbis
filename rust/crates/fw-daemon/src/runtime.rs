@@ -51,6 +51,12 @@ use std::{
     time::Duration,
 };
 
+pub(crate) const HYGIENE_SIGNALS: crate::build_hygiene::StopSignals =
+    crate::build_hygiene::StopSignals {
+        estop: crate::estop::active,
+        shutdown: shutdown_requested,
+    };
+
 /// Process exit code when `--run` finds another live daemon holding `daemon.lock`
 /// (BSD `EX_TEMPFAIL`), so Task Scheduler and watchdogs can tell "already running"
 /// from a crash loop. Success stays 0 and every error stays 1.

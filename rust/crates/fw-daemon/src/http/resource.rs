@@ -109,6 +109,7 @@ pub(super) enum Resource<'a> {
     DelegateCancel(&'a str),
     DelegateLogs(&'a str),
     Verify,
+    HygieneStatus, HygieneRun, HygieneConfig,
     WorktreePrune,
     Worktrees,
     Worktree(&'a str),

@@ -309,6 +309,7 @@ impl LoopbackServer {
         if self.token.is_some() && let Some(b) = &self.workload_balancer {
             crate::t3_handoff::start(Arc::downgrade(b), services.clone());
         }
+        self.worktree_activity = services.worktree_activity.clone();
         self.live_services = Some(services);
         self
     }

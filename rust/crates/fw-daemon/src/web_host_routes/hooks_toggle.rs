@@ -511,6 +511,7 @@ pub(crate) fn respond_hooks_config(
         | "rag_inject"
         | "lesson_prompt_inject"
         | "handoff_snapshot"
+        | "post_build_hygiene"
         | "child_checkpoint" => None,
         _ => return error(400, "invalid_hook"),
     };

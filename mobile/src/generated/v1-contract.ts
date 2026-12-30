@@ -372,7 +372,7 @@ export type V1Requests = {
   postTokenEfficiencyApply: EfficiencyApply;
   postTokenEfficiencyRollback: EfficiencyRollback;
   putTracesPolicy: TraceRetentionPolicy;
-};
+} & import("./v1-onboarding").HygieneV1Requests;
 
 export type V1Responses = {
   getAnalyticsDigestWeekly: string;
@@ -495,4 +495,4 @@ export type V1Responses = {
   getTracesId: TraceDetailResponse;
   getTurnsEvents: TurnEventsResponse;
   getTurnsSettlement: TurnSettlementResponse;
-};
+} & import("./v1-onboarding").HygieneV1Responses;

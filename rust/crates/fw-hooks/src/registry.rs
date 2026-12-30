@@ -5,6 +5,7 @@
 //! written by `fleet-watch hooks install` is always read back by the shim it targets.
 
 use crate::{
+    post_build_hygiene,
     child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
     surgical_read_guard, write_security_scan,
 };
@@ -292,7 +293,7 @@ const fn independent(
 }
 
 /// Number of shim modes that `fleet-watch hooks install` can register.
-pub const HOOK_MODE_COUNT: usize = 14;
+pub const HOOK_MODE_COUNT: usize = 15;
 
 /// Every shim mode, guards first (Safety tab order), then independent hooks.
 pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
@@ -356,6 +357,16 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
         ConfigSource::SkillState,
         &[PRE_TOOL_USE],
     ),
+    HookMode {
+        required_event: Some(POST_TOOL_USE),
+        ..independent(
+            post_build_hygiene::MODULE_NAME,
+            "Post-build cleanup",
+            "Requests an idle worktree and Rust cache sweep after builds",
+            ConfigSource::OptIn,
+            &[POST_TOOL_USE],
+        )
+    },
     independent(
         rag_inject::MODULE_NAME,
         "RAG Inject",

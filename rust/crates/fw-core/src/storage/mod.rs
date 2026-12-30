@@ -332,6 +332,14 @@ impl VerifiedDir {
     pub fn dir_id(&self) -> io::Result<(u64, u64)> {
         platform::id(&self.handle, true)
     }
+    /// Move a child without replacing a concurrently created destination.
+    #[cfg(unix)]
+    pub(crate) fn rename_exclusive(&self, from: &str, to: &str) -> io::Result<()> {
+        component(from)?;
+        component(to)?;
+        platform::restore_staged(&self.handle, from, to)
+    }
+
     /// Open immediate subdirectory `name` relative to this directory handle without
     /// following symlinks or reparse points.
     pub fn open_subdir(&self, name: &str) -> io::Result<Self> {

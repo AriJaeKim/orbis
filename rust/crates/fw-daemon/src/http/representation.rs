@@ -162,6 +162,7 @@ pub(super) fn representation_for(
         | Resource::DelegateCancel(_)
         | Resource::DelegateLogs(_)
         | Resource::Verify
+        | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
         | Resource::WorktreePrune
         | Resource::Worktrees
         | Resource::Worktree(_)

@@ -109,10 +109,10 @@ function fakeDoc() {
 }
 const find = (node, pred, out = []) => { if (pred(node)) out.push(node); (node.children || []).forEach(c => find(c, pred, out)); return out; };
 
-// ---------- 14 hook modes ----------
-test("resolveHookModes renders all 14 modes instead of the 3-guard filter", () => {
+// ---------- 15 hook modes ----------
+test("resolveHookModes renders all 15 modes instead of the 3-guard filter", () => {
   const rows = mod.resolveHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: k === "guard_paths" })) });
-  assert.equal(mod.HOOK_MODES.length, 14);
+  assert.equal(mod.HOOK_MODES.length, 15);
   assert.deepEqual(rows.map(r => r.key), mod.HOOK_MODES.map(m => m.key));
   const editable = rows.filter(r => r.editable).map(r => r.key);
   assert.deepEqual(editable, GUARD_KEYS);
@@ -124,7 +124,7 @@ test("resolveHookModes renders all 14 modes instead of the 3-guard filter", () =
     assert.ok([mod.CAP_SELF_OPT_IN, mod.CAP_CLIENT_INSTALL].includes(r.capability));
     assert.equal(r.note, mod.CAPABILITY_NOTES[r.capability]);
   }
-  assert.deepEqual(rows.filter(r => r.capability === mod.CAP_SELF_OPT_IN).map(r => r.key), ["handoff_snapshot", "child_checkpoint", "lesson_prompt_inject"]);
+  assert.deepEqual(rows.filter(r => r.capability === mod.CAP_SELF_OPT_IN).map(r => r.key), ["handoff_snapshot", "child_checkpoint", "lesson_prompt_inject", "post_build_hygiene"]);
   assert.equal(rows.find(r => r.key === "handoff_snapshot").event, "Stop, PreCompact, PostToolUse, SessionStart");
   assert.equal(rows.filter(r => r.capability === mod.CAP_CLIENT_INSTALL).length, 5);
 });
@@ -137,19 +137,19 @@ test("server capability fields override the static table and extra modules are k
   ] });
   assert.equal(rows.find(r => r.key === "handoff_snapshot").editable, true);
   assert.equal(rows.find(r => r.key === "guard_paths").editable, false);
-  assert.equal(rows.length, 15);
-  assert.equal(rows[14].label, "Future Guard");
+  assert.equal(rows.length, mod.HOOK_MODES.length + 1);
+  assert.equal(rows.at(-1).label, "Future Guard");
 });
 
 test("unavailable hook report leaves every mode read-only and unknown", () => {
   for (const report of [null, { available: false }, { available: true }]) {
     const rows = mod.resolveHookModes(report);
-    assert.equal(rows.length, 14);
+    assert.equal(rows.length, 15);
     assert.ok(rows.every(r => !r.editable && r.enabled === null));
   }
 });
 
-test("setHookMode toggles each daemon guard and refuses the other 8 modes without a request", async () => {
+test("setHookMode toggles each daemon guard and refuses the other modes without a request", async () => {
   const srv = createServer();
   const c = mod.createController({ fetch: srv.fetch });
   c.loadHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: false })) });
@@ -165,7 +165,7 @@ test("setHookMode toggles each daemon guard and refuses the other 8 modes withou
   }
   assert.equal((await c.setHookMode("nope", true)).error, "unknown_hook_mode");
   assert.equal(srv.calls.length, before);
-  assert.equal(c.state.hookRows.length, 14, "server reply re-resolves all 14 modes");
+  assert.equal(c.state.hookRows.length, 15, "server reply re-resolves all 15 modes");
 });
 
 test("failed hook mode write rolls back the optimistic switch", async () => {
@@ -187,14 +187,14 @@ test("renderHookModes draws switches for togglable modes and states for the rest
   const toggled = [];
   const rows = mod.resolveHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: true })) });
   mod.renderHookModes(doc, doc.host, rows, (k, v) => toggled.push([k, v]));
-  assert.equal(doc.host.children.length, 14);
+  assert.equal(doc.host.children.length, 15);
   const switches = find(doc.host, n => n.getAttribute("role") === "switch");
   assert.equal(switches.length, 6);
   assert.ok(switches.every(sw => sw.getAttribute("aria-checked") === "true"));
   switches[0].click();
   assert.deepEqual(toggled, [["guard_protected_branches", false]]);
   const states = find(doc.host, n => n.className === "fw-hook-mode-state");
-  assert.equal(states.length, 8);
+  assert.equal(states.length, mod.HOOK_MODES.length - GUARD_KEYS.length);
   assert.ok(states.every(n => n.textContent === "Unknown"));
 });
 
@@ -500,7 +500,7 @@ test("P1: schedules with a missing or unrecognised status load as unknown custom
 
 test("P2: an available report with an empty module list enables no guard edits", async () => {
   const rows = mod.resolveHookModes({ available: true, modules: [] });
-  assert.equal(rows.length, 14);
+  assert.equal(rows.length, 15);
   assert.ok(rows.every(r => !r.editable && r.enabled === null));
   assert.ok(rows.filter(r => GUARD_KEYS.includes(r.key)).every(r => r.note === "Not reported by the daemon."));
   const partial = mod.resolveHookModes({ available: true, modules: [{ key: "guard_paths", enabled: true }] });

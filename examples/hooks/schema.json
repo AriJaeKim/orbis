@@ -1064,6 +1064,14 @@
             }
           }
         },
+        "post_build_hygiene": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Ask the local daemon to sweep idle build outputs and worktrees after Cargo and Tauri commands.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false}
+          }
+        },
         "child_checkpoint": {
           "type": "object",
           "additionalProperties": false,

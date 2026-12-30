@@ -534,12 +534,6 @@
       "lineage_id": "rust/crates/fw-hooks/src/lesson_prompt_inject.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-hooks/src/rag_inject.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 905,
-      "lineage_id": "rust/crates/fw-hooks/src/rag_inject.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-hooks/src/team_gate.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 2496,
@@ -680,6 +674,7 @@
     "rust/crates/fw-daemon/src/web_host_routes.rs": "rust/crates/fw-daemon/src/web_host_routes.rs",
     "rust/crates/fw-daemon/src/workspace_routes.rs": "rust/crates/fw-daemon/src/workspace_routes.rs",
     "rust/crates/fw-daemon/src/worktrees.rs": "rust/crates/fw-daemon/src/worktrees.rs",
+    "rust/crates/fw-hooks/src/rag_inject.rs": "rust/crates/fw-hooks/src/rag_inject.rs",
     "rust/crates/fw-mcp/src/tools/collab_tools.rs": "rust/crates/fw-mcp/src/tools/collab_tools.rs",
     "rust/crates/fw-mcp/src/tools/delegate_tools.rs": "rust/crates/fw-mcp/src/tools/delegate_tools.rs",
     "rust/crates/fw-mcp/src/tools/lesson_tools.rs": "rust/crates/fw-mcp/src/tools/lesson_tools.rs",

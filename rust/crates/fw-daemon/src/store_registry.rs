@@ -8,6 +8,8 @@ pub enum Authority {
     /// Operator-managed paths outside the daemon state directory.
     ExternalJson,
     ExternalText,
+    /// Temporary directory renames under operator-selected cleanup roots.
+    ExternalDirectory,
     /// Content-addressed artifacts staged for the authenticated media reader.
     StagedMedia,
     LockOrLog,
@@ -39,6 +41,11 @@ macro_rules! store {
 // Also consumed by tests/test_store_registry.py against the daemon seam inventory.
 #[rustfmt::skip]
 pub const STORES: &[StoreSpec] = &[
+    store!("build_hygiene", "build_hygiene.json", CanonicalJson, "build_hygiene", None),
+    store!("build_hygiene_report", "build_hygiene_report.json", CanonicalJson, "build_hygiene", None),
+    store!("build_hygiene_lock", "build_hygiene.lock", LockOrLog, "build_hygiene", None),
+    store!("target_retirement", "<pool>/<checkout>/<cargo-root>/.orbis-retiring-*", ExternalDirectory, "fw_core::build_hygiene::rust_targets", None),
+    store!("worktree_probe", "<pool>/.orbis-probe-*", ExternalDirectory, "fw_core::build_hygiene::worktrees", None),
     store!("estop", "ESTOP", CanonicalJson, "estop", None),
     store!("estop_audit", "estop-audit.jsonl", LockOrLog, "estop", None),
     // Siblings of the state directory, so replacing it cannot drop the pause.

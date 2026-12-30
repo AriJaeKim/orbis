@@ -33,6 +33,9 @@ fn main() {
     }
     let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
     match parse_cli(args).map(|(_, mode)| mode) {
+        Some(Mode::PostBuildHygiene { config, skill_dir }) => {
+            fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
+        }
         Some(Mode::Guard(cli)) => {
             let output = guards::run(&cli);
             write_stdout_safe(io::stdout().lock(), output.as_bytes());

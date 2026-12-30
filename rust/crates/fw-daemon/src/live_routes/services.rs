@@ -296,6 +296,7 @@ impl LiveSnapshotCacheState {
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.
 #[derive(Clone)]
 pub struct LiveServices {
+    pub(crate) worktree_activity: Arc<crate::worktree_activity::Activity>,
     pub(crate) colab: Option<Arc<dyn crate::colab_routes::ColabController>>,
     pub(crate) runtime_capabilities: Option<crate::runtime_capabilities::RuntimeCapabilities>,
     pub(crate) bridge_userdata: Option<PathBuf>,
@@ -339,6 +340,7 @@ impl Default for LiveServices {
             hardware_prober: None,
             pr_snapshot: None,
             fleet_peers: None,
+            worktree_activity: Arc::default(),
             daemon_dir: None,
             skill_dir: None,
             fw_dir: None,

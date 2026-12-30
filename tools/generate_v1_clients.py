@@ -196,10 +196,11 @@ def contract_types(spec, routes):
                 else:
                     raise ValueError(f"Unsupported media for {name}: {list(content)}")
     for name, table in (("V1Requests", requests), ("V1Responses", responses)):
+        hygiene = [op for op in table if routes[op][1].startswith("/v1/hygiene/")]
+        onboarding += f"export type Hygiene{name} = {{\n" + "".join(f"  {op}: {table.pop(op)};\n" for op in hygiene) + "};\n"
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
-        output += "};\n"
-    # Re-export every public type name, but import only those used here.
+        output += f'}} & import("./v1-onboarding").Hygiene{name};\n'
     used = set(re.findall(r"\w+", output))
     declarations = []
     for module, names in sorted(exports.items()):
@@ -355,7 +356,6 @@ export function v1Route(operation, id, itemId, query) {
     client += 'import { threadClient, withQuery, type V1Queries } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
-
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
@@ -461,7 +461,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
                     ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif (path.startswith(("/v1/auth/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
+        elif (path.startswith(("/v1/auth/", "/v1/hygiene/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop", "/v1/peers/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         # Desktop calls the list, bookmark and release routes, so they stay in v1-client.ts for the caller scan.

@@ -47,8 +47,9 @@ def owners():
     paths = set()
     for _, _, _, module in stores():
         # Explicitly crate-qualified owners also cover stores written outside the daemon.
-        if module.startswith("fw_hooks::"):
-            base = (RUST / "crates/fw-hooks/src").joinpath(*module.split("::")[1:])
+        if module.startswith(("fw_hooks::", "fw_core::")):
+            crate, *parts = module.split("::")
+            base = (RUST / "crates" / crate.replace("_", "-") / "src").joinpath(*parts)
         else:
             base = DAEMON.joinpath(*module.split("::"))
         source = base.with_suffix(".rs")
@@ -247,6 +248,13 @@ class StoreRegistry(unittest.TestCase):
         # The account watch never creates its config; a PATCH from the operator does.
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            # Opt-in cleanup state and transient renames outside the daemon directory.
+            ("build_hygiene", "build_hygiene.json", "CanonicalJson", "build_hygiene"),
+            ("build_hygiene_report", "build_hygiene_report.json", "CanonicalJson", "build_hygiene"),
+            ("build_hygiene_lock", "build_hygiene.lock", "LockOrLog", "build_hygiene"),
+            ("target_retirement", "<pool>/<checkout>/<cargo-root>/.orbis-retiring-*",
+             "ExternalDirectory", "fw_core::build_hygiene::rust_targets"),
+            ("worktree_probe", "<pool>/.orbis-probe-*", "ExternalDirectory", "fw_core::build_hygiene::worktrees"),
             # Written only once a token summary source is configured.
             ("token_cost_ledger", "token-cost-ledger.jsonl", "LockOrLog", "token_economics::cost_ledger"),
             ("token_cost_ledger_lock", "token-cost-ledger.lock", "LockOrLog", "token_economics::cost_ledger"),
