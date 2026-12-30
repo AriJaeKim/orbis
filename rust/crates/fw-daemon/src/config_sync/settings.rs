@@ -8,6 +8,15 @@ impl ConfigSync {
             viewed: Mutex::default(),
             #[cfg(test)]
             remote: Mutex::default(),
+            #[cfg(test)]
+            entered_cycle: Mutex::default(),
+        }
+    }
+
+    fn live_if_current(&self, epoch: u64, update: impl FnOnce(&mut Live)) {
+        let mut live = locked(&self.live);
+        if live.epoch == epoch {
+            update(&mut live);
         }
     }
 
@@ -55,15 +64,26 @@ impl ConfigSync {
         create: bool,
         apply: impl FnOnce(&mut State) -> Result<(), Code>,
     ) -> Result<Option<State>, Code> {
-        self.change_then(create, |state| apply(state).map(|()| || Ok(())))
+        self.change_with_live(create, apply, |_| {})
+    }
+
+    /// Like [`Self::change`], updating `live` under the store lock after commit.
+    fn change_with_live(
+        &self,
+        create: bool,
+        apply: impl FnOnce(&mut State) -> Result<(), Code>,
+        update_live: impl FnOnce(&mut Live),
+    ) -> Result<Option<State>, Code> {
+        self.change_then_live(create, |state| apply(state).map(|()| || Ok(())), update_live)
     }
 
     /// Like [`Self::change`], with a second step that `apply` returns. It runs under the
     /// same lock, only after the new state is saved. If it fails, the old state is restored.
-    fn change_then<F: FnOnce() -> Result<(), Code>>(
+    fn change_then_live<F: FnOnce() -> Result<(), Code>>(
         &self,
         create: bool,
         apply: impl FnOnce(&mut State) -> Result<F, Code>,
+        update_live: impl FnOnce(&mut Live),
     ) -> Result<Option<State>, Code> {
         storage::verify_dir_no_reparse(&self.root).map_err(|_| UNAVAILABLE)?;
         let path = self.root.join(FILE);
@@ -121,6 +141,7 @@ impl ConfigSync {
             // A same-size write within one clock tick leaves the file stamp unchanged.
             *locked(&self.viewed) = None;
         }
+        update_live(&mut locked(&self.live));
         Ok(Some(next))
     }
 
@@ -156,47 +177,70 @@ impl ConfigSync {
 
     /// Verify, record, then apply a snapshot. Nothing changes if a check or a write fails.
     /// A stop between the two writes is repaired by the next cycle, which applies it again.
+    #[cfg(test)]
     fn accept(
         &self,
         next: Snapshot,
         trusted: impl FnOnce(&State) -> bool,
     ) -> Result<Option<State>, Code> {
+        self.accept_with_live(next, trusted, |live, now| live.synced = Some(now))
+    }
+
+    fn accept_with_live(
+        &self,
+        next: Snapshot,
+        trusted: impl FnOnce(&State) -> bool,
+        update_live: impl FnOnce(&mut Live, i64),
+    ) -> Result<Option<State>, Code> {
         let now = Utc::now().timestamp_millis();
-        let state = self.change_then(false, |state| {
-            // Roles may have changed while the request was in flight.
-            if !trusted(state) {
-                return Err("peer_not_main");
-            }
-            next.verify_after(state.snapshot.as_ref())
-                .map_err(|e| e.code())?;
-            let config =
-                SyncableConfigSnapshot::decode(&next.config).ok_or("unsupported_config_field")?;
-            if state.snapshot.as_ref() != Some(&next) {
-                state.snapshot = Some(next);
-                state.last_sync_at_ms = Some(now);
-            }
-            // Applying an unchanged snapshot also undoes local edits to shared settings.
-            Ok(move || self.toggles().apply_synced(&config, now))
-        })?;
-        locked(&self.live).synced = Some(now);
-        Ok(state)
+        self.change_then_live(
+            false,
+            |state| {
+                // Roles may have changed while the request was in flight.
+                if !trusted(state) {
+                    return Err("peer_not_main");
+                }
+                next.verify_after(state.snapshot.as_ref())
+                    .map_err(|e| e.code())?;
+                let config = SyncableConfigSnapshot::decode(&next.config)
+                    .ok_or("unsupported_config_field")?;
+                if state.snapshot.as_ref() != Some(&next) {
+                    state.snapshot = Some(next);
+                    state.last_sync_at_ms = Some(now);
+                }
+                // Applying an unchanged snapshot also undoes local edits to shared settings.
+                Ok(move || self.toggles().apply_synced(&config, now))
+            },
+            |live| update_live(live, now),
+        )
     }
 
     fn prepare_conditional_cache(
         &self,
+        epoch: u64,
         peer_name: &str,
         has_payload: bool,
     ) -> Option<(String, Wire)> {
         // Require still needs the base for signed deltas. The transport forbids
         // conditional 304 reuse in that mode.
-        if has_payload {
-            locked(&self.live).peer_etags.remove(peer_name);
+        let mut live = locked(&self.live);
+        if live.epoch != epoch {
             return None;
         }
-        locked(&self.live).peer_etags.get(peer_name).cloned()
+        if has_payload {
+            live.peer_etags.remove(peer_name);
+            return None;
+        }
+        live.peer_etags.get(peer_name).cloned()
     }
 
-    fn send(&self, peer: &PeerEndpoint, payload: Option<&Snapshot>, probe: bool) -> Reply {
+    fn send(
+        &self,
+        epoch: u64,
+        peer: &PeerEndpoint,
+        payload: Option<&Snapshot>,
+        probe: bool,
+    ) -> Reply {
         #[cfg(test)]
         if let Some(remotes) = locked(&self.remote).clone() {
             let Some((remote, caller)) = remotes.get(&peer.name) else {
@@ -209,41 +253,54 @@ impl ConfigSync {
             return reply.map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire)));
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
-        let cached = self.prepare_conditional_cache(&peer.name, payload.is_some());
+        let cached = self.prepare_conditional_cache(epoch, &peer.name, payload.is_some());
         let result = transfer::fetch(cached.as_ref(), probe, |inm| {
             crate::tailnet_dispatch::config_sync_conditional(&self.toggles(), peer, payload, inm)
         });
         match result {
             Err(Failure::Unreachable | Failure::NotWritten { unreachable: true }) => {
-                locked(&self.live).peer_etags.remove(&peer.name);
+                self.live_if_current(epoch, |live| {
+                    live.peer_etags.remove(&peer.name);
+                });
                 Reply::Unreachable
             }
             Err(Failure::Refused | Failure::NotWritten { unreachable: false }) => {
-                locked(&self.live).peer_etags.remove(&peer.name);
+                self.live_if_current(epoch, |live| {
+                    live.peer_etags.remove(&peer.name);
+                });
                 Reply::Refused
             }
             Ok((wire, tag)) => {
-                let mut live = locked(&self.live);
-                if payload.is_none() && let Some(tag) = tag {
-                    live.peer_etags.insert(peer.name.clone(), (tag, wire.clone()));
-                } else {
-                    live.peer_etags.remove(&peer.name);
-                }
+                self.live_if_current(epoch, |live| {
+                    if payload.is_none() && let Some(tag) = tag {
+                        live.peer_etags.insert(peer.name.clone(), (tag, wire.clone()));
+                    } else {
+                        live.peer_etags.remove(&peer.name);
+                    }
+                });
                 Reply::Ready(Box::new(wire))
             }
         }
     }
 
-    fn see(&self, name: &str, role: Option<PeerRole>, status: Code) {
-        locked(&self.live)
-            .peers
-            .insert(name.into(), Seen { role, status });
+    fn see(&self, epoch: u64, name: &str, role: Option<PeerRole>, status: Code) {
+        self.live_if_current(epoch, |live| {
+            live.peers.insert(name.into(), Seen { role, status });
+        });
     }
 
-    fn push_if_needed(&self, peer: &PeerEndpoint, ours: &Snapshot, wire: &Wire) -> Code {
+    fn push_if_needed(
+        &self,
+        epoch: u64,
+        peer: &PeerEndpoint,
+        ours: &Snapshot,
+        wire: &Wire,
+    ) -> Code {
         let name = &peer.name;
         if wire.snapshot.as_ref() == Some(ours) {
-            locked(&self.live).rejected_pushes.remove(name);
+            self.live_if_current(epoch, |live| {
+                live.rejected_pushes.remove(name);
+            });
             return "in_sync";
         }
         let remote_tag = fw_http_proto::etag(&serde_json::to_vec(wire).expect("serializable peer config"));
@@ -253,37 +310,39 @@ impl ConfigSync {
         }) {
             return "refused";
         }
-        let reply = self.send(peer, Some(ours), false);
-        let mut live = locked(&self.live);
-        live.rejected_pushes.remove(name);
-        match reply {
+        let reply = self.send(epoch, peer, Some(ours), false);
+        let status = match reply {
             Reply::Ready(ack) if ack.snapshot.as_ref() == Some(ours) => "in_sync",
             Reply::Unreachable => "offline",
-            Reply::Refused | Reply::Ready(_) => {
+            Reply::Refused | Reply::Ready(_) => "refused",
+        };
+        self.live_if_current(epoch, |live| {
+            live.rejected_pushes.remove(name);
+            if status == "refused" {
                 live.rejected_pushes.insert(name.clone(), RejectedPush {
                     endpoint: peer.clone(),
                     digest: ours.sha256.clone(),
                     remote_tag,
                     retry_at: Instant::now() + REJECTED_PUSH_RETRY,
                 });
-                "refused"
             }
-        }
+        });
+        status
     }
 
     /// Main: read every peer, move above their revisions, then update peers that differ.
     /// Main's own settings always win. One bad peer never blocks the others.
-    fn lead(&self, links: &BTreeMap<String, PeerEndpoint>) -> Result<(), Code> {
+    fn lead(&self, epoch: u64, links: &BTreeMap<String, PeerEndpoint>) -> Result<(), Code> {
         let mut state = self.publish(None)?.ok_or(UNAVAILABLE)?;
         let mut ready = Vec::new();
         let mut rival = false;
         for (name, peer) in links {
-            match self.send(peer, None, true) {
-                Reply::Unreachable => self.see(name, None, "offline"),
-                Reply::Refused => self.see(name, None, "refused"),
+            match self.send(epoch, peer, None, true) {
+                Reply::Unreachable => self.see(epoch, name, None, "offline"),
+                Reply::Refused => self.see(epoch, name, None, "refused"),
                 Reply::Ready(wire) => {
                     rival |= wire.role == PeerRole::Main;
-                    self.see(name, Some(wire.role), "stale");
+                    self.see(epoch, name, Some(wire.role), "stale");
                     ready.push((name, peer, wire));
                 }
             }
@@ -294,6 +353,9 @@ impl ConfigSync {
         }
         let mut healthy = Vec::new();
         for (name, peer, wire) in ready {
+            if locked(&self.live).epoch != epoch {
+                return Ok(());
+            }
             let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
             let theirs = wire.snapshot.as_ref().filter(|s| s.verify().is_ok());
             if let Some(theirs) = theirs
@@ -302,7 +364,7 @@ impl ConfigSync {
             {
                 let revision = theirs.config_revision;
                 if revision >= MAX_REVISION || revision - ours.config_revision > MAX_REVISION_JUMP {
-                    self.see(name, Some(wire.role), "refused");
+                    self.see(epoch, name, Some(wire.role), "refused");
                     continue;
                 }
                 state = self.publish(Some(revision))?.ok_or(UNAVAILABLE)?;
@@ -311,16 +373,25 @@ impl ConfigSync {
         }
         let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
         for (name, peer, wire) in healthy {
-            let status = self.push_if_needed(peer, ours, &wire);
-            self.see(name, Some(wire.role), status);
+            if locked(&self.live).epoch != epoch {
+                return Ok(());
+            }
+            let status = self.push_if_needed(epoch, peer, ours, &wire);
+            self.see(epoch, name, Some(wire.role), status);
         }
-        let mut live = locked(&self.live);
-        live.synced = Some(Utc::now().timestamp_millis());
+        self.live_if_current(epoch, |live| {
+            live.synced = Some(Utc::now().timestamp_millis());
+        });
         Ok(())
     }
 
     /// Backup and workers: mirror Main. Only an unreachable Main permits fallback.
-    fn follow(&self, state: &State, links: &BTreeMap<String, PeerEndpoint>) -> Result<bool, Code> {
+    fn follow(
+        &self,
+        epoch: u64,
+        state: &State,
+        links: &BTreeMap<String, PeerEndpoint>,
+    ) -> Result<bool, Code> {
         let Some(main) = state.peer_with(PeerRole::Main) else {
             return if state.role == PeerRole::Backup {
                 Err("main_not_selected")
@@ -329,13 +400,13 @@ impl ConfigSync {
             };
         };
         let endpoint = links.get(main).ok_or("main_not_linked")?;
-        match self.send(endpoint, None, false) {
+        match self.send(epoch, endpoint, None, false) {
             Reply::Refused => {
-                self.see(main, None, "refused");
+                self.see(epoch, main, None, "refused");
                 return Err("main_refused");
             }
             Reply::Ready(wire) => {
-                self.see(main, Some(wire.role), "stale");
+                self.see(epoch, main, Some(wire.role), "stale");
                 let next = wire
                     .snapshot
                     .filter(|_| wire.authority_source == Some(AuthoritySource::Main))
@@ -344,11 +415,19 @@ impl ConfigSync {
                 if wire.node_id.as_ref() != Some(&next.source_node_id) {
                     return Err("snapshot_not_from_main");
                 }
-                self.accept(next, |s| s.peer_with(PeerRole::Main) == Some(main))?;
-                self.see(main, Some(PeerRole::Main), "in_sync");
+                self.accept_with_live(
+                    next,
+                    |s| s.peer_with(PeerRole::Main) == Some(main),
+                    |live, now| {
+                        if live.epoch == epoch {
+                            live.synced = Some(now);
+                        }
+                    },
+                )?;
+                self.see(epoch, main, Some(PeerRole::Main), "in_sync");
                 return Ok(false);
             }
-            Reply::Unreachable => self.see(main, None, "offline"),
+            Reply::Unreachable => self.see(epoch, main, None, "offline"),
         }
         if state.role == PeerRole::Backup {
             return state
@@ -361,18 +440,18 @@ impl ConfigSync {
         // `assign` clears the copy when Main changes, so this one identifies the current Main.
         let known = state.snapshot.as_ref().ok_or("main_not_verified")?;
         let endpoint = links.get(backup).ok_or("backup_not_linked")?;
-        let wire = match self.send(endpoint, None, false) {
+        let wire = match self.send(epoch, endpoint, None, false) {
             Reply::Unreachable => {
-                self.see(backup, None, "offline");
+                self.see(epoch, backup, None, "offline");
                 return Err("main_and_backup_offline");
             }
             Reply::Refused => {
-                self.see(backup, None, "refused");
+                self.see(epoch, backup, None, "refused");
                 return Err("backup_refused");
             }
             Reply::Ready(wire) => wire,
         };
-        self.see(backup, Some(wire.role), "stale");
+        self.see(epoch, backup, Some(wire.role), "stale");
         let next = wire
             .snapshot
             .filter(|_| wire.role == PeerRole::Backup && wire.authority_source.is_some())
@@ -385,14 +464,22 @@ impl ConfigSync {
         if next.config_revision.saturating_sub(known.config_revision) > MAX_REVISION_JUMP {
             return Err("config_revision_conflict");
         }
-        self.accept(next, |s| {
-            s.peer_with(PeerRole::Main) == Some(main)
-                && s.peer_with(PeerRole::Backup) == Some(backup)
-                && s.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.source_node_id == known.source_node_id)
-        })?;
-        self.see(backup, Some(PeerRole::Backup), "in_sync");
+        self.accept_with_live(
+            next,
+            |s| {
+                s.peer_with(PeerRole::Main) == Some(main)
+                    && s.peer_with(PeerRole::Backup) == Some(backup)
+                    && s.snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.source_node_id == known.source_node_id)
+            },
+            |live, now| {
+                if live.epoch == epoch {
+                    live.synced = Some(now);
+                }
+            },
+        )?;
+        self.see(epoch, backup, Some(PeerRole::Backup), "in_sync");
         Ok(true)
     }
 }

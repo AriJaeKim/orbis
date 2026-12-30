@@ -91,7 +91,7 @@ fn install_preview_backup_verify_and_repeat() {
         let backups: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p != &file)
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bak"))
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), original);

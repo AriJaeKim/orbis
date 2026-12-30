@@ -7,11 +7,20 @@ impl WorkloadBalancer {
             }
         }
         let sync = &self.config_sync;
-        sync.change(true, |state| {
-            state.assign(peer, role);
-            Ok(())
-        })?;
-        *locked(&sync.live) = Live::default();
+        sync.change_with_live(
+            true,
+            |state| {
+                state.assign(peer, role);
+                Ok(())
+            },
+            |live| {
+                let epoch = live.epoch.wrapping_add(1);
+                *live = Live {
+                    epoch,
+                    ..Live::default()
+                };
+            },
+        )?;
         sync.publish(None).map(drop)
     }
 
@@ -20,14 +29,24 @@ impl WorkloadBalancer {
         if sync.read()?.is_none() {
             return Ok(());
         }
-        sync.change(false, |state| {
-            state.peers.remove(name);
-            Ok(())
-        })?;
-        let mut live = locked(&sync.live);
-        live.peers.remove(name);
-        live.peer_etags.remove(name);
-        live.rejected_pushes.remove(name);
+        let removed = std::cell::Cell::new(None);
+        sync.change_with_live(
+            false,
+            |state| {
+                removed.set(state.peers.remove(name));
+                Ok(())
+            },
+            |live| {
+                live.peers.remove(name);
+                live.peer_etags.remove(name);
+                live.rejected_pushes.remove(name);
+                if removed.get().is_some() {
+                    live.fallback = false;
+                    live.error = None;
+                }
+                live.epoch = live.epoch.wrapping_add(1);
+            },
+        )?;
         Ok(())
     }
 
@@ -35,21 +54,24 @@ impl WorkloadBalancer {
     pub(crate) fn sync_config(&self) {
         let sync = &self.config_sync;
         let _serial = locked(&sync.run);
-        let cycle = || {
+        let before_epoch = locked(&sync.live).epoch;
+        #[cfg(test)]
+        sync.notify_cycle_entered();
+        let outcome = (|| {
             let Some(state) = sync.read()?.filter(|s| !s.unconfigured()) else {
                 return Ok(false);
             };
             let links = self.sync_links().ok_or("peer_store_unavailable")?;
             if state.role == PeerRole::Main {
-                sync.lead(&links).map(|()| false)
+                sync.lead(before_epoch, &links).map(|()| false)
             } else {
-                sync.follow(&state, &links)
+                sync.follow(before_epoch, &state, &links)
             }
-        };
-        let outcome = cycle();
-        let mut live = locked(&sync.live);
-        live.fallback = outcome == Ok(true);
-        live.error = outcome.err();
+        })();
+        sync.live_if_current(before_epoch, |live| {
+            live.fallback = outcome == Ok(true);
+            live.error = outcome.err();
+        });
     }
 
     pub(crate) fn poll_config_sync(self: &Arc<Self>) {
@@ -100,14 +122,24 @@ impl WorkloadBalancer {
     /// Accept a push only from the linked peer selected as Main on this computer.
     pub(crate) fn receive_config(&self, sender: &str, next: Snapshot) -> Result<Wire, Code> {
         let sync = &self.config_sync;
-        sync.accept(next, |s| s.peer_with(PeerRole::Main) == Some(sender))?
-            .ok_or("peer_not_main")?;
-        {
-            let mut live = locked(&sync.live);
-            live.fallback = false;
-            live.error = None;
-        }
-        sync.see(sender, Some(PeerRole::Main), "in_sync");
+        sync.accept_with_live(
+            next,
+            |s| s.peer_with(PeerRole::Main) == Some(sender),
+            |live, now| {
+                live.synced = Some(now);
+                live.fallback = false;
+                live.error = None;
+                live.epoch = live.epoch.wrapping_add(1);
+                live.peers.insert(
+                    sender.into(),
+                    Seen {
+                        role: Some(PeerRole::Main),
+                        status: "in_sync",
+                    },
+                );
+            },
+        )?
+        .ok_or("peer_not_main")?;
         self.serve_config()
     }
 
@@ -243,12 +275,15 @@ mod etag_tests {
 
         // Require preserves the reconstruction base but suppresses If-None-Match.
         let wire = b.serve_config().unwrap();
-        locked(&b.config_sync.live)
-            .peer_etags
-            .insert("main.example.org".into(), (tag.clone(), wire));
+        let epoch = {
+            let mut live = locked(&b.config_sync.live);
+            live.peer_etags
+                .insert("main.example.org".into(), (tag.clone(), wire));
+            live.epoch
+        };
         assert!(
             b.config_sync
-                .prepare_conditional_cache("main.example.org", false)
+                .prepare_conditional_cache(epoch, "main.example.org", false)
                 .is_some()
         );
         let require_patch = serde_json::from_value(json!({"peer_verify_mode": "require"})).unwrap();
@@ -258,7 +293,7 @@ mod etag_tests {
             .unwrap();
         assert!(
             b.config_sync
-                .prepare_conditional_cache("main.example.org", false)
+                .prepare_conditional_cache(epoch, "main.example.org", false)
                 .is_some()
         );
         let _ = std::fs::remove_dir_all(root);

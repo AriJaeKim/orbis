@@ -2,6 +2,7 @@ use super::*;
 use crate::storage::tests::temp_root;
 use PeerRole::{Backup, Main, Worker};
 
+mod balancing;
 mod transfers;
 
 const MAIN: &str = "main.example.org";
@@ -201,16 +202,17 @@ fn rejected_large_config_uses_digest_and_observes_remote_changes() {
         1,
         &snapshot(main).source_node_id,
     ).unwrap();
-    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
+    let epoch = locked(&sync.live).epoch;
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
     // A real second send would now return offline.
     sync.simulate_offline();
-    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
-    assert_eq!(sync.push_if_needed(peer, &snapshot(main), &wire), "offline");
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
+    assert_eq!(sync.push_if_needed(epoch, peer, &snapshot(main), &wire), "offline");
     c.online(&[MAIN, WORKER]);
-    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
     sync.simulate_offline();
     let changed = Wire { role: Backup, ..wire };
-    assert_eq!(sync.push_if_needed(peer, &large, &changed), "offline");
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &changed), "offline");
     assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
 }
 
