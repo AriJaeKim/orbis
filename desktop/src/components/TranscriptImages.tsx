@@ -2,6 +2,8 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { imageSources } from "../transcriptImagePaths";
 import { readDaemonImage, type DaemonImageSource } from "../daemonThreads";
 import type { TranscriptMedia } from "../threadTranscript";
+import { downloadDaemonMedia } from "../daemonMedia";
+import { MediaLightbox } from "./MediaLightbox";
 
 const MAX_READS = 3;
 const IMAGE_BATCH_SIZE = 8;
@@ -128,6 +130,7 @@ function PrivateImage({ kind, value }: DaemonImageSource) {
   const [src, setSrc] = useState<string | undefined>(() => readCachedImage(key));
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [open, setOpen] = useState(false);
   const label = kind === "t3" ? "T3 image" : value.split("/").pop() || "Attached image";
 
   // eslint-disable-next-line no-restricted-syntax -- Observe the real scroll viewport before starting transport.
@@ -202,14 +205,18 @@ function PrivateImage({ kind, value }: DaemonImageSource) {
           Image unavailable · Retry
         </button>
       ) : src ? (
-        <img src={src} alt={label} decoding="async" referrerPolicy="no-referrer"
-          style={{ maxWidth: "100%", maxHeight: 240, objectFit: "contain" }}
-          onError={() => {
-            imageCache.delete(key);
-            setSrc(undefined);
-            setFailed(true);
-          }} />
+        <button type="button" className="fw-media-zoom" aria-label={"Enlarge " + label} onClick={() => setOpen(true)}>
+          <img src={src} alt={label} decoding="async" referrerPolicy="no-referrer"
+            style={{ maxWidth: "100%", maxHeight: 240, objectFit: "contain" }}
+            onError={() => {
+              imageCache.delete(key);
+              setSrc(undefined);
+              setFailed(true);
+            }} />
+        </button>
       ) : <span>Loading image…</span>}
+      {open && src && <MediaLightbox src={src} alt={label} onClose={() => setOpen(false)}
+        onDownload={() => downloadDaemonMedia({ kind, value })} />}
     </div>
   );
 }

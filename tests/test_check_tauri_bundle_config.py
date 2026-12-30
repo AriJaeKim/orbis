@@ -176,6 +176,16 @@ class CspTests(Fixture):
                      "style-src 'self' 'unsafe-inline' https://tauri.localhost tauri://localhost/x")
         self.assertTrue(ctb.run(self.root)["ok"], ctb.run(self.root))
 
+    def test_media_protocol_is_allowed_for_images_and_players_only(self):
+        sources = "orbis-media: http://orbis-media.localhost"
+        self.set_csp(f"default-src 'self'; img-src 'self' {sources}; media-src {sources}")
+        self.assertTrue(ctb.run(self.root)["ok"], ctb.run(self.root))
+        for directive in ("default-src", "script-src", "connect-src", "frame-src"):
+            for source in sources.split():
+                self.set_csp(f"default-src 'self'; {directive} {source}" if directive != "default-src"
+                             else f"default-src {source}")
+                self.assert_fails("csp", source)
+
     def test_object_form_is_parsed(self):
         self.set_csp({"default-src": "'self'", "connect-src": ["ipc:", "https://api.example.com"]})
         self.assert_fails("csp", "https://api.example.com")

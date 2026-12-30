@@ -92,7 +92,7 @@ fn separate_caps_and_invalid_uploads() {
     for url in [
         "",
         "data:image/png;base64,",
-        "data:image/svg+xml;base64,QQ==",
+        "data:image/tiff;base64,QQ==",
         "data:image/png,QQ==",
         "data:image/png;base64,Q=Q=",
         "data:image/png;base64,====",

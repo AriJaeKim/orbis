@@ -1,0 +1,52 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { HtmlPreviewCard } from "./HtmlPreviewCard";
+
+const ipc = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ipc);
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+const html = "<h1>hi</h1><script>parent.postMessage(1,'*')</script>";
+
+it("sandboxes the frame without same-origin and switches views and widths", () => {
+  const { container } = render(<HtmlPreviewCard html={html} />);
+  const frame = container.querySelector("iframe")!;
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+  expect(frame.getAttribute("loading")).toBe("lazy");
+  expect(frame.getAttribute("srcdoc")).toContain("connect-src 'none'");
+  expect(screen.getByText(/Scripts do not run/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "390px" }));
+  expect(container.querySelector("iframe")!.style.width).toBe("390px");
+  fireEvent.click(screen.getByRole("button", { name: "Source" }));
+  expect(container.querySelector("iframe")).toBeNull();
+  expect(container.querySelector("pre")!.textContent).toBe(html);
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  fireEvent.click(screen.getByRole("button", { name: "Fullscreen" }));
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  expect(document.querySelectorAll("iframe")).toHaveLength(1);
+  fireEvent.keyDown(document, { key: "Escape" });
+  fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
+  expect(document.querySelector("iframe")).toBeNull();
+});
+
+it("reads a file preview through the daemon, rewraps it, and reloads", async () => {
+  ipc.invoke.mockResolvedValue({ ok: true, sandbox: "allow-scripts", source: "<p>file</p>", srcdoc: "<p>ignored</p>" });
+  const { container } = await act(async () => render(<HtmlPreviewCard title="page.html" path="output/page.html" />));
+  expect(ipc.invoke).toHaveBeenCalledWith("daemon_prepare_html_preview", { path: "output/page.html", title: "page.html" });
+  expect(container.querySelector("iframe")!.getAttribute("srcdoc")).toContain("Content-Security-Policy");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Reload" })); });
+  expect(ipc.invoke).toHaveBeenCalledTimes(2);
+});
+
+it("shows nothing executable when the daemon refuses or weakens the sandbox", async () => {
+  ipc.invoke.mockResolvedValue({ ok: true, sandbox: "allow-scripts allow-same-origin", source: "<p>x</p>" });
+  const { container } = await act(async () => render(<HtmlPreviewCard path="output/page.html" />));
+  expect(container.querySelector("iframe")).toBeNull();
+  expect(screen.getByRole("status").textContent).toContain("unavailable");
+});

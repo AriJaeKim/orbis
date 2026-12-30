@@ -56,3 +56,17 @@ it("refreshes the selected transcript on a successful fresh turn", async () => {
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch.mock.calls[1][0]).toBe("a");
 });
+
+it("renders rich messages with cards, and redacts before anything parses them", async () => {
+  const content = [
+    "**done**, see [clip](media/demo.mp4)", "```csv", "a,b", "1,2", "```",
+    "```html", "<p>hi</p>", "```", "```json", '{"api_key":"sk-ant-api03-abcdefghijklmnopqrstuvwxyz"}', "```",
+  ].join("\n");
+  const reader = new T3ThreadReader(async () => page(content));
+  const { container } = render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  await screen.findByRole("table");
+  expect(container.querySelector(".fw-rt-strong")?.textContent).toBe("done");
+  expect(container.querySelector("video")?.getAttribute("src")).toContain("media%2Fdemo.mp4");
+  expect(container.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(container.textContent).not.toContain("abcdefghijklmnopqrstuvwxyz");
+});

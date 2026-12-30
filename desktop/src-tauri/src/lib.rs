@@ -12,6 +12,8 @@ pub mod human_ipc;
 pub mod license_diag;
 pub mod lifecycle_ipc;
 pub mod mailbox_ipc;
+mod media_ipc;
+mod media_protocol;
 pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
@@ -746,6 +748,7 @@ pub fn run() {
         .manage(daemon_client::EventStream::default())
         .manage(human_ipc::OwnerJar::default())
         .manage(window_shell::ShellState::new(startup_view))
+        .register_asynchronous_uri_scheme_protocol(media_protocol::SCHEME, media_protocol::handle)
         .setup(move |app| {
             window_shell::setup(app, instance);
             Ok(())
@@ -776,6 +779,7 @@ pub fn run() {
             daemon_web_prompt,
             daemon_upload_attachment,
             daemon_read_image,
+            media_ipc::daemon_probe_media, media_ipc::daemon_prepare_html_preview, media_ipc::daemon_download_media,
             daemon_poll_events,
             daemon_close_events,
             daemon_get_toggles,

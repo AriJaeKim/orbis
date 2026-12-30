@@ -170,7 +170,7 @@ it("reveals successive batches on scroll and reads only intersecting frames", as
   expect(read).not.toHaveBeenCalled();
   await act(async () => observed.get(group.children[8])!(true));
   await reveal();
-  expect(view.queryByRole("button")).toBeNull();
+  expect(view.queryByRole("button", { name: "Show more images" })).toBeNull();
   await act(async () => observed.get(group.children[16])!(true));
   expect(read.mock.calls).toEqual([
     [{ kind: "local", value: "output/8.png" }], [{ kind: "local", value: "output/16.png" }],

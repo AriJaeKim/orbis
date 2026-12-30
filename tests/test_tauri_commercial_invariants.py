@@ -35,7 +35,8 @@ WEB_EXTS = ('.ts', '.tsx')
 TEST_SUFFIXES = ('.test.ts', '.test.tsx')
 
 # Hosts a URL may name: the machine itself and Tauri's own IPC / asset origins.
-LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '[::1]', 'ipc.localhost', 'tauri.localhost', 'asset.localhost'})
+LOCAL_HOSTS = frozenset({'localhost', '127.0.0.1', '[::1]', 'ipc.localhost', 'tauri.localhost', 'asset.localhost',
+                         'orbis-media.localhost'})
 # CSP source keywords and local schemes the window may use.
 CSP_LOCAL_SOURCES = frozenset({"'self'", "'none'", 'data:', 'ipc:', 'asset:', 'tauri:', 'blob:'})
 CSP_FORBIDDEN_TOKENS = ("'unsafe-eval'", "'wasm-unsafe-eval'", "'unsafe-hashes'", '*')

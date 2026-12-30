@@ -9,8 +9,11 @@ const mimeByExtension: Record<string, string> = {
   png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif",
   mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", pdf: "application/pdf",
   txt: "text/plain", md: "text/markdown", json: "application/json", csv: "text/csv", zip: "application/zip",
+  mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", svg: "image/svg+xml",
 };
-const supported = new Set([...Object.values(mimeByExtension), "image/jpg"]);
+// Browsers report these alternate names for the same files.
+const aliases = ["image/jpg", "audio/mp3", "audio/x-wav", "audio/m4a", "audio/x-m4a"];
+const supported = new Set([...Object.values(mimeByExtension), ...aliases]);
 export const COMPOSER_FILE_ACCEPT = [...supported, ...Object.keys(mimeByExtension).map(ext => "." + ext)].join(",");
 
 export function composerFileType(file: File): string {

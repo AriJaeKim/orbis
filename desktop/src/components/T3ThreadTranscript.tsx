@@ -6,7 +6,9 @@ import { isObj } from "../daemonValues";
 import { V1_CLIENT } from "../generated/v1-client";
 import { T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, type T3ThreadView } from "../t3ThreadReader";
 import { ThreadContextActions } from "./context-lifecycle/ThreadContextActions";
+import { MessageFiles, RichContent } from "./ArtifactCard";
 import { redactLogStream } from "./SubagentInspectorDrawer";
+import { TranscriptImages } from "./TranscriptImages";
 
 const PAGE_MESSAGES = 20;
 const ThreadInteractions = lazy(() =>
@@ -37,6 +39,19 @@ const fetchPage: FetchT3Page = async (id, before, signal) => {
 /** Kept between selections, so that returning to a thread shows it at once. */
 const sharedReader = new T3ThreadReader(fetchPage);
 
+function Message({ message }: { message: T3Message }) {
+  // Redact before anything parses the text, so no card or link can carry a secret.
+  const text = redactLogStream(message.content);
+  return (
+    <div className="fw-subagent-prose">
+      <strong>{message.role}</strong>
+      <RichContent text={message.truncated ? text + "…" : text} />
+      <TranscriptImages text={text} />
+      <MessageFiles text={text} />
+    </div>
+  );
+}
+
 export function T3ThreadTranscript({ threadId, reader = sharedReader }: { threadId: string; reader?: T3ThreadReader }) {
   const id = threadId.replace(/^t3:/, "");
   const [view, setView] = useState<T3ThreadView | null>(null);
@@ -57,11 +72,7 @@ export function T3ThreadTranscript({ threadId, reader = sharedReader }: { thread
         <button type="button" className="fw-subagent-back" disabled={current?.loading}
           onClick={() => void reader.loadEarlier(id, setView)}>Load earlier</button>
       ) : null}
-      {page?.messages.map((message) => (
-        <p key={message.message_id} className="fw-subagent-prose">
-          <strong>{message.role}</strong> {redactLogStream(message.content)}{message.truncated ? "…" : ""}
-        </p>
-      ))}
+      {page?.messages.map((message) => <Message key={message.message_id} message={message} />)}
       {current?.failed ? <p className="fw-subagent-prose" role="status">T3 messages are unavailable.</p>
         : !page ? <p className="fw-subagent-prose" role="status">Loading messages…</p>
         : page.messages.length === 0 ? <p className="fw-subagent-prose">No messages yet.</p> : null}

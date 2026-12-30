@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { RichText } from "../RichText";
+import { MessageFiles, RichContent } from "./ArtifactCard";
 import type { TranscriptMedia } from "../threadTranscript";
 import { TranscriptImages } from "./TranscriptImages";
 import { ReplyDisclosure, type ReplyToggle } from "./ReplyDisclosure";
@@ -52,15 +52,18 @@ export function ChatMessageContent({ kind, text, images, createdAt, partial, rag
       })}
     </div>
   ) : null;
-  const previews = <TranscriptImages key={disclosure.disclosureKey} text={text} images={images} />;
+  const previews = <>
+    <TranscriptImages key={disclosure.disclosureKey} text={text} images={images} />
+    <MessageFiles key={"files-" + disclosure.disclosureKey} text={text} />
+  </>;
   if (kind === "user") return <>{text}{previews}</>;
-  if (kind !== "orchestrator") return <>{steps}{text && <RichText text={text} />}{previews}</>;
+  if (kind !== "orchestrator") return <>{steps}{text && <RichContent text={text} />}{previews}</>;
   return (
     <>
       <ReplyDisclosure {...disclosure} text={text}>
         {ragTrace && <RagTraceCard trace={ragTrace} />}
         {steps}
-        {text && <RichText text={text} />}
+        {text && <RichContent text={text} />}
         {(!disclosure.hidden || disclosure.streaming) && previews}
       </ReplyDisclosure>
       <footer className="orch-msg-foot">

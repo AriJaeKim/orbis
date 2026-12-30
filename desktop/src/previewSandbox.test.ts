@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { html as dashboardHtml } from "./webDashboardFixture";
+import { buildPreviewSrcdoc, PREVIEW_CSP, PREVIEW_SANDBOX } from "./previewSandbox";
 
 // Behavioral containment tests for the shipping inline HTML preview sandbox in web/index.html.
 type Sandbox = {
@@ -131,5 +132,31 @@ describe("loadSandboxedVisual", () => {
     await sandbox.loadSandboxedVisual(card);
     expect(iframe.srcdoc).toBe(sandbox.buildSandboxedSrcdoc(raw));
     expectLockedDown(parse(iframe.srcdoc));
+  });
+});
+
+describe("desktop preview policy", () => {
+  it("allows only data: and blob: media and forbids network and nesting", () => {
+    const doc = parse(buildPreviewSrcdoc('<script>fetch("https://evil.example/x")</script>'));
+    const policy = directives(doc);
+    expect(policy.get("img-src")).toBe("data: blob:");
+    expect(policy.get("media-src")).toBe("data: blob:");
+    expect(policy.get("font-src")).toBe("data:");
+    for (const name of REQUIRED_NONE) expect(policy.get(name), name).toBe("'none'");
+    expect(PREVIEW_SANDBOX).toBe("allow-scripts");
+  });
+
+  it("drops author policies, refresh redirects and base tags", () => {
+    const out = buildPreviewSrcdoc(
+      `<html><head><base href="https://evil.example/"><meta HTTP-EQUIV="content-security-policy" content="${ATTACKER_CSP}">`
+      + '<meta http-equiv="refresh" content="0;url=https://evil.example/"></head><body><p>hi</p></body></html>');
+    expect(out).not.toContain("evil.example");
+    const doc = parse(out);
+    expect(doc.head.firstElementChild?.getAttribute("content")).toBe(PREVIEW_CSP);
+    expect(doc.body.textContent).toBe("hi");
+  });
+
+  it("refuses oversized documents", () => {
+    expect(() => buildPreviewSrcdoc("x".repeat(2 * 1024 * 1024 + 1))).toThrow("too large");
   });
 });

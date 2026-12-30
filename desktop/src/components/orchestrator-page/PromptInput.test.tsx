@@ -111,7 +111,7 @@ it("ignores read-only input, preserves ordinary paste and rejects bad additions 
   view.rerender(<OrchestratorPage {...props} onSendPrompt={vi.fn()} />);
   expect(fireEvent.paste(screen.getByLabelText("Prompt"), { clipboardData: { files: [] } })).toBe(true);
   paste(photo("keep.png"));
-  paste(new File(["a"], "bad.svg", { type: "image/svg+xml" }));
+  paste(new File(["a"], "bad.tiff", { type: "image/tiff" }));
   expect(screen.getByRole("alert").textContent).toContain("Unsupported");
   expect(screen.getAllByRole("img")).toHaveLength(1);
   expect(screen.getByAltText("keep.png")).toBeTruthy();

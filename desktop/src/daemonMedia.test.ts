@@ -117,7 +117,7 @@ describe("daemon media", () => {
   it.each([false, true])("rejects malformed receipts (Tauri %s)", async tauri => {
     ipc.isTauri.mockReturnValue(tauri);
     for (const raw of [{ upload_id: receipt.upload_id }, { ...receipt, bytes: -1 }, { ...receipt, upload_id: "att-../b" },
-      { ...receipt, mime: "image/svg+xml" }, { ...receipt, name: "private/file.png" }]) {
+      { ...receipt, mime: "image/tiff" }, { ...receipt, name: "private/file.png" }]) {
       if (tauri) ipc.invoke.mockResolvedValueOnce(raw);
       else fetchMock.mockResolvedValueOnce(Response.json(raw));
       await expect(uploadDaemonAttachment(dataUrl)).rejects.toMatchObject({ code: "malformed_response" });
