@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { boundedQueue } from "../boundedQueue";
 import {
   downloadDaemonMedia, isSvgMarkup, orbisMediaUrl, probeDaemonMedia, readWorkspaceFile,
   type DaemonImageSource, type MediaProbe,
 } from "../daemonMedia";
+import { useNearby } from "../useNearby";
 import { MEDIA_CORS, MediaLightbox, type Gallery } from "./MediaLightbox";
 import "./richMedia.css";
 
@@ -18,6 +20,9 @@ function mediaUrl(source: DaemonImageSource): string | null {
   }
 }
 
+/** The daemon opens the file for every probe, so a long transcript must not ask for all of them at once. */
+export const MAX_PROBES = 2;
+const enqueueProbe = boundedQueue(MAX_PROBES);
 const COLLAPSE_BYTES = 16 * 1024 * 1024;
 
 export function formatSize(bytes: number): string {
@@ -71,22 +76,27 @@ function Player({ kind, path, crowded, onEnlarge }: PlayerProps) {
   const url = mediaUrl(source);
   const name = fileName(path);
   const playable = kind !== "svg";
+  const { ref, nearby } = useNearby<HTMLElement>();
 
   // eslint-disable-next-line no-restricted-syntax -- duration and size come from the daemon probe.
   useEffect(() => {
-    if (!playable) return;
+    if (!playable || !nearby) return;
     let cancelled = false;
     // Badges are optional: a failed probe leaves the player as it is.
-    void probeDaemonMedia(path).then(found => { if (!cancelled) setProbe(found); }, () => {});
-    return () => { cancelled = true; };
-  }, [path, playable]);
+    const { promise, cancel } = enqueueProbe(() => probeDaemonMedia(path));
+    void promise.then(found => { if (!cancelled) setProbe(found); }, () => {});
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [path, playable, nearby]);
 
   if (!url) return null;
   const open = !playable || (chosen ?? !((kind === "video" && crowded) || (probe?.bytes ?? 0) > COLLAPSE_BYTES));
   // No referrerpolicy here: the desktop protocol identifies the app by Origin or Referer.
   const fail = () => setFailed(true);
   return (
-    <figure className="fw-media">
+    <figure ref={ref} className="fw-media">
       {!open ? null : failed ? (
         <button type="button" aria-label={"Retry " + name}
           onClick={() => { setFailed(false); setAttempt(attempt + 1); }}>

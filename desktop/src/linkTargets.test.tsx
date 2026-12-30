@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LinkHost } from "./components/LinkHost";
 import { LINK_EVENT, linkTarget, openExternal, proseTarget, type LinkRequest } from "./linkTargets";
+import { ChatMessageContent } from "./components/ChatMessageContent";
 import { RichText } from "./RichText";
 
 const ipc = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn() }));
@@ -10,7 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ipc);
 vi.mock("./components/T3ThreadTranscript", () => ({
   T3ThreadTranscript: ({ threadId }: { threadId: string }) => <p>thread {threadId}</p>,
 }));
-vi.mock("./routeRegistry", () => ({ WorkPanel: ({ id }: { id: string }) => <p>panel {id}</p> }));
+vi.mock("./routeRegistry", () => ({ WorkPanel: ({ id, itemId }: { id: string; itemId?: string }) => <p>panel {id} {itemId}</p> }));
 
 const UNSAFE = [
   "javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,x", "vbscript:x", "blob:https://a.test/1", "ftp://a.test/x",
@@ -37,7 +38,7 @@ describe("linkTarget", () => {
     expect(linkTarget("src/app.rs:42")).toEqual({ kind: "file", path: "src/app.rs", line: 42 });
     expect(linkTarget("src/app.rs#L10-L20")).toEqual({ kind: "file", path: "src/app.rs", line: 10, endLine: 20 });
     expect(linkTarget("file:///C:/work/my%20app/main.rs#L7")).toEqual({ kind: "file", path: "C:/work/my app/main.rs", line: 7 });
-    expect(linkTarget("file:///home/me/out/chart.png")).toEqual({ kind: "file", path: "/home/me/out/chart.png" });
+    expect(linkTarget("file:///home/example/out/chart.png")).toEqual({ kind: "file", path: "/home/example/out/chart.png" });
   });
 
   it.each(UNSAFE)("leaves %s inert", raw => {
@@ -49,6 +50,47 @@ describe("linkTarget", () => {
 
   it("does not take ordinary prose for a file", () => {
     for (const word of ["and/or", "10:30", "clip.mp4", "BL-", "main.rs", "C:"]) expect(proseTarget(word)).toBeNull();
+  });
+});
+
+describe("links in the user's own messages", () => {
+  const disclosure = { disclosureKey: "m1", hidden: false, streaming: false, toggle: () => {} };
+  const show = (text: string) =>
+    render(<ChatMessageContent kind="user" disclosure={disclosure} text={text} />).container;
+
+  it("makes every kind of link active and keeps the text exactly as typed", () => {
+    const text = "# see  https://example.com/a,\n\n  **src/app.rs:42** and\tt3-thread://abc-123\n- (BL-42) `src/b.ts:7` "
+      + "[docs](https://example.com/d) end";
+    const view = show(text);
+    expect(view.textContent!.startsWith(text)).toBe(true);
+    expect([...view.querySelectorAll("a, button.fw-rt-link")].map(node => node.textContent)).toEqual([
+      "https://example.com/a", "src/app.rs:42", "t3-thread://abc-123", "BL-42", "src/b.ts:7", "https://example.com/d",
+    ]);
+    expect(view.querySelector("h1, strong, li, code")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "https://example.com/d" }));
+    expect(ipc.invoke.mock.calls).toEqual([["open_external_url", { url: "https://example.com/d" }]]);
+  });
+
+  it("does not turn a glob into an absolute path", () => {
+    show("run **/app.rs:42 now");
+    expect(screen.queryByRole("button", { name: "/app.rs:42" })).toBeNull();
+  });
+
+  it("opens a file:line reference", () => {
+    const seen: LinkRequest[] = [];
+    const listen = (event: Event) => { seen.push((event as CustomEvent<LinkRequest>).detail); event.preventDefault(); };
+    window.addEventListener(LINK_EVENT, listen);
+    show("look at src/app.rs:42.");
+    fireEvent.click(screen.getByRole("button", { name: "src/app.rs:42" }));
+    window.removeEventListener(LINK_EVENT, listen);
+    expect(seen).toEqual([{ kind: "file", path: "src/app.rs", line: 42 }]);
+  });
+
+  it.each(UNSAFE)("leaves %s inert", raw => {
+    const text = `[go](${raw}) \`${raw}\` ${raw}`;
+    const view = show(text);
+    expect(view.querySelector("a, button.fw-rt-link")).toBeNull();
+    expect(view.textContent).toContain(text);
   });
 });
 
@@ -108,7 +150,7 @@ describe("followed links", () => {
     expect(await screen.findByText("thread t3:abc-123")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click(screen.getByRole("button", { name: "BL-42" }));
-    expect(await screen.findByText("panel queue-bookmarks")).toBeTruthy();
+    expect(await screen.findByText("panel queue-bookmarks BL-42")).toBeTruthy();
     expect(ipc.invoke).not.toHaveBeenCalled();
   });
 

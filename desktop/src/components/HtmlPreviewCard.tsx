@@ -7,13 +7,13 @@ import {
   buildPreviewSrcdoc, hasScript, MAX_FILE_PREVIEW_CHARS, MAX_PREVIEW_CHARS, previewDocument, PREVIEW_LINK_MESSAGE,
   PREVIEW_SANDBOX,
 } from "../previewSandbox";
+import { useNearby } from "../useNearby";
 import { MediaModal } from "./MediaLightbox";
 import "./richMedia.css";
 
 /** The daemon parses every preview, so a long transcript must not ask for all of them at once. */
 export const MAX_PREPARES = 2;
 const enqueuePrepare = boundedQueue(MAX_PREPARES);
-const NEARBY_MARGIN = "300px";
 const WIDTHS = ["390px", "768px", "100%"] as const;
 
 interface Props {
@@ -77,20 +77,10 @@ export function HtmlPreviewCard({ title = "HTML preview", html, path, height }: 
   const [reload, setReload] = useState(0);
   const [status, setStatus] = useState("");
 
-  const card = useRef<HTMLElement>(null);
-  const [nearby, setNearby] = useState(typeof IntersectionObserver === "undefined");
+  // Prepare only what the reader scrolls near.
+  const { ref: card, nearby } = useNearby<HTMLElement>();
   const [wanted, setWanted] = useState(false);
   if (nearby && open && !wanted) setWanted(true);
-
-  // eslint-disable-next-line no-restricted-syntax -- prepare only what the reader scrolls near.
-  useEffect(() => {
-    if (nearby || !card.current) return;
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) setNearby(true);
-    }, { rootMargin: NEARBY_MARGIN });
-    observer.observe(card.current);
-    return () => observer.disconnect();
-  }, [nearby]);
 
   // eslint-disable-next-line no-restricted-syntax -- the daemon validates every preview, again on Reload.
   useEffect(() => {

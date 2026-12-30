@@ -34,8 +34,8 @@ function TargetLink({ target, children }: { target: LinkTarget; children: ReactN
   );
 }
 
-/** Splits a word from the punctuation around it. */
-const WORD = /^([("'<[]*)(.*?)([)\].,;:!?"'>]*)$/;
+/** Splits a word from the punctuation and emphasis marks around it. The stars of a glob (`**` + `/`) stay. */
+const WORD = /^((?:[("'<[]|\*+(?![*/\\]))*)(.*?)([)\].,;:!?"'>*]*)$/;
 
 /** Plain text with its web addresses, file:line names, thread links and backlog IDs made into links. */
 function linkWords(text: string, key: string): ReactNode[] {
@@ -58,6 +58,24 @@ function linkWords(text: string, key: string): ReactNode[] {
   });
   if (plain) nodes.push(plain);
   return nodes;
+}
+
+/** Text exactly as typed, Markdown marks included, with only its links made active. */
+export function LinkedText({ text }: { text: string }) {
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  // The address in `code` or [label](address) is wrapped in marks that would hide it from linkWords.
+  for (const match of text.matchAll(/`([^`\n]+)`|\[[^\]\n]+\]\(([^)\s]+)\)/g)) {
+    const raw = match[1] ?? match[2];
+    const target = match[1] === undefined ? linkTarget(raw) : proseTarget(raw.trim());
+    // Image syntax stays inert, as it does in RichText.
+    if (!target || (match[1] === undefined && text[match.index - 1] === "!")) continue;
+    const start = match.index + match[0].length - 1 - raw.length;
+    nodes.push(...linkWords(text.slice(last, start), `rt-plain-${last}`),
+      <TargetLink key={`rt-mark-${start}`} target={target}>{raw}</TargetLink>);
+    last = start + raw.length;
+  }
+  return <>{nodes}{linkWords(text.slice(last), `rt-plain-${last}`)}</>;
 }
 
 /**

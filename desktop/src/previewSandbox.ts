@@ -16,11 +16,16 @@ export const PREVIEW_LINK_MESSAGE = "orbis-preview-link";
 /**
  * The only script the desktop app's own policy lets run in a preview: tauri.conf.json allows it by
  * hash, so a change here needs the new hash there. It reads the raw attribute, since a relative
- * link would resolve against the app, and hands http(s) links to the card. Other links do nothing.
+ * link would resolve against the app, and hands http(s) links to the card. An in-page link scrolls:
+ * following it would load the app's own address in the frame, which the policy refuses. Other links
+ * do nothing.
  */
 export const PREVIEW_LINK_SCRIPT = `addEventListener("click",function(e){`
-  + `var t=e.target,a=t&&t.closest&&t.closest("a[href],area[href]");if(!a)return;`
-  + `var h=a.getAttribute("href").trim();if(h.charAt(0)==="#")return;e.preventDefault();`
+  + `var t=e.target,a=t&&t.closest&&t.closest("a,area");if(!a)return;`
+  + `var h=a.getAttribute("href");if(h===null)h=a.getAttribute("xlink:href");if(h===null)return;`
+  + `e.preventDefault();h=h.trim();if(h==="#"){scrollTo(0,0);return}`
+  + `if(h.charAt(0)==="#"){var i=h.slice(1);try{i=decodeURIComponent(i)}catch(x){}`
+  + `var n=document.getElementById(i)||document.getElementsByName(i)[0];if(n)n.scrollIntoView();return}`
   + `if(/^https?:\\/\\//i.test(h))parent.postMessage({type:"${PREVIEW_LINK_MESSAGE}",href:h},"*")},true);`;
 
 const MARKER_PREFIX = /^\s*(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;

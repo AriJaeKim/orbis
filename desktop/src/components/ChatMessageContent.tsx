@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { MessageFiles, RichContent } from "./ArtifactCard";
 import type { TranscriptMedia } from "../threadTranscript";
+import { LinkedText } from "../RichText";
 import { TranscriptImages } from "./TranscriptImages";
 import { ReplyDisclosure, type ReplyToggle } from "./ReplyDisclosure";
 import { RagTraceCard } from "./rag-trace";
@@ -56,7 +57,7 @@ export function ChatMessageContent({ kind, text, images, createdAt, partial, rag
     <TranscriptImages key={disclosure.disclosureKey} text={text} images={images} />
     <MessageFiles key={"files-" + disclosure.disclosureKey} text={text} />
   </>;
-  if (kind === "user") return <>{text}{previews}</>;
+  if (kind === "user") return <><LinkedText text={text} />{previews}</>;
   if (kind !== "orchestrator") return <>{steps}{text && <RichContent text={text} />}{previews}</>;
   return (
     <>

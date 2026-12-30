@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import { saveTextFile } from "../daemonMedia";
 import { MediaLightbox, MediaModal } from "./MediaLightbox";
-import { MediaPlayers } from "./MediaPlayers";
+import { MAX_PROBES, MediaPlayers } from "./MediaPlayers";
 
 const ipc = vi.hoisted(() => ({ isTauri: vi.fn(() => true), invoke: vi.fn(async () => "clip.mp4") }));
 vi.mock("@tauri-apps/api/core", () => ipc);
@@ -219,6 +219,54 @@ it("copies and downloads an SVG file, and refuses to copy a partial one", async 
   expect(writeText).toHaveBeenCalledTimes(1);
   expect(screen.getByText("Copy failed")).toBeTruthy();
   Reflect.deleteProperty(navigator, "clipboard");
+});
+
+it("counts fields and players as Tab stops in the dialog", () => {
+  render(<MediaModal label="d" onClose={() => {}}>
+    <input aria-label="q" /><select aria-label="s" /><textarea aria-label="t" />
+    <audio controls tabIndex={0} aria-label="a" /><video controls tabIndex={0} aria-label="v" />
+    <input type="hidden" /><input disabled />
+  </MediaModal>);
+  const tab = (shiftKey = false) => fireEvent.keyDown(document, { key: "Tab", shiftKey });
+  for (const name of ["q", "s", "t", "a"]) {
+    const field = screen.getByLabelText(name);
+    field.focus();
+    // The browser moves on by itself: focus is inside and not at the edge.
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(field);
+  }
+  screen.getByLabelText("v").focus();
+  expect(tab()).toBe(false);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
+  expect(tab(true)).toBe(false);
+  expect(document.activeElement).toBe(screen.getByLabelText("v"));
+});
+
+it("probes media only near the viewport, " + MAX_PROBES + " at a time, and skips a player that left", async () => {
+  const shows: Array<(entries: Array<{ isIntersecting: boolean }>) => void> = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: (typeof shows)[number]) { shows.push(callback); }
+    observe() {}
+    disconnect() {}
+  });
+  const waiting: Array<() => void> = [];
+  ipc.invoke.mockReset();
+  ipc.invoke.mockImplementation((() => new Promise(resolve => {
+    waiting.push(() => resolve({ ok: true, kind: "audio", mime: "audio/mpeg", bytes: 2048, filename: "a", duration_ms: 1000 }));
+  })) as never);
+  const item = (n: number) => ({ kind: "audio" as const, path: "media/" + n + ".mp3" });
+  const view = await act(async () => render(<MediaPlayers items={[1, 2, 3, 4, 5].map(item)} />));
+  expect(ipc.invoke).not.toHaveBeenCalled();
+  await act(async () => shows.slice(0, 4).forEach(show => show([{ isIntersecting: true }])));
+  expect(ipc.invoke).toHaveBeenCalledTimes(MAX_PROBES);
+  view.rerender(<MediaPlayers items={[1, 2, 4, 5].map(item)} />);
+  await act(async () => waiting[0]());
+  await act(async () => waiting.slice(1).forEach(done => done()));
+  expect((ipc.invoke.mock.calls as unknown[][]).map(([, args]) => (args as { value: string }).value))
+    .toEqual(["media/1.mp3", "media/2.mp3", "media/4.mp3"]);
+  await act(async () => waiting.forEach(done => done()));
+  expect(screen.getAllByText("0:01")).toHaveLength(3);
+  vi.unstubAllGlobals();
 });
 
 it("numbers the gallery by the image it shows when the list shrinks", () => {

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Suspense } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
+import { WorkPanel } from "../routeRegistry";
 import { PanelWorkbench } from "./PanelWorkbench";
 import { createDecisionController } from "../components/approval-inbox/approvalInboxModel";
 import { forceReleaseBacklog } from "./backlogRelease";
@@ -83,6 +85,19 @@ describe("S5 daemon panels", () => {
     await expect(forceReleaseBacklog("../x")).rejects.toThrow("Invalid backlog item");
     replies.set(path, { ok: true, item: { id: "BL-0002" } });
     await expect(forceReleaseBacklog("BL-0001")).rejects.toThrow("Unconfirmed release");
+  });
+
+  it("starts the queue at the backlog item a link named", async () => {
+    const { replies } = daemon();
+    const row = { repo: "fw", priority: "P1", status: "todo" };
+    replies.set(V1_ROUTES.getBacklog, { items: [{ ...row, id: "BL-0001", title: "Other" }, { ...row, id: "BL-0042", title: "Named" }] });
+    replies.set(V1_ROUTES.getBacklogBookmarks, { ok: true, bookmarks: [] });
+    render(<Suspense fallback={null}><WorkPanel id="queue-bookmarks" itemId="BL-0042" /></Suspense>);
+    const item = await screen.findByRole("button", { name: /Named/ });
+    expect(item.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText("Other")).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("BL-0042"), { target: { value: "" } });
+    expect(screen.getByText("Other")).toBeTruthy();
   });
 
   it("submits only the selected approval revision and attempt", async () => {

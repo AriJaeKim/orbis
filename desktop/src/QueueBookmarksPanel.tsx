@@ -39,6 +39,8 @@ export interface QueueBookmarksPanelProps {
   initialStatusFilter?: QueueStatusFilter;
   initialQueueTrackFilter?: string;
   initialQueueQuery?: string;
+  /** A backlog ID that a link named: the queue starts filtered to it, with that item marked. */
+  initialItemId?: string;
   initialBookmarkTrackFilter?: string;
   initialVerdictFilter?: BookmarkVerdictFilter;
   initialBookmarkQuery?: string;
@@ -226,12 +228,13 @@ export function QueueBookmarksPanel({
   initialTab = "queue",
   activeTab: controlledTab,
   onTabChange,
-  selectedQueueItemId = null,
+  initialItemId,
+  selectedQueueItemId = initialItemId ?? null,
   onSelectQueueItem,
   onForceRelease,
   initialStatusFilter = "all",
   initialQueueTrackFilter = "all",
-  initialQueueQuery = "",
+  initialQueueQuery = initialItemId ?? "",
   initialBookmarkTrackFilter = "all",
   initialVerdictFilter = "all",
   initialBookmarkQuery = "",

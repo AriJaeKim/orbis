@@ -121,12 +121,15 @@ fn save_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<String> {
 }
 
 /// The shell binary in the Windows folder, so the search path cannot supply another one.
+/// Without it nothing opens.
 #[cfg(any(windows, test))]
-fn explorer_path(system_root: Option<std::ffi::OsString>) -> std::path::PathBuf {
+fn explorer_path(system_root: Option<std::ffi::OsString>) -> std::io::Result<std::path::PathBuf> {
     system_root
         .map(std::path::PathBuf::from)
         .filter(|root| root.is_absolute())
-        .map_or_else(|| "explorer.exe".into(), |root| root.join("explorer.exe"))
+        .map(|root| root.join("explorer.exe"))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
 /// Hand a saved PDF or a checked web address to the system's default handler. No command shell
@@ -135,7 +138,7 @@ fn open_with_system(target: &OsStr) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt;
-        let mut command = Command::new(explorer_path(std::env::var_os("SystemRoot")));
+        let mut command = Command::new(explorer_path(std::env::var_os("SystemRoot"))?);
         // Neither a Windows file name nor `external_url` can hold a quote: this is one argument.
         let mut quoted = std::ffi::OsString::from("\"");
         quoted.push(target);
@@ -293,13 +296,16 @@ mod tests {
 
     #[test]
     fn media_ipc_pins_the_windows_shell_binary() {
-        let root = std::env::temp_dir();
-        assert_eq!(
-            explorer_path(Some(root.clone().into())),
-            root.join("explorer.exe")
-        );
+        let root = std::env::temp_dir().join(format!("orbis-explorer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let shell = root.join("explorer.exe");
+        assert!(explorer_path(Some(root.clone().into())).is_err());
+        std::fs::write(&shell, b"").unwrap();
+        assert_eq!(explorer_path(Some(root.clone().into())).unwrap(), shell);
+        std::fs::remove_dir_all(&root).unwrap();
         for unset in [None, Some("".into()), Some("relative".into())] {
-            assert_eq!(explorer_path(unset), Path::new("explorer.exe"));
+            assert!(explorer_path(unset).is_err());
         }
     }
 

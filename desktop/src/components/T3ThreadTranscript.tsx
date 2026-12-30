@@ -5,7 +5,9 @@ import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../brow
 import { isObj } from "../daemonValues";
 import { V1_CLIENT } from "../generated/v1-client";
 import { indexedImages } from "../threadTranscript";
-import { T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, type T3ThreadView } from "../t3ThreadReader";
+import {
+  T3_THREAD_CACHE_LIMIT, T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, type T3ThreadView,
+} from "../t3ThreadReader";
 import { ThreadContextActions } from "./context-lifecycle/ThreadContextActions";
 import { MessageFiles, RichContent } from "./ArtifactCard";
 import { redactLogStream } from "./SubagentInspectorDrawer";
@@ -43,7 +45,8 @@ const fetchPage: FetchT3Page = async (id, before, signal) => {
 };
 
 /** Kept between selections, so that returning to a thread shows it at once. */
-const sharedReader = new T3ThreadReader(fetchPage);
+const recentPages = new Map<string, T3ThreadPage>();
+const createReader = () => new T3ThreadReader(fetchPage, T3_THREAD_CACHE_LIMIT, recentPages);
 
 function Message({ message }: { message: T3Message }) {
   // Redact before anything parses the text, so no card or link can carry a secret.
@@ -59,7 +62,10 @@ function Message({ message }: { message: T3Message }) {
   );
 }
 
-export function T3ThreadTranscript({ threadId, reader = sharedReader }: { threadId: string; reader?: T3ThreadReader }) {
+export function T3ThreadTranscript({ threadId, reader: given }: { threadId: string; reader?: T3ThreadReader }) {
+  // One reader per mounted transcript: a linked thread can open over this one.
+  const [own] = useState(createReader);
+  const reader = given ?? own;
   const id = threadId.replace(/^t3:/, "");
   const [view, setView] = useState<T3ThreadView | null>(null);
   // eslint-disable-next-line no-restricted-syntax -- starts and cancels the daemon read for the selected thread

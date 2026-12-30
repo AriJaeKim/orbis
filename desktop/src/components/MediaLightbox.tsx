@@ -9,7 +9,8 @@ interface ModalProps {
   children: React.ReactNode;
 }
 
-const FOCUSABLE = "button:enabled, a[href], iframe, [tabindex='0']:not([data-focus-end])";
+const FOCUSABLE = "button:enabled, input:enabled:not([type='hidden']), select:enabled, textarea:enabled, a[href], iframe, "
+  + "video[controls], audio[controls], [tabindex='0']:not([data-focus-end])";
 /** Open dialogs, innermost last. Only that one takes keys, and the app behind stays inert. */
 const openDialogs: object[] = [];
 let appWasInert = false;

@@ -211,7 +211,7 @@ fn workspace_reads_split_the_root_and_refuse_traversal() {
 }
 
 fn roots(config: Value) -> workspace_paths::Roots {
-    let (skill, home) = (Path::new("C:/skill"), Path::new("C:/Users/me"));
+    let (skill, home) = (Path::new("C:/skill"), Path::new("C:/Users/example"));
     workspace_paths::Roots::from_config(&config, skill, Some(home)).unwrap()
 }
 
@@ -233,9 +233,9 @@ fn absolute_workspace_paths_map_to_their_configured_root() {
         ("workspace://app/src/main.rs", "app", "src%2Fmain.rs"),
         ("src/main.rs", "", "src%2Fmain.rs"),
         (
-            "C:/Users/me/.fleet-watch/ARCHITECTURE_MAP.md",
+            "C:/Users/example/.fleet-watch/ARCHITECTURE_MAP.md",
             "",
-            "C%3A%2FUsers%2Fme%2F.fleet-watch%2FARCHITECTURE_MAP.md",
+            "C%3A%2FUsers%2Fexample%2F.fleet-watch%2FARCHITECTURE_MAP.md",
         ),
     ] {
         let expected = format!("/v1/workspace/file?root={root}&path={path}");
@@ -270,7 +270,7 @@ fn absolute_paths_outside_the_roots_are_refused() {
         "C:/work/app/.env",
         "/workspace/repo/.git/config",
         "//server/work/app/a.md",
-        "C:/Users/me/.fleet-watch/other.md",
+        "C:/Users/example/.fleet-watch/other.md",
     ] {
         assert!(workspace_target(bad, Some(&named)).is_err(), "{bad}");
     }

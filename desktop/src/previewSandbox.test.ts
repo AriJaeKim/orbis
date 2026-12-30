@@ -170,6 +170,10 @@ it("strips the preview marker and wraps only bare fragments", () => {
 });
 
 describe("preview link script", () => {
+  const run = (page: Document, parent: unknown, scrollTo: unknown = () => {}) =>
+    new Function("addEventListener", "parent", "document", "scrollTo", PREVIEW_LINK_SCRIPT)(
+      page.addEventListener.bind(page), parent, page, scrollTo);
+
   it("is the one inline script the desktop policy allows, by hash", async () => {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PREVIEW_LINK_SCRIPT));
     const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
@@ -189,15 +193,34 @@ describe("preview link script", () => {
     const page = document.implementation.createHTMLDocument();
     page.body.innerHTML = `<a href="https://a.test/x"><b>1</b></a><a href="HTTP://b.test">2</a>
       <a href="javascript:alert(1)">3</a><a href="file:///C:/a">4</a><a href="/rel">5</a><a href="#here">6</a><i>7</i>`;
-    new Function("addEventListener", "parent", PREVIEW_LINK_SCRIPT)(
-      page.addEventListener.bind(page), { postMessage: (...args: unknown[]) => sent.push(args) });
+    run(page, { postMessage: (...args: unknown[]) => sent.push(args) });
     const allowed = [...page.querySelectorAll("b, a:not(:first-child), i")].map(node =>
       node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
     expect(sent).toEqual([
       [{ type: "orbis-preview-link", href: "https://a.test/x" }, "*"],
       [{ type: "orbis-preview-link", href: "HTTP://b.test" }, "*"],
     ]);
-    // The in-page anchor and the plain text keep their default action.
-    expect(allowed).toEqual([false, false, false, false, false, true, true]);
+    // Only the plain text keeps its default action.
+    expect(allowed).toEqual([false, false, false, false, false, false, true]);
+  });
+
+  it("scrolls to an in-page target instead of navigating", () => {
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = `<a href="#section">1</a><a href="#old">2</a><a href="#a%20b">3</a><a href="#100%">4</a>
+      <a href="#gone">5</a><a href=" # ">6</a><svg><a xlink:href="#section"><text>7</text></a></svg><a>8</a>
+      <h2 id="section"></h2><a name="old"></a><p id="a b"></p><p id="100%"></p>`;
+    const seen: string[] = [];
+    for (const node of page.querySelectorAll<HTMLElement>("[id], [name]")) {
+      node.scrollIntoView = () => { seen.push(node.id || node.getAttribute("name")!); };
+    }
+    const postMessage = vi.fn();
+    const scrollTo = vi.fn();
+    run(page, { postMessage }, scrollTo);
+    const allowed = [...page.querySelectorAll("a:not([name])")].map(node =>
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+    expect(allowed).toEqual([false, false, false, false, false, false, false, true]);
+    expect(seen).toEqual(["section", "old", "a b", "100%", "section"]);
+    expect(scrollTo.mock.calls).toEqual([[0, 0]]);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 });

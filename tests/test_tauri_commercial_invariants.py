@@ -45,7 +45,7 @@ MEDIA_URL_TS = os.path.join(WEB_SRC, 'daemonMedia.ts')
 CSP_LOCAL_SOURCES = frozenset({"'self'", "'none'", 'data:', 'ipc:', 'asset:', 'tauri:', 'blob:'})
 # The one inline script allowed by hash, in script-src only: PREVIEW_LINK_SCRIPT, which reports web links clicked in a
 # sandboxed HTML preview. desktop/src/previewSandbox.test.ts checks that the hash is that script's.
-CSP_PREVIEW_LINK_HASH = "'sha256-GkXn/Jp+hOzM1r5C150RDsg2rPGmL9zTZkJ/U37Afmk='"
+CSP_PREVIEW_LINK_HASH = "'sha256-QJkf3fG1rzCkFINDti6IdPCKsL/PQP8lVcxRCo6z0Ds='"
 CSP_FORBIDDEN_TOKENS = ("'unsafe-eval'", "'wasm-unsafe-eval'", "'unsafe-hashes'", '*')
 # Directives that load code or send data; every source in them must be local.
 CSP_STRICT_DIRECTIVES = ('default-src', 'script-src', 'script-src-elem', 'script-src-attr', 'connect-src',

@@ -24,7 +24,7 @@ export function LinkViewer({ target, onClose }: Props) {
     return <MediaModal label="T3 thread" onClose={onClose}><T3ThreadTranscript threadId={target.id} /></MediaModal>;
   }
   if (target.kind === "backlog") {
-    return <MediaModal label={target.id + " · Queue & bookmarks"} onClose={onClose}><WorkPanel id="queue-bookmarks" /></MediaModal>;
+    return <MediaModal label={target.id + " · Queue & bookmarks"} onClose={onClose}><WorkPanel id="queue-bookmarks" itemId={target.id} /></MediaModal>;
   }
   const { path, line, endLine } = target;
   const kind = line ? "code" : mediaKindOf(path) ?? "code";
