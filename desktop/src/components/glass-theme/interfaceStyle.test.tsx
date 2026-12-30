@@ -9,7 +9,20 @@ vi.mock("../../browserDaemonTransport", () => ({ browserDaemonFetchJson: fetchJs
 vi.mock("../../api", () => ({ isLiveTauri: () => tauri.live }));
 
 import { InterfaceStylePicker } from "./InterfaceStylePicker";
-import { INTERFACE_STYLE_STORAGE_KEY, loadInterfaceStyle, saveInterfaceStyle } from "./interfaceStyle";
+import {
+  INTERFACE_STYLE_STORAGE_KEY,
+  applyInterfaceStyle,
+  currentInterfaceStyle,
+  loadInterfaceStyle,
+  saveInterfaceStyle,
+  type StoredInterfaceStyle,
+} from "./interfaceStyle";
+import {
+  BUILT_IN_THEMES,
+  applyThemeVarsToElement,
+  createDefaultThemeStudioState,
+  reduceThemeStudioState,
+} from "../theme-studio/themeStudioState";
 
 const root = () => document.documentElement.getAttribute("data-interface-style");
 
@@ -147,5 +160,54 @@ describe("interface style picker", () => {
     await screen.findByText(/Saved on this device only/);
     expect(fetchJson).not.toHaveBeenCalled();
     expect(localStorage.getItem(INTERFACE_STYLE_STORAGE_KEY)).toBe("material");
+  });
+
+  it("applies all 4 UI styles alongside every theme preset without clearing or overwriting palette vars", () => {
+    const styles: readonly StoredInterfaceStyle[] = ["gallery", "instrument", "glass", "material"];
+    const protectedPaletteKeys = [
+      "--bg",
+      "--bg-card",
+      "--bg-raised",
+      "--panel",
+      "--panel-2",
+      "--text",
+      "--ink",
+      "--accent",
+      "--accent-ink",
+      "--line",
+      "--surface",
+      "--glass-bg",
+      "--fw-canvas",
+      "--fw-surface-1",
+      "--fw-surface-2",
+      "--fw-accent",
+      "--fw-text-primary",
+      "--gem-bg",
+      "--gem-surface",
+      "--gem-accent",
+      "--ts-bg-card",
+      "--ts-ink",
+    ] as const;
+
+    const base = createDefaultThemeStudioState();
+    const rootEl = document.documentElement;
+
+    for (const preset of BUILT_IN_THEMES) {
+      const themeState = reduceThemeStudioState(base, { type: "select_preset", presetId: preset.id });
+      const vars = applyThemeVarsToElement(themeState, rootEl);
+      const expectedMode = preset.id === "high-contrast" ? "high-contrast" : preset.polarity;
+
+      for (const style of styles) {
+        applyInterfaceStyle(style);
+        expect(rootEl.getAttribute("data-design-theme")).toBe(style);
+        expect(rootEl.getAttribute("data-interface-style")).toBe(style);
+        expect(currentInterfaceStyle()).toBe(style);
+        expect(rootEl.getAttribute("data-theme-mode")).toBe(expectedMode);
+
+        for (const key of protectedPaletteKeys) {
+          expect(rootEl.style.getPropertyValue(key), `${preset.id} + ${style}: ${key}`).toBe(vars[key]);
+        }
+      }
+    }
   });
 });
