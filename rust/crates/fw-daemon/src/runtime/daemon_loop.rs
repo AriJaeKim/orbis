@@ -159,11 +159,13 @@ where
     ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
     let agy_sessions = crate::web_host_routes::AgySessions::stopped_by(http.as_ref().map(|s| s.event_bus()));
+    let refill_meters = slot_refill_publisher::live::MeterUpdates::default();
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
             .with_cli_runner(Arc::new(
                 crate::web_host_routes::StdCliPromptRunner::new()
                     .with_media_state(dir.to_path_buf())
+                    .with_effort_meters(refill_meters.clone())
                     .with_agy_sessions(agy_sessions.clone())
                     .with_codex_api_dir(skill_dir.clone()),
             ))
@@ -637,7 +639,7 @@ where
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
-    let refill_meters = refill.meters.clone();
+    refill.meters = refill_meters.clone();
     let mut refill_worker = (!options.shared_state).then(|| {
         super::slot_refill_worker::Worker::start(
             gate.clone(), refill, refill_web.clone(), sessions.clone().filter(|_| has_runner),
@@ -691,7 +693,7 @@ where
             // Heartbeat updated_at also advances on errors. Never renew refill
             // evidence from a failed poll or from the previous on-disk status.
             status_observed_at = slot_refill_publisher::live::poll_observation(&status, valid, observed_at);
-            if refill_worker.is_some() {
+            if refill_worker.is_some() || schedules_execute {
                 refill_meters.publish(&status, status_observed_at);
             }
             let poll_duration = started.elapsed();

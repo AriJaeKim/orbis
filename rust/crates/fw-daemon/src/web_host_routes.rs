@@ -325,6 +325,7 @@ mod stream_json_object;
 use stream_json_object::*;
 
 mod cli_command_spec;
+mod cli_prompt_effort;
 pub(crate) use cli_command_spec::*;
 
 mod cli_resolve;

@@ -321,6 +321,7 @@ impl Session {
                         if let Some(actual) = result["model"].as_str() {
                             model = Some(actual.into());
                         }
+                        runner.guard_prompt_effort(request, model.as_deref())?;
                         let effort = request.effort.as_deref().filter(|s| {
                             *s != "auto" && request_validation::model_effort(model.as_deref(), s)
                         });

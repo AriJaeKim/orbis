@@ -71,6 +71,7 @@ const CONGESTION_RATIO: f64 = 1.5;
 pub struct RelativeEwmaRtt {
     fast_ms: f64,
     baseline_ms: f64,
+    warmup_ms: [f64; WARMUP_SAMPLES],
     samples: usize,
 }
 
@@ -86,19 +87,26 @@ impl RelativeEwmaRtt {
         if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
             return None;
         }
-        if self.samples == 0 {
-            self.fast_ms = rtt_ms;
-            self.baseline_ms = rtt_ms;
+        let warming = self.samples < WARMUP_SAMPLES;
+        if warming {
+            self.warmup_ms[self.samples] = rtt_ms;
+            self.samples += 1;
+            if self.samples < WARMUP_SAMPLES {
+                return None;
+            }
+            self.warmup_ms.sort_unstable_by(f64::total_cmp);
+            let mid = WARMUP_SAMPLES / 2;
+            self.baseline_ms = self.warmup_ms[mid - 1].midpoint(self.warmup_ms[mid]);
+            self.fast_ms = self.baseline_ms;
         } else {
             self.fast_ms += FAST_WEIGHT * (rtt_ms - self.fast_ms);
+        }
+        let inflation_ratio = self.fast_ms / self.baseline_ms;
+        let congested = inflation_ratio >= CONGESTION_RATIO;
+        if !warming && !congested {
             self.baseline_ms += BASELINE_WEIGHT * (rtt_ms - self.baseline_ms);
         }
-        self.samples = self.samples.saturating_add(1);
-        let inflation_ratio = self.fast_ms / self.baseline_ms;
-        (self.samples >= WARMUP_SAMPLES && inflation_ratio.is_finite()).then_some(RttDrift {
-            inflation_ratio,
-            congested: inflation_ratio >= CONGESTION_RATIO,
-        })
+        inflation_ratio.is_finite().then_some(RttDrift { inflation_ratio, congested })
     }
 }
 
@@ -112,6 +120,8 @@ pub struct BurnMeter<'a> {
 /// Trusted caller attests the override or burn mode. Neither is deserializable.
 pub enum EffortAuthorization<'a> {
     FounderOverride,
+    /// Trusted daemon verified both live windows and worker caps at launch.
+    LivePreReset,
     VerifiedPreReset {
         profiles: &'a Value,
         now_s: f64,
@@ -159,7 +169,7 @@ impl EffortAuthorization<'_> {
 }
 
 /// Called after normal identifier and catalog validation. A catalog cannot grant privileges.
-pub(crate) fn guard_effort(
+pub fn guard_effort(
     provider: Provider,
     model: &str,
     effort: Option<&str>,
@@ -189,6 +199,28 @@ mod tests {
     };
     use serde_json::json;
     const ASTRA: &str = "gpt-6.3-astra";
+
+    #[test]
+    fn warmup_ignores_first_outlier() {
+        let mut tracker = RelativeEwmaRtt::default();
+        tracker.observe(400.);
+        for _ in 1..WARMUP_SAMPLES {
+            tracker.observe(100.);
+        }
+        assert_eq!(tracker.observe(100.).unwrap().inflation_ratio, 1.);
+        assert!(tracker.observe(400.).unwrap().congested);
+    }
+
+    #[test]
+    fn sustained_slowdown_does_not_redefine_baseline() {
+        let mut tracker = RelativeEwmaRtt::default();
+        for _ in 0..WARMUP_SAMPLES {
+            tracker.observe(100.);
+        }
+        for _ in 0..32 {
+            assert!(tracker.observe(400.).unwrap().congested);
+        }
+    }
 
     #[test]
     fn unknown_is_not_zero() {
