@@ -18,7 +18,7 @@ pub(crate) struct PendingT3Context {
     // Bind the pending change to the bookmark it may replace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_bookmark_sha256: Option<String>,
-    /// Newest message before the first unresolved clean reset.
+    /// Newest message before the first unresolved context reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_after: Option<String>,
     /// A partial projection of retries cannot prove that none started.
@@ -29,6 +29,14 @@ pub(crate) struct PendingT3Context {
 }
 
 impl PendingT3Context {
+    pub(crate) fn next_reset(previous: Option<&Self>, source: &str) -> (String, usize) {
+        let earliest = previous
+            .and_then(|p| p.lost_after.as_deref())
+            .unwrap_or(source);
+        let attempts = previous.map_or(1, |p| p.attempts().saturating_add(1));
+        (earliest.to_owned(), attempts)
+    }
+
     pub(crate) fn attempts(&self) -> usize {
         // Legacy queued records only carried an anchor on a retry.
         if self.reset_attempts == 0 && self.run_id.is_some() && self.lost_after.is_some() {

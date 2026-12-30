@@ -108,16 +108,15 @@ impl ThreadStore {
         let mut previous = None;
         self.edit_profile_locked(key, now, |p| {
             previous = p.pending_t3_context.take();
-            let earliest = previous.as_ref().and_then(|p| p.lost_after.clone());
+            let (lost_after, reset_attempts) =
+                PendingT3Context::next_reset(previous.as_ref(), source);
             p.pending_t3_context = Some(PendingT3Context {
                 run_id: None,
                 bookmark_sha256: None,
                 deferred_summary: None,
                 prior_bookmark_sha256: prior.map(str::to_owned),
-                lost_after: Some(earliest.unwrap_or_else(|| source.to_owned())),
-                reset_attempts: previous
-                    .as_ref()
-                    .map_or(1, |p| p.attempts().saturating_add(1)),
+                lost_after: Some(lost_after),
+                reset_attempts,
                 recorded_at: now,
             });
             Ok(())
@@ -146,6 +145,7 @@ impl ThreadStore {
         key: &ThreadKey,
         tx: Option<BookmarkTransaction>,
         queued_run: Option<&str>,
+        source: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
@@ -179,13 +179,18 @@ impl ThreadStore {
                 p.runtime.last_bookmark_warning = None;
             }
             if let Some(sha) = digest {
+                let previous = p
+                    .pending_t3_context
+                    .as_ref()
+                    .filter(|_| p.may_have_reset(prior.as_deref()));
+                let (lost_after, reset_attempts) = PendingT3Context::next_reset(previous, source);
                 p.pending_t3_context = queued_run.map(|run| PendingT3Context {
                     run_id: Some(run.to_owned()),
                     bookmark_sha256: Some(sha),
                     deferred_summary,
                     prior_bookmark_sha256: prior,
-                    lost_after: None,
-                    reset_attempts: 0,
+                    lost_after: Some(lost_after),
+                    reset_attempts,
                     recorded_at: now,
                 });
             } else {
@@ -255,6 +260,8 @@ impl ThreadStore {
                 && pending.attempts() > 1)
                 .then(|| PendingT3Context {
                     run_id: None,
+                    deferred_summary: None,
+                    bookmark_sha256: None,
                     reset_attempts: pending.attempts(),
                     ..pending.clone()
                 });

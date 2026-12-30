@@ -45,7 +45,7 @@ enum Since<'a> {
     /// The run that began a clean context, and those after it.
     Run { id: &'a str, saved_at: &'a str },
     /// A message sent just before a reset that may have started.
-    Message(&'a str),
+    Message { after: &'a str, exclude_run: Option<&'a str> },
 }
 
 /// Newest completed reply as portable text, and whether its source was ML-marked.
@@ -53,8 +53,8 @@ enum Since<'a> {
 fn latest_reply(db: &rusqlite::Connection, id: &str, since: Since<'_>) -> Option<Option<(String, bool)>> {
     use crate::threads::MAX_MESSAGE_CONTENT_BYTES;
     use rusqlite::OptionalExtension;
-    let (filter, bound, saved_at) = match since {
-        Since::Any => ("?3=''", "", ""),
+    let (filter, bound, extra) = match since {
+        Since::Any => ("?3=''", "", None),
         Since::Run { id: run, saved_at } => {
             // Prefer the ordinal while it exists. After pruning, use the first
             // message of the reset run, then the verified reset marker's time.
@@ -68,10 +68,10 @@ fn latest_reply(db: &rusqlite::Connection, id: &str, since: Since<'_>) -> Option
                     CASE WHEN typeof(created_at) IN ('integer','real')
                          THEN created_at>unixepoch(?4,'subsec')*1000
                          ELSE julianday(created_at)>julianday(?4) END)
-                END", run, saved_at)
+                END", run, Some(saved_at))
         }
-        Since::Message(after) => ("created_at>(SELECT created_at FROM orchestration_v2_projection_messages
-            WHERE thread_id=?1 AND message_id=?3)", after, ""),
+        Since::Message { after, exclude_run } => ("created_at>(SELECT created_at FROM orchestration_v2_projection_messages
+            WHERE thread_id=?1 AND message_id=?3) AND (?4 IS NULL OR run_id IS NOT ?4)", after, exclude_run),
     };
     let sql = format!("SELECT substr(json_extract(payload_json,'$.text'),1,?2)
         FROM orchestration_v2_projection_messages WHERE thread_id=?1 AND role='assistant'
@@ -79,7 +79,7 @@ fn latest_reply(db: &rusqlite::Connection, id: &str, since: Since<'_>) -> Option
         ORDER BY created_at DESC,message_id DESC LIMIT 1", super::context::COMPLETE_REPLY);
     let mut stmt = db.prepare(&sql).ok()?;
     let limit = MAX_MESSAGE_CONTENT_BYTES as i64;
-    let args: &[&dyn rusqlite::ToSql] = &[&id, &limit, &bound, &saved_at];
+    let args: &[&dyn rusqlite::ToSql] = &[&id, &limit, &bound, &extra];
     let text: Option<String> = stmt.query_row(&args[..stmt.parameter_count()], |r| r.get(0))
         .optional().ok()?;
     Some(text.and_then(|text| {
@@ -155,7 +155,11 @@ pub(crate) fn prefer_bookmark(root: &Path, dir: &Path, c: &mut Checkpoint) -> Op
         }
         const UNCONFIRMED: &str = "Context reset unconfirmed.";
         match pending.lost_after.as_deref() {
-            Some(after) => replies(c, Since::Message(after), UNCONFIRMED)?,
+            Some(after) => {
+                // Output from the uncertain restore itself is not later work.
+                let exclude_run = pending.deferred_summary.as_ref().and(pending.run_id.as_deref());
+                replies(c, Since::Message { after, exclude_run }, UNCONFIRMED)?;
+            }
             None => c.handoff_summary = UNCONFIRMED.into(),
         }
         c.bookmark_sha256 = None;

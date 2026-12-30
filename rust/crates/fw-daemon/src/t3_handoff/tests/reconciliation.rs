@@ -319,7 +319,7 @@ fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text()
         serde_json::from_value(serde_json::json!({"summary":"old notes"})).unwrap();
     let old = store.save_bookmark(&key, input.into(), now).unwrap();
     store.begin_t3_reset(&key, Some(&old.bookmark.content_sha256), "m2", now).unwrap();
-    store.retain_t3_submission(&key, None, Some("queued"), now).unwrap();
+    store.retain_t3_submission(&key, None, Some("queued"), "m2", now).unwrap();
     let mut checkpoint = release().checkpoint;
     assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
     db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES

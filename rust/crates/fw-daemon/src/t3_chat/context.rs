@@ -390,14 +390,14 @@ fn start_with(
         }
         Ok(Submission::Queued(run)) => {
             store
-                .retain_t3_submission(key, tx, Some(&run), now)
+                .retain_t3_submission(key, tx, Some(&run), &latest.0, now)
                 .map_err(|_| uncertain())?;
             Err(error(409, "t3_context_queued"))
         }
         Err(DeliveryError::Unconfirmed) => {
             if digest.is_some() {
                 store
-                    .retain_t3_submission(key, tx, None, now)
+                    .retain_t3_submission(key, tx, None, &latest.0, now)
                     .map_err(|_| uncertain())?;
             }
             Err(uncertain())

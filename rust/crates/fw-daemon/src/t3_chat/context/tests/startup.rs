@@ -140,3 +140,76 @@ fn pre_start_receipts_preserve_the_prior_bookmark_until_confirmed() {
         }
     }
 }
+
+fn interrupted_submission(restore: bool) -> (TempDir, Connection, Mutex<ThreadStore>) {
+    let (dir, db, threads) = if restore {
+        queued_restore(stale())
+    } else {
+        projected_reset(false, stale())
+    };
+    db.execute_batch(
+        "UPDATE orchestration_v2_projection_runs SET status='interrupted',
+         completed_at=4,payload_json=json_object('startedAt',3)",
+    )
+    .unwrap();
+    (dir, db, threads)
+}
+
+#[test]
+fn cancelled_restore_retry_keeps_an_interrupted_reset_or_restore_unconfirmed() {
+    for restore in [false, true] {
+        let (dir, db, threads) = interrupted_submission(restore);
+        let key = ThreadKey::parse("t3:mcp:1").unwrap();
+        let mut result = response(ThreadContextAction::ClearAndRestore);
+        // The retry has a newer source, but pruning it must leave the original boundary.
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_messages VALUES
+             ('m3','mcp:1','assistant',5,json_object('text','retry source'),NULL)",
+        )
+        .unwrap();
+        let retry_at = stale() + chrono::Duration::minutes(16);
+        let retry = start_with(dir.path(), &threads, &key, &mut result, retry_at, |_, _| {
+            let mut data = started();
+            data["delivery"] = json!("queued");
+            data["runId"] = json!("r:2");
+            Ok(data)
+        });
+        assert_eq!(retry.unwrap_err().status, 409);
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let pending = || {
+            store
+                .thread_profile(&key)
+                .unwrap()
+                .pending_t3_context
+                .unwrap()
+        };
+        assert_eq!(pending().run_id.as_deref(), Some("r:2"));
+        db.execute_batch(
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id='m3';
+             INSERT INTO orchestration_v2_projection_runs VALUES
+             ('mcp:1','cancelled',6,'r:2','{}',3)",
+        )
+        .unwrap();
+        assert_unconfirmed(&dir, &threads);
+        let retained = pending();
+        assert_eq!(retained.reset_attempts, 2);
+        assert_eq!(retained.lost_after.as_deref(), Some("m2"));
+        assert!(retained.run_id.is_none());
+        assert!(retained.deferred_summary.is_none() && retained.bookmark_sha256.is_none());
+        assert_unconfirmed(&dir, &threads);
+    }
+}
+
+#[test]
+fn interrupted_queued_restore_exports_later_completed_work() {
+    let (dir, db, threads) = interrupted_submission(true);
+    assert_unconfirmed(&dir, &threads);
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_messages VALUES
+         ('m4','mcp:1','assistant',5,json_object('text','later work'),'r:2')",
+    )
+    .unwrap();
+    let sent = export(&dir).unwrap();
+    assert_eq!(sent.handoff_summary, "later work");
+    assert!(sent.bookmark_sha256.is_none() && sent.generation.is_none());
+}
