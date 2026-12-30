@@ -137,6 +137,8 @@ fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
 #[derive(Default, Serialize)]
 struct Counts {
     total: i64,
+    #[serde(skip)]
+    urgent_work: i64,
     by_status: BTreeMap<String, i64>,
     by_priority: BTreeMap<String, i64>,
 }
@@ -159,8 +161,13 @@ fn counts(db: &Connection, f: &Filter, active_only: bool) -> Result<Counts> {
     while let Some(row) = rows.next()? {
         let n: i64 = row.get(2)?;
         counts.total += n;
-        *counts.by_status.entry(row.get(0)?).or_default() += n;
-        *counts.by_priority.entry(row.get(1)?).or_default() += n;
+        let status: String = row.get(0)?;
+        let priority: String = row.get(1)?;
+        if priority == "P0" && status != "proposed" {
+            counts.urgent_work += n;
+        }
+        *counts.by_status.entry(status).or_default() += n;
+        *counts.by_priority.entry(priority).or_default() += n;
     }
     Ok(counts)
 }
@@ -193,9 +200,9 @@ fn compact(s: &str, n: usize) -> String {
 fn append_slice(db: &Connection, out: &mut String, urgent: bool, limit: i64) -> Result<i64> {
     let mut stmt = db.prepare(
         "SELECT priority,id,status,repo,title,branch FROM backlog_items
-         WHERE terminal_receipt_json IS NULL AND (priority='P0')=?1
+         WHERE terminal_receipt_json IS NULL AND (priority='P0' AND status!='proposed')=?1
          ORDER BY CASE WHEN status IN ('orphan_no_pr','pr_closed_unmerged','worktree_missing','blocked') THEN 0
-                       WHEN status='todo' THEN 2 ELSE 1 END,priority,seq LIMIT ?2"
+                       WHEN status='todo' THEN 2 WHEN status='proposed' THEN 3 ELSE 1 END,priority,seq LIMIT ?2"
     )?;
     let mut rows = stmt.query(params![urgent, limit])?;
     let mut shown = 0;
@@ -245,7 +252,7 @@ impl Ledger {
                 compact(&reason, SUMMARY_REASON_CHARS)
             ));
         }
-        let urgent = counts.by_priority.get("P0").copied().unwrap_or_default();
+        let urgent = counts.urgent_work;
         let shown = append_slice(&tx, &mut out, true, MAX_SUMMARY_P0_ITEMS)?;
         if urgent > shown {
             out.push_str(&format!("+{} more P0\n", urgent - shown));

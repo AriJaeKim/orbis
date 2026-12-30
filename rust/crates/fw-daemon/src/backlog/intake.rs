@@ -6,20 +6,9 @@ const MAX_KEY_BYTES: usize = 256;
 const MAX_TAGS: usize = 32;
 const MAX_TAG_BYTES: usize = 64;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Proposal {
-    title: String,
-    description: Option<String>,
-    priority: Option<String>,
-    project: Option<String>,
-    source: String,
-    dedupe_key: Option<String>,
-    #[serde(default)]
-    file_scope: Vec<String>,
-    tags: Option<Vec<String>>,
-    routine: Option<bool>,
-}
+pub(super) use fw_contract::work::{
+    BacklogDismissal as Dismissal, BacklogPromotion as Promotion, BacklogProposal as Proposal,
+};
 
 pub(super) struct Metadata {
     pub key: String,
@@ -27,16 +16,19 @@ pub(super) struct Metadata {
     pub routine: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Promotion {
-    priority: Option<String>,
-}
+// Intake has its own storage budget, independent of the configured runnable queue.
+pub(super) const MAX_PROPOSALS: i64 = 10_000;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Dismissal {
-    reason: String,
+pub(super) fn admit_proposal(tx: &Transaction) -> Result<()> {
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM backlog_items WHERE status='proposed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if count >= MAX_PROPOSALS {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 pub(super) fn valid_source(s: &str) -> bool {
@@ -147,6 +139,9 @@ impl Ledger {
             return Err(Error::Invalid);
         }
         self.write(|tx| {
+            if status(tx, id)? == "proposed" {
+                admit_active(tx)?;
+            }
             let now = Utc::now().to_rfc3339();
             if tx.execute(
                 "UPDATE backlog_items SET status='todo',priority=coalesce(?1,priority),updated_at=?2

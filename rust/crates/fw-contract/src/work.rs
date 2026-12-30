@@ -450,6 +450,12 @@ pub struct BacklogItem {
     pub id: String,
     #[serde(flatten)]
     pub entry: BacklogEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<bool>,
     pub created_at: String,
     pub updated_at: String,
     pub terminal_receipt_json: Option<Value>,

@@ -381,7 +381,7 @@ impl Ledger {
             let changed = tx.execute(
                 "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3,
                  claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL
-                 WHERE id=?4 AND terminal_receipt_json IS NULL",
+                 WHERE id=?4 AND terminal_receipt_json IS NULL AND status!='proposed'",
                 params![c.status, receipt, now, id],
             )?;
             if changed == 0 {
@@ -441,6 +441,22 @@ fn validate_entry(e: &Entry) -> Result<String> {
     }
     Ok(repo)
 }
+fn admit_active(tx: &Transaction) -> Result<()> {
+    // The immediate transaction serializes this count and the insert, including scheduled work.
+    let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
+    let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
+    let queued: i64 = tx.query_row(
+        "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL AND status!='proposed'",
+        [], |row| row.get(0),
+    )?;
+    if queued >= MAX_ACTIVE_BACKLOG_ITEMS
+        || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     // Only intake can create proposals. Generic upserts must never bypass review.
     if e.status.as_deref() == Some("proposed") {
@@ -506,17 +522,10 @@ fn merge_with_intake(
         )?;
         id
     } else {
-        // The immediate transaction serializes this count and the insert, including scheduled work.
-        let dir = tx.path().and_then(|path| Path::new(path).parent()).ok_or(Error::Unavailable)?;
-        let state = crate::toggles::ToggleStore::new(dir).load().map_err(|_| Error::Unavailable)?;
-        let queued: i64 = tx.query_row(
-            "SELECT count(*) FROM backlog_items WHERE terminal_receipt_json IS NULL",
-            [], |row| row.get(0),
-        )?;
-        if queued >= MAX_ACTIVE_BACKLOG_ITEMS
-            || crate::engine_limits_gate::admit_backlog_item(&state, queued.try_into().ok()).is_err()
-        {
-            return Err(Error::Conflict);
+        if metadata.is_some() {
+            intake::admit_proposal(tx)?;
+        } else {
+            admit_active(tx)?;
         }
         if let Some(parent) = &e.parent_id {
             // An active parent would be worked on twice, once by its own holder.

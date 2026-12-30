@@ -133,7 +133,7 @@ class ContractTests(unittest.TestCase):
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
                         self.assertEqual(op["requestBody"]["required"],
-                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
+                                         request not in ("BacklogPromotion", "RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]

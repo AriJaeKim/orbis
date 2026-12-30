@@ -161,6 +161,8 @@ fn backlog_http_intake_review_and_claim() {
     let filtered = body(&call("GET","?status=proposed&source=online_research",""));
     assert_eq!(filtered["counts"]["total"],1);
     assert_eq!(filtered["items"],json!([item]));
+    let close = r#"{"status":"done","receipt":{"kind":"merged_pr","at":"2026-12-01T00:00:00Z","reference":"org/fw#14","note":"merged"}}"#;
+    assert_eq!(post("BL-0001/close", close).status, 409);
     let worker = r#"{"host_id":"pc","worker_id":"w"}"#;
     assert_eq!(post("claim-next",worker).status,404);
     assert_eq!(post("BL-0001/claim",worker).status,409);

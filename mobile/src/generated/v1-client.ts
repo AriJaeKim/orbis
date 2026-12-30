@@ -1,9 +1,9 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
-import { authoringClient } from "./v1-authoring";
 import { backlogClient } from "./v1-backlog";
 import { scheduleClient } from "./v1-schedules";
+import { authoringClient, bind } from "./v1-authoring";
 import { threadClient, withQuery, type V1Queries } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
@@ -26,12 +26,15 @@ export const V1_ROUTES = Object.freeze({
   getBacklogBookmarks: "/v1/backlog/bookmarks",
   putBacklogBookmarks: "/v1/backlog/bookmarks",
   postBacklogClaimNext: "/v1/backlog/claim-next",
+  postBacklogPropose: "/v1/backlog/propose",
   postBacklogSplitSlice: "/v1/backlog/split-slice",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
   postBacklogIdClaim: "/v1/backlog/{id}/claim",
   postBacklogIdClose: "/v1/backlog/{id}/close",
   postBacklogIdComplete: "/v1/backlog/{id}/complete",
+  postBacklogIdDismiss: "/v1/backlog/{id}/dismiss",
   postBacklogIdHeartbeat: "/v1/backlog/{id}/heartbeat",
+  postBacklogIdPromote: "/v1/backlog/{id}/promote",
   postBacklogIdRelease: "/v1/backlog/{id}/release",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
@@ -277,17 +280,11 @@ export const V1_ROUTES = Object.freeze({
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-
-const bind = (path: string, id: string, project = false): string => {
-  const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
-  if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
-  return path.replace(project ? "{project_id}" : "{id}", id);
-};
 export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
-  ...authoringClient(V1_ROUTES, bind),
+  ...authoringClient(V1_ROUTES),
   ...backlogClient(V1_ROUTES, bind),
   async getAnalyticsDigestWeekly<T>(request: Request<"GET", string, T>, query?: V1Queries["getAnalyticsDigestWeekly"]) {
     return request("GET", withQuery(V1_ROUTES.getAnalyticsDigestWeekly, query)); },

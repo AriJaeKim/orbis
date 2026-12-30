@@ -1,3 +1,47 @@
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogProposal {
+    pub title: String,
+    pub description: Option<String>,
+    pub priority: Option<String>,
+    pub project: Option<String>,
+    pub source: String,
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub file_scope: Vec<String>,
+    pub tags: Option<Vec<String>>,
+    pub routine: Option<bool>,
+}
+
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogPromotion {
+    pub priority: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogDismissal {
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogProposalResponse {
+    pub ok: bool,
+    pub deduped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_status: Option<String>,
+    pub item: BacklogItem,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct BacklogReviewResponse {
+    pub ok: bool,
+    pub item: BacklogItem,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct BacklogResponse {
     pub items: Vec<BacklogItem>,

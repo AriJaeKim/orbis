@@ -1,6 +1,9 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type { BacklogItem } from "./v1-work";
+export type BacklogDismissal = {
+  reason: string;
+};
 export type BacklogHeartbeatResponse = {
   expires_at: string;
   id: string;
@@ -25,6 +28,37 @@ export type BacklogLeaseResponse = {
   lease_id: string;
   ok: boolean;
   worker_id: string;
+};
+export type BacklogMutationResponse = {
+  backlogged?: boolean | null;
+  id: string;
+  item?: BacklogItem | null;
+  ok: boolean;
+};
+export type BacklogPromotion = {
+  priority?: string | null;
+};
+export type BacklogProposal = {
+  dedupe_key?: string | null;
+  description?: string | null;
+  file_scope?: Array<string>;
+  priority?: string | null;
+  project?: string | null;
+  routine?: boolean | null;
+  source: string;
+  tags?: Array<string> | null;
+  title: string;
+};
+export type BacklogProposalResponse = {
+  deduped: boolean;
+  existing_id?: string | null;
+  existing_status?: string | null;
+  item: BacklogItem;
+  ok: boolean;
+};
+export type BacklogReviewResponse = {
+  item: BacklogItem;
+  ok: boolean;
 };
 export type ClaimBacklogRequest = {
   host_id?: string | null;
@@ -77,6 +111,8 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
       return request("POST", V1_ROUTES.postBacklog); },
     async postBacklogClaimNext<T>(request: Request<"POST", typeof V1_ROUTES.postBacklogClaimNext, T>) {
       return request("POST", V1_ROUTES.postBacklogClaimNext); },
+    async postBacklogPropose<T>(request: Request<"POST", typeof V1_ROUTES.postBacklogPropose, T>) {
+      return request("POST", V1_ROUTES.postBacklogPropose); },
     async postBacklogSplitSlice<T>(request: Request<"POST", typeof V1_ROUTES.postBacklogSplitSlice, T>) {
       return request("POST", V1_ROUTES.postBacklogSplitSlice); },
     async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
@@ -87,7 +123,11 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
       return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
     async postBacklogIdComplete<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postBacklogIdComplete, id)); },
+    async postBacklogIdDismiss<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postBacklogIdDismiss, id)); },
     async postBacklogIdHeartbeat<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postBacklogIdHeartbeat, id)); },
+    async postBacklogIdPromote<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postBacklogIdPromote, id)); },
   };
 }

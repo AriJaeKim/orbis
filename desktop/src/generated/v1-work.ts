@@ -56,6 +56,7 @@ export type BacklogItem = {
   claim_pr_url?: string | null;
   claim_worker_id?: string | null;
   created_at: string;
+  dedupe_key?: string | null;
   file_scope?: Array<string>;
   head_sha?: string | null;
   id: string;
@@ -65,19 +66,15 @@ export type BacklogItem = {
   pr_number?: number | null;
   priority?: string | null;
   repo: string;
+  routine?: boolean | null;
   slice_id?: string | null;
   source?: string | null;
   status?: string | null;
+  tags?: Array<string> | null;
   terminal_receipt_json?: unknown;
   title: string;
   updated_at: string;
   worktree?: string | null;
-};
-export type BacklogMutationResponse = {
-  backlogged?: boolean | null;
-  id: string;
-  item?: BacklogItem | null;
-  ok: boolean;
 };
 export type BacklogRequest = BacklogEntry | {
   action: string;

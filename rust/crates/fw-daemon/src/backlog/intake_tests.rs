@@ -99,7 +99,8 @@ fn refill_cannot_reserve_a_proposal() {
     let (_, created) = submit(&mut db, json!({"title":"Investigate","source":"manual"})).unwrap();
     // Exercise the eligibility predicate independently of checkout availability.
     let conflicts = |db: &mut Ledger| {
-        db.write(|tx| distributed_claims::refill_conflict(tx, "BL-0001", Utc::now())).unwrap()
+        db.write(|tx| distributed_claims::refill_conflict(tx, "BL-0001", Utc::now()))
+            .unwrap()
     };
     assert!(conflicts(&mut db));
     let svc = crate::runner::SessionService::without_runner(
@@ -182,4 +183,94 @@ fn upgrade_preserves_claim_identity_and_events_across_reopens() {
             "BL-0002"
         );
     }
+}
+
+#[test]
+fn concurrent_same_key_inserts_once() {
+    let dir = TempDir::new("intake-race");
+    let db = Ledger::open(dir.path()).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let mut results = std::thread::scope(|scope| {
+        let handles = ["First", "Second"].map(|title| {
+            let mut writer = Ledger::open(dir.path()).unwrap();
+            let start = &barrier;
+            scope.spawn(move || {
+                start.wait();
+                submit(
+                    &mut writer,
+                    json!({"title":title,"source":"manual","dedupe_key":"shared"}),
+                )
+                .unwrap()
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    results.sort_by_key(|(code, _)| *code);
+    let [(duplicate, existing), (created, new)] = results;
+    assert_eq!((duplicate, created), (200, 201));
+    assert_eq!(existing["deduped"], true);
+    assert_eq!(new["deduped"], false);
+    assert_eq!(existing["existing_id"], new["item"]["id"]);
+    assert_eq!(
+        db.0.query_row("SELECT count(*) FROM backlog_items", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+fn fill_proposals(db: &Ledger, count: i64) {
+    db.0.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+        INSERT INTO backlog_items(repo,title,status,priority,created_at,updated_at,source,dedupe_key)
+        SELECT 'orbis','Pending '||x,'proposed','P1','now','now','manual','key'||x FROM n",
+        [count],
+    ).unwrap();
+}
+
+#[test]
+fn proposal_capacity_is_independent_and_promotion_respects_active_limit() {
+    let dir = TempDir::new("intake-capacity");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    fill_proposals(&db, intake::MAX_PROPOSALS);
+    assert_eq!(
+        submit(&mut db, json!({"source":"manual","title":"overflow"})),
+        Err(Error::Conflict)
+    );
+    db.upsert(&Entry {
+        repo: "orbis".into(),
+        title: "Runnable".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.schedule_item("orbis", &scheduled_work::tests::run("s", "Audit", "o1"))
+        .unwrap();
+    db.0.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(3) UNION ALL SELECT x+1 FROM n WHERE x<?)
+        INSERT INTO backlog_items(repo,title,status,priority,created_at,updated_at)
+        SELECT 'orbis','work','todo','P2','now','now' FROM n",
+        [MAX_ACTIVE_BACKLOG_ITEMS],
+    )
+    .unwrap();
+    assert!(matches!(
+        db.promote("BL-0001", Default::default()),
+        Err(Error::Conflict)
+    ));
+}
+
+#[test]
+fn summary_ranks_runnable_tasks_before_pending_proposals() {
+    let dir = TempDir::new("intake-summary");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    fill_proposals(&db, snapshot::MAX_SUMMARY_ITEMS);
+    db.upsert(&Entry {
+        repo: "orbis".into(),
+        title: "Runnable".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    // Even a P0 proposal must not consume the reserved urgent work slots.
+    db.0.execute("UPDATE backlog_items SET priority='P0' WHERE id='BL-0001'", []).unwrap();
+    let summary = db.summary().unwrap();
+    assert!(summary.find("Runnable").unwrap() < summary.find("Pending 1").unwrap());
 }

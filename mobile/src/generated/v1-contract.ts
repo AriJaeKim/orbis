@@ -17,14 +17,17 @@ export type {
   RuntimeRequestResponse, RuntimeRequestsResponse
 } from "./v1-approvals";
 import type {
-  BacklogHeartbeatResponse, BacklogLeaseEnded, BacklogLeaseResponse, ClaimBacklogRequest,
-  ClaimNextBacklogRequest, CompleteBacklogRequest, HeartbeatBacklogRequest, ReleaseBacklogRequest,
-  SplitSliceRequest, SplitSliceResponse
+  BacklogDismissal, BacklogHeartbeatResponse, BacklogLeaseEnded, BacklogLeaseResponse,
+  BacklogMutationResponse, BacklogPromotion, BacklogProposal, BacklogProposalResponse,
+  BacklogReviewResponse, ClaimBacklogRequest, ClaimNextBacklogRequest, CompleteBacklogRequest,
+  HeartbeatBacklogRequest, ReleaseBacklogRequest, SplitSliceRequest, SplitSliceResponse
 } from "./v1-backlog";
 export type {
-  BacklogHeartbeatResponse, BacklogLeaseConflict, BacklogLeaseEnded, BacklogLeaseResponse,
-  ClaimBacklogRequest, ClaimNextBacklogRequest, CompleteBacklogRequest, HeartbeatBacklogRequest,
-  ReleaseBacklogRequest, SliceChild, SplitSliceRequest, SplitSliceResponse
+  BacklogDismissal, BacklogHeartbeatResponse, BacklogLeaseConflict, BacklogLeaseEnded,
+  BacklogLeaseResponse, BacklogMutationResponse, BacklogPromotion, BacklogProposal,
+  BacklogProposalResponse, BacklogReviewResponse, ClaimBacklogRequest, ClaimNextBacklogRequest,
+  CompleteBacklogRequest, HeartbeatBacklogRequest, ReleaseBacklogRequest, SliceChild,
+  SplitSliceRequest, SplitSliceResponse
 } from "./v1-backlog";
 import type {
   DelegateRequest, DelegateResponse, DelegatesResponse
@@ -147,22 +150,21 @@ export type {
   ThreadToolResult
 } from "./v1-threads";
 import type {
-  BacklogClosed, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
-  PromptRequest, PromptResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated,
-  ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched,
-  ThreadProfilePatch, ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
+  BacklogClosed, BacklogRequest, BacklogResponse, CloseBacklogRequest, PromptRequest,
+  PromptResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated, ThreadCreateRequest,
+  ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
-  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse,
-  BgeModelAvailability, BindingPatch, CloseBacklogRequest, CloseStatus, ExternalRagAdapter,
-  ExternalRagProbeResult, OverridePatch, PromptRequest, PromptResponse, PromptThreadCreate,
-  RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate,
-  RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
-  ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata,
-  ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch, ThreadProfileResponse,
-  ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
-  TokenSource
+  BacklogEntry, BacklogItem, BacklogRequest, BacklogResponse, BgeModelAvailability, BindingPatch,
+  CloseBacklogRequest, CloseStatus, ExternalRagAdapter, ExternalRagProbeResult, OverridePatch,
+  PromptRequest, PromptResponse, PromptThreadCreate, RagEngineConfig, RagEngineOption,
+  RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
+  ThreadBindings, ThreadClearEvent, ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse,
+  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
+  ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
@@ -295,11 +297,14 @@ export type V1Requests = {
   postAuthLogin: LoginRequest;
   postBacklog: BacklogRequest;
   postBacklogClaimNext: ClaimNextBacklogRequest;
+  postBacklogPropose: BacklogProposal;
   postBacklogSplitSlice: SplitSliceRequest;
   postBacklogIdClaim: ClaimBacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
   postBacklogIdComplete: CompleteBacklogRequest;
+  postBacklogIdDismiss: BacklogDismissal;
   postBacklogIdHeartbeat: HeartbeatBacklogRequest;
+  postBacklogIdPromote: BacklogPromotion;
   postBacklogIdRelease: ReleaseBacklogRequest;
   postDelegates: DelegateRequest;
   postEstop: EstopRequest;
@@ -370,11 +375,14 @@ export type V1Responses = {
   getBacklog: BacklogResponse;
   postBacklog: BacklogMutationResponse;
   postBacklogClaimNext: BacklogLeaseResponse;
+  postBacklogPropose: BacklogProposalResponse;
   postBacklogSplitSlice: SplitSliceResponse;
   postBacklogIdClaim: BacklogLeaseResponse;
   postBacklogIdClose: BacklogClosed;
   postBacklogIdComplete: BacklogLeaseEnded;
+  postBacklogIdDismiss: BacklogReviewResponse;
   postBacklogIdHeartbeat: BacklogHeartbeatResponse;
+  postBacklogIdPromote: BacklogReviewResponse;
   postBacklogIdRelease: BacklogLeaseEnded;
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
