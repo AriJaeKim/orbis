@@ -131,8 +131,11 @@ pub fn is_forbidden_secret_field(key: &str) -> bool {
 
 // Damaged padding, truncated tokens and non-UTF8 passwords still need masking.
 pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    let word = token.trim_end_matches('.');
+    use base64::{
+        Engine as _,
+        engine::{GeneralPurpose, GeneralPurposeConfig},
+    };
+    let word = token.strip_suffix('.').unwrap_or(token);
     if !basic {
         return matches!(
             word.to_ascii_lowercase().as_str(),
@@ -151,28 +154,40 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
     } else {
         word
     };
-    if word.ends_with('=')
-        || word
-            .bytes()
-            .any(|b| b.is_ascii_digit() || b"+/_-".contains(&b))
+    if !word
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+    {
+        return true;
+    }
+    if word.len() >= 8 && word.ends_with('=') {
+        return false;
+    }
+    // Decode bytes, including Latin-1 and incomplete trailing bits. Preserve
+    // established short user:pass forms even below the heuristic length floor.
+    const DECODER: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let mut encoded = word
+        .trim_end_matches('=')
+        .replace('-', "+")
+        .replace('_', "/");
+    encoded.extend(std::iter::repeat_n('=', (4 - encoded.len() % 4) % 4));
+    if let Ok(bytes) = DECODER.decode(encoded)
+        && let Some(i) = bytes.iter().position(|&b| b == b':')
+        && (bytes[..i]
+            .iter()
+            .any(|b| b.is_ascii() && !b.is_ascii_control())
+            || word.len() < 8 && i == 0)
     {
         return false;
     }
-    // Both base64 alphabets coincide after the four variant symbols above.
-    if STANDARD_NO_PAD
-        .decode(word)
-        .is_ok_and(|bytes| bytes.contains(&b':'))
-    {
-        return false;
-    }
-    // A single capitalized word or pair of title-case words is common in prose.
-    static TITLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:[A-Z][a-z]+){1,2}$").unwrap());
-    !(word.len() >= 10
-        && word.bytes().all(|b| b.is_ascii_alphabetic())
-        && word.bytes().any(|b| b.is_ascii_uppercase())
-        && word.bytes().any(|b| b.is_ascii_lowercase())
-        && !TITLE.is_match(word))
+    let prose = word.contains('-')
+        && word.split('-').all(|part| {
+            (1..=12).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
+        });
+    word.len() < 16 || prose
 }
 
 fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {

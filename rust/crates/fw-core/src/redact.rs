@@ -461,10 +461,16 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
 }
 
 fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
+    // Normalized scrubbing already unioned every credential rule on the
+    // original source. Matching the placeholder again can consume delimiters.
+    let masked = matches!(out, Cow::Owned(_));
     if may_match_field_dump(out, sig) {
         field_dumps::redact_labelled_fields_cow(out);
     }
     for (gate, rule, replacement) in RULES.iter() {
+        if masked && !matches!(gate, RuleGate::Email | RuleGate::SessionKv) {
+            continue;
+        }
         if gate.may_match(out, sig) {
             if matches!(gate, RuleGate::AuthScheme | RuleGate::CredentialKv) {
                 let mut masked = String::new();
