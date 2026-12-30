@@ -125,7 +125,10 @@ impl ProviderStreams {
                 .is_some_and(|at| at > now);
             let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
             // A saved burn toggle is an opt-in, not proof of a live window.
-            if burn::enabled(t, provider) && !catch_up_burn && pace.reset_burn != Some(true) {
+            if burn::enabled(t, provider) && !deadline && !catch_up_burn
+                && pace.reset_burn != Some(true)
+                && !crate::web_host_routes::never_hold(&modes, Some(t), provider)
+            {
                 parallel.remove(provider);
                 continue;
             }
@@ -334,6 +337,22 @@ pub(crate) fn pacing_gate_with_toggles(
     } else {
         ProviderGateDecision::Hold
     }
+}
+
+pub(super) fn candidate_capacity(
+    t: &ToggleState,
+    policy: &SlotRefillPolicy,
+    snapshot: &SlotSnapshot,
+    provider: &str,
+) -> usize {
+    let cap = crate::engine_limits_gate::refill_capacity(
+        t,
+        policy,
+        snapshot.burn_mode_providers.contains(provider),
+        snapshot.current_ram_pct,
+        snapshot.current_cpu_pct,
+    );
+    if snapshot.serial_providers.contains(provider) { cap.min(1) } else { cap }
 }
 
 #[cfg(test)]

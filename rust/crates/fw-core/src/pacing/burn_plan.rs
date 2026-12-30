@@ -10,6 +10,14 @@ pub const MAX_HEAVY: usize = 2;
 pub const RAM_START_PCT: f64 = 85.0;
 pub const RAM_STOP_PCT: f64 = 90.0;
 pub const CPU_MAX_PCT: f64 = 95.0;
+
+pub fn cpu_ceiling_pct(host: &str) -> f64 {
+    if host.split('.').next().is_some_and(|name| name.eq_ignore_ascii_case("DESKTOP-5PR6M9A")) {
+        90.0
+    } else {
+        CPU_MAX_PCT
+    }
+}
 const SECONDS_PER_HOUR: f64 = 3600.0;
 const LOW: f64 = 0.90;
 const HIGH: f64 = 1.10;
@@ -398,7 +406,7 @@ impl History {
                         && h.ram_pct.is_some_and(|v| pct(v) && v <= RAM_START_PCT)
                         && pct(h.cpu_limit_pct)
                         && h.cpu_pct
-                            .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(CPU_MAX_PCT))
+                            .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(cpu_ceiling_pct(&h.id)))
                         && (task == Task::PortableLight || h.id == crate::elastic_pools::LOCAL_HOST)
                         && (task != Task::Heavy || h.active_heavy < h.max_heavy.min(MAX_HEAVY))
                 });

@@ -262,7 +262,8 @@ fn two_hosts_keep_independent_cpu_ram_and_heavy_limits() {
         hosts[0].active_heavy = 2;
         hosts[1].id = remote.into();
         hosts[1].cpu_limit_pct = 100.;
-        hosts[1].cpu_pct = Some(95.);
+        let limit = if remote == "Ariels-PC" { 95. } else { 90. };
+        hosts[1].cpu_pct = Some(limit);
         let plan = |hosts: &[Host], task| History::default().plan(r.observed_at, r, Demand {
             tasks: &[task], ..demand(hosts, 0)
         });
@@ -274,7 +275,12 @@ fn two_hosts_keep_independent_cpu_ram_and_heavy_limits() {
         assert_eq!(p.new_admissions, 1);
         assert_eq!(p.hosts[1].host_id, remote);
         assert_eq!(p.hosts[1].light_swarm_slots, 1);
-        hosts[1].cpu_pct = Some(95.1);
+        for cpu in [91., 95.] {
+            hosts[1].cpu_pct = Some(cpu);
+            assert_eq!(plan(&hosts, Task::PortableLight).new_admissions,
+                usize::from(remote == "Ariels-PC"), "{remote} at {cpu}");
+        }
+        hosts[1].cpu_pct = Some(limit + 0.1);
         assert_eq!(plan(&hosts, Task::PortableLight).state, State::Hold);
         hosts[1].cpu_pct = Some(30.);
         hosts[1].ram_pct = Some(85.1);

@@ -273,9 +273,7 @@ fn slot_refill_auto_burn_requires_opt_in_window_and_both_fresh_budgets() {
         assert_eq!(view["codex"]["state"], "hold", "{view}");
         assert_eq!(view["codex"]["new_admissions"], 0);
     };
-    check(&mut rt, burning_meter(now));
     enable_burn(&dir);
-    check(&mut rt, meter_at_weekly_pct(now, 15., 4, "weekly"));
     for (field, value) in [
         ("/as_of", json!(now - Duration::hours(1))),
         ("/weekly/pct", json!(85.0)),
@@ -319,4 +317,118 @@ fn slot_refill_burn_rejects_light_and_disabled_pins_before_spending_sample() {
         assert_eq!(summary["burn_plan"]["codex"]["new_admissions"], expected);
         assert_eq!(runner.recorded_runs().len(), expected);
     }
+}
+
+#[test]
+fn slot_refill_inactive_burn_keeps_ordinary_refill() {
+    for mode in ["normal", "never_hold", "never_hold_auto", "never_hold_slow", "auto", "catch_up"] {
+        let (dir, svc, runner, mut rt) = setup_env(2, json!([]));
+        queue_item(&dir, "orbis", 1);
+        enable_burn(&dir);
+        let pct = if mode == "catch_up" { 58. } else { 15. };
+        let status = json!({"provider_pacing_modes":{"codex":mode},
+            "meters":{"codex":meter_at_weekly_pct(Utc::now(), pct, 4, "weekly")}});
+        let s = run_tick(&mut rt, &dir, &status, &svc);
+        assert_eq!(runner.recorded_runs().len(), 1, "{mode}: {s}");
+        assert_eq!(s["burn_plan"]["codex"]["reason_codes"], json!(["burn_inactive"]), "{mode}: {s}");
+        if mode == "never_hold" || mode == "never_hold_auto" {
+            assert!(s["parallel_providers"].as_array().unwrap().contains(&json!("codex")), "{mode}: {s}");
+        }
+    }
+}
+
+#[test]
+fn slot_refill_deadline_launches_outside_window_and_estop_wins() {
+    let (dir, svc, runner, mut rt) = setup_env(2, json!([]));
+    queue_item(&dir, "orbis", 1);
+    enable_burn(&dir);
+    let now = Utc::now();
+    ToggleStore::new(&dir).apply_patch(&serde_json::from_value(json!({
+        "provider_pacing":{"codex":{"mode":"normal","burn_deadline_at":now + Duration::hours(1)}}
+    })).unwrap(), 125).unwrap();
+    let status = json!({"meters":{"codex":meter_at_weekly_pct(now, 15., 4, "weekly")}});
+    let s = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(s["burn_plan"]["codex"]["new_admissions"], 1, "{s}");
+    assert_eq!(runner.recorded_runs().len(), 1);
+    assert!(s["parallel_providers"].as_array().unwrap().contains(&json!("codex")));
+    crate::estop::engage(&dir, None, Utc::now()).unwrap();
+    let t = ToggleStore::new(&dir).load().unwrap();
+    let view = burn::published(&dir, &status, &rt.providers, &t, Utc::now());
+    assert_eq!(view["codex"]["reason_codes"], json!([crate::estop::BLOCKED]));
+}
+
+#[test]
+fn slot_refill_final_meter_drift_holds_only_the_changed_provider() {
+    for mixed in [false, true] {
+        let (dir, svc, runner, mut rt) = setup_env(3,
+            json!([{"project_id":"orbis","refill_mode":"burn_until_on_pace"}]));
+        let now = Utc::now() - Duration::seconds(1);
+        let mut status = json!({"provider_pacing_modes":{"codex":"auto"},
+            "meters":{"codex":burning_meter(now)}});
+        enable_burn(&dir);
+        if mixed {
+            status["meters"]["claude"] = burning_meter(now);
+            status["provider_pacing_modes"]["claude"] = json!("auto");
+            ToggleStore::new(&dir).apply_patch(&serde_json::from_value(json!({
+                "provider_pacing":{"claude":{"pre_reset_burn_window_mins":60}},
+                "burn_mode":{"claude":true}
+            })).unwrap(), 125).unwrap();
+        }
+        for i in 0..3 { queue_item(&dir, "orbis", i); }
+        let updates = rt.meters.clone();
+        let mut calls = 0;
+        tick(&mut rt, &status, Some(epoch_now()), || {
+            calls += 1;
+            // Initial occupancy, then claim and locked admission for each launch.
+            if calls == if mixed { 5 } else { 3 } {
+                let mut latest = status.clone();
+                for meter in latest["meters"].as_object_mut().unwrap().values_mut() {
+                    meter["weekly"]["pct"] = json!(16.);
+                }
+                updates.publish(&latest, Some(epoch_now()));
+            }
+            Some(0)
+        }, Some(&svc), || Some(40.)).unwrap();
+        let doc: Value = serde_json::from_slice(&fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+        let runs = runner.recorded_runs();
+        assert_eq!(runs.len(), usize::from(mixed), "{calls}: {doc}");
+        let plans = &doc["summary"]["burn_plan"];
+        if mixed {
+            let first = runs[0].provider.as_str();
+            assert_eq!(plans[first]["new_admissions"], 1, "{doc}");
+            let held = if first == "codex" { "claude" } else { "codex" };
+            assert!(plans[held].is_null(), "{calls}: {doc}");
+        } else {
+            assert_eq!(doc["summary"]["dispatch_status"], "provider_held", "{doc}");
+            assert!(doc["candidates"].as_array().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn slot_refill_excluded_models_advance_the_scan_before_checkout() {
+    let (dir, svc, runner, mut rt) = setup_env(1, json!([]));
+    queue_item(&dir, "orbis", 1);
+    let db = Connection::open(dir.join("backlog.sqlite3")).unwrap();
+    let page = routing::CLASSIFICATIONS_PER_PHASE as i64;
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+        INSERT INTO backlog_items(repo,title,priority,status,worktree,created_at,updated_at)
+        SELECT 'excluded-'||i,title,'P0','todo',worktree,created_at,updated_at
+        FROM backlog_items,n WHERE seq=1", [page]).unwrap();
+    enable_burn(&dir);
+    let pin = |model: &str| {
+        ToggleStore::new(&dir).apply_patch(&serde_json::from_value(json!({
+            "default_schedule_provider":"codex", "default_schedule_model":model
+        })).unwrap(), 126).unwrap();
+    };
+    pin("gpt-6-luna");
+    let status = json!({"provider_pacing_modes":{"codex":"auto"},
+        "meters":{"codex":burning_meter(Utc::now() - Duration::seconds(1))}});
+    let first = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(first["launched"], 0);
+    assert_eq!(rt.cursor, Some(("P0".into(), page + 1)));
+    pin("gpt-6.2-sol");
+    let next = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(next["launched"], 1, "{next}");
+    assert_eq!(runner.recorded_runs().len(), 1);
 }

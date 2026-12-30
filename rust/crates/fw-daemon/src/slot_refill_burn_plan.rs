@@ -5,7 +5,7 @@ use crate::runner::SessionService;
 use crate::slot_refill_concurrency::burn_deadline;
 use chrono::{DateTime, Utc};
 use fw_core::pacing::burn_plan::{
-    BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow,
+    BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow, cpu_ceiling_pct,
     State, Task, Window, same_reset,
 };
 
@@ -267,7 +267,8 @@ fn burn_active(
     now: DateTime<Utc>,
 ) -> bool {
     let key = kind.as_str();
-    eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
+    burn_deadline(status, Some(t), key, now).is_some_and(|at| at > now)
+        || eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
         || (enabled(t, key) && eval::pre_reset_burn_active_with_toggles(
             status, Some(t), kind, &eval::read_cloud_meter(status, kind, now), now,
         ) == Some(true))
@@ -303,30 +304,27 @@ pub(super) struct Batch {
 }
 
 pub(super) fn filter_models(
-    candidates: &mut Vec<RefillCandidate>, routes: &Routes, t: &ToggleState,
-    status: &Value, config: &Value,
-) {
+    t: &ToggleState, status: &Value, config: &Value, providers: &Value,
+) -> impl Fn(&str, &str) -> bool + use<> {
     let modes = pacing_modes(status, config, t);
     let now = Utc::now();
     let overrides = eval::model_burn_modes(t);
-    candidates.retain(|c| {
-        if !CLOUD.iter().any(|kind| kind.as_str() == c.provider)
-            || !auto(status, &modes, t, &c.provider, now)
-        {
-            return true;
-        }
-        routes.selected.get(&c.task_id).is_some_and(|route| {
-            eval::burn_model_allowed(&route.model)
-                && eval::model_burn_override(&overrides, &route.model) != Some(false)
-        })
-    });
+    let controlled: Vec<_> = CLOUD.into_iter()
+        .filter(|&kind| burn_active(status, &modes, providers, t, kind, now))
+        .map(|kind| kind.as_str()).collect();
+    move |key, model| !controlled.contains(&key)
+        || (eval::burn_model_allowed(model)
+            && eval::model_burn_override(&overrides, model) != Some(false))
 }
 
 impl Batch {
     pub fn checked_status<'a>(
         &self, key: &str, old: &'a Value, latest: Option<&'a Value>,
     ) -> Result<&'a Value, &'static str> {
-        let Some(latest) = latest else { return Ok(old) };
+        let latest = latest.unwrap_or(old);
+        if self.controlled.contains(key) && !self.plans.get(key).is_some_and(|p| p.fresh(Utc::now())) {
+            return Err("provider_held");
+        }
         if self.controlled.contains(key) && crate::web_host_routes::provider_name_aliases(key)
             .iter().any(|&name| old["meters"][name] != latest["meters"][name])
         {
@@ -462,7 +460,7 @@ pub(super) fn prepare(
         id: LOCAL_POOL.into(),
         ram_pct: ram,
         cpu_pct: cpu,
-        cpu_limit_pct: policy.effective_max_cpu_pct(),
+        cpu_limit_pct: policy.effective_max_cpu_pct().min(cpu_ceiling_pct(crate::host::name())),
         streams: capacity.saturating_sub(active.unwrap_or(capacity)),
         active_heavy: batch.heavy,
         max_heavy: policy
@@ -472,12 +470,12 @@ pub(super) fn prepare(
     };
     for kind in CLOUD {
         let key = kind.as_str();
-        let controlled = auto(status, &modes, t, key, now);
+        let controlled = burn_active(status, &modes, providers, t, kind, now);
         if controlled {
             batch.controlled.insert(key.into());
         }
         let mut evaluate = || -> Option<BurnPlan> {
-            if !controlled || !burn_active(status, &modes, providers, t, kind, now) {
+            if !controlled {
                 return Some(BurnPlan::hold("burn_inactive"));
             }
             let r = reading(status, providers, &modes, t, kind, now)?;
@@ -573,7 +571,7 @@ pub(crate) fn published(
     for kind in CLOUD {
         let key = kind.as_str();
         if stopped || !burn_active(status, &modes, providers, t, kind, now) {
-            result[key] = json!(BurnPlan::hold("burn_inactive"));
+            result[key] = json!(BurnPlan::hold(if stopped { crate::estop::BLOCKED } else { "burn_inactive" }));
             continue;
         }
         // Even with refill disabled, show the live budgets. A read-only
@@ -674,7 +672,7 @@ impl Batch {
             return Err("ram_guard");
         }
         if cpu.map_or(guarded, |v| {
-            !(0.0..=fw_core::pacing::burn_plan::CPU_MAX_PCT).contains(&v)
+            !(0.0..=cpu_ceiling_pct(crate::host::name())).contains(&v)
         }) {
             return Err("cpu_guard");
         }
