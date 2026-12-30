@@ -46,7 +46,8 @@ pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 /// The usage view's `initialize` instructions (unchanged without `--collab-file`).
 pub const USAGE_INSTRUCTIONS: &str =
-    "Read-only Fleet Watch usage view. Unknown is never reported as 0.";
+    "Read-only Fleet Watch usage view. Unknown is never reported as 0. \
+     Use orchestrator_capabilities(view=\"summary\") for routing, full (default) for schemas.";
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_INTERNAL: i64 = -32603;
 
@@ -449,7 +450,7 @@ impl McpServer {
                 let compact_call = is_compact_call(tool_name, &args_map);
                 let now = self.now_secs();
                 // The frame carries both structured JSON and an escaped text copy.
-                let framing = tool_result(id_val.clone(), "", Value::Null, false).to_string().len() + 1;
+                let framing = tool_result(id_val.clone(), String::new(), Value::Null, false).to_string().len() + 1;
                 let frame_budget = self.config.max_output_bytes.saturating_sub(framing) / 3;
                 let text_budget = opts.max_tool_text_bytes.min(frame_budget);
                 #[cfg(test)]
@@ -519,7 +520,7 @@ impl McpServer {
                             } else {
                                 bound_tool_answer(payload, text, text_budget)
                             };
-                        Some(tool_result(id_val, &text, structured, is_error))
+                        Some(tool_result(id_val, text, structured, is_error))
                     }
                     Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
                 }
@@ -664,15 +665,16 @@ pub fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-fn tool_result(id: Value, text: &str, structured: Value, is_error: bool) -> Value {
-    jsonrpc_result(
-        id,
-        json!({
-            "content": [{ "type": "text", "text": text }],
-            "structuredContent": structured,
-            "isError": is_error
-        }),
-    )
+fn tool_result(id: Value, text: String, structured: Value, is_error: bool) -> Value {
+    // Move both representations into the frame without copying them through json! twice.
+    let mut frame = jsonrpc_result(id, json!({
+        "content": [{ "type": "text", "text": null }],
+        "structuredContent": null,
+        "isError": is_error
+    }));
+    frame["result"]["content"][0]["text"] = Value::String(text);
+    frame["result"]["structuredContent"] = structured;
+    frame
 }
 
 fn write_safe_frame<W: Write>(

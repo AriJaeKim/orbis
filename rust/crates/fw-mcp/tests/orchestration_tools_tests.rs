@@ -1,5 +1,6 @@
 //! Exercise the native tool registry and daemon HTTP contracts using synthetic state.
 
+use fw_mcp::protocol::{McpServer, ServerConfig};
 use fw_mcp::tools::{call_tool, list_tools, ToolOutput};
 use serde_json::{json, Value};
 use std::fs;
@@ -206,15 +207,15 @@ fn dispatch_preview_forwards_the_task_and_returns_the_daemon_plan() {
     worker.join().unwrap();
 }
 
-#[test]
-fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_credentials() {
-    let (skill, worker) = spawn_daemon(vec![
+fn capability_requests(model: &str) -> Vec<Exchange> {
+    vec![
         exchange(
             "GET /v1/providers",
             Value::Null,
             200,
             json!({"providers":{"providers":{
-                "test":{"models":["test-model"],"enabled":true,"base_url":"http://example.invalid","api_key":"synthetic"},
+                "test":{"models":[model],"enabled":true,"base_url":"http://example.invalid","api_key":"synthetic",
+                    "protocol":"test","capabilities":{"effort":["low","high"]}},
                 "unreported":{"models":[]}
             }}}),
         ),
@@ -232,7 +233,12 @@ fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_cred
             200,
             json!({"ok":true,"version":"1.2.3","environment":"staging"}),
         ),
-    ]);
+    ]
+}
+
+#[test]
+fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_credentials() {
+    let (skill, worker) = spawn_daemon(capability_requests("test-model"));
     let response = assert_ok(skill.call("orchestrator_capabilities", json!({})));
     assert_eq!(
         response["providers"]["test"]["models"],
@@ -247,6 +253,52 @@ fn capabilities_join_provider_models_and_auth_without_returning_endpoint_or_cred
     assert!(response["supported_options"].get("mcp_server_update").is_none());
     assert!(!response.to_string().contains("example.invalid"));
     assert!(!response.to_string().contains("synthetic"));
+    worker.join().unwrap();
+}
+
+#[test]
+fn capabilities_summary_preserves_routing_data_and_both_mcp_representations() {
+    let requests = (0..3).flat_map(|_| capability_requests("モデル")).collect();
+    let (skill, worker) = spawn_daemon(requests);
+    let name = "orchestrator_capabilities";
+    let default = assert_ok(skill.call(name, json!({})));
+    let full = assert_ok(skill.call(name, json!({"view":"full"})));
+    assert_eq!(default, full);
+    let mut server = McpServer::new(ServerConfig::new(skill.0.clone()));
+    let frame = server.handle_value(json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":name, "arguments":{"view":"summary"}}
+    })).unwrap();
+    worker.join().unwrap();
+    let result = &frame["result"];
+    assert_eq!(result["isError"], false, "{frame}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let summary = &result["structuredContent"];
+    assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), summary);
+    let names = ["create_threads", "thread_organize", "thread_launch", "thread_send",
+                 "schedule_task", "worktree_create"];
+    assert_eq!(summary["supported_tools"], json!(names));
+    assert!(summary.get("supported_options").is_none());
+    assert_eq!(full["supported_options"].as_object().unwrap().len(), names.len());
+    for tool in names {
+        assert!(full["supported_options"][tool]["properties"].is_object());
+    }
+    for key in ["providers", "auth_registry_ok", "daemon"] {
+        assert_eq!(summary[key], full[key]);
+    }
+    assert_eq!(summary["providers"]["test"]["capabilities"]["effort"], json!(["low","high"]));
+    let full_bytes = full.to_string().len();
+    eprintln!("capabilities: full={full_bytes} B summary={} B", text.len());
+    assert!(text.len() <= 2_000 && text.len() < full_bytes);
+}
+
+#[test]
+fn oversized_summary_requests_full_instead_of_silently_losing_models() {
+    let model = "界".repeat(700);
+    let (skill, worker) = spawn_daemon(capability_requests(&model));
+    let result = skill.call("orchestrator_capabilities", json!({"view":"summary"}));
+    assert!(result.is_error);
+    assert_eq!(result.payload["reason"], "summary_too_large_use_full");
     worker.join().unwrap();
 }
 
@@ -295,16 +347,14 @@ fn thread_list_passes_filters_and_thread_read_returns_a_page() {
 
 #[test]
 fn mcp_server_update_is_opt_in_for_registry_and_capabilities() {
-    let (skill, worker) = spawn_daemon(vec![
-        exchange("GET /v1/providers", Value::Null, 200, json!({"providers":{}})),
-        exchange("GET /v1/providers/auth", Value::Null, 200, json!({"providers":{}})),
-        exchange("GET /v1/health", Value::Null, 200, json!({"ok":true})),
-    ]);
+    let (skill, worker) = spawn_daemon((0..2).flat_map(|_| capability_requests("test-model")).collect());
     assert!(!list_tools(&skill.0).iter().any(|t| t["name"] == "mcp_server_update"));
     fs::write(skill.0.join("config.json"), r#"{"mcp_manager":{"mcp_tool":true}}"#).unwrap();
     let descriptor = list_tools(&skill.0).into_iter().find(|t| t["name"] == "mcp_server_update").unwrap();
     let response = assert_ok(skill.call("orchestrator_capabilities", json!({})));
     assert_eq!(response["supported_options"]["mcp_server_update"], descriptor["inputSchema"]);
+    let summary = assert_ok(skill.call("orchestrator_capabilities", json!({"view":"summary"})));
+    assert_eq!(summary["supported_tools"][6], "mcp_server_update");
     worker.join().unwrap();
 }
 
@@ -647,6 +697,9 @@ fn backlog_leases_reach_the_daemon_and_a_refusal_names_the_holder() {
 fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
     let skill = SkillDir::new();
     for (name, args) in [
+        ("orchestrator_capabilities", json!({"view":"short"})),
+        ("orchestrator_capabilities", json!({"view":null})),
+        ("orchestrator_capabilities", json!({"view":true})),
         (
             "orchestrator_capabilities",
             json!({"url":"http://example.invalid"}),
