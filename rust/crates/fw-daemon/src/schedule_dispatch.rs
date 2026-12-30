@@ -420,3 +420,7 @@ pub(crate) fn target_thread_limit(
 mod tests;
 
 include!("schedule_dispatch/execution.rs");
+
+#[cfg(test)]
+#[path = "schedule_dispatch/prompt_thread_admission_tests.rs"]
+mod prompt_thread_admission_tests;

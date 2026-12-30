@@ -489,6 +489,266 @@ mod schedule_compute_tests {
             .unwrap();
         assert_eq!(d.dispatch(&run).unwrap(), "[claude/claude-opus-5-6] ok");
     }
+
+    /// Meters at the given Claude, Codex and Antigravity use, and a toggle store with the
+    /// ladder on for `enabled`.
+    fn ladder_dispatcher(
+        exec: Arc<dyn PromptExecutor>,
+        dir: &std::path::Path,
+        usage: Arc<Mutex<[f64; 3]>>,
+        enabled: &[&str],
+    ) -> PromptExecutorScheduleDispatcher {
+        let store = ToggleStore::new(dir);
+        for name in enabled {
+            let patch = json!({"providers": {*name: {"step_down_enabled": true}}});
+            store.apply_patch(&serde_json::from_value(patch).unwrap(), 1).unwrap();
+        }
+        dispatcher(exec).with_toggle_store(store).with_cloud_fallback_snapshot(Arc::new(move || {
+            let [claude, codex, agy] = *usage.lock().unwrap();
+            let status =
+                quota_status_with_meters(claude, claude, codex, codex, agy, agy, json!({}));
+            Some((status, json!({
+                "claude": {"enabled": claude < 100.0},
+                "codex": {"enabled": codex < 100.0},
+                "antigravity": {"enabled": agy < 100.0},
+            })))
+        }))
+    }
+
+    /// Provider, model and effort of the only launch since the last call.
+    fn launched(exec: &StubPromptExecutor) -> [String; 3] {
+        let mut calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = calls.pop().unwrap();
+        [call.provider, call.model.unwrap(), call.effort.unwrap()]
+    }
+
+    #[test]
+    fn schedule_admission_auto_follows_the_step_down_ladder() {
+        let state = |on: bool| {
+            let mut toggles = ToggleState::default();
+            toggles.providers.entry("claude".into()).or_default().step_down_enabled = on;
+            toggles
+        };
+        let all = json!({"claude":{"enabled":true},"codex":{"enabled":true},"antigravity":{"enabled":false}});
+        let only_claude = json!({"claude":{"enabled":true},"codex":{"enabled":false},"antigravity":{"enabled":false}});
+        let auto = |pct: f64, providers: &Value, toggles: Option<&ToggleState>, orchestrator| {
+            let status = quota_status_with_meters(pct, pct, 84.0, 84.0, 20.0, 20.0, json!({}));
+            schedule_runner::admission::auto_cli(
+                &status, providers, toggles, false, None, orchestrator, fixed_now(),
+                &AutoRoutePolicy::default(),
+            )
+            .map(|route| (route.provider, route.model))
+        };
+        let (on, off) = (state(true), state(false));
+        let sonnet = Some((ProviderKind::Claude, "claude-sonnet-5-6".to_owned()));
+        let haiku = Some((ProviderKind::Claude, "claude-haiku-5-5".to_owned()));
+        for pct in [50.0, 79.0, 83.0] {
+            assert_eq!(auto(pct, &only_claude, Some(&off), false), sonnet, "{pct}");
+            assert_eq!(auto(pct, &only_claude, None, false), sonnet, "{pct}");
+        }
+        // Another family with room takes over before the model changes.
+        assert_eq!(auto(79.0, &all, Some(&off), false), sonnet);
+        assert_eq!(auto(79.0, &all, Some(&on), false).unwrap().0, ProviderKind::Codex);
+        // Alone, Claude changes model, then holds until it is clear of the cap.
+        assert_eq!(auto(83.0, &only_claude, Some(&on), false), haiku);
+        assert_eq!(auto(86.0, &only_claude, Some(&on), false), None);
+        assert_eq!(auto(83.0, &only_claude, Some(&on), false), None);
+        assert_eq!(auto(83.0, &only_claude, Some(&on), true), sonnet, "orchestrators are exempt");
+        assert_eq!(auto(82.0, &only_claude, Some(&on), false), haiku);
+    }
+
+    #[test]
+    fn schedule_admission_records_the_step_down_reason() {
+        let mut toggles = ToggleState::default();
+        toggles.providers.entry("claude".into()).or_default().step_down_enabled = true;
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":false},"antigravity":{"enabled":false}});
+        let decide = |pct: f64, toggles: Option<&ToggleState>| {
+            let status = quota_status_with_meters(pct, pct, 20.0, 20.0, 20.0, 20.0, json!({}));
+            let mut decision = evaluate_for_tier(
+                &schedule_runner::admission::request(Default::default(), ProviderKind::Codex),
+                &status, &providers, None, fixed_now(), Default::default(), |_| true,
+            );
+            let before = decision.clone();
+            schedule_runner::admission::step_down_auto(
+                &mut decision, &Snapshot { status: &status, providers: &providers }, toggles,
+                &AutoRoutePolicy::default(), false, fixed_now(),
+            );
+            (decision != before, decision.allowed, decision.reason)
+        };
+        assert_eq!(decide(83.0, Some(&toggles)), (true, true, "step_down_model_downgrade".into()));
+        decide(86.0, Some(&toggles));
+        assert_eq!(decide(83.0, Some(&toggles)), (true, false, "step_down_hold".into()));
+        assert!(!decide(83.0, None).0);
+        assert!(!decide(83.0, Some(&ToggleState::default())).0);
+    }
+
+    #[test]
+    fn schedule_admission_pin_steps_down_only_what_the_schedule_left_open() {
+        let mut toggles = ToggleState::default();
+        toggles.providers.entry("claude".into()).or_default().step_down_enabled = true;
+        let off = ToggleState::default();
+        let providers = json!({"claude":{"enabled":true}});
+        let admit = |pct: f64, model, context, toggles: &ToggleState, orchestrator| {
+            let status = quota_status_with_meters(pct, pct, 20.0, 20.0, 20.0, 20.0, json!({}));
+            schedule_runner::admission::admit_pin(
+                &Snapshot { status: &status, providers: &providers },
+                "claude", model, None, &AutoRoutePolicy::default(), Some(toggles), false,
+                context, orchestrator, None, fixed_now(),
+            )
+        };
+        let haiku = Some("claude-haiku-5-5".to_owned());
+        let open = ComputeContext::default();
+        // No model list is configured, so `None` leaves the choice to the CLI.
+        assert_eq!(admit(83.0, None, open, &off, false).unwrap(), None);
+        assert_eq!(admit(79.0, None, open, &toggles, false).unwrap(), None);
+        assert_eq!(admit(83.0, None, open, &toggles, false).unwrap(), haiku);
+        assert_eq!(admit(83.0, None, open, &toggles, true).unwrap(), None);
+        let high_risk = ComputeContext { high_risk: true, ..open };
+        assert_eq!(admit(83.0, None, high_risk, &toggles, false).unwrap(), None);
+        let opus = Some("claude-opus-5-6");
+        assert_eq!(admit(83.0, opus, open, &toggles, false).unwrap().as_deref(), opus);
+        // The hold covers a pinned model too, down to the release point.
+        assert_eq!(admit(86.0, opus, open, &toggles, false).unwrap_err(), "hard_cap");
+        assert_eq!(admit(83.0, opus, open, &toggles, false).unwrap_err(), "hard_cap");
+        assert_eq!(admit(82.0, opus, open, &toggles, false).unwrap().as_deref(), opus);
+        assert_eq!(admit(86.0, opus, open, &off, false).unwrap_err(), "hard_cap");
+        assert_eq!(admit(83.0, opus, open, &off, false).unwrap().as_deref(), opus);
+    }
+
+    #[test]
+    fn schedule_compute_escalation_stays_under_the_step_down_ceiling() {
+        let dir = crate::storage::tests::TempDir::new("schedule-compute-ladder");
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let usage = Arc::new(Mutex::new([20.0, 50.0, 20.0]));
+        let d = ladder_dispatcher(exec.clone(), dir.path(), usage.clone(), &["codex"]);
+        let at = |pct: f64, context: Value| {
+            usage.lock().unwrap()[1] = pct;
+            let mut run = schedule_run_for_fallback_test();
+            // The default prompt reads as a review, which keeps its effort and model.
+            run.prompt = "Rename a field".into();
+            run.compute = Some(serde_json::from_value(context).unwrap());
+            d.dispatch(&run).map(|_| {
+                let [provider, model, effort] = launched(&exec);
+                assert_eq!((provider.as_str(), model.as_str()), ("codex", "gpt-6.3-astra"));
+                effort
+            })
+        };
+        let build = || json!({"phase":"build"});
+        assert_eq!(at(50.0, build()).unwrap(), "high");
+        assert_eq!(at(71.0, build()).unwrap(), "medium");
+        // Inside the release margin the ceiling stays, run after run.
+        for pct in [69.0, 68.0, 69.5] {
+            assert_eq!(at(pct, build()).unwrap(), "medium", "{pct}");
+        }
+        assert_eq!(at(67.0, build()).unwrap(), "high");
+        // The rescue run already uses the lowest effort. High-risk work keeps its effort.
+        assert_eq!(at(83.0, json!({"phase":"observe","stall_count":1})).unwrap(), "low");
+        assert_eq!(at(83.0, json!({"phase":"build","high_risk":true})).unwrap(), "high");
+        // A held provider is not reopened by a trigger, and nothing else stands in for Astra.
+        assert_eq!(at(86.0, build()).unwrap_err(), "astra_unavailable");
+        assert_eq!(at(83.0, build()).unwrap_err(), "astra_unavailable");
+        assert_eq!(at(82.0, build()).unwrap(), "medium");
+    }
+
+    #[test]
+    fn schedule_compute_escalation_needs_the_effort_the_step_down_ceiling_allows() {
+        use crate::dispatch_eval::effort_matrix::{fixture_catalog, with_catalog};
+        let mut catalog = fixture_catalog(ProviderKind::Codex).unwrap();
+        catalog.models.retain(|m| m.id == "gpt-6.3-astra");
+        assert_eq!(catalog.models.len(), 1);
+        catalog.models[0].supported_effort_levels = vec!["high".into()];
+        let dir = crate::storage::tests::TempDir::new("schedule-compute-high-only");
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let usage = Arc::new(Mutex::new([20.0, 50.0, 20.0]));
+        let d = ladder_dispatcher(exec.clone(), dir.path(), usage.clone(), &["codex"]);
+        let at = |pct: f64, high_risk| {
+            usage.lock().unwrap()[1] = pct;
+            let mut run = schedule_run_for_fallback_test();
+            run.prompt = "Rename a field".into();
+            run.compute = Some(ComputeContext { phase: Phase::Build, high_risk, ..Default::default() });
+            d.dispatch(&run).map(|_| launched(&exec)[2].clone())
+        };
+        with_catalog(ProviderKind::Codex, catalog, || {
+            assert_eq!(at(50.0, false).unwrap(), "high");
+            assert_eq!(at(71.0, false).unwrap_err(), "astra_unavailable");
+            assert_eq!(at(69.0, false).unwrap_err(), "astra_unavailable");
+            // High-risk work never needed the lower effort.
+            assert_eq!(at(71.0, true).unwrap(), "high");
+            assert_eq!(at(67.0, false).unwrap(), "high");
+        });
+    }
+
+    #[test]
+    fn schedule_compute_step_down_skips_a_model_below_the_capability_floor() {
+        let mut toggles = ToggleState::default();
+        toggles.providers.entry("claude".into()).or_default().step_down_enabled = true;
+        let providers = json!({"claude":{"enabled":true},"codex":{"enabled":true},"antigravity":{"enabled":false}});
+        let status = quota_status_with_meters(83.0, 83.0, 20.0, 20.0, 20.0, 20.0, json!({}));
+        let snap = Snapshot { status: &status, providers: &providers };
+        let haiku = "claude-haiku-5-5";
+        // Every Claude model the step-down leaves in an Auto decision, and the admitted pin.
+        let claude_models = |score: f64| {
+            let mut policy = AutoRoutePolicy::default();
+            policy.capability_scores.insert(("claude".into(), haiku.into()), score);
+            let mut auto = evaluate_for_tier(
+                &schedule_runner::admission::request(Default::default(), ProviderKind::Codex),
+                &status, &providers, None, fixed_now(),
+                TierSelection { policy: Some(&policy), ..Default::default() }, |_| true,
+            );
+            schedule_runner::admission::step_down_auto(
+                &mut auto, &snap, Some(&toggles), &policy, false, fixed_now(),
+            );
+            let models: Vec<_> = auto.provider.zip(auto.model).into_iter()
+                .chain(auto.eligible_fallbacks.into_iter().map(|r| (r.provider, r.model)))
+                .filter(|(provider, _)| *provider == ProviderKind::Claude)
+                .map(|(_, model)| model)
+                .collect();
+            let pin = schedule_runner::admission::admit_pin(
+                &snap, "claude", None, None, &policy, Some(&toggles), false,
+                ComputeContext::default(), false, None, fixed_now(),
+            );
+            (models, pin.unwrap())
+        };
+        assert_eq!(claude_models(0.9), (vec![haiku.to_owned()], Some(haiku.to_owned())));
+        let (models, pin) = claude_models(0.1);
+        assert!(!models.is_empty() && !models.iter().any(|m| m == haiku), "{models:?}");
+        assert_eq!(pin, None);
+    }
+
+    #[test]
+    fn schedule_compute_ignores_the_step_down_ladder_when_it_is_off() {
+        let dir = crate::storage::tests::TempDir::new("schedule-compute-ladder-off");
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        let usage = Arc::new(Mutex::new([84.0, 84.0, 100.0]));
+        let d = ladder_dispatcher(exec.clone(), dir.path(), usage, &[]);
+        let mut run = schedule_run_for_fallback_test();
+        run.compute = Some(ComputeContext { phase: Phase::Build, ..Default::default() });
+        d.dispatch(&run).unwrap();
+        assert_eq!(launched(&exec), ["codex", "gpt-6.3-astra", "high"]);
+    }
+
+    #[test]
+    fn schedule_compute_fast_cloud_follows_the_step_down_ladder() {
+        let dir = crate::storage::tests::TempDir::new("schedule-compute-ladder-fast");
+        let exec = Arc::new(StubPromptExecutor::new("done"));
+        // A use of 100 also disables the provider, so only Claude can serve.
+        let usage = Arc::new(Mutex::new([20.0, 100.0, 100.0]));
+        let d = ladder_dispatcher(exec.clone(), dir.path(), usage.clone(), &["claude"]);
+        let at = |pct: f64| {
+            usage.lock().unwrap()[0] = pct;
+            let mut run = schedule_run_for_fallback_test();
+            run.prompt = "Rename a field".into();
+            run.compute = Some(ComputeContext { phase: Phase::Triage, ..Default::default() });
+            d.dispatch(&run).map(|_| launched(&exec)[1].clone())
+        };
+        assert_eq!(at(20.0).unwrap(), "claude-sonnet-5-6");
+        assert_eq!(at(83.0).unwrap(), "claude-haiku-5-5");
+        assert_eq!(at(80.0).unwrap(), "claude-haiku-5-5");
+        assert_eq!(at(86.0).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
+        assert_eq!(at(83.0).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
+        assert_eq!(at(50.0).unwrap(), "claude-sonnet-5-6");
+    }
 }
 
 /// A healthy probe with a separately observable transport for scheduled route tests.

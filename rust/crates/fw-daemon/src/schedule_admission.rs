@@ -2,7 +2,10 @@
 //! exemption never manufactures a healthy meter or an enabled endpoint.
 use super::*;
 use crate::dispatch_eval;
+use crate::auto_task_routing::{AutoRoutingRule, TaskTier};
+use crate::dispatch_eval::DispatchDecision;
 use crate::host::{MemoryPressure, MemorySnapshot};
+use crate::slot_refill_publisher::live::step_down as ladder;
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
 // Scheduled Claude uses dontAsk even when no permission mode was requested.
@@ -167,7 +170,7 @@ pub(super) fn safe_memory(
     Ok(memory)
 }
 
-pub(super) fn request(context: ComputeContext, reviewer: ProviderKind) -> DispatchEvalRequest {
+pub(in crate::web_host_routes) fn request(context: ComputeContext, reviewer: ProviderKind) -> DispatchEvalRequest {
     DispatchEvalRequest {
         task_kind: if context.blind_review {
             TaskKind::BlindReview
@@ -192,6 +195,76 @@ pub(in crate::web_host_routes) fn schedule_policy(
     policy.sync_ml_isolation(state);
     request.inspect_outbound(&mut policy);
     policy
+}
+
+/// The rule matching [`request`]'s tier. `pin` names a model the ladder must keep.
+fn ladder_rule(pin: Option<&str>) -> Option<AutoRoutingRule> {
+    let mut rule = crate::auto_task_routing::default_rules()
+        .into_iter()
+        .find(|rule| rule.tier == TaskTier::Standard)?;
+    if let Some(model) = pin {
+        rule.model = model.to_owned();
+    }
+    Some(rule)
+}
+
+fn log_step_down(decision: &DispatchDecision) {
+    if decision.reason.starts_with("step_down_") {
+        eprintln!(
+            "[schedule_admission] {}: provider={} model={} effort={}",
+            decision.reason,
+            decision.provider.map_or("none", ProviderKind::as_str),
+            decision.model.as_deref().unwrap_or("none"),
+            decision.effort.map_or("none", EffortLevel::as_str),
+        );
+    }
+}
+
+/// Apply the step-down ladder to an Auto decision, as `/v1/dispatch/evaluate` does. The
+/// ladder's reason replaces the decision's. Orchestrators are exempt.
+pub(in crate::web_host_routes) fn step_down_auto(
+    decision: &mut DispatchDecision,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    policy: &AutoRoutePolicy,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) {
+    if let Some(toggles) = toggle_state.filter(|_| !is_orchestrator)
+        && let Some(rule) = ladder_rule(None)
+    {
+        ladder::apply(decision, toggles, snap, &rule, policy, now);
+        log_step_down(decision);
+    }
+}
+
+/// Apply the ladder to a route whose provider is fixed. `None` means the ladder holds that
+/// provider, or that an `escalated` route's model does not offer the lower effort it needs.
+/// `model_pinned` keeps the model, and `critical` work keeps model and effort.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::web_host_routes) fn step_down_route(
+    route: dispatch_eval::FallbackRoute,
+    model_pinned: bool,
+    critical: bool,
+    escalated: bool,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    policy: &AutoRoutePolicy,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) -> Option<dispatch_eval::FallbackRoute> {
+    let rule = ladder_rule(model_pinned.then_some(route.model.as_str()));
+    let (Some(toggles), Some(rule)) = (toggle_state.filter(|_| !is_orchestrator), rule) else {
+        return Some(route);
+    };
+    let risk = if critical { RiskLevel::High } else { RiskLevel::Medium };
+    let decision = ladder::apply_to_route(route, escalated, risk, toggles, snap, &rule, policy, now);
+    log_step_down(&decision);
+    Some(dispatch_eval::FallbackRoute {
+        provider: decision.provider?,
+        model: decision.model?,
+        effort: decision.effort?,
+    })
 }
 
 /// A scheduled target is already chosen. A different model's eligibility says
@@ -280,19 +353,41 @@ pub(crate) fn admit_pin(
     let kind = cloud_kind(name);
     let mut model = model.filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto")).map(str::to_owned);
     if let Some(kind) = kind {
+        let snap = &Snapshot { status, providers: snap.providers };
+        let model_pinned = model.is_some();
         if model.is_none() {
             model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, effort, false)?;
         }
-        check_cloud_pin(
-            &Snapshot { status, providers: snap.providers },
-            kind,
-            model.as_deref(),
-            effort,
+        let check = |model: Option<&str>| {
+            check_cloud_pin(snap, kind, model, effort, policy, context, is_orchestrator, now)
+        };
+        // Runs before the quota check, so a reading over the cap also enters the held band.
+        let stepped = step_down_route(
+            dispatch_eval::FallbackRoute {
+                provider: kind,
+                // Empty is the CLI's own default, which the ladder may still replace.
+                model: model.clone().unwrap_or_default(),
+                effort: effort.and_then(EffortLevel::parse).unwrap_or(EffortLevel::Medium),
+            },
+            model_pinned,
+            context.high_risk || context.blind_review || policy.is_high_risk,
+            false,
+            snap,
+            toggle_state,
             policy,
-            context,
             is_orchestrator,
             now,
-        )?;
+        );
+        check(model.as_deref())?;
+        // The ladder holds until usage falls clear of the hard cap. Callers already move a
+        // `hard_cap` pin to Auto.
+        let stepped = stepped.ok_or("hard_cap")?;
+        // This returns only a model, so the caller's effort must also suit the lighter one.
+        if model.as_deref().unwrap_or_default() != stepped.model
+            && check(Some(&stepped.model)).is_ok()
+        {
+            model = Some(stepped.model);
+        }
     } else {
         // An unclassified endpoint cannot establish independent authorship.
         if context.blind_review {
@@ -339,7 +434,7 @@ pub(in crate::web_host_routes) fn auto_cli(
     let pacing_status = overlay_pacing_status(status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(status);
     let memory = safe_memory(status, providers, memory).ok()?;
-    let decision = evaluate_for_tier(
+    let mut decision = evaluate_for_tier(
         &request(ComputeContext::default(), ProviderKind::Codex),
         status,
         providers,
@@ -361,6 +456,14 @@ pub(in crate::web_host_routes) fn auto_cli(
                     is_orchestrator,
                 )
         },
+    );
+    step_down_auto(
+        &mut decision,
+        &Snapshot { status, providers },
+        toggle_state,
+        policy,
+        is_orchestrator,
+        now,
     );
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
         return None;

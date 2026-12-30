@@ -24,6 +24,7 @@ fn work(tier: TaskTier) -> Work {
         critical: false,
         pinned: false,
         ml: false,
+        escalated: false,
     }
 }
 
@@ -477,4 +478,173 @@ fn step_down_toggle_changes_live_dispatch_evaluate_answers() {
     );
     evaluate(50.0);
     assert_eq!(evaluate(83.0)["model"], cheap);
+}
+
+/// One process lifetime: a fresh slot that reads the ladder from `path`.
+struct Process(store::Slot, std::path::PathBuf);
+
+impl Process {
+    fn start(path: &std::path::Path) -> Self {
+        Self(store::Slot::default(), path.to_owned())
+    }
+
+    fn observe(&mut self, pct: f64, at_ms: i64) -> Band {
+        let now = DateTime::from_timestamp_millis(at_ms).unwrap();
+        self.0
+            .update(Some(self.1.clone()), now, |ladder| used(ladder, pct))
+    }
+}
+
+#[test]
+fn step_down_band_survives_a_restart_until_its_release_point() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-restart");
+    let path = dir.path().join(store::FILE_NAME);
+    let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+    let mut first = Process::start(&path);
+    assert_eq!(first.observe(50.0, 500), Normal);
+    assert!(!path.exists(), "nothing to save at Normal");
+    assert_eq!(first.observe(70.0, 1_000), EffortDrop);
+    assert_eq!(first.observe(82.0, 2_000), ModelDowngrade);
+    let expected = json!({"version": 1, "providers": {"claude": {
+        "used": "model_downgrade", "gap": "normal",
+        "entered_at_ms": 2_000, "last_transition_ms": 2_000
+    }}});
+    assert_eq!(saved(), expected);
+
+    // Without the file, 80% would enter only the cross-family band.
+    assert_eq!(used(&mut Ladder::default(), 80.0), CrossFamilyFailover);
+    let mut second = Process::start(&path);
+    assert_eq!(second.observe(80.0, 3_000), ModelDowngrade);
+    assert_eq!(saved(), expected, "a steady band keeps its times");
+    assert_eq!(second.observe(79.0, 4_000), CrossFamilyFailover);
+    assert_eq!(saved()["providers"]["claude"]["entered_at_ms"], 4_000);
+
+    let mut third = Process::start(&path);
+    assert_eq!(third.observe(20.0, 5_000), Normal);
+    assert_eq!(saved()["providers"], json!({}));
+    assert_eq!(Process::start(&path).observe(76.0, 6_000), EffortDrop);
+}
+
+#[test]
+fn step_down_forgets_a_disabled_provider_across_a_restart() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-forget");
+    let path = dir.path().join(store::FILE_NAME);
+    let mut first = Process::start(&path);
+    assert_eq!(first.observe(86.0, 1), HardHold);
+    first
+        .0
+        .update(Some(path.clone()), Utc::now(), |ladder| ladder.forget(Claude));
+    assert_eq!(Process::start(&path).observe(83.0, 2), ModelDowngrade);
+}
+
+#[test]
+fn step_down_ignores_an_unusable_saved_ladder_and_replaces_it() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-corrupt");
+    let path = dir.path().join(store::FILE_NAME);
+    let bands = r#"{"used":"hard_hold","gap":"normal","entered_at_ms":1,"last_transition_ms":1}"#;
+    let file = |version: u32, name: &str, bands: &str| {
+        format!(r#"{{"version":{version},"providers":{{"{name}":{bands}}}}}"#)
+    };
+    // The valid form of the same file does hold, so the cases below fail for their own reason.
+    std::fs::write(&path, file(1, "claude", bands)).unwrap();
+    assert_eq!(Process::start(&path).observe(83.0, 1), HardHold);
+    for bad in [
+        String::new(),
+        "{\"version\":1,".into(),
+        file(2, "claude", bands),
+        file(1, "claude", &bands.replace("hard_hold", "sideways")),
+        file(1, "someone-else", bands),
+        file(1, "claude", bands) + &" ".repeat(store::MAX_FILE_BYTES),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        let mut process = Process::start(&path);
+        assert_eq!(process.observe(83.0, 1), ModelDowngrade, "{bad:.60}");
+        assert_eq!(Process::start(&path).observe(80.0, 2), ModelDowngrade);
+    }
+}
+
+#[test]
+fn step_down_keeps_bands_in_memory_when_the_save_fails() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-unwritable");
+    // A directory at the file's path can be neither read nor replaced.
+    let path = dir.path().join(store::FILE_NAME);
+    std::fs::create_dir(&path).unwrap();
+    let mut process = Process::start(&path);
+    assert_eq!(process.observe(82.0, 1), ModelDowngrade);
+    assert_eq!(process.observe(80.0, 2), ModelDowngrade);
+}
+
+#[test]
+fn step_down_daemons_sharing_a_state_directory_keep_each_others_bands() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-shared");
+    let path = dir.path().join(store::FILE_NAME);
+    let codex = |process: &mut Process, pct: f64, at_ms| {
+        let now = DateTime::from_timestamp_millis(at_ms).unwrap();
+        process.0.update(Some(path.clone()), now, |ladder| {
+            ladder.observe(Codex, pct, None)
+        })
+    };
+    // Both read the directory before either has anything to save.
+    let (mut prod, mut staging) = (Process::start(&path), Process::start(&path));
+    assert_eq!(prod.observe(50.0, 1), Normal);
+    assert_eq!(codex(&mut staging, 50.0, 1), Normal);
+
+    assert_eq!(prod.observe(86.0, 2), HardHold);
+    assert_eq!(codex(&mut staging, 86.0, 3), HardHold);
+    let mut restarted = Process::start(&path);
+    assert_eq!(restarted.observe(83.0, 4), HardHold);
+    assert_eq!(codex(&mut restarted, 83.0, 4), HardHold);
+    // Each running daemon follows the other's hold, and its release.
+    assert_eq!(staging.observe(83.0, 5), HardHold);
+    assert_eq!(codex(&mut prod, 83.0, 5), HardHold);
+    assert_eq!(staging.observe(20.0, 6), Normal);
+    assert_eq!(prod.observe(83.0, 7), ModelDowngrade);
+    assert_eq!(codex(&mut Process::start(&path), 83.0, 8), HardHold);
+}
+
+#[test]
+fn step_down_daemons_saving_at_once_lose_no_provider() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-race");
+    let path = dir.path().join(store::FILE_NAME);
+    let start = std::sync::Barrier::new(ProviderKind::ALL.len());
+    std::thread::scope(|scope| {
+        for provider in ProviderKind::ALL {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let mut slot = store::Slot::default();
+                start.wait();
+                for pct in [71.0, 50.0, 86.0] {
+                    slot.update(Some(path.clone()), Utc::now(), |ladder| {
+                        ladder.observe(provider, pct, None)
+                    });
+                }
+            });
+        }
+    });
+    let mut slot = store::Slot::default();
+    for provider in ProviderKind::ALL {
+        let band = slot.update(Some(path.clone()), Utc::now(), |ladder| {
+            ladder.observe(provider, 83.0, None)
+        });
+        assert_eq!(band, HardHold, "{provider:?}");
+    }
+}
+
+#[test]
+fn step_down_warns_about_and_keeps_an_unknown_saved_provider() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-unknown");
+    let path = dir.path().join(store::FILE_NAME);
+    let theirs = json!({
+        "used": "hard_hold", "gap": "normal", "entered_at_ms": 1, "last_transition_ms": 1
+    });
+    let file = json!({"version": 1, "providers": {"someone-else": theirs}});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut process = Process::start(&path);
+    assert_eq!(process.observe(71.0, 2), EffortDrop);
+    let warning = process.0.warned().unwrap();
+    assert!(warning.contains("someone-else"), "{warning}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["providers"]["someone-else"], theirs);
+    assert_eq!(saved["providers"]["claude"]["used"], "effort_drop");
 }

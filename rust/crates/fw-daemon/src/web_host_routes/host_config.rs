@@ -355,6 +355,7 @@ impl WebHostConfig {
             schedule_target_limit: None,
             schedule_auto: false,
             schedule_pinned_quota_fallback: false,
+            schedule_context: Default::default(),
             scheduled_compute: None,
             held_prompts: None,
             outages: None,

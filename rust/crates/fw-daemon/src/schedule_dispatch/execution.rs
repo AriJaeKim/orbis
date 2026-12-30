@@ -141,6 +141,7 @@ impl ScheduleRoutes {
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
                 configured.schedule_unattended = !run.routing.read_only;
+                configured.schedule_context = run.compute.unwrap_or_default();
                 configured.schedule_target_limit = run
                     .target_thread_id
                     .as_deref()

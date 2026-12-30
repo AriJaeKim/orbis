@@ -91,6 +91,8 @@ pub struct WebHostConfig {
     pub(crate) schedule_target_limit: Option<PermissionMode>,
     pub(crate) schedule_auto: bool,
     pub(crate) schedule_pinned_quota_fallback: bool,
+    /// The schedule's compute context. Thread admission applies it again to a pin.
+    pub(crate) schedule_context: fw_core::policy_eval::compute::ComputeContext,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
     pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
