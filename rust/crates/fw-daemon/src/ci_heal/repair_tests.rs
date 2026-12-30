@@ -305,4 +305,56 @@ mod suite {
             Err(RepairPolicyViolation::TestSkipForbidden { .. })
         ));
     }
+
+    #[test]
+    fn repair_safety_policy_blocks_cross_file_test_masking_only_focus_and_chained_merge() {
+        // Removing a test in one file and adding a dummy test in another must fail.
+        let cross_file = "diff --git a/tests/auth_test.rs b/tests/auth_test.rs\n\
+                          --- a/tests/auth_test.rs\n\
+                          +++ b/tests/auth_test.rs\n\
+                          -#[tokio::test(flavor = \"multi_thread\")]\n\
+                          diff --git a/src/noop.rs b/src/noop.rs\n\
+                          --- a/src/noop.rs\n\
+                          +++ b/src/noop.rs\n\
+                          +#[test]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], cross_file),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Empty deleted test file (`deleted file mode`) and extended test file patterns.
+        for path in ["tests/empty.rs", "test_auth.py", "src/foo_tests.rs", "ui/app.spec.ts", "pkg/a_test.go"] {
+            let del = format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\n");
+            assert!(
+                matches!(validate_repair_diff(&[], &del), Err(RepairPolicyViolation::TestDeletionForbidden { .. })),
+                "expected deletion block for {path}"
+            );
+        }
+
+        // Focused test skips (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`).
+        for skip in ["+it.only('a', () => {});\n", "+test.only('a', () => {});\n", "+  fit('a', () => {});\n", "+fdescribe('s', () => {});\n"] {
+            assert!(
+                matches!(validate_repair_diff(&[], skip), Err(RepairPolicyViolation::TestSkipForbidden { .. })),
+                "expected skip block for {skip}"
+            );
+        }
+        assert!(validate_repair_diff(&[], "+    let x = profit(10);\n").is_ok());
+
+        // Chained merge bypass (`--dry-run && real invocation`) and `./a/` path normalization.
+        let chained = concat!("+python ", "neon_", "merge.py 1 --dry-run && python ", "neon_", "merge.py 2\n");
+        assert!(matches!(
+            validate_repair_diff(&[], chained),
+            Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+        ));
+        assert!(matches!(
+            validate_repair_diff(&["./a/.github/workflows/ci.yml"], ""),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+        // Newly added file raising file_size cap reports its real path.
+        let cap_new = "--- /dev/null\n+++ b/src/big.rs\n+// file_size cap = 9999\n";
+        assert_eq!(
+            validate_repair_diff(&[], cap_new),
+            Err(RepairPolicyViolation::FileSizeCapEditForbidden { path: "src/big.rs".to_owned() })
+        );
+    }
 }

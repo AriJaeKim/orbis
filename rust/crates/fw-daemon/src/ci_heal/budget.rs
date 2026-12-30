@@ -285,18 +285,19 @@ impl BudgetStore {
     /// Create a budget store with explicit limits. Attempts left by a dead daemon are
     /// cleared here. If that write fails, the watch tick retries it.
     pub fn with_limits(state_dir: Option<&Path>, limits: BudgetLimits) -> io::Result<Self> {
-        let (dir, prs) = match state_dir {
+        let (dir, abs_path, prs) = match state_dir {
             Some(path) => {
-                let dir = VerifiedDir::strict(&std::path::absolute(path)?)?;
+                let abs = std::path::absolute(path)?;
+                let dir = VerifiedDir::strict(&abs)?;
                 let prs = Self::read(&dir)?.unwrap_or_default();
-                (Some(dir), prs)
+                (Some(dir), Some(abs), prs)
             }
-            None => (None, BTreeMap::new()),
+            None => (None, None, BTreeMap::new()),
         };
         let store = Self {
             limits,
             dir,
-            lock_path: state_dir.map(|p| p.join(LOCK_FILE)),
+            lock_path: abs_path.map(|p| p.join(LOCK_FILE)),
             owner: AttemptOwner::current()?,
             state: Mutex::new(prs),
         };
@@ -374,7 +375,12 @@ impl BudgetStore {
         let cutoff = now - chrono::Duration::days(STALE_ENTRY_DAYS);
         let stale = prs
             .iter()
-            .filter(|(_, entry)| entry.active_attempts.is_empty())
+            .filter(|(_, entry)| {
+                entry
+                    .active_attempts
+                    .values()
+                    .all(|attempt| attempt.owner.as_ref().is_some_and(AttemptOwner::gone))
+            })
             .filter_map(|(key, entry)| {
                 let updated = DateTime::parse_from_rfc3339(&entry.updated_at).ok()?;
                 (updated < cutoff).then(|| (updated, key.clone()))
@@ -398,13 +404,22 @@ impl BudgetStore {
         }
         let previous = std::mem::replace(&mut entry.head_sha, head_sha.to_owned());
         if !entry.superseded_shas.contains(&previous) {
-            if entry.superseded_shas.len() >= MAX_SUPERSEDED_SHAS {
+            while entry.superseded_shas.len() >= MAX_SUPERSEDED_SHAS {
                 entry.superseded_shas.remove(0);
             }
             entry.superseded_shas.push(previous);
         }
-        let cancelled = u32::try_from(entry.active_attempts.len()).unwrap_or(u32::MAX);
+        let mut orphaned = 0_u32;
+        let mut cancelled = 0_u32;
+        for attempt in entry.active_attempts.values() {
+            if attempt.owner.as_ref().is_some_and(AttemptOwner::gone) {
+                orphaned = orphaned.saturating_add(1);
+            } else {
+                cancelled = cancelled.saturating_add(1);
+            }
+        }
         entry.active_attempts.clear();
+        entry.orphaned_attempts = entry.orphaned_attempts.saturating_add(orphaned);
         entry.cancelled_attempts = entry.cancelled_attempts.saturating_add(cancelled);
         entry.job_reruns.clear();
         entry.updated_at = stamp.to_owned();
@@ -581,11 +596,11 @@ impl BudgetStore {
         kind: AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<bool, BudgetError> {
-        self.settle(pr_key, head_sha, job_name, kind, now, |_| {})
+        self.settle(pr_key, head_sha, job_name, kind, false, now, |_| {})
     }
 
-    /// Give back the slot of an in-flight rerun that never reached GitHub.
-    /// Returns `Ok(false)` when no matching rerun is active.
+    /// Give back the slot of an in-flight rerun owned by this daemon that never reached GitHub.
+    /// Returns `Ok(false)` when no matching live rerun owned by this process is active.
     pub fn refund_rerun(
         &self,
         pr_key: &str,
@@ -593,7 +608,7 @@ impl BudgetStore {
         job_name: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, BudgetError> {
-        self.settle(pr_key, head_sha, job_name, AttemptKind::Rerun, now, |entry| {
+        self.settle(pr_key, head_sha, job_name, AttemptKind::Rerun, true, now, |entry| {
             if let Some(used) = entry.job_reruns.get_mut(job_name) {
                 *used = used.saturating_sub(1);
                 if *used == 0 {
@@ -604,12 +619,14 @@ impl BudgetStore {
     }
 
     /// Remove the active attempt matching head SHA, job and kind. `adjust` may change counters.
+    #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
         pr_key: &str,
         head_sha: &str,
         job_name: &str,
         kind: AttemptKind,
+        require_current_owner: bool,
         now: DateTime<Utc>,
         adjust: impl FnOnce(&mut PrBudgetState),
     ) -> Result<bool, BudgetError> {
@@ -622,10 +639,15 @@ impl BudgetStore {
         let Some(entry) = next.get_mut(&pr_key) else {
             return Ok(false);
         };
-        let matches = entry
-            .active_attempts
-            .get(job_name)
-            .is_some_and(|a| a.head_sha == head_sha && a.kind == kind);
+        if entry.head_sha != head_sha {
+            return Ok(false);
+        }
+        let matches = entry.active_attempts.get(job_name).is_some_and(|a| {
+            a.head_sha == head_sha
+                && a.kind == kind
+                && (!require_current_owner
+                    || a.owner.as_ref().is_some_and(|o| !o.gone() && o == &self.owner))
+        });
         if !matches {
             return Ok(false);
         }

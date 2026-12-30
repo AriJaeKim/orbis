@@ -377,6 +377,9 @@ fn normalize_repo_path(path: &str) -> Result<String, RepairPolicyViolation> {
     let unquoted = unquote_git_path(without_ts);
     let replaced = unquoted.replace('\\', "/");
     let mut s = replaced.as_str().trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+        s = rest;
+    }
     if let Some(rest) = s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")) {
         s = rest;
     }
@@ -439,13 +442,24 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 }
 
 fn is_test_path(normalized: &str) -> bool {
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
     normalized.starts_with("tests/")
         || normalized.contains("/tests/")
-        || normalized.ends_with("_test.rs")
+        || normalized == "tests.rs"
         || normalized.ends_with("/tests.rs")
+        || normalized.ends_with("_test.rs")
+        || normalized.ends_with("_tests.rs")
         || normalized.ends_with("_test.py")
+        || file_name.starts_with("test_") && file_name.ends_with(".py")
+        || normalized.ends_with("_test.go")
         || normalized.ends_with(".test.ts")
         || normalized.ends_with(".test.tsx")
+        || normalized.ends_with(".spec.ts")
+        || normalized.ends_with(".spec.tsx")
+        || normalized.ends_with(".test.js")
+        || normalized.ends_with(".test.jsx")
+        || normalized.ends_with(".spec.js")
+        || normalized.ends_with(".spec.jsx")
 }
 
 const TEST_SKIP_PATTERNS: &[&str] = &[
@@ -461,6 +475,9 @@ const TEST_SKIP_PATTERNS: &[&str] = &[
     "test.skip(",
     "it.skip(",
     "describe.skip(",
+    "test.only(",
+    "it.only(",
+    "describe.only(",
 ];
 
 fn has_non_ident_boundary_prefix(haystack: &str, needle: &str) -> bool {
@@ -484,6 +501,8 @@ fn line_has_test_skip(lower: &str) -> bool {
     }
     if has_non_ident_boundary_prefix(lower, "xit(")
         || has_non_ident_boundary_prefix(lower, "xdescribe(")
+        || has_non_ident_boundary_prefix(lower, "fit(")
+        || has_non_ident_boundary_prefix(lower, "fdescribe(")
     {
         return true;
     }
@@ -512,7 +531,8 @@ fn line_has_forbidden_merge(lower: &str) -> bool {
     }
     let neon_merge = concat!("neon_", "merge.py");
     if lower.contains(neon_merge) {
-        // Strip trailing comments ONLY when checking whether `--dry-run` is genuinely present.
+        // Strip trailing comments and require `--dry-run` in EVERY chained command segment
+        // invoking the helper (blocks `... --dry-run && ...` bypasses).
         let before_comment = lower
             .split('#')
             .next()
@@ -520,16 +540,29 @@ fn line_has_forbidden_merge(lower: &str) -> bool {
             .split(" //")
             .next()
             .unwrap_or("");
-        return !before_comment.contains("--dry-run");
+        return before_comment
+            .split([';', '|'])
+            .flat_map(|seg| seg.split("&&"))
+            .filter(|seg| seg.contains(neon_merge))
+            .any(|seg| !seg.contains("--dry-run"));
     }
     false
 }
 
 fn is_test_definition_line(trimmed: &str) -> bool {
     trimmed == "#[test]"
+        || trimmed.starts_with("#[test(")
         || trimmed == "#[tokio::test]"
+        || trimmed.starts_with("#[tokio::test(")
+        || trimmed == "#[async_std::test]"
+        || trimmed.starts_with("#[async_std::test(")
+        || trimmed == "#[actix_rt::test]"
+        || trimmed.starts_with("#[actix_rt::test(")
+        || trimmed == "#[rstest]"
+        || trimmed.starts_with("#[test_case(")
         || trimmed.starts_with("def test_")
         || trimmed.starts_with("async def test_")
+        || trimmed.starts_with("func Test")
         || trimmed.starts_with("it(")
         || trimmed.starts_with("test(")
 }
@@ -546,13 +579,24 @@ pub fn validate_repair_diff(
     }
 
     let mut current_old_path: Option<String> = None;
-    let mut removed_tests: usize = 0;
-    let mut added_tests: usize = 0;
+    let mut current_new_path: Option<String> = None;
+    let mut test_counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
 
     for line in unified_diff.lines() {
         if let Some((a_path, b_path)) = parse_diff_git_paths(line) {
-            check_forbidden_path(&a_path)?;
-            check_forbidden_path(&b_path)?;
+            current_old_path = Some(check_forbidden_path(&a_path)?);
+            current_new_path = Some(check_forbidden_path(&b_path)?);
+            continue;
+        }
+        if line.starts_with("deleted file mode ") {
+            if let Some(old) = &current_old_path
+                && is_test_path(old)
+            {
+                return Err(RepairPolicyViolation::TestDeletionForbidden {
+                    detail: format!("deleted test file: {old}"),
+                });
+            }
             continue;
         }
         if let Some(path) = line
@@ -583,14 +627,19 @@ pub fn validate_repair_diff(
                         detail: format!("deleted test file: {old}"),
                     });
                 }
+                current_new_path = None;
             } else {
-                check_forbidden_path(trimmed)?;
+                current_new_path = Some(check_forbidden_path(trimmed)?);
             }
             continue;
         }
         if line.starts_with("@@") {
             continue;
         }
+        let active_path = current_new_path
+            .as_deref()
+            .or(current_old_path.as_deref())
+            .unwrap_or("<diff>");
         if let Some(added) = line.strip_prefix('+') {
             let lower = added.to_ascii_lowercase();
             if line_has_test_skip(&lower) {
@@ -605,27 +654,30 @@ pub fn validate_repair_diff(
             }
             if lower.contains("file_size") && (lower.contains("max_lines") || lower.contains("cap")) {
                 return Err(RepairPolicyViolation::FileSizeCapEditForbidden {
-                    path: current_old_path
+                    path: current_new_path
                         .clone()
+                        .or_else(|| current_old_path.clone())
                         .unwrap_or_else(|| "unknown".to_owned()),
                 });
             }
             if is_test_definition_line(added.trim()) {
-                added_tests += 1;
+                test_counts.entry(active_path.to_owned()).or_default().1 += 1;
             }
         } else if let Some(removed) = line.strip_prefix('-')
             && is_test_definition_line(removed.trim())
         {
-            removed_tests += 1;
+            test_counts.entry(active_path.to_owned()).or_default().0 += 1;
         }
     }
 
-    if removed_tests > added_tests {
-        return Err(RepairPolicyViolation::TestDeletionForbidden {
-            detail: format!(
-                "removed {removed_tests} test definition(s) while adding {added_tests}"
-            ),
-        });
+    for (path, (removed_tests, added_tests)) in test_counts {
+        if removed_tests > added_tests {
+            return Err(RepairPolicyViolation::TestDeletionForbidden {
+                detail: format!(
+                    "removed {removed_tests} test definition(s) while adding {added_tests} in {path}"
+                ),
+            });
+        }
     }
 
     Ok(())
