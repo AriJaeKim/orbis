@@ -36,13 +36,14 @@ export type {
   TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 import type {
-  PreviewFetchRequest, PreviewFetchResponse, PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse,
-  PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
-  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse
+  MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse, PreviewHtmlPrepareRequest,
+  PreviewHtmlPrepareResponse, PreviewSnapshotRequest, PreviewSnapshotResponse,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse,
+  TraceListResponse, TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse,
+  TurnSettlementResponse
 } from "./v1-lifecycle";
 export type {
-  DependencyKind, DependencyStatus, PreviewFetchRequest, PreviewFetchResponse,
+  DependencyKind, DependencyStatus, MediaProbeResponse, PreviewFetchRequest, PreviewFetchResponse,
   PreviewHtmlPrepareRequest, PreviewHtmlPrepareResponse, PreviewSnapshotRequest,
   PreviewSnapshotResponse, PreviewViewport, SettlementState, ThreadLifecycleCacheImpact,
   ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
@@ -66,23 +67,23 @@ export type {
 } from "./v1-mailbox";
 import type {
   AuthInitRequest, AuthInitResponse, AuthStatus, DoctorResponse, EfficiencyApply, EfficiencyReport,
-  EfficiencyRestored, EfficiencyRollback, EfficiencyStatus, HealthReport, HookRepairRequest,
-  LoginRequest, PaceModel, PairingApproveRequest, PairingApproved, PairingBeginRequest,
-  PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSessions,
+  EfficiencyRestored, EfficiencyRollback, EfficiencyStatus, HealthReport, HealthResponse,
+  HookRepairRequest, LoginRequest, PaceModel, PairingApproveRequest, PairingApproved,
+  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSessions,
   ProviderAuthResponse, ProviderPacingRequest, ProviderPacingResponse, ProviderSettings,
-  ProvidersResponse, RepairReport, SessionResponse
+  ProvidersResponse, ReadyResponse, RepairReport, SessionResponse
 } from "./v1-onboarding";
 export type {
   AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
   DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
   EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
   EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
-  Finding, Health, HealthReport, HookRepairRequest, Issue, LoginRequest, PaceModel,
+  Finding, Health, HealthReport, HealthResponse, HookRepairRequest, Issue, LoginRequest, PaceModel,
   PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
   PairingDisconnected, PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
   ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest, ProviderPacingResponse,
-  ProviderRegistry, ProviderSettings, ProvidersResponse, RepairChange, RepairError, RepairReport,
-  Scope, SessionResponse, Unrepairable
+  ProviderRegistry, ProviderSettings, ProvidersResponse, ReadyResponse, RepairChange, RepairError,
+  RepairReport, Scope, SessionResponse, Unrepairable
 } from "./v1-onboarding";
 import type {
   OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt,
@@ -209,30 +210,6 @@ export type FleetScorecardResponse = {
   review_turnaround_minutes: unknown;
   schema_version: number;
   window: unknown;
-};
-export type HealthResponse = {
-  environment: string;
-  ok: boolean;
-  schema_version: number;
-  service: string;
-  version: string;
-};
-export type MediaProbeResponse = {
-  duration_ms?: number | null;
-  height?: number | null;
-  mime: string;
-  ok: boolean;
-  pages?: number | null;
-  schema_version: number;
-  size_bytes: number;
-  width?: number | null;
-};
-export type ReadyResponse = {
-  max_snapshot_age_s: number;
-  ready: boolean;
-  ready_reason: string;
-  schema_version: number;
-  snapshot_age_s?: number | null;
 };
 export type SafetyGuardrailsPatch = {
   claude_ml_context_isolation?: boolean;

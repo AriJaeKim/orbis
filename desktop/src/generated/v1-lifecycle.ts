@@ -2,6 +2,16 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type MediaProbeResponse = {
+  duration_ms?: number | null;
+  height?: number | null;
+  mime: string;
+  ok: boolean;
+  pages?: number | null;
+  schema_version: number;
+  size_bytes: number;
+  width?: number | null;
+};
 export type PreviewFetchRequest = {
   max_chars?: number | null;
   timeout_ms?: number | null;

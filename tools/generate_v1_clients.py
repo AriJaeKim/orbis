@@ -133,6 +133,7 @@ def contract_types(spec, routes):
             module = "v1-approvals"
         elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing", "Efficiency", "Provider")) or name in {
             "AuthInitRequest", "AuthInitResponse", "AuthStatus", "LoginRequest", "PaceModel", "SessionResponse",
+            "HealthResponse", "ReadyResponse",
         }:
             onboarding += definition
             module = "v1-onboarding"
@@ -153,7 +154,7 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "Trace")):
+        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "MediaProbe", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",
@@ -214,15 +215,11 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
-    ("GET", "/v1/peers"),
-    ("GET", "/v1/analytics/fleet-scorecard"),
-    ("GET", "/v1/analytics/export"),
-    ("GET", "/v1/analytics/digest/weekly"),
+    ("GET", "/v1/peers"), ("GET", "/v1/analytics/fleet-scorecard"),
+    ("GET", "/v1/analytics/export"), ("GET", "/v1/analytics/digest/weekly"),
     ("GET", "/v1/messages"), ("GET", "/v1/messages/deliveries"),
-    ("GET", "/v1/threads"),
-    ("GET", "/v1/threads/{id}"),
-    ("GET", "/v1/integrations/t3/threads"),
-    ("GET", "/v1/integrations/t3/threads/{id}"),
+    ("GET", "/v1/threads"), ("GET", "/v1/threads/{id}"),
+    ("GET", "/v1/integrations/t3/threads"), ("GET", "/v1/integrations/t3/threads/{id}"),
     ("GET", "/v1/integrations/t3/outputs"),
     ("DELETE", "/v1/schedules/{id}/notepad"),
 }
@@ -370,16 +367,16 @@ const bind = (path: string, id: string, project = false): string => {
     threads += "\nexport type V1Queries = {\n" + "".join(
         f"  {name}: {value};\n" for name, value in queries.items()
     ) + "};\n"
-    threads += route_helpers(True) + """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
-  return {
+    def client_header(name, params=""):
+        return f"""type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{params}) {{
+  return {{
 """
-    onboarding += """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
-  return {
-"""
+    bind = ", bind: (path: string, id: string) => string"
+    threads += route_helpers(True) + "\n" + client_header("thread", bind)
+    onboarding += "\n" + client_header("onboarding")
+    backlog += "\n" + client_header("backlog", bind)
+    authoring = HEADER + client_header("authoring", ",\n  bind: (path: string, id: string, project?: boolean) => string")
     schedules += """
 type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
@@ -388,16 +385,6 @@ export function scheduleClient(
   bind: (path: string, id: string) => string,
   withQuery: (path: string, query?: Query) => string,
 ) {
-  return {
-"""
-    authoring = HEADER + """type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
-  bind: (path: string, id: string, project?: boolean) => string) {
-  return {
-"""
-    backlog += """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
 """
     client += """export const V1_CLIENT = Object.freeze({

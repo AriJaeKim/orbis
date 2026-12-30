@@ -130,6 +130,13 @@ export type HealthReport = {
   skill_dir: string;
   status: Health;
 };
+export type HealthResponse = {
+  environment: string;
+  ok: boolean;
+  schema_version: number;
+  service: string;
+  version: string;
+};
 export type HookRepairRequest = {
   apply?: boolean;
 };
@@ -229,6 +236,13 @@ export type ProviderSettings = {
 export type ProvidersResponse = {
   providers: ProviderRegistry;
   schema_version: number;
+};
+export type ReadyResponse = {
+  max_snapshot_age_s: number;
+  ready: boolean;
+  ready_reason: string;
+  schema_version: number;
+  snapshot_age_s?: number | null;
 };
 export type RepairChange = {
   client: string;
