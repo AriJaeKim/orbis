@@ -1,6 +1,7 @@
 //! What the arguments of `git` do to a protected branch.
 
 use super::{expands, Branch, Checked, Guard, Invalid, MAX_DEPTH};
+use crate::guards::git_commands::repeated;
 use crate::guards::literal::git_names::mentions_git;
 use crate::guards::literal::powershell::{write_words, UNKNOWN};
 
@@ -185,21 +186,6 @@ fn for_each(args: &[String]) -> Vec<String> {
         text.replacen(name, more.trim_end(), 2)
     });
     vec![text.clone(), format!("{filled} {more}")]
-}
-
-/// The arguments that `git for-each-repo` with `args` gives to Git.
-fn repeated(mut args: &[String]) -> &[String] {
-    while let Some((arg, tail)) = args.split_first().filter(|(arg, _)| arg.starts_with('-')) {
-        args = tail;
-        if arg == "--" {
-            break;
-        }
-        // Git takes the start of a name for the name.
-        if arg.len() > 2 && "--config".starts_with(arg.as_str()) {
-            args = tail.get(1..).unwrap_or_default();
-        }
-    }
-    args
 }
 
 /// The branch that `git branch` with `args` renames.

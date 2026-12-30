@@ -461,8 +461,7 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     if !matches!(&found, Ok(raw) if raw == ALLOW) {
         return found;
     }
-    // A brace can look like the end of a push. Recheck the expanded words
-    // because only the literal reader follows git for-each-repo subcommands.
+    // A brace can look like the end of a push to the literal reader.
     if let Some(expanded) = expanded_brace_args(&joined) {
         let resolved = super::literal::protected_branches::evaluate(&expanded, opts);
         // Keep the policy verdict for a static pipeline the literal reader

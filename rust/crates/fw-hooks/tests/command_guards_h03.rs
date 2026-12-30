@@ -718,6 +718,30 @@ fn brace_expansion_preserves_for_each_repo_decisions() {
             ("git for-each-repo --config=r.p push {origin,main}", action),
             ("git for-each-repo --config=r.p {push,origin}", "ask"),
             ("git for-each-repo --config=r.p {push,origin,main}", action),
+            (
+                "git for-each-repo --config=r.p {push,origin,main} && echo ok",
+                action,
+            ),
+            (
+                "git for-each-repo --config=r.p {push,origin,main}; echo ok",
+                action,
+            ),
+            (
+                "git for-each-repo --config=r.p {push,origin}; echo ok",
+                "ask",
+            ),
+            (
+                "git for-each-repo --config=r.p {push,origin} | xargs -n1 echo",
+                "ask",
+            ),
+            (
+                "git for-each-repo --config=r.p {push,origin} | nice -n5 cat",
+                "ask",
+            ),
+            (
+                "nice -n5 git for-each-repo --config=r.p push origin main",
+                action,
+            ),
             ("git for-each-repo --config={r.p,x} push", "ask"),
             ("git for-each-repo --config=r.p push | echo {a,b}", "ask"),
         ] {
@@ -728,9 +752,14 @@ fn brace_expansion_preserves_for_each_repo_decisions() {
                 "{cmd} ({action}): {raw}"
             );
         }
-        assert_eq!(
-            branch_decision("git push origin {feat-a,feat-b}", action),
-            ALLOW
-        );
+        for cmd in [
+            "git push origin {feat-a,feat-b}",
+            "git push origin {feat-a,feat-b} | cat",
+            "bash -c 'git push origin {feat-a,feat-b}'",
+            "echo {a,b} | cat",
+            "git log {a,b} | cat",
+        ] {
+            assert_eq!(branch_decision(cmd, action), ALLOW, "{cmd} ({action})");
+        }
     }
 }
