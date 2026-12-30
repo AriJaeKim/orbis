@@ -3,6 +3,12 @@
 pub mod exact_stream;
 pub mod fail_closed;
 pub mod field_dumps;
+macro_rules! header_prefix {
+    () => {
+        r#"(?i)(?-u:\b)((?:proxy-)?authorization|x-api-key|cookie|set-cookie)((?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)"#
+    };
+}
+
 mod normalized;
 pub mod url_filter;
 
@@ -431,7 +437,7 @@ static RULES: LazyLock<[(RuleGate, Regex, &str); 7]> = LazyLock::new(|| {
     // URL userinfo for any host, including single-label, Tailnet and IP hosts the email rule misses.
     // Up to the last `@` before the path, so a raw `@` in the password cannot split it.
     (RuleGate::UrlUserinfo, r"(?i)(?-u:\b)([a-z][a-z0-9+.-]*://)(?:[^\s/?#@]*@)+", "${1}<redacted>@"),
-    (RuleGate::HeaderKv, r#"(?i)(?-u:\b)((?:proxy-)?authorization|x-api-key|cookie|set-cookie)((?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)[^\r\n]+"#, "${1}${2}<redacted>"),
+    (RuleGate::HeaderKv, concat!(header_prefix!(), r"[^\r\n]+"), "${1}${2}<redacted>"),
     (RuleGate::AuthScheme, concat!(
         r#"(?im)(?-u:\b)(Bearer|Basic)[\s\p{Cf}]+("#,
         r#"\\+"[^"\r\n]*"?|\\+'[^'\r\n]*'?|"#,
@@ -461,14 +467,15 @@ fn apply_regex<'a>(out: &mut Cow<'a, str>, re: &Regex, replacement: &str) {
 }
 
 fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
-    // Normalized scrubbing already unioned every credential rule on the
-    // original source. Matching the placeholder again can consume delimiters.
-    let masked = matches!(out, Cow::Owned(_));
+    // An owned result already includes full raw matches outside queries and
+    // wire-bounded parameters inside them. Replacing placeholders again would
+    // swallow adjacent parameters and undo those boundaries.
+    let credentials_collected = matches!(out, Cow::Owned(_));
     if may_match_field_dump(out, sig) {
         field_dumps::redact_labelled_fields_cow(out);
     }
     for (gate, rule, replacement) in RULES.iter() {
-        if masked && !matches!(gate, RuleGate::Email | RuleGate::SessionKv) {
+        if credentials_collected && !matches!(gate, RuleGate::Email | RuleGate::SessionKv) {
             continue;
         }
         if gate.may_match(out, sig) {

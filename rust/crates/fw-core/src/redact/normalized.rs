@@ -52,22 +52,23 @@ impl View {
         original: &str,
         gate: RuleGate,
         rule: &Regex,
-        record: &mut impl FnMut(Range<usize>),
+        record: &mut impl FnMut(Range<usize>, &mut usize),
     ) {
         let s = &self.text;
         // Bound greedy header matches to one parameter before running the regex.
         // A decoded space or ampersand is data, never a wire delimiter.
+        let mut quoted_end = 0;
         let mut queries: Vec<Range<usize>> = Vec::new();
         let mut start = None;
         let mut path = true;
         let mut quote = None;
         let mut escaped = false;
         let mut header = false;
-        static COOKIE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bcookie\s*:").unwrap());
-        let mut cookies = COOKIE.find_iter(s).peekable();
+        static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(header_prefix!()).unwrap());
+        let mut headers = HEADER.find_iter(s).peekable();
         for (i, ch) in s.char_indices().chain([(s.len(), ' ')]) {
-            if cookies.peek().is_some_and(|m| m.start() == i) {
-                cookies.next();
+            if headers.peek().is_some_and(|m| m.start() == i) {
+                headers.next();
                 header = start.is_none();
             }
             let literal = original[self.source[i]..].starts_with(ch);
@@ -89,7 +90,7 @@ impl View {
                     let part = &s[from..i];
                     for caps in rule.captures_iter(part) {
                         if let Some(value) = credential_value(gate, &caps) {
-                            record(from + value.start..i);
+                            record(from + value.start..i, &mut quoted_end);
                             break;
                         }
                     }
@@ -108,8 +109,28 @@ impl View {
                 path = false;
             }
         }
+        // Preserve complete matches crossing a query boundary. Only a match
+        // starting in a query is restricted to its wire parameter. The segmented
+        // pass below also recovers matches swallowed by a greedy query header.
+        quoted_end = 0;
+        let mut pending = queries.iter().peekable();
+        for caps in rule.captures_iter(s) {
+            let pos = caps.get(0).unwrap().start();
+            while pending.peek().is_some_and(|q| q.end <= pos) {
+                pending.next();
+            }
+            if pending.peek().is_none_or(|q| pos < q.start)
+                && let Some(value) = credential_value(gate, &caps)
+            {
+                record(value, &mut quoted_end);
+            }
+        }
+        if queries.is_empty() {
+            return;
+        }
         // Include the query when matching a preceding value containing '?'.
         // A greedy match starting inside the query must not consume later text.
+        quoted_end = 0;
         let mut offset = 0;
         for query in queries.into_iter().chain(std::iter::once(s.len()..s.len())) {
             for caps in rule.captures_iter(&s[offset..query.end]) {
@@ -118,7 +139,7 @@ impl View {
                     break;
                 }
                 if let Some(value) = credential_value(gate, &caps) {
-                    record(offset + value.start..offset + value.end);
+                    record(offset + value.start..offset + value.end, &mut quoted_end);
                 }
             }
             offset = query.end;
@@ -132,23 +153,26 @@ impl View {
             // Matches advance in source order per rule. Scan each literal quoted
             // span once, even if decoding introduced many apparent terminators.
             let mut quoted_end = 0;
-            let mut record = |value: Range<usize>| {
+            let mut record = |value: Range<usize>, quoted_end: &mut usize| {
                 let start = self.source[value.start];
                 let mut end = self.source[value.end];
-                if start >= quoted_end
+                let slash_quote =
+                    original[start..].starts_with("\\\"") || original[start..].starts_with("\\'");
+                let opener = start + usize::from(slash_quote);
+                if start >= *quoted_end
                     && matches!(gate, RuleGate::AuthScheme | RuleGate::CredentialKv)
-                    && let Some(&q @ (b'"' | b'\'')) = original.as_bytes().get(start)
+                    && let Some(&q @ (b'"' | b'\'')) = original.as_bytes().get(opener)
                 {
                     let mut escaped = false;
-                    quoted_end = original.len();
-                    for (i, b) in original.bytes().enumerate().skip(start + 1) {
-                        if matches!(b, b'\r' | b'\n') || (b == q && !escaped) {
-                            quoted_end = i + usize::from(b == q);
+                    *quoted_end = original.len();
+                    for (i, b) in original.bytes().enumerate().skip(opener + 1) {
+                        if matches!(b, b'\r' | b'\n') || (b == q && escaped == slash_quote) {
+                            *quoted_end = i + usize::from(b == q);
                             break;
                         }
                         escaped = b == b'\\' && !escaped;
                     }
-                    end = end.max(quoted_end);
+                    end = end.max(*quoted_end);
                 }
                 ranges.push(start..end);
             };
@@ -158,7 +182,7 @@ impl View {
                 } else {
                     for caps in rule.captures_iter(s) {
                         if let Some(value) = credential_value(*gate, &caps) {
-                            record(value);
+                            record(value, &mut quoted_end);
                         }
                     }
                 }
@@ -263,6 +287,37 @@ mod tests {
     }
 
     #[test]
+    fn header_and_escaped_quote_question_marks_are_data() {
+        for (input, expected) in [
+            (
+                "Authorization: Token ab?cd SECRETTAIL a%20b",
+                "Authorization: <redacted>",
+            ),
+            (
+                "Authorization%3A Token foo? SECRET",
+                "Authorization%3A <redacted>",
+            ),
+            ("X-Api-Key: a?b SECRETTAIL %20", "X-Api-Key: <redacted>"),
+            ("cookie=a; b?c; sid=SECRETSID a%20b", "cookie=<redacted>"),
+            (
+                r#""Cookie": a; b?c; sid=SECRETSID a%20b"#,
+                r#""Cookie": <redacted>"#,
+            ),
+            (
+                r#"{\"password\":\"my why? two SECRET\"} a%20b"#,
+                r#"{\"password\":<redacted>} a%20b"#,
+            ),
+            (
+                r#"{"h":"Bear%65r \"ab%22 two SECRET\""}"#,
+                r#"{"h":"Bear%65r <redacted>"}"#,
+            ),
+        ] {
+            assert_eq!(scrub_secrets_only_cow(input), expected);
+            assert_eq!(scrub_for_export_cow(input, None), expected);
+        }
+    }
+
+    #[test]
     fn query_values_use_wire_boundaries() {
         for (key, value) in [
             ("password", "ab%26SECRETTAIL"),
@@ -295,6 +350,13 @@ mod tests {
     #[test]
     fn basic_prose_is_preserved_by_both_secrets_filters() {
         for s in [
+            "Basic Options",
+            "Basic Output",
+            "basic interoperability",
+            "basic internationalization",
+            "basic responsibilities",
+            "basic authentication/authorization",
+            "basic implementation/verification",
             "Run basic end-to-end tests",
             "Use basic step-by-step-instructions",
             "Use basic step-by-step instructions",
@@ -324,6 +386,42 @@ mod tests {
                 "{s}"
             );
             assert_eq!(scrub_secrets_only_cow(s), s);
+        }
+    }
+
+    #[test]
+    fn basic_credentials_survive_punctuation_and_empty_usernames() {
+        for input in [
+            "Basic dXNlcjpwYXNzd29yZA==...",
+            "got Basic dXNlcjpwYXNzd29yZA==... retrying",
+            "Basic dXNlcjpwYXNzd29yZA==.then",
+            "Basic dXNlcjpwYXNzd29yZA..",
+            "Basic dXNlcjpwYXNzd29yZA~",
+            r#"Basic "dXNlcjpwYXNzd29yZA== ""#,
+            "Basic OnBhc3N3b3Jk",
+            "Basic OnNlY3JldGtleQ",
+            "Basic OnBhc3M",
+            "Basic w7w6cA",
+            "Basic dTpw==",
+            "Basic dTpw",
+        ] {
+            assert!(
+                secret(input, false) && crate::secrets::looks_like_raw_secret(input, false),
+                "{input}"
+            );
+            for out in [
+                scrub_secrets_only_cow(input),
+                scrub_for_export_cow(input, None),
+            ] {
+                assert_eq!(
+                    out,
+                    if input.starts_with("got") {
+                        "got Basic <redacted> retrying"
+                    } else {
+                        "Basic <redacted>"
+                    }
+                );
+            }
         }
     }
 

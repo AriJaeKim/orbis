@@ -54,7 +54,7 @@ static AUTH: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)\b(?:authorization[ \t]*:[ \t]*(?:",
         r"(?P<scheme>(?:bearer|basic|token|negotiate)[ \t]+\S+|digest[ \t]+[^\r\n]+)",
         r"|(?P<header>[a-z0-9._~+/=-]+))",
-        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>[a-z0-9._~+/=-]+))",
+        r"|bearer\s+(?P<bearer>[a-z0-9._~+/=-]+)|basic\s+(?P<basic>\x22[a-z0-9._~+/=-]+[ \t]*\x22|'[a-z0-9._~+/=-]+[ \t]*'|[a-z0-9._~+/=-]+))",
     ))
     .unwrap()
 });
@@ -154,13 +154,11 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
     } else {
         word
     };
-    if !word
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-    {
-        return true;
-    }
-    if word.len() >= 8 && word.ends_with('=') {
+    let word = word
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c))
+        .next()
+        .unwrap_or_default();
+    if word.ends_with('=') {
         return false;
     }
     // Decode bytes, including Latin-1 and incomplete trailing bits. Preserve
@@ -176,18 +174,26 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
     encoded.extend(std::iter::repeat_n('=', (4 - encoded.len() % 4) % 4));
     if let Ok(bytes) = DECODER.decode(encoded)
         && let Some(i) = bytes.iter().position(|&b| b == b':')
-        && (bytes[..i]
-            .iter()
-            .any(|b| b.is_ascii() && !b.is_ascii_control())
-            || word.len() < 8 && i == 0)
     {
-        return false;
+        let valid = if i == 0 {
+            bytes.len() > 1 && bytes[1..].iter().all(|b| (0x20..=0x7e).contains(b))
+        } else {
+            !bytes[..i].iter().any(u8::is_ascii_control)
+        };
+        if valid {
+            return false;
+        }
     }
-    let prose = word.contains('-')
-        && word.split('-').all(|part| {
-            (1..=12).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
-        });
-    word.len() < 16 || prose
+    let slash_words = word.split('/').all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_alphabetic())
+            && part.bytes().skip(1).all(|b| b.is_ascii_lowercase())
+    });
+    word.len() < 12
+        || !(word.contains('+')
+            || word.contains('/') && !slash_words
+            || word.bytes().any(|b| b.is_ascii_digit())
+                && word.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 fn auth_credentials(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
