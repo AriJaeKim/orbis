@@ -37,15 +37,38 @@ function TargetLink({ target, children }: { target: LinkTarget; children: ReactN
 /** Splits a word from the punctuation and emphasis marks around it. The stars of a glob (`**` + `/`) stay. */
 const WORD = /^((?:[("'<[]|\*+(?![*/\\]))*)(.*?)([)\].,;:!?"'>*]*)$/;
 
+const PUNCTUATION = /[\p{P}\p{S}]/u;
+const TRAILING_MARKS = /^[)\].,;:!?"'>*]*$/;
+/** A word that starts a heading or list item, which RichText renders as its own block. */
+const BLOCK_MARK = /^(?:#{1,3}|[-*]|\d+\.)$/;
+
+/** Emphasis still open, carried from one run of text to the next. */
+interface Emphasis {
+  open?: string;
+}
+
+/** Where a word continues past a star run that closes `opening` (CommonMark right-flanking), else 0. */
+function closerEnd(word: string, opening: string, from: number): number {
+  for (const run of word.matchAll(/\*+/g)) {
+    const end = run.index + run[0].length;
+    // A run that ends the word is left to the suffix rules. A lone `**` cannot close `*`.
+    if (run.index <= from || TRAILING_MARKS.test(word.slice(end))) continue;
+    if (run[0].length < opening.length || (opening === "*" && run[0] === "**")) continue;
+    const next = word[end];
+    // The stars of a glob stay.
+    if (next === "/" || next === "\\") continue;
+    if (!PUNCTUATION.test(word[run.index - 1]) || PUNCTUATION.test(next)) return end;
+  }
+  return 0;
+}
+
 /** Plain text with its web addresses, file:line names, thread links and backlog IDs made into links. */
-function linkWords(text: string, key: string): ReactNode[] {
-  // Every form of target has one of these, so most text is returned as it is.
-  if (!/:\/\/|:\d|#L\d|BL-\d|[/\\]/.test(text)) return [text];
+function linkWords(text: string, key: string, emphasis: Emphasis = {}): ReactNode[] {
+  // Every form of target has one of these, so most text without emphasis is returned as it is.
+  if (!emphasis.open && !/:\/\/|:\d|#L\d|BL-\d|[*/\\]/.test(text)) return [text];
   const nodes: ReactNode[] = [];
   let plain = "";
-  let openEmphasis: string | undefined;
-  text.split(/(\s+)/).forEach((word, i) => {
-    if (/[\r\n]/.test(word)) openEmphasis = undefined;
+  const addWord = (word: string, id: string) => {
     const match = word.length <= MAX_WORD_CHARS && WORD.exec(word);
     if (!match) {
       plain += word;
@@ -54,10 +77,17 @@ function linkWords(text: string, key: string): ReactNode[] {
     const [, before, core, suffix] = match;
     // Only a matching emphasis delimiter can take stars out of a URL or path.
     const openingHere = core ? before.match(/\*+/)?.[0] : undefined;
-    const opening = openingHere ?? openEmphasis;
+    const opening = openingHere ?? emphasis.open;
+    const end = opening ? closerEnd(word, opening, openingHere ? before.length : 0) : 0;
+    if (end) {
+      addWord(word.slice(0, end), id);
+      addWord(word.slice(end), `${id}-${end}`);
+      return;
+    }
     const closing = opening ? suffix.lastIndexOf(opening) : -1;
-    if (openingHere && closing < 0) openEmphasis = openingHere;
-    if (!openingHere && closing >= 0 && core) openEmphasis = undefined;
+    if (openingHere && closing < 0) emphasis.open = openingHere;
+    // `closing > 0` is a closer after punctuation alone, as in the `)**` that ends a Markdown link.
+    if (!openingHere && closing >= 0 && (core || closing > 0)) emphasis.open = undefined;
     const literalEnd = (closing < 0 ? suffix : suffix.slice(0, closing)).lastIndexOf("*") + 1;
     const body = core + suffix.slice(0, literalEnd);
     const after = suffix.slice(literalEnd);
@@ -69,8 +99,15 @@ function linkWords(text: string, key: string): ReactNode[] {
       return;
     }
     if (plain + before) nodes.push(plain + before);
-    nodes.push(<TargetLink key={`${key}-${i}`} target={target}>{body + bracket}</TargetLink>);
+    nodes.push(<TargetLink key={`${key}-${id}`} target={target}>{body + bracket}</TargetLink>);
     plain = after.slice(bracket.length);
+  };
+  const words = text.split(/(\s+)/);
+  words.forEach((word, i) => {
+    // A blank line, heading or list item ends the block, and its open emphasis with it.
+    const lineBreaks = word.match(/\r\n?|\n/g)?.length ?? 0;
+    if (lineBreaks > 1 || (lineBreaks === 1 && BLOCK_MARK.test(words[i + 1] ?? ""))) emphasis.open = undefined;
+    addWord(word, String(i));
   });
   if (plain) nodes.push(plain);
   return nodes;
@@ -80,6 +117,7 @@ function linkWords(text: string, key: string): ReactNode[] {
 export function LinkedText({ text }: { text: string }) {
   const nodes: ReactNode[] = [];
   let last = 0;
+  const emphasis: Emphasis = {};
   // The address in `code` or [label](address) is wrapped in marks that would hide it from linkWords.
   for (const match of text.matchAll(/`([^`\n]+)`|\[[^\]\n]+\]\(([^)\s]+)\)/g)) {
     const raw = match[1] ?? match[2];
@@ -87,11 +125,11 @@ export function LinkedText({ text }: { text: string }) {
     // Image syntax stays inert, as it does in RichText.
     if (!target || (match[1] === undefined && text[match.index - 1] === "!")) continue;
     const start = match.index + match[0].length - 1 - raw.length;
-    nodes.push(...linkWords(text.slice(last, start), `rt-plain-${last}`),
+    nodes.push(...linkWords(text.slice(last, start), `rt-plain-${last}`, emphasis),
       <TargetLink key={`rt-mark-${start}`} target={target}>{raw}</TargetLink>);
     last = start + raw.length;
   }
-  return <>{nodes}{linkWords(text.slice(last), `rt-plain-${last}`)}</>;
+  return <>{nodes}{linkWords(text.slice(last), `rt-plain-${last}`, emphasis)}</>;
 }
 
 /**

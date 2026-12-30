@@ -74,6 +74,24 @@ describe.each([
     expect([...container.querySelectorAll("a, button")].map(link => link.getAttribute("href")))
       .toEqual(["https://a.test/x", "https://a.test/foo*"]);
   });
+
+  it.each([
+    { text: "*see this*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "*this*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "*see https://a.test/x*—then https://a.test/foo*", hrefs: ["https://a.test/x", "https://a.test/foo*"] },
+    { text: "*see `src/a.rs:1`*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "**see `src/a.rs:1` and https://a.test/x**", hrefs: ["https://a.test/x"] },
+    { text: "**see [docs](https://a.test/d) and https://a.test/x**", hrefs: ["https://a.test/d", "https://a.test/x"] },
+    { text: "**see [docs](https://a.test/d)** https://a.test/foo**", hrefs: ["https://a.test/d", "https://a.test/foo**"] },
+    { text: "**see\nhttps://a.test/foo**", hrefs: ["https://a.test/foo"] },
+    { text: "**see\r\nhttps://a.test/foo**", hrefs: ["https://a.test/foo"] },
+    { text: "**see\n\nhttps://a.test/foo**", hrefs: ["https://a.test/foo**"] },
+    { text: "- **see\n- https://a.test/foo**", hrefs: ["https://a.test/foo**"] },
+  ])("carries open emphasis through $text", ({ text, hrefs }) => {
+    const { container } = render(<Renderer text={text} />);
+    expect([...container.querySelectorAll("a")].map(link => link.getAttribute("href"))).toEqual(hrefs);
+    if (preservesMarkdown) expect(container.textContent).toBe(text);
+  });
 });
 
 describe("RichText", () => {
