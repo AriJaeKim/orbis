@@ -92,7 +92,10 @@ impl View {
                     for caps in rule.captures_iter(part) {
                         if let Some(value) = credential_value(gate, &caps) {
                             let range = from + value.start..i;
-                            parameters.push(range.clone());
+                            let field = caps.get(0).unwrap();
+                            let assignment =
+                                field.start() == 0 && part[..value.start].ends_with('=');
+                            parameters.push((range.clone(), assignment));
                             record(range, &mut quoted_end);
                             break;
                         }
@@ -113,7 +116,8 @@ impl View {
             }
         }
         // A query may end between a key and its value. Prefer wire boundaries
-        // only when the parameter pass actually recorded an overlapping value.
+        // only for a complete value or an assignment at a wire boundary.
+        let mut cursor = 0;
         quoted_end = 0;
         let mut pending = queries.iter().peekable();
         for caps in rule.captures_iter(s) {
@@ -125,9 +129,28 @@ impl View {
                 continue;
             };
             if pending.peek().is_some_and(|q| pos >= q.start) {
-                let next = parameters.partition_point(|p| p.end <= value.start);
-                if parameters.get(next).is_some_and(|p| p.start < value.end) {
-                    continue;
+                while cursor < parameters.len() && parameters[cursor].0.end <= value.start {
+                    cursor += 1;
+                }
+                if let Some((part, assignment)) = parameters.get(cursor)
+                    && part.start <= value.start
+                {
+                    if part.end >= value.end {
+                        continue;
+                    }
+                    if *assignment && part.start == value.start {
+                        let field = &s[part.clone()];
+                        let tail = &s[part.end..value.end];
+                        // A repeated standalone assignment is scanned again by
+                        // the post-query pass below (e.g. ?cookie=a cookie=b).
+                        let repeated = tail.trim_start().starts_with(&s[pos..value.start]);
+                        if !field.starts_with(['"', '\'', '\\'])
+                            && !field.ends_with(';')
+                            && (tail.starts_with('&') || repeated)
+                        {
+                            continue;
+                        }
+                    }
                 }
             }
             record(value, &mut quoted_end);
@@ -325,6 +348,39 @@ mod tests {
     }
 
     #[test]
+    fn query_prefix_cannot_shorten_a_header_or_quoted_value() {
+        for (input, leak) in [
+            (
+                "https://h.test/cb?x=1;Authorization:Token SECRETVAL a%20b",
+                "SECRETVAL",
+            ),
+            (
+                "GET /cb?x=1;Authorization:Token SECRETVAL\nunrelated \u{1f469}\u{200d}\u{1f4bb}",
+                "SECRETVAL",
+            ),
+            (
+                "https://h.test/cb?x=1;Authorization:Digest username=u, response=SECRETVAL a%20b",
+                "SECRETVAL",
+            ),
+            ("Set?Cookie:a=b; sid=SECRETSID\nx a%20b", "SECRETSID"),
+            ("Why?X-Api-Key:abc SECRETTAIL a%20b", "SECRETTAIL"),
+            (
+                "Why?Cookie=a; Authorization:Token SECRETVAL a%20b",
+                "SECRETVAL",
+            ),
+            (r#"Why?password:"two hunter2zz" a%20b"#, "hunter2zz"),
+            (r#"Why?password:\"two hunter2zz\" a%20b"#, "hunter2zz"),
+        ] {
+            for out in [
+                scrub_secrets_only_cow(input),
+                scrub_for_export_cow(input, None),
+            ] {
+                assert!(out.contains("<redacted>") && !out.contains(leak), "{out}");
+            }
+        }
+    }
+
+    #[test]
     fn query_keys_with_values_after_whitespace_are_masked() {
         for (input, expected) in [
             (
@@ -424,6 +480,9 @@ mod tests {
     #[test]
     fn truncated_and_prefixed_basic_credentials_are_masked() {
         for input in [
+            "Basic =dXNlcjpwYXNz",
+            "Basic -dXNlcjpwYXNz",
+            "Basic _dXNlcjpwYXNz",
             "got Basic dXNlcjpwYXNzd [truncated]",
             "Basic .dXNlcjpwYXNzd29yZA==",
             "Basic ~dXNlcjpwYXNzd29yZA==",

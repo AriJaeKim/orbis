@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 // Keep source positions and duplicate keys, including in partial write payloads.
 static JSON_TOKEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"("(?:\\.|[^"\\])*")(\s*:)?|[{}\[\],]"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"("(?:\\.|[^"\\])*")(\s*:)?|["{}\[\],]"#).unwrap());
 
 fn lifecycle(key: &str) -> bool {
     matches!(
@@ -166,6 +166,9 @@ fn json_lines(text: &str, package: bool) -> Vec<usize> {
     for token in JSON_TOKEN.captures_iter(text) {
         let m = token.get(0).unwrap();
         match m.as_str() {
+            // The last alternative consumes a lone opener. No closing quote
+            // exists, so never restart a string search at an escaped quote.
+            "\"" => break,
             "{" | "[" => parents.push((std::mem::take(&mut key), m.as_str())),
             "}" | "]" => {
                 parents.pop();
@@ -235,7 +238,7 @@ fn shell_body(line: &str) -> &str {
 }
 
 /// Return the original line numbers so the warning never needs to quote a command.
-pub(crate) fn lines(path: &str, text: &str) -> Vec<usize> {
+pub(crate) fn spans(path: &str, text: &str) -> Vec<std::ops::RangeInclusive<usize>> {
     let name = path
         .rsplit(['/', '\\'])
         .next()
@@ -250,11 +253,16 @@ pub(crate) fn lines(path: &str, text: &str) -> Vec<usize> {
             | "settings.local.json"
             | "hooks-config.json"
     ) {
-        hits = json_lines(text, name == "package.json");
+        return json_lines(text, name == "package.json")
+            .into_iter()
+            .map(|line| line..=line)
+            .collect();
     } else if name == "skill.md" || name.ends_with(".sh") || name.ends_with(".bash") {
         let mut command = String::new();
         let mut start = 1;
+        let mut end = 0;
         for (i, line) in text.lines().enumerate() {
+            end = i + 1;
             if command.is_empty() {
                 start = i + 1;
             }
@@ -276,13 +284,13 @@ pub(crate) fn lines(path: &str, text: &str) -> Vec<usize> {
             }
             let cmd = command.trim_start().trim_start_matches("$ ");
             if !cmd.is_empty() && dangerous(cmd) {
-                hits.push(start);
+                hits.push(start..=end);
             }
             command.clear();
         }
         let cmd = command.trim_start().trim_start_matches("$ ");
         if !cmd.is_empty() && dangerous(cmd) {
-            hits.push(start);
+            hits.push(start..=end);
         }
     }
     hits
@@ -291,6 +299,21 @@ pub(crate) fn lines(path: &str, text: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(path: &str, text: &str) -> Vec<usize> {
+        spans(path, text).iter().map(|span| *span.start()).collect()
+    }
+
+    #[test]
+    fn unterminated_json_scan_stops_at_eof() {
+        let limit = crate::write_security_scan::MAX_SCAN_BYTES;
+        for fragment in [r#"{\""#, r#"{""#] {
+            let text = fragment.repeat(limit / fragment.len());
+            let start = std::time::Instant::now();
+            assert!(json_lines(&text, true).is_empty());
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
 
     #[test]
     fn standalone_hook_arrays_are_scanned() {

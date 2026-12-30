@@ -154,9 +154,11 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
     } else {
         word
     };
+    let non_base64 = |c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c);
+    let candidate = word;
     let word = word
         .trim_start_matches(['.', '~', '\\', '"', '\''])
-        .split(|c: char| !c.is_ascii_alphanumeric() && !"+/=_-".contains(c))
+        .split(non_base64)
         .next()
         .unwrap_or_default();
     if word.ends_with('=') {
@@ -168,26 +170,34 @@ pub(crate) fn auth_prose(basic: bool, token: &str) -> bool {
         &base64::alphabet::STANDARD,
         GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
     );
-    let mut encoded = word
-        .trim_end_matches('=')
-        .replace('-', "+")
-        .replace('_', "/");
-    // A dangling sextet supplies no complete byte after truncation.
-    if encoded.len() > 1 && encoded.len() % 4 == 1 {
-        encoded.pop();
-    }
-    encoded.extend(std::iter::repeat_n('=', (4 - encoded.len() % 4) % 4));
-    if let Ok(bytes) = DECODER.decode(encoded)
-        && let Some(i) = bytes.iter().position(|&b| b == b':')
-    {
-        let valid = if i == 0 {
-            bytes.len() > 1 && bytes[1..].iter().all(|b| (0x20..=0x7e).contains(b))
-        } else {
-            !bytes[..i].iter().any(u8::is_ascii_control)
-        };
-        if valid {
-            return false;
+    let decodes_credentials = |word: &str| {
+        let mut encoded = word
+            .trim_end_matches('=')
+            .replace('-', "+")
+            .replace('_', "/");
+        // A dangling sextet supplies no complete byte after truncation.
+        if encoded.len() > 1 && encoded.len() % 4 == 1 {
+            encoded.pop();
         }
+        encoded.extend(std::iter::repeat_n('=', (4 - encoded.len() % 4) % 4));
+        if let Ok(bytes) = DECODER.decode(encoded)
+            && let Some(i) = bytes.iter().position(|&b| b == b':')
+        {
+            let valid = if i == 0 {
+                bytes.len() > 1 && bytes[1..].iter().all(|b| (0x20..=0x7e).contains(b))
+            } else {
+                !bytes[..i].iter().any(u8::is_ascii_control)
+            };
+            return valid;
+        }
+        false
+    };
+    let stripped = candidate.trim_start_matches(['.', '~', '\\', '"', '\'', '=', '-', '_']);
+    if decodes_credentials(word)
+        || (stripped.len() < candidate.len()
+            && decodes_credentials(stripped.split(non_base64).next().unwrap_or_default()))
+    {
+        return false;
     }
     let slash_words = word.split('/').all(|part| {
         !part.is_empty()
