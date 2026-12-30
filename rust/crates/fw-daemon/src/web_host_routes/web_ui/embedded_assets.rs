@@ -766,10 +766,14 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_rich_text_markdown_js() {
+        assert_script("rich_text_markdown.js");
+    }
+
+    fn assert_script(asset: &str) {
         let entry = EMBEDDED_WEB_UI_ASSETS
             .iter()
-            .find(|(path, _, _)| *path == "rich_text_markdown.js")
-            .expect("rich_text_markdown.js must be registered in EMBEDDED_WEB_UI_ASSETS");
+            .find(|(path, _, _)| *path == asset)
+            .unwrap_or_else(|| panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS"));
         assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
         assert!(!entry.2.is_empty());
     }
@@ -777,28 +781,14 @@ mod tests {
     #[test]
     fn embedded_assets_include_standalone_panel_scripts() {
         for asset in ["peer_security.js", "peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
-            let entry = EMBEDDED_WEB_UI_ASSETS
-                .iter()
-                .find(|(path, _, _)| *path == asset)
-                .unwrap_or_else(|| {
-                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
-                });
-            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
-            assert!(!entry.2.is_empty());
+            assert_script(asset);
         }
     }
 
     #[test]
     fn embedded_assets_include_lifecycle_and_mailbox_panels() {
         for asset in ["thread_context_actions.js", "context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
-            let entry = EMBEDDED_WEB_UI_ASSETS
-                .iter()
-                .find(|(path, _, _)| *path == asset)
-                .unwrap_or_else(|| {
-                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
-                });
-            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
-            assert!(!entry.2.is_empty());
+            assert_script(asset);
         }
     }
 }

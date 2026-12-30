@@ -100,10 +100,10 @@ export type {
   PeerReadinessView, PeerRun, PeerRunner, PeerSharedProject, PeerVerifyMode
 } from "./v1-peers";
 import type {
-  EngineLimits, ProjectPoolsResponse, SlotRefill
+  EngineSettings, ProjectPoolsResponse
 } from "./v1-pools";
 export type {
-  ElasticPoolsReason, EngineLimits, HostGuard, HostPlacement, PoolHost, ProjectPool,
+  ElasticPoolsReason, EngineLimits, EngineSettings, HostGuard, HostPlacement, PoolHost, ProjectPool,
   ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse, RefillMode, SlotRefill
 } from "./v1-pools";
 import type {
@@ -168,16 +168,6 @@ export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
-};
-export type EngineSettings = {
-  disk_free_gb?: number | null;
-  limits: EngineLimits;
-  parallel_streams?: number | null;
-  phone_https_bridge: boolean;
-  prefix_stagger_ms?: number | null;
-  slot_refill: SlotRefill;
-  tailscale_enabled: boolean;
-  tailscale_hosts: string;
 };
 export type ErrorDetail = {
   code: string;

@@ -348,7 +348,6 @@ export type ThreadToolResult = {
   tool_call_id?: string | null;
   verdict?: string | null;
 };
-
 export type V1Queries = {
   getAnalyticsDigestWeekly: { end_day?: number; };
   getAnalyticsExport: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; format?: "json" | "csv"; gzip?: boolean; };
@@ -397,7 +396,6 @@ function threadKey(id: string) {
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
-
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {

@@ -95,7 +95,7 @@ HOOK_DOCTOR_TYPES = {
 }
 
 POOL_TYPES = {
-    "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
+    "ElasticPoolsReason", "EngineLimits", "EngineSettings", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
     "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "RefillMode", "SlotRefill",
 }
 
@@ -361,7 +361,7 @@ const bind = (path: string, id: string, project = false): string => {
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
 """
-    threads += "\nexport type V1Queries = {\n" + "".join(
+    threads += "export type V1Queries = {\n" + "".join(
         f"  {name}: {value};\n" for name, value in queries.items()
     ) + "};\n"
     def client_header(name, params=""):
@@ -370,7 +370,7 @@ export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{p
   return {{
 """
     bind = ", bind: (path: string, id: string) => string"
-    threads += route_helpers(True) + "\n" + client_header("thread", bind)
+    threads += route_helpers(True) + client_header("thread", bind)
     onboarding += "\n" + client_header("onboarding")
     backlog += "\n" + client_header("backlog", bind)
     authoring = HEADER + client_header("authoring", ",\n  bind: (path: string, id: string, project?: boolean) => string")
