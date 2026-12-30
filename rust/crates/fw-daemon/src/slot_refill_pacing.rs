@@ -119,7 +119,7 @@ impl ProviderStreams {
             group.insert(provider.clone());
         }
         for (provider, &gate) in &gates {
-            let explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
+            let mut explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
             let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
             let deadline = burn_deadline(status, Some(t), provider, now)
                 .is_some_and(|at| at > now);
@@ -130,7 +130,7 @@ impl ProviderStreams {
                 && !crate::web_host_routes::never_hold(&modes, Some(t), provider)
             {
                 parallel.remove(provider);
-                continue;
+                explicit_burn = false;
             }
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
                 && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)

@@ -338,6 +338,22 @@ fn slot_refill_inactive_burn_keeps_ordinary_refill() {
 }
 
 #[test]
+fn slot_refill_inactive_burn_preserves_auto_pool_posture() {
+    for (pct, expected_runs) in [(15., 1), (57., 0)] {
+        let (dir, svc, runner, mut rt) = setup_env(2,
+            json!([{"project_id":"orbis","refill_mode":"burn_until_on_pace"}]));
+        queue_item(&dir, "orbis", 1);
+        enable_burn(&dir);
+        let status = json!({"provider_pacing_modes":{"codex":"auto"},
+            "meters":{"codex":meter_at_weekly_pct(Utc::now(), pct, 4, "weekly")}});
+        let s = run_tick(&mut rt, &dir, &status, &svc);
+        assert_eq!(runner.recorded_runs().len(), expected_runs, "{pct}: {s}");
+        assert_eq!(s["parallel_providers"].as_array().unwrap().contains(&json!("codex")),
+            expected_runs > 0, "{pct}: {s}");
+    }
+}
+
+#[test]
 fn slot_refill_deadline_launches_outside_window_and_estop_wins() {
     let (dir, svc, runner, mut rt) = setup_env(2, json!([]));
     queue_item(&dir, "orbis", 1);
