@@ -64,6 +64,10 @@ fn offload_after_chain_respects_admission() {
     blind.author_provider = Some(ProviderKind::Antigravity);
     blind.reviewer_family = Some(ProviderKind::Antigravity);
     assert!(!run(target, &blind, &capped, &empty).allowed);
+    blind.author_provider = Some(ProviderKind::Claude);
+    blind.reviewer_family = Some(ProviderKind::Codex);
+    assert_eq!(run(target, &blind, &healthy, &empty).provider, Some(ProviderKind::Codex));
+    assert!(!run(target, &blind, &capped, &empty).allowed);
 }
 
 #[test]

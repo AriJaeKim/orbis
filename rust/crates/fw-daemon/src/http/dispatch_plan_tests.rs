@@ -526,6 +526,21 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
 
 #[test]
 fn dispatch_eval_recommends_the_exact_text_endpoint_that_delegates_can_launch() {
+    check_text_endpoints(None);
+}
+
+#[test]
+fn dispatch_evaluate_cloud_offload_preserves_text_only_preview_and_launch() {
+    let mut rules = crate::auto_task_routing::default_rules();
+    rules.push(serde_json::from_value(json!({
+        "name":"Summary","id":"summary","enabled":true,"priority":10,
+        "task_match":"summarize","primary":"claude-opus-5-6","fallbacks":[],
+        "offload":"gemini-4-neon"
+    })).unwrap());
+    check_text_endpoints(Some(rules));
+}
+
+fn check_text_endpoints(rules: Option<Vec<crate::auto_task_routing::AutoRoutingRule>>) {
     let (root, mut svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
@@ -533,6 +548,7 @@ fn dispatch_eval_recommends_the_exact_text_endpoint_that_delegates_can_launch() 
         .apply_patch(
             &crate::toggles::TogglePatch {
                 prefer_local_colab_mesh_delegates: Some(true),
+                auto_routing_rules: rules,
                 ..Default::default()
             },
             at(NOW).timestamp_millis(),

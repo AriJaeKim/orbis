@@ -452,7 +452,9 @@ impl AutoRoutingRule {
             .offload
             .as_deref()
             .map(str::trim)
-            .filter(|id| !id.eq_ignore_ascii_case("none") && !id.eq_ignore_ascii_case("auto"))
+            .filter(|id| {
+                !id.is_empty() && !id.eq_ignore_ascii_case("none") && !id.eq_ignore_ascii_case("auto")
+            })
     }
 
     pub(crate) fn retrying_chain(&self) -> bool {

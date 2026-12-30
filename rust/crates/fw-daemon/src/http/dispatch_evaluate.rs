@@ -182,10 +182,11 @@ pub(super) fn preferred_loopback(
         return None;
     }
     let pin = rule.pinned_provider(snap.providers);
-    svc.loopback_executor
-        .as_ref()?
+    let executor = svc.loopback_executor.as_ref()?;
+    let offload = rule.offload_target().and_then(|id| executor.text_offload_target(id));
+    executor
         .preferred_text_delegate(policy, |name, model| {
-            if let Some(target) = rule.offload_target()
+            if let Some(target) = offload
                 && (orchestrator || policy.is_high_risk
                     || !(target.eq_ignore_ascii_case(name) || target.eq_ignore_ascii_case(model))
                     || crate::model_catalog_routes::is_denied_model(model)
@@ -491,18 +492,30 @@ fn offload_text_delegate_obeys_target_and_provider_gates() {
         task: Some(DispatchEvalRequest::inferred("", &[])),
         ..Default::default()
     };
-    let row = serde_json::from_value(json!({
-        "name":"Docs","id":"docs","enabled":true,"priority":10,
-        "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
-        "offload":"bonsai"
-    })).unwrap();
-    let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
-    let select = |providers: &Value| preferred_loopback(
-        &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
-        Some(40.), Utc::now(), false, |_| true,
-    ).map(|(name, _, _)| name);
-    assert_eq!(select(&json!({})), Some("bonsai"));
-    assert_eq!(select(&json!({"bonsai":{"enabled":false}})), None);
+    let select = |target: &str, providers: &Value| {
+        let row = serde_json::from_value(json!({
+            "name":"Docs","id":"docs","enabled":true,"priority":10,
+            "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
+            "offload":target
+        })).unwrap();
+        let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
+        preferred_loopback(
+            &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
+            Some(40.), Utc::now(), false, |_| true,
+        ).map(|(name, _, _)| name)
+    };
+    let bonsai = crate::native_harness::DEFAULT_BONSAI_MODEL;
+    assert_eq!(select(bonsai, &json!({})), Some("bonsai"));
+    assert_eq!(select(bonsai, &json!({"bonsai":{"enabled":false}})), None);
+    assert_eq!(select("bonsai", &json!({})), Some("bonsai"));
+    assert_eq!(select("bonsai", &json!({"bonsai":{"enabled":false}})), None);
+    for alias in ["local", "Colibri", "qwen4_local"] {
+        assert_eq!(select(alias, &json!({})), Some("qwen4"));
+        assert_eq!(select(alias, &json!({"qwen4":{"enabled":false}})), None);
+    }
+    for alias in ["qwen4_colab", "colab_t4"] {
+        assert_eq!(select(alias, &json!({})), Some("colab"));
+    }
 }
 
 #[cfg(test)]
