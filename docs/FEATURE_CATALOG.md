@@ -173,6 +173,8 @@ With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. 
 
 **Android reconnect** · Live & Wired. The `com.fleetwatch.app` shell rechecks connectivity on VPN and network changes. [MainActivity](../android/fw-app/src/com/fleetwatch/app/MainActivity.java) also probes saved servers after a transport failure on the same network. Certificate and HTTP errors do not trigger that retry.
 
+**Rich media, HTML previews & artifact cards** · Live & Wired. The daemon probes and streams verified local images, audio, video, PDFs and documents through /v1/media/probe and /v1/media/local, prepares sandboxed HTML previews through /v1/preview/html/prepare, and serves bounded workspace text previews (up to 128 KiB) through the contracted /v1/workspace/file route. Web chat and Expo mobile render image galleries with a lightbox, media players and attachment cards, sandboxed HTML preview cards, and workspace artifact cards.
+
 Source · [tailscale](../rust/crates/fw-daemon/src/tailscale.rs), [secrets_prompt](../rust/crates/fw-daemon/src/secrets_prompt.rs), [updater](../rust/crates/fw-daemon/src/updater.rs), [sse](../rust/crates/fw-daemon/src/sse.rs), [pr_watch](../rust/crates/fw-daemon/src/pr_watch.rs), [merge_train](../rust/crates/fw-daemon/src/merge_train.rs)
 
 ## Multi-Agent Orchestration & Routing
