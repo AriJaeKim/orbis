@@ -409,4 +409,39 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     assert.doesNotMatch(slice16, /["'`]\/(?:v1|api)\//, "raw route literal found in 16-render-companion-widget.js cockpit slice");
     assert.doesNotMatch(slice17, /["'`]\/(?:v1|api)\//, "raw route literal found in 17-render-overview-status.js cockpit slice");
   });
+
+  it("evaluates 17-render-overview-status.js standalone without throwing when HOME_QUICK_ACCESS is undefined", () => {
+    const root = createFakeEl("div", "homeCockpit");
+    const updated = createFakeEl("span", "homeCockpitUpdated");
+    const elements = new Map([["homeCockpit", root], ["homeCockpitUpdated", updated]]);
+    const ctx = vm.createContext({
+      document: {
+        hidden: false,
+        documentElement: { getAttribute: () => null, setAttribute: () => {} },
+        createElement: (tag) => createFakeEl(tag),
+        createElementNS: (_ns, tag) => createFakeEl(tag),
+        getElementById: (id) => elements.get(id) || null,
+        addEventListener: () => {},
+      },
+      state: { tab: "home", mode: "engineer" },
+      liveData: null,
+      liveFetchErr: null,
+      liveUsingCachedSnapshot: false,
+      fwDemoActive: () => false,
+      $: (id) => elements.get(id) || null,
+      fmtDurShort: (s) => `${Math.floor(s / 60)}m`,
+      fmtClockShort: () => "10:15",
+      fwVisibleInterval: () => {},
+      fetch: async () => ({ ok: false, json: async () => null }),
+      AbortSignal: globalThis.AbortSignal,
+      Date, Object, Array, Number, String, Boolean, Math, Promise, Set, Map,
+    });
+    ctx.window = ctx;
+    ctx.addEventListener = () => {};
+    const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+    assert.doesNotThrow(() => vm.runInContext(slice17, ctx, { filename: "17-render-overview-status-standalone.js" }));
+    assert.deepEqual(Array.from(ctx.window.fwHomeCockpit.HOME_QUICK_ACCESS), []);
+    assert.equal(ctx.window.fwHomeCockpit.navigate("backlog"), false);
+    assert.doesNotThrow(() => ctx.window.fwHomeCockpit.render(null));
+  });
 });

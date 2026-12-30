@@ -403,13 +403,15 @@
     }
     const quickSec = fwHomeEl("section", "fw-hc-section"), quickGrid = fwHomeEl("div", "fw-hc-quick-grid");
     quickSec.setAttribute("aria-label", "Quick access");
-    HOME_QUICK_ACCESS.forEach((item) => {
+    const quickItems = typeof HOME_QUICK_ACCESS !== "undefined" && Array.isArray(HOME_QUICK_ACCESS) ? HOME_QUICK_ACCESS : [];
+    const navHome = typeof navigateHomeTarget === "function" ? navigateHomeTarget : () => false;
+    quickItems.forEach((item) => {
       const btn = fwHomeEl("button", "fw-hc-quick-btn"), ico = fwHomeEl("span", "fw-hc-quick-ico"), copy = fwHomeEl("span", "fw-hc-quick-copy");
       btn.type = "button"; btn.setAttribute("data-home-nav", item.id); ico.appendChild(fwHomeIcon(item.icon));
       copy.append(fwHomeEl("span", "fw-hc-quick-label", item.label), fwHomeEl("span", "fw-hc-quick-desc", item.desc));
       btn.append(ico, copy);
       if (item.id === "approvals" && model.workers.approvals > 0) btn.appendChild(fwHomeBadge(String(model.workers.approvals), "warn"));
-      btn.addEventListener("click", () => navigateHomeTarget(item.id)); quickGrid.appendChild(btn);
+      btn.addEventListener("click", () => navHome(item.id)); quickGrid.appendChild(btn);
     });
     quickSec.append(fwHomeEl("h2", "fw-hc-section-title", "Quick access"), quickGrid);
     const provBody = model.providers.map((p) => {
@@ -472,7 +474,13 @@
     })().finally(() => { homeAuxInFlight = null; renderHomeCockpit(liveData); });
     return homeAuxInFlight;
   }
-  window.fwHomeCockpit = { HOME_QUICK_ACCESS, buildModel: fwHomeCockpitModel, navigate: navigateHomeTarget, render: renderHomeCockpit, refreshAux: refreshHomeCockpitAux };
+  window.fwHomeCockpit = {
+    HOME_QUICK_ACCESS: typeof HOME_QUICK_ACCESS !== "undefined" ? HOME_QUICK_ACCESS : [],
+    buildModel: fwHomeCockpitModel,
+    navigate: typeof navigateHomeTarget === "function" ? navigateHomeTarget : () => false,
+    render: renderHomeCockpit,
+    refreshAux: refreshHomeCockpitAux,
+  };
   if (typeof document !== "undefined" && typeof window !== "undefined") {
     const rBtn = $("homeCockpitRefreshBtn");
     if (rBtn && !rBtn.dataset.hcBound) {
