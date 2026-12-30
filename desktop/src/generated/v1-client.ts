@@ -319,8 +319,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getColabPacing); },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
     return request("GET", V1_ROUTES.getColabStatus); },
-  async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
-    return request("GET", V1_ROUTES.getCutoverReadiness); },
   async getDashboardSnapshot<T>(request: Request<"GET", typeof V1_ROUTES.getDashboardSnapshot, T>) {
     return request("GET", V1_ROUTES.getDashboardSnapshot); },
   async getDelegates<T>(request: Request<"GET", typeof V1_ROUTES.getDelegates, T>) {
@@ -463,8 +461,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
   async getSlotRefillPools<T>(request: Request<"GET", typeof V1_ROUTES.getSlotRefillPools, T>) {
     return request("GET", V1_ROUTES.getSlotRefillPools); },
-  async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
-    return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
     return request("GET", V1_ROUTES.getStatus); },
   async getTailscaleStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTailscaleStatus, T>) {

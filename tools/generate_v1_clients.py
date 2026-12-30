@@ -454,7 +454,7 @@ export function scheduleClient(
                 or name in {"getMediaLocal", "getMediaProbe", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (path.startswith(("/v1/auth/", "/v1/hygiene/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
-                or path in {"/v1/doctor", "/v1/estop", "/v1/peers/estop"}):
+                or path in {"/v1/cutover/readiness", "/v1/doctor", "/v1/estop", "/v1/peers/estop", "/v1/standalone/cutover"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         # Desktop calls the list, bookmark and release routes, so they stay in v1-client.ts for the caller scan.
         elif path.startswith("/v1/backlog") and name != "getBacklog" and not path.endswith(("/bookmarks", "/release")):

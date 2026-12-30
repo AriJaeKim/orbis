@@ -377,6 +377,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postAuthLogout); },
     async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
       return request("GET", V1_ROUTES.getAuthStatus); },
+    async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
+      return request("GET", V1_ROUTES.getCutoverReadiness); },
     async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
       return request("GET", V1_ROUTES.getDoctor); },
     async deleteEstop<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteEstop, T>) {
@@ -419,6 +421,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postPeersIdentityRevoke); },
     async postPeersIdentityRotate<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityRotate, T>) {
       return request("POST", V1_ROUTES.postPeersIdentityRotate); },
+    async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
+      return request("GET", V1_ROUTES.getStandaloneCutover); },
     async postTokenEfficiencyApply<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyApply, T>) {
       return request("POST", V1_ROUTES.postTokenEfficiencyApply); },
     async postTokenEfficiencyRollback<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyRollback, T>) {
