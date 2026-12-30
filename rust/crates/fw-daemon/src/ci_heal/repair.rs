@@ -377,6 +377,9 @@ fn normalize_repo_path(path: &str) -> Result<String, RepairPolicyViolation> {
     let unquoted = unquote_git_path(without_ts);
     let replaced = unquoted.replace('\\', "/");
     let mut s = replaced.as_str().trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+        s = rest;
+    }
     if let Some(rest) = s.strip_prefix("a/").or_else(|| s.strip_prefix("b/")) {
         s = rest;
     }
@@ -439,13 +442,30 @@ fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
 }
 
 fn is_test_path(normalized: &str) -> bool {
-    normalized.starts_with("tests/")
-        || normalized.contains("/tests/")
-        || normalized.ends_with("_test.rs")
-        || normalized.ends_with("/tests.rs")
-        || normalized.ends_with("_test.py")
-        || normalized.ends_with(".test.ts")
-        || normalized.ends_with(".test.tsx")
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
+    normalized.starts_with("tests/") || normalized.contains("/tests/")
+        || normalized.starts_with("__tests__/") || normalized.contains("/__tests__/")
+        || normalized == "tests.rs" || normalized.ends_with("/tests.rs")
+        || normalized.ends_with("_test.rs") || normalized.ends_with("_tests.rs")
+        || normalized.ends_with("_test.py") || (file_name.starts_with("test_") && file_name.ends_with(".py"))
+        || normalized.ends_with("_test.go")
+        || [".test.", ".spec."].iter().any(|mid| {
+            ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
+                .iter()
+                .any(|ext| normalized.ends_with(&format!("{mid}{ext}")))
+        })
+}
+
+fn is_js_ts_test_path(normalized: &str) -> bool {
+    let is_js_ts = normalized.ends_with(".js")
+        || normalized.ends_with(".jsx")
+        || normalized.ends_with(".ts")
+        || normalized.ends_with(".tsx")
+        || normalized.ends_with(".mjs")
+        || normalized.ends_with(".cjs")
+        || normalized.ends_with(".mts")
+        || normalized.ends_with(".cts");
+    is_js_ts && is_test_path(normalized)
 }
 
 const TEST_SKIP_PATTERNS: &[&str] = &[
@@ -461,6 +481,11 @@ const TEST_SKIP_PATTERNS: &[&str] = &[
     "test.skip(",
     "it.skip(",
     "describe.skip(",
+    "test.only(",
+    "it.only(",
+    "test.only.each(",
+    "it.only.each(",
+    "describe.only(",
 ];
 
 fn has_non_ident_boundary_prefix(haystack: &str, needle: &str) -> bool {
@@ -478,12 +503,35 @@ fn has_non_ident_boundary_prefix(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn line_has_test_skip(lower: &str) -> bool {
+fn has_standalone_call_prefix(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let blocked_prefix = idx > 0
+            && (bytes[idx - 1].is_ascii_alphanumeric()
+                || matches!(bytes[idx - 1], b'_' | b'.' | b':'));
+        if !blocked_prefix {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn line_has_test_skip(lower: &str, active_path: &str) -> bool {
     if TEST_SKIP_PATTERNS.iter().any(|p| lower.contains(p)) {
         return true;
     }
     if has_non_ident_boundary_prefix(lower, "xit(")
         || has_non_ident_boundary_prefix(lower, "xdescribe(")
+        || has_standalone_call_prefix(lower, "t.skip(")
+    {
+        return true;
+    }
+    if (active_path == "<diff>" || is_js_ts_test_path(active_path))
+        && (has_standalone_call_prefix(lower, "fit(")
+            || has_standalone_call_prefix(lower, "fdescribe("))
     {
         return true;
     }
@@ -512,26 +560,71 @@ fn line_has_forbidden_merge(lower: &str) -> bool {
     }
     let neon_merge = concat!("neon_", "merge.py");
     if lower.contains(neon_merge) {
-        // Strip trailing comments ONLY when checking whether `--dry-run` is genuinely present.
-        let before_comment = lower
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split(" //")
-            .next()
-            .unwrap_or("");
-        return !before_comment.contains("--dry-run");
+        // Strip trailing comments only when `neon_merge.py` appears exclusively before them;
+        // if `#` or ` //` is followed by another `neon_merge.py`, fail closed.
+        let (before_hash, after_hash) = match lower.split_once('#') {
+            Some((before, after)) => (before, Some(after)),
+            None => (lower, None),
+        };
+        let (before_comment, after_slashes) = match before_hash.split_once(" //") {
+            Some((before, after)) => (before, Some(after)),
+            None => (before_hash, None),
+        };
+        if !before_comment.contains(neon_merge)
+            || after_hash.is_some_and(|s| s.contains(neon_merge))
+            || after_slashes.is_some_and(|s| s.contains(neon_merge))
+        {
+            return true;
+        }
+        return before_comment
+            .split([';', '|', '&', '`'])
+            .flat_map(|seg| seg.split("$("))
+            .filter(|seg| seg.contains(neon_merge))
+            .any(|seg| seg.matches("--dry-run").count() < seg.matches(neon_merge).count());
     }
     false
 }
 
 fn is_test_definition_line(trimmed: &str) -> bool {
     trimmed == "#[test]"
+        || trimmed.starts_with("#[test(")
         || trimmed == "#[tokio::test]"
+        || trimmed.starts_with("#[tokio::test(")
+        || trimmed == "#[async_std::test]"
+        || trimmed.starts_with("#[async_std::test(")
+        || trimmed == "#[actix_rt::test]"
+        || trimmed.starts_with("#[actix_rt::test(")
+        || trimmed == "#[rstest]"
         || trimmed.starts_with("def test_")
         || trimmed.starts_with("async def test_")
+        || trimmed.starts_with("func Test")
         || trimmed.starts_with("it(")
         || trimmed.starts_with("test(")
+}
+
+fn is_test_deletion_line(trimmed: &str) -> bool {
+    is_test_definition_line(trimmed) || trimmed.starts_with("#[test_case(")
+}
+
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let mut parts = rest[..rest.find(" @@")?].split_whitespace();
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((
+        parse_count(parts.next()?.strip_prefix('-')?)?,
+        parse_count(parts.next()?.strip_prefix('+')?)?,
+    ))
 }
 
 /// Validate proposed repair file paths and unified diff text against [`RepairSafetyPolicy`].
@@ -541,41 +634,33 @@ pub fn validate_repair_diff(
     changed_paths: &[&str],
     unified_diff: &str,
 ) -> Result<(), RepairPolicyViolation> {
+    let mut fallback_path: Option<String> = None;
     for raw_path in changed_paths {
-        check_forbidden_path(raw_path)?;
+        let norm = check_forbidden_path(raw_path)?;
+        if changed_paths.len() == 1 {
+            fallback_path = Some(norm);
+        }
     }
 
     let mut current_old_path: Option<String> = None;
-    let mut removed_tests: usize = 0;
-    let mut added_tests: usize = 0;
+    let mut current_new_path: Option<String> = None;
+    let mut rename_from_path: Option<String> = None;
+    let mut in_hunk = false;
+    let mut hunk_remaining: Option<(usize, usize)> = None;
+    let mut test_counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
 
     for line in unified_diff.lines() {
         if let Some((a_path, b_path)) = parse_diff_git_paths(line) {
-            check_forbidden_path(&a_path)?;
-            check_forbidden_path(&b_path)?;
+            current_old_path = Some(check_forbidden_path(&a_path)?);
+            current_new_path = Some(check_forbidden_path(&b_path)?);
+            rename_from_path = None;
+            in_hunk = false;
+            hunk_remaining = None;
             continue;
         }
-        if let Some(path) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
-            .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            check_forbidden_path(path.trim())?;
-            continue;
-        }
-        if let Some(old_path) = line.strip_prefix("--- ") {
-            let trimmed = old_path.split('\t').next().unwrap_or(old_path).trim();
-            if trimmed == "/dev/null" {
-                current_old_path = None;
-            } else {
-                current_old_path = Some(check_forbidden_path(trimmed)?);
-            }
-            continue;
-        }
-        if let Some(new_path) = line.strip_prefix("+++ ") {
-            let trimmed = new_path.split('\t').next().unwrap_or(new_path).trim();
-            if trimmed == "/dev/null" {
+        if !in_hunk {
+            if line.starts_with("deleted file mode ") {
                 if let Some(old) = &current_old_path
                     && is_test_path(old)
                 {
@@ -583,17 +668,79 @@ pub fn validate_repair_diff(
                         detail: format!("deleted test file: {old}"),
                     });
                 }
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("rename from ") {
+                rename_from_path = Some(check_forbidden_path(path.trim())?);
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("rename to ") {
+                let to = check_forbidden_path(path.trim())?;
+                if let Some(from) = rename_from_path.take()
+                    && is_test_path(&from)
+                    && !is_test_path(&to)
+                {
+                    return Err(RepairPolicyViolation::TestDeletionForbidden {
+                        detail: format!("renamed test file to non-test path: {from} -> {to}"),
+                    });
+                }
+                current_new_path = Some(to);
+                continue;
+            }
+            if let Some(path) = line
+                .strip_prefix("copy from ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                check_forbidden_path(path.trim())?;
+                continue;
+            }
+            if let Some(old_path) = line.strip_prefix("--- ") {
+                let trimmed = old_path.split('\t').next().unwrap_or(old_path).trim();
+                if trimmed == "/dev/null" {
+                    current_old_path = None;
+                } else {
+                    current_old_path = Some(check_forbidden_path(trimmed)?);
+                }
+                continue;
+            }
+            if let Some(new_path) = line.strip_prefix("+++ ") {
+                let trimmed = new_path.split('\t').next().unwrap_or(new_path).trim();
+                if trimmed == "/dev/null" {
+                    if let Some(old) = &current_old_path
+                        && is_test_path(old)
+                    {
+                        return Err(RepairPolicyViolation::TestDeletionForbidden {
+                            detail: format!("deleted test file: {old}"),
+                        });
+                    }
+                    current_new_path = None;
+                } else {
+                    current_new_path = Some(check_forbidden_path(trimmed)?);
+                }
+                continue;
+            }
+        }
+        if line.starts_with("@@ ") {
+            hunk_remaining = parse_hunk_counts(line);
+            if hunk_remaining == Some((0, 0)) {
+                in_hunk = false;
+                hunk_remaining = None;
             } else {
-                check_forbidden_path(trimmed)?;
+                in_hunk = true;
             }
             continue;
         }
-        if line.starts_with("@@") {
-            continue;
-        }
+        let active_path = current_new_path
+            .as_deref()
+            .or(current_old_path.as_deref())
+            .or(fallback_path.as_deref())
+            .unwrap_or("<diff>");
         if let Some(added) = line.strip_prefix('+') {
+            if let Some((_, new_rem)) = hunk_remaining.as_mut() {
+                *new_rem = new_rem.saturating_sub(1);
+            }
             let lower = added.to_ascii_lowercase();
-            if line_has_test_skip(&lower) {
+            if line_has_test_skip(&lower, active_path) {
                 return Err(RepairPolicyViolation::TestSkipForbidden {
                     detail: "proposed diff introduces a test skip/ignore attribute".to_owned(),
                 });
@@ -605,27 +752,42 @@ pub fn validate_repair_diff(
             }
             if lower.contains("file_size") && (lower.contains("max_lines") || lower.contains("cap")) {
                 return Err(RepairPolicyViolation::FileSizeCapEditForbidden {
-                    path: current_old_path
+                    path: current_new_path
                         .clone()
+                        .or_else(|| current_old_path.clone())
                         .unwrap_or_else(|| "unknown".to_owned()),
                 });
             }
             if is_test_definition_line(added.trim()) {
-                added_tests += 1;
+                test_counts.entry(active_path.to_owned()).or_default().1 += 1;
             }
-        } else if let Some(removed) = line.strip_prefix('-')
-            && is_test_definition_line(removed.trim())
+        } else if let Some(removed) = line.strip_prefix('-') {
+            if let Some((old_rem, _)) = hunk_remaining.as_mut() {
+                *old_rem = old_rem.saturating_sub(1);
+            }
+            if is_test_deletion_line(removed.trim()) {
+                test_counts.entry(active_path.to_owned()).or_default().0 += 1;
+            }
+        } else if (line.is_empty() || line.starts_with(' '))
+            && let Some((old_rem, new_rem)) = hunk_remaining.as_mut()
         {
-            removed_tests += 1;
+            *old_rem = old_rem.saturating_sub(1);
+            *new_rem = new_rem.saturating_sub(1);
+        }
+        if hunk_remaining == Some((0, 0)) {
+            in_hunk = false;
+            hunk_remaining = None;
         }
     }
 
-    if removed_tests > added_tests {
-        return Err(RepairPolicyViolation::TestDeletionForbidden {
-            detail: format!(
-                "removed {removed_tests} test definition(s) while adding {added_tests}"
-            ),
-        });
+    for (path, (removed_tests, added_tests)) in test_counts {
+        if removed_tests > added_tests {
+            return Err(RepairPolicyViolation::TestDeletionForbidden {
+                detail: format!(
+                    "removed {removed_tests} test definition(s) while adding {added_tests} in {path}"
+                ),
+            });
+        }
     }
 
     Ok(())

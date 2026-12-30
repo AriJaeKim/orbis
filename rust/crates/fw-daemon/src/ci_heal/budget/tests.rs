@@ -320,3 +320,118 @@ fn capacity_evicts_only_the_oldest_stale_idle_entry() {
     let tracked = |i| store.state_for(&key(i)).unwrap().is_some();
     assert!(tracked(1) && !tracked(2) && tracked(3) && tracked(MAX_TRACKED_PRS + 1));
 }
+
+#[test]
+fn advance_sha_accounts_dead_owners_as_orphaned_and_trims_oversized_superseded_list() {
+    let root = temp_root("ci-heal-advance-dead-owner");
+    let store = BudgetStore::new(Some(&root)).unwrap();
+    assert!(store.try_consume_rerun(PR, SHA_1, "dead-job", now()).unwrap().is_allowed());
+    assert!(store.try_consume_rerun(PR, SHA_1, "live-job", now()).unwrap().is_allowed());
+    drop(store);
+
+    // Mark dead-job's owner as exited and inject > MAX_SUPERSEDED_SHAS entries on disk.
+    let path = root.join(STATE_FILE);
+    let mut file: PersistedBudget = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = file.prs.get_mut(&normalize_pr_key(PR).unwrap()).unwrap();
+    entry.active_attempts.get_mut("dead-job").unwrap().owner =
+        Some(AttemptOwner { pid: exited_pid(), start_s: Some(1) });
+    entry.superseded_shas = (0..(MAX_SUPERSEDED_SHAS + 4))
+        .map(|i| format!("{i:040x}"))
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    // Open with a fresh struct without running reconcile_orphans first by writing directly
+    // after open (simulate a race where another daemon crashed right before SHA advance).
+    let store = BudgetStore::new(Some(&root)).unwrap();
+    // Re-inject the dead owner right before observe_head_sha (simulating race after startup).
+    let mut file: PersistedBudget = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = file.prs.get_mut(&normalize_pr_key(PR).unwrap()).unwrap();
+    entry.active_attempts.insert(
+        "dead-job".to_owned(),
+        ActiveAttempt {
+            kind: AttemptKind::Rerun,
+            head_sha: SHA_1.to_owned(),
+            job_name: "dead-job".to_owned(),
+            started_at: now().to_rfc3339(),
+            owner: Some(AttemptOwner { pid: exited_pid(), start_s: Some(1) }),
+        },
+    );
+    entry.superseded_shas = (0..(MAX_SUPERSEDED_SHAS + 4))
+        .map(|i| format!("{i:040x}"))
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let adv = store.observe_head_sha(PR, SHA_2, now()).unwrap();
+    assert!(adv.changed && !adv.stale);
+    assert_eq!(adv.cancelled_active, 1);
+    let state = store.state_for(PR).unwrap().unwrap();
+    assert_eq!(state.cancelled_attempts, 1);
+    assert_eq!(state.orphaned_attempts, 2); // 1 on reload + 1 on SHA advance
+    assert_eq!(state.superseded_shas.len(), MAX_SUPERSEDED_SHAS);
+    assert_eq!(state.superseded_shas.last().map(String::as_str), Some(SHA_1));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn settle_rejects_mismatched_entry_head_and_refund_rejects_non_owned_or_dead_attempts() {
+    let root = temp_root("ci-heal-settle-guards");
+    let store = BudgetStore::new(Some(&root)).unwrap();
+    assert!(store.try_consume_rerun(PR, SHA_1, "job-a", now()).unwrap().is_allowed());
+
+    // Simulate a stale active attempt left on disk whose SHA differs from entry.head_sha.
+    let path = root.join(STATE_FILE);
+    let mut file: PersistedBudget = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = file.prs.get_mut(&normalize_pr_key(PR).unwrap()).unwrap();
+    entry.head_sha = SHA_2.to_owned();
+    entry.job_reruns.insert("job-a".to_owned(), 1);
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    assert!(!store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
+    assert!(!store.complete_active(PR, SHA_1, "job-a", AttemptKind::Rerun, now()).unwrap());
+    assert_eq!(store.state_for(PR).unwrap().unwrap().job_reruns["job-a"], 1);
+
+    // Dead owner or unowned attempt cannot be refunded (rerun stays spent).
+    let mut file: PersistedBudget = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = file.prs.get_mut(&normalize_pr_key(PR).unwrap()).unwrap();
+    entry.head_sha = SHA_1.to_owned();
+    entry.active_attempts.get_mut("job-a").unwrap().owner =
+        Some(AttemptOwner { pid: exited_pid(), start_s: Some(1) });
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    assert!(!store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
+    assert_eq!(store.state_for(PR).unwrap().unwrap().job_reruns["job-a"], 1);
+
+    set_owner(&root, None);
+    assert!(!store.refund_rerun(PR, SHA_1, "job-a", now()).unwrap());
+    assert_eq!(store.state_for(PR).unwrap().unwrap().job_reruns["job-a"], 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn capacity_evicts_stale_entry_with_only_dead_owner_attempts() {
+    let root = temp_root("ci-heal-capacity-dead");
+    let store = BudgetStore::new(Some(&root)).unwrap();
+    let key = |i: usize| format!("https://github.com/acme/repo/pull/{i}");
+    for i in 1..=MAX_TRACKED_PRS {
+        store.observe_head_sha(&key(i), SHA_1, now()).unwrap();
+    }
+    let path = root.join(STATE_FILE);
+    let mut file: PersistedBudget = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file.prs.get_mut(&key(1)).unwrap().active_attempts.insert(
+        "dead-job".to_owned(),
+        ActiveAttempt {
+            kind: AttemptKind::Rerun,
+            head_sha: SHA_1.to_owned(),
+            job_name: "dead-job".to_owned(),
+            started_at: now().to_rfc3339(),
+            owner: Some(AttemptOwner { pid: exited_pid(), start_s: Some(1) }),
+        },
+    );
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let later = now() + chrono::Duration::days(STALE_ENTRY_DAYS + 1);
+    let extra = key(MAX_TRACKED_PRS + 1);
+    store.observe_head_sha(&extra, SHA_1, later).unwrap();
+    assert!(store.state_for(&key(1)).unwrap().is_none());
+    assert!(store.state_for(&extra).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(root);
+}

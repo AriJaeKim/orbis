@@ -305,4 +305,326 @@ mod suite {
             Err(RepairPolicyViolation::TestSkipForbidden { .. })
         ));
     }
+
+    #[test]
+    fn repair_safety_policy_blocks_cross_file_test_masking_only_focus_and_chained_merge() {
+        // Removing a test in one file and adding a dummy test in another must fail.
+        let cross_file = "diff --git a/tests/auth_test.rs b/tests/auth_test.rs\n\
+                          --- a/tests/auth_test.rs\n\
+                          +++ b/tests/auth_test.rs\n\
+                          -#[tokio::test(flavor = \"multi_thread\")]\n\
+                          diff --git a/src/noop.rs b/src/noop.rs\n\
+                          --- a/src/noop.rs\n\
+                          +++ b/src/noop.rs\n\
+                          +#[test]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], cross_file),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Empty deleted test file (`deleted file mode`) and extended test file patterns.
+        for path in ["tests/empty.rs", "test_auth.py", "src/foo_tests.rs", "ui/app.spec.ts", "pkg/a_test.go"] {
+            let del = format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\n");
+            assert!(
+                matches!(validate_repair_diff(&[], &del), Err(RepairPolicyViolation::TestDeletionForbidden { .. })),
+                "expected deletion block for {path}"
+            );
+        }
+
+        // Focused test skips (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`).
+        for skip in ["+it.only('a', () => {});\n", "+test.only('a', () => {});\n", "+  fit('a', () => {});\n", "+fdescribe('s', () => {});\n"] {
+            assert!(
+                matches!(validate_repair_diff(&[], skip), Err(RepairPolicyViolation::TestSkipForbidden { .. })),
+                "expected skip block for {skip}"
+            );
+        }
+        assert!(validate_repair_diff(&[], "+    let x = profit(10);\n").is_ok());
+
+        // Chained merge bypass (`--dry-run && real invocation`) and `./a/` path normalization.
+        let chained = concat!("+python ", "neon_", "merge.py 1 --dry-run && python ", "neon_", "merge.py 2\n");
+        assert!(matches!(
+            validate_repair_diff(&[], chained),
+            Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+        ));
+        assert!(matches!(
+            validate_repair_diff(&["./a/.github/workflows/ci.yml"], ""),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+        // Newly added file raising file_size cap reports its real path.
+        let cap_new = "--- /dev/null\n+++ b/src/big.rs\n+// file_size cap = 9999\n";
+        assert_eq!(
+            validate_repair_diff(&[], cap_new),
+            Err(RepairPolicyViolation::FileSizeCapEditForbidden { path: "src/big.rs".to_owned() })
+        );
+    }
+
+    #[test]
+    fn repair_safety_policy_r1_merge_guard_fail_closed_and_separators() {
+        for line in [
+            concat!("+let c = r#\"python ", "neon_", "merge.py 823 --base dev\"#;\n"),
+            concat!("+echo '#' && python ", "neon_", "merge.py 823 --base dev\n"),
+            concat!("+x = 1 // 2; run('", "neon_", "merge.py 823')\n"),
+            concat!("+", "neon_", "merge.py 1 --dry-run & python ", "neon_", "merge.py 2\n"),
+            concat!("+python ", "neon_", "merge.py 1 --dry-run `python ", "neon_", "merge.py 2`\n"),
+            concat!("+python ", "neon_", "merge.py 1 --dry-run $(python ", "neon_", "merge.py 2)\n"),
+        ] {
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], line),
+                    Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+                ),
+                "expected merge block for {line:?}"
+            );
+        }
+        let ok = concat!("+python ", "neon_", "merge.py 823 --base dev --dry-run\n");
+        assert!(validate_repair_diff(&[], ok).is_ok());
+    }
+
+    #[test]
+    fn repair_safety_policy_r1_fit_scoping_test_case_skip_patterns_and_hunk_headers() {
+        // Ordinary `fit()` method/associated/non-test calls must pass.
+        assert!(
+            validate_repair_diff(
+                &["src/model.py"],
+                "diff --git a/src/model.py b/src/model.py\n@@ -1 +1,2 @@\n+    model.fit(data)\n+def fit(self, x):\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/ui.ts"],
+                "diff --git a/src/ui.ts b/src/ui.ts\n@@ -1 +1,2 @@\n+    fitAddon.fit()\n+export function fit() {}\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/layout.rs"],
+                "diff --git a/src/layout.rs b/src/layout.rs\n@@ -1 +1 @@\n+    Rect::fit(w, h)\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_repair_diff(
+                &["src/foo.test.ts"],
+                "diff --git a/src/foo.test.ts b/src/foo.test.ts\n@@ -1 +1 @@\n+  model.fit(data);\n"
+            )
+            .is_ok()
+        );
+
+        // Real JS/TS focused skips and extended skip patterns must be blocked.
+        let js_fit = "diff --git a/src/foo.test.ts b/src/foo.test.ts\n\
+                      --- a/src/foo.test.ts\n\
+                      +++ b/src/foo.test.ts\n\
+                      @@ -1 +1 @@\n\
+                      +  fit(\"works\", () => {});\n";
+        assert!(matches!(
+            validate_repair_diff(&[], js_fit),
+            Err(RepairPolicyViolation::TestSkipForbidden { .. })
+        ));
+        for skip in [
+            "+  it.only.each([1, 2])('a', () => {});\n",
+            "+  test.only.each([1, 2])('a', () => {});\n",
+            "+  t.Skip(\"flaky\");\n",
+        ] {
+            assert!(
+                matches!(validate_repair_diff(&[], skip), Err(RepairPolicyViolation::TestSkipForbidden { .. })),
+                "expected skip block for {skip:?}"
+            );
+        }
+        assert!(validate_repair_diff(&[], "+  client.skip();\n").is_ok());
+
+        // `#[test_case(` must not offset deleting a `#[test]` in the same file.
+        let test_case_mask = "diff --git a/tests/math.rs b/tests/math.rs\n\
+                              --- a/tests/math.rs\n\
+                              +++ b/tests/math.rs\n\
+                              @@ -1,4 +1,3 @@\n\
+                              -#[test]\n\
+                              +#[test_case(3)]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], test_case_mask),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Added lines starting with `++ ` (rendered as `+++ `) inside a hunk must never be
+        // parsed as file headers or bypass skip checks.
+        let spoof_header = "diff --git a/tests/a.rs b/tests/a.rs\n\
+                            --- a/tests/a.rs\n\
+                            +++ b/tests/a.rs\n\
+                            @@ -1,2 +1,1 @@\n\
+                            -#[test]\n\
+                            diff --git a/src/b.rs b/src/b.rs\n\
+                            --- a/src/b.rs\n\
+                            +++ b/src/b.rs\n\
+                            @@ -1,1 +1,3 @@\n\
+                            +++ b/tests/a.rs\n\
+                            +#[test]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], spoof_header),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+        let spoof_skip = "diff --git a/src/b.rs b/src/b.rs\n\
+                          --- a/src/b.rs\n\
+                          +++ b/src/b.rs\n\
+                          @@ -1,1 +1,2 @@\n\
+                          +++ n; it.skip('a', f);\n";
+        assert!(matches!(
+            validate_repair_diff(&[], spoof_skip),
+            Err(RepairPolicyViolation::TestSkipForbidden { .. })
+        ));
+
+        // Renaming a test file to a non-test path must be blocked as test deletion.
+        let rename_away = "diff --git a/tests/a.rs b/docs/a.txt\n\
+                           similarity index 100%\n\
+                           rename from tests/a.rs\n\
+                           rename to docs/a.txt\n";
+        assert!(matches!(
+            validate_repair_diff(&[], rename_away),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+        let rename_test_to_test = "diff --git a/tests/a.rs b/tests/b.rs\n\
+                                   similarity index 100%\n\
+                                   rename from tests/a.rs\n\
+                                   rename to tests/b.rs\n";
+        assert!(validate_repair_diff(&[], rename_test_to_test).is_ok());
+    }
+
+    #[test]
+    fn repair_safety_policy_r2_merge_after_comment_markers() {
+        for line in [
+            concat!(
+                "+python ",
+                "neon_",
+                "merge.py 1 --dry-run; echo '#'; python ",
+                "neon_",
+                "merge.py 2 --base dev\n"
+            ),
+            concat!(
+                "+run(\"",
+                "neon_",
+                "merge.py 1 --dry-run\"); x = 4 // 2; run(\"",
+                "neon_",
+                "merge.py 2\")\n"
+            ),
+            concat!(
+                "+run(\"",
+                "neon_",
+                "merge.py 1 --dry-run\"), run(\"",
+                "neon_",
+                "merge.py 2\")\n"
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], line),
+                    Err(RepairPolicyViolation::MergeCommandForbidden { .. })
+                ),
+                "expected merge block for {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repair_safety_policy_r2_plain_multifile_hunk_exit_and_test_paths() {
+        let plain_wf = "--- a/src/a.rs\n\
+                        +++ b/src/a.rs\n\
+                        @@ -1 +1 @@\n\
+                        -let x = 1;\n\
+                        +let x = 2;\n\
+                        --- a/.github/workflows/ci.yml\n\
+                        +++ b/.github/workflows/ci.yml\n\
+                        @@ -1,1 +1,1 @@\n\
+                        -run: cargo test\n\
+                        +run: true\n";
+        assert!(matches!(
+            validate_repair_diff(&[], plain_wf),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+
+        let plain_del = concat!(
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " let a = 1;\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "--- a/tests/x.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-fn helper() {}\n",
+        );
+        assert!(matches!(
+            validate_repair_diff(&[], plain_del),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Deleting a `#[test_case(...)]` is caught while adding one cannot mask `#[test]`.
+        let del_test_case = "--- a/tests/math.rs\n\
+                             +++ b/tests/math.rs\n\
+                             @@ -1,1 +0,0 @@\n\
+                             -#[test_case(1)]\n";
+        assert!(matches!(
+            validate_repair_diff(&[], del_test_case),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+
+        // Extended JS/TS test path patterns and `__tests__/`.
+        for path in [
+            "src/a.test.mjs",
+            "src/a.test.cjs",
+            "src/a.test.mts",
+            "src/a.test.cts",
+            "src/a.spec.mjs",
+            "src/a.spec.cjs",
+            "src/a.spec.mts",
+            "src/a.spec.cts",
+            "__tests__/a.js",
+            "pkg/__tests__/b.ts",
+        ] {
+            let del = format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\n");
+            assert!(
+                matches!(
+                    validate_repair_diff(&[], &del),
+                    Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+                ),
+                "expected deletion block for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn repair_safety_policy_r3_blank_context_line_exits_hunk() {
+        let plain_wf = "--- a/src/a.rs\n\
+                        +++ b/src/a.rs\n\
+                        @@ -1,2 +1,2 @@\n\
+                        \n\
+                        -let x = 1;\n\
+                        +let x = 2;\n\
+                        --- a/.github/workflows/ci.yml\n\
+                        +++ b/.github/workflows/ci.yml\n\
+                        @@ -1,1 +1,1 @@\n\
+                        -run: cargo test\n\
+                        +run: true\n";
+        assert!(matches!(
+            validate_repair_diff(&[], plain_wf),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+
+        let plain_del = concat!(
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "--- a/tests/x.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-fn helper() {}\n",
+        );
+        assert!(matches!(
+            validate_repair_diff(&[], plain_del),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
+    }
 }

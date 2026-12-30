@@ -1,7 +1,8 @@
 //! CI self-healing for watched PRs: budgeted reruns, advice and repair drafts.
 //!
-//! A rerun is active only while the daemon submits it. An accepted or timed-out submission
-//! keeps its slot; one that never reached GitHub gets it back. Nothing here merges a PR.
+//! A rerun is active only while the daemon submits it. An accepted, timed-out, or
+//! post-dispatch failed submission keeps its slot; only a command that never started gets
+//! it back. Nothing here merges a PR.
 #![forbid(unsafe_code)]
 
 use super::{
@@ -86,7 +87,9 @@ impl PrWatcher {
             }
             let result = self.gh.rerun_failed(&pr, *run);
             // If settling fails to persist, the slot stays spent, which is the safe side.
-            let _ = if matches!(result, Err(GhError::Unavailable | GhError::Failed(_))) {
+            // Only refund when `gh` definitively never started; post-spawn failures may have
+            // already reached GitHub.
+            let _ = if matches!(result, Err(GhError::Unavailable | GhError::SpawnFailed(_))) {
                 budget.refund_rerun(&url, &head_sha, &job, now)
             } else {
                 budget.complete_active(&url, &head_sha, &job, AttemptKind::Rerun, now)
