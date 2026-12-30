@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { browserDaemonFetchJson } from "../../browserDaemonTransport";
+import { V1_ROUTES } from "../../generated/v1-client";
 import { readCss } from "../../__tests__/readCss";
 import { DEMO_PROVIDERS, DEMO_SNAPSHOT } from "../../demo";
 import type { DashboardSnapshot } from "../../types";
@@ -208,7 +209,7 @@ describe("HomeCockpit pure parsers (fail-closed, never fake 0)", () => {
       .mockResolvedValueOnce({ status: "healthy" });
     const result = await loadHomeCockpitSignals({ live: true, isTauri: false, isBrowserDaemon: true });
     expect(vi.mocked(browserDaemonFetchJson).mock.calls.map(([request]) => request.path))
-      .toEqual(["/v1/live", "/v1/colab/status", "/v1/local-llm/status"]);
+      .toEqual([V1_ROUTES.getLive, V1_ROUTES.getColabStatus, V1_ROUTES.getLocalLlmStatus]);
     expect(result).toMatchObject({
       doctor: { ramPct: 62 }, pendingApprovals: 1, liveSupplement: { cpuPct: 37 },
       colab: { status: "running" }, localLlm: { state: "ready" },
