@@ -340,8 +340,15 @@ pub(crate) fn result(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoin
     request::<()>(store, endpoint, &format!("/v1/peers?scope=result&id={id}"), None, || Some(()))
 }
 
-pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> Option<(u16, Vec<u8>)> {
-    request::<()>(store, endpoint, "/v1/peers?scope=local", None, || Some(()))
+pub(crate) fn report(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    agents_tag: Option<&str>,
+) -> Option<(u16, Vec<u8>)> {
+    let reply = try_request_full::<()>(
+        store, endpoint, "/v1/peers?scope=local", None, agents_tag, || Some(()),
+    ).ok()?;
+    Some((reply.status, reply.body))
 }
 
 /// Only an owner-selected, authenticated link can receive a remote stop.

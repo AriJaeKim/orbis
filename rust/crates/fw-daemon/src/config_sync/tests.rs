@@ -154,6 +154,67 @@ fn config_sync_main_updates_backup_and_worker() {
 }
 
 #[test]
+fn rejected_config_push_skips_unchanged_payload_until_retry_or_change() {
+    let c = Cluster::new();
+    let main = &c[MAIN];
+    let worker = &c[WORKER];
+    let sync = &main.config_sync;
+    worker.set_sync_role(Some(MAIN), Worker).unwrap();
+    main.sync_config();
+    let first = locked(&sync.live).rejected_pushes[WORKER].retry_at;
+    assert_eq!(snapshot(&c[BACKUP]), snapshot(main));
+
+    // Choosing Main is private. The GET still looks identical, but a repeated
+    // POST would now succeed and install the snapshot.
+    worker.set_sync_role(Some(MAIN), Main).unwrap();
+    main.sync_config();
+    assert!(worker.serve_config().unwrap().snapshot.is_none());
+    assert_eq!(locked(&sync.live).peers[WORKER].status, "refused");
+    assert_eq!(locked(&sync.live).rejected_pushes[WORKER].retry_at, first);
+
+    locked(&sync.live).rejected_pushes.get_mut(WORKER).unwrap().retry_at = Instant::now();
+    main.sync_config();
+    assert_eq!(snapshot(worker), snapshot(main));
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
+
+    worker.set_sync_role(Some(MAIN), Worker).unwrap();
+    set_model(main, "org-rejected");
+    main.sync_config();
+    assert!(!has_model(worker, "org-rejected"));
+    worker.set_sync_role(Some(MAIN), Main).unwrap();
+    set_model(main, "org-changed");
+    main.sync_config();
+    assert!(has_model(worker, "org-changed"));
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
+}
+
+#[test]
+fn rejected_large_config_uses_digest_and_observes_remote_changes() {
+    let c = Cluster::new();
+    let main = &c[MAIN];
+    let sync = &main.config_sync;
+    let peer = &main.sync_links().unwrap()[WORKER];
+    let wire = c[WORKER].serve_config().unwrap();
+    let large = Snapshot::seal(
+        json!({"unsupported": "x".repeat(64 * 1024)}),
+        2,
+        1,
+        &snapshot(main).source_node_id,
+    ).unwrap();
+    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
+    // A real second send would now return offline.
+    sync.simulate_offline();
+    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
+    assert_eq!(sync.push_if_needed(peer, &snapshot(main), &wire), "offline");
+    c.online(&[MAIN, WORKER]);
+    assert_eq!(sync.push_if_needed(peer, &large, &wire), "refused");
+    sync.simulate_offline();
+    let changed = Wire { role: Backup, ..wire };
+    assert_eq!(sync.push_if_needed(peer, &large, &changed), "offline");
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
+}
+
+#[test]
 fn config_sync_followers_pull_from_main_and_drop_local_edits() {
     let c = Cluster::new();
     set_model(&c[MAIN], "org-model");

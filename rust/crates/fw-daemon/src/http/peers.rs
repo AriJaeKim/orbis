@@ -227,7 +227,7 @@ fn report(
     svc: &SessionService,
     telemetry: Option<&ResourceTelemetry>,
     access: &Access,
-) -> Result<Response, Response> {
+) -> Result<Report, Response> {
     let mut snapshot = b.snapshot(None, Some(svc), telemetry, PlacementScope::Local, &[])?;
     snapshot.local.capabilities.retain(|c| {
         c.strip_prefix("provider:").is_none_or(|provider| {
@@ -274,17 +274,15 @@ fn report(
         .map(metadata)
         .filter(Agent::valid)
         .collect();
-    Ok(json_response(
-        200,
-        &json!(Report {
-            schema_version: SCHEMA_VERSION,
-            capacity: snapshot.local,
-            models,
-            projects,
-            results: true,
-            agents
-        }),
-    ))
+    Ok(Report {
+        schema_version: SCHEMA_VERSION,
+        capacity: snapshot.local,
+        models,
+        projects,
+        results: true,
+        agents,
+        agents_unchanged: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,7 +669,16 @@ pub(super) fn respond(
                 bind_linked_if_present()?;
                 let access = access()?;
                 let projects = preflight::shared_projects(b.state_dir(), &sharing.shared_project_ids, &access, roots)?;
-                report(peer, projects, snap, b, service()?, telemetry, &access)
+                let mut report = report(peer, projects, snap, b, service()?, telemetry, &access)?;
+                // Only a caller presenting the exact row validator understands the compact form.
+                if let Some(tag) = head.if_none_match
+                    && !report.agents.is_empty()
+                    && tag == report.agents_tag()
+                {
+                    report.agents.clear();
+                    report.agents_unchanged = Some(tag.to_owned());
+                }
+                Ok(json_response(200, &json!(report)))
             }
             ("POST", Some(preflight::QUERY)) => {
                 owner()?;

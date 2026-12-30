@@ -492,11 +492,16 @@ impl WorkloadBalancer {
                 for endpoint in due {
                     let name = endpoint.name.clone();
                     if endpoint.session.is_some() {
-                        let reply = crate::tailnet_dispatch::report(&store, &endpoint);
+                        let history = shared_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .agent_history(&endpoint);
+                        let tag = history.as_ref().map(|h| h.tag.as_str());
+                        let reply = crate::tailnet_dispatch::report(&store, &endpoint, tag);
                         let mut cache = shared_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.observe(endpoint, reply);
+                        cache.observe_report(endpoint, reply, history);
                         if cache.observations.contains_key(&name) {
                             cache.backoff.record_success(&name);
                         } else {

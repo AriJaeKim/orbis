@@ -124,18 +124,14 @@ fn probe_peer_local_llms(
     let Some(ip) = first_tailscale_cgnat_ipv4(peer) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for spec in ports {
-        if tcp_probe(ip, spec.port) {
-            found.push(PeerLocalLlm {
-                kind: spec.kind.to_owned(),
-                port: spec.port,
-                endpoint: format!("http://{ip}:{}", spec.port),
-                reachable: true,
-            });
-        }
-    }
-    found
+    ports.iter().filter(|spec| tcp_probe(ip, spec.port))
+        .map(|spec| PeerLocalLlm {
+            kind: spec.kind.to_owned(),
+            port: spec.port,
+            endpoint: format!("http://{ip}:{}", spec.port),
+            reachable: true,
+        })
+        .collect()
 }
 
 /// Pluggable backend projecting Tailscale mesh self + peer nodes.
@@ -259,43 +255,60 @@ pub(super) fn effective_peer_local_llms(sharing: &FleetSharingConfig, peer: &Fle
     sharing.effective(&keys[..len], FleetCapability::LocalLlms)
 }
 
+// Match the peer and the actual TCP target, independent of snapshot ordering.
+fn model_endpoint(peer: &FleetPeer) -> Option<(bool, String, String)> {
+    if !peer.online {
+        return None;
+    }
+    Some((peer.is_self, peer_cache_key(peer), first_tailscale_cgnat_ipv4(peer)?.to_owned()))
+}
+
 #[derive(Default)]
 struct TailscaleCache {
     nodes: Vec<FleetPeer>,
     last_fetched: Option<Instant>,
     last_failure: Option<Instant>,
     in_flight: bool,
-    probed_peers: BTreeSet<String>,
+    models_running: bool,
+    generation: u64,
+    probed: BTreeSet<usize>,
 }
 
 impl TailscaleCache {
+    fn install_nodes(&mut self, mut nodes: Vec<FleetPeer>) {
+        let mut previous = BTreeMap::new();
+        for (i, node) in self.nodes.drain(..).enumerate() {
+            if let Some(key) = model_endpoint(&node) {
+                previous.insert(key, (node.local_llms, self.probed.contains(&i)));
+            }
+        }
+        self.probed.clear();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            if let Some(key) = model_endpoint(node)
+                && let Some((models, done)) = previous.remove(&key)
+            {
+                node.local_llms = models;
+                // Finish an active sweep before starting another one from the top.
+                if self.models_running && done {
+                    self.probed.insert(i);
+                }
+            }
+        }
+        self.nodes = nodes;
+        self.generation += 1;
+    }
+
     fn expire_after_failure(&mut self, ttl: Duration) {
         // Allow one extra refresh interval on failure, measured from success.
         if self.last_failure.is_some()
             && self.last_fetched.is_some_and(|ts| ts.elapsed() >= ttl * 2)
         {
             self.nodes.clear();
-            self.probed_peers.clear();
+            self.generation += 1;
+            self.probed.clear();
             self.last_fetched = None;
             TailscalePeersBackend::record_peer_relay_state(&[]);
         }
-    }
-
-    fn begin_refresh(&mut self, ttl: Duration, sharing: &FleetSharingConfig) -> bool {
-        self.expire_after_failure(ttl);
-        if self.last_failure.is_some_and(|ts| ts.elapsed() < ttl.min(Duration::from_secs(5))) {
-            return false;
-        }
-        let stale = self.last_fetched.is_none_or(|ts| ts.elapsed() >= ttl)
-            || self.nodes.iter().any(|node| {
-                effective_peer_local_llms(sharing, node)
-                    && !self.probed_peers.contains(&peer_cache_key(node))
-            });
-        let trigger = stale && !self.in_flight;
-        if trigger {
-            self.in_flight = true;
-        }
-        trigger
     }
 }
 
@@ -429,77 +442,110 @@ impl TailscalePeersBackend {
         }
     }
 
-    fn spawn_refresh(&self) {
-        let cache = Arc::clone(&self.cache);
-        let ttl = self.ttl;
-        let probe = Arc::clone(&self.probe);
-        let fleet_sharing = Arc::clone(&self.fleet_sharing);
-        let local_llm_ports = self.local_llm_ports.clone();
-        let tcp_probe = Arc::clone(&self.tcp_probe);
-        if std::thread::Builder::new()
-            .name("fw-tailscale-probe".into())
-            .spawn(move || {
-                let sharing = fleet_sharing();
-                let Some(bytes) = probe() else {
-                    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.last_failure = Some(Instant::now());
-                    guard.expire_after_failure(ttl);
-                    guard.in_flight = false;
-                    return;
-                };
-                let mut nodes = parse_tailscale_status_json(&bytes);
-                TailscalePeersBackend::record_peer_relay_state(&nodes);
-                let mut probed_peers = BTreeSet::new();
-                for node in &mut nodes {
-                    if effective_peer_local_llms(&sharing, node) {
-                        probed_peers.insert(peer_cache_key(node));
-                        node.local_llms =
-                            probe_peer_local_llms(node, &local_llm_ports, tcp_probe.as_ref());
+    fn cache(&self) -> std::sync::MutexGuard<'_, TailscaleCache> {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn schedule(&self, cache: &mut TailscaleCache, sharing: &FleetSharingConfig) {
+        cache.expire_after_failure(self.ttl);
+        if cache.last_failure.is_some_and(|at| at.elapsed() < self.ttl.min(Duration::from_secs(5))) {
+            return;
+        }
+        if cache.last_fetched.is_none_or(|at| at.elapsed() >= self.ttl) {
+            if !cache.in_flight {
+                let backend = self.clone();
+                cache.in_flight = std::thread::Builder::new()
+                    .name("fw-tailscale-probe".into())
+                    .spawn(move || backend.refresh_addresses())
+                    .is_ok();
+            }
+        } else {
+            self.schedule_models(cache, sharing);
+        }
+    }
+
+    fn refresh_addresses(&self) {
+        let nodes = (self.probe)().map(|bytes| parse_tailscale_status_json(&bytes));
+        let mut cache = self.cache();
+        cache.in_flight = false;
+        let Some(nodes) = nodes else {
+            cache.last_failure = Some(Instant::now());
+            cache.expire_after_failure(self.ttl);
+            return;
+        };
+        Self::record_peer_relay_state(&nodes);
+        cache.install_nodes(nodes);
+        cache.last_fetched = Some(Instant::now());
+        cache.last_failure = None;
+        drop(cache);
+        let sharing = (self.fleet_sharing)();
+        self.schedule_models(&mut self.cache(), &sharing);
+    }
+
+    // One optional worker follows the newest snapshot. A changed address must never
+    // inherit a probe that was started for the previous occupant of the same row.
+    fn schedule_models(&self, cache: &mut TailscaleCache, sharing: &FleetSharingConfig) {
+        if cache.models_running || !cache.nodes.iter().enumerate().any(|(i, node)| {
+            !cache.probed.contains(&i) && effective_peer_local_llms(sharing, node)
+        }) {
+            return;
+        }
+        let backend = self.clone();
+        cache.models_running = std::thread::Builder::new()
+            .name("fw-peer-models".into())
+            .spawn(move || backend.probe_models())
+            .is_ok();
+    }
+
+    fn probe_models(&self) {
+        loop {
+            let sharing = (self.fleet_sharing)();
+            let mut cache = self.cache();
+            let generation = cache.generation;
+            let pending: Vec<_> = cache.nodes.iter().enumerate()
+                .filter(|(i, node)| !cache.probed.contains(i) && effective_peer_local_llms(&sharing, node))
+                .map(|(i, node)| (i, node.clone()))
+                .collect();
+            if pending.is_empty() {
+                cache.models_running = false;
+                return;
+            }
+            drop(cache);
+            for (i, node) in pending {
+                let found = probe_peer_local_llms(&node, &self.local_llm_ports, self.tcp_probe.as_ref());
+                let mut cache = self.cache();
+                if generation != cache.generation {
+                    // This probe may outlast a refresh. Apply it to the same endpoint
+                    // only, then rebuild the rest of the sweep from the latest list.
+                    if let Some(key) = model_endpoint(&node)
+                        && let Some(index) = cache.nodes.iter().position(|n| model_endpoint(n).as_ref() == Some(&key))
+                    {
+                        cache.nodes[index].local_llms = found;
+                        cache.probed.insert(index);
                     }
+                    break;
                 }
-                let mut guard = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.nodes = nodes;
-                guard.last_fetched = Some(Instant::now());
-                guard.last_failure = None;
-                guard.in_flight = false;
-                guard.probed_peers = probed_peers;
-            })
-            .is_err()
-        {
-            self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).in_flight = false;
+                cache.nodes[i].local_llms = found;
+                cache.probed.insert(i);
+            }
         }
     }
 
     /// Trigger a single-flight background refresh if the cache is stale or empty.
     pub fn trigger_refresh(&self) {
         let sharing = (self.fleet_sharing)();
-        let should_refresh = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_refresh(self.ttl, &sharing);
-        if should_refresh {
-            self.spawn_refresh();
-        }
+        self.schedule(&mut self.cache(), &sharing);
     }
 }
 
 impl FleetPeersBackend for TailscalePeersBackend {
     fn list_peers(&self) -> Vec<FleetPeer> {
         let sharing = (self.fleet_sharing)();
-        let (mut cached, should_refresh) = {
-            let mut guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let trigger = guard.begin_refresh(self.ttl, &sharing);
-            (guard.nodes.clone(), trigger)
+        let mut cached = {
+            let mut guard = self.cache();
+            self.schedule(&mut guard, &sharing);
+            guard.nodes.clone()
         };
-        if should_refresh {
-            self.spawn_refresh();
-        }
         for node in &mut cached {
             if node.online && !node.is_self && node.rtt_ms.is_none() {
                 node.rtt_ms = crate::tailnet_dispatch::telemetry::rtt_ms(&peer_cache_key(node));
@@ -511,6 +557,9 @@ impl FleetPeersBackend for TailscalePeersBackend {
         cached
     }
 }
+
+#[cfg(test)]
+mod refresh_tests;
 
 #[cfg(test)]
 mod localapi_tests {
@@ -547,6 +596,56 @@ mod localapi_tests {
         // Fresh snapshot without derp-peer replaces and prunes the old entry.
         TailscalePeersBackend::record_peer_relay_state(&[by("lan-peer").clone()]);
         assert!(!TailscalePeersBackend::is_peer_derp_relayed("derp-peer.tail.ts.net"));
+    }
+
+    #[test]
+    fn tailscale_address_changes_while_an_optional_model_probe_is_blocked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        const OLD_IP: &str = "100.64.0.1";
+        const NEW_IP: &str = "100.64.0.2";
+        let (started, first_probe) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let changed = Arc::new(AtomicBool::new(false));
+        let updated = changed.clone();
+        let backend = TailscalePeersBackend::with_full_probe_config(
+            Duration::from_millis(100),
+            Arc::new(move || {
+                let ip = if updated.load(Ordering::SeqCst) { NEW_IP } else { OLD_IP };
+                Some(serde_json::json!({"Peer":{"p":{"HostName":"desk","Online":true,"TailscaleIPs":[ip]}}})
+                    .to_string().into_bytes())
+            }),
+            Arc::new(|| true),
+            vec![LocalLlmPortSpec { kind: "ollama", port: 11434 }],
+            Arc::new(move |ip, _| {
+                if ip == OLD_IP {
+                    started.send(()).unwrap();
+                    wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                true
+            }),
+        );
+        backend.trigger_refresh();
+        first_probe.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(backend.list_peers()[0].ip.as_deref(), Some(OLD_IP));
+        changed.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(2);
+        while backend.list_peers()[0].ip.as_deref() != Some(NEW_IP) {
+            assert!(Instant::now() < until, "address refresh waited for optional probe");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(backend.list_peers()[0].local_llms.is_empty());
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(model) = backend.list_peers()[0].local_llms.first() {
+                assert_eq!(model.endpoint, format!("http://{NEW_IP}:11434"));
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

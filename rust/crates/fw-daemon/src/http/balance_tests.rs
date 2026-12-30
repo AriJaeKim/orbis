@@ -513,16 +513,13 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);
     let header = auth(&format!("Bearer {TOKEN}"));
     assert_eq!(send(&get("/v1/peers", "")).0, 401);
-    let (status, result) = send(&post(
-        "/v1/auth/login",
-        "",
-        br#"{"username":"owner","password":"test","scope":"peer"}"#,
-    ));
-    assert_eq!(status, 200, "{result}");
-    let peer = auth(&format!(
-        "Peer {}",
-        result["peer_session"].as_str().unwrap()
-    ));
+    let login = || {
+        let body = br#"{"username":"owner","password":"test","scope":"peer"}"#;
+        let (status, result) = send(&post("/v1/auth/login", "", body));
+        assert_eq!(status, 200, "{result}");
+        auth(&format!("Peer {}", result["peer_session"].as_str().unwrap()))
+    };
+    let peer = login();
     assert_eq!(send(&get("/v1/peers", &peer)).0, 401);
     for scope in ["t3_resume", "t3_auto", "t3_mirror", "t3_drain", "t3_forget"] {
         let path = format!("/v1/peers?scope={scope}");
@@ -592,25 +589,29 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(report["agents"].as_array().unwrap().len(), 1);
     assert_eq!(report["agents"][0]["id"], "del_peer");
     assert!(!report.to_string().contains("Summarize"));
+    assert!(report.get("agents_unchanged").is_none());
+    let full: crate::workload_balancer::linked::Report = serde_json::from_value(report).unwrap();
+    let tag = full.agents_tag();
+    let poll = |session: &str| send(&get("/v1/peers?scope=local", &format!("{session}If-None-Match: {tag}\r\n"))).1;
+    let compact = poll(&peer);
+    assert_eq!(compact["agents"], json!([]));
+    assert_eq!(compact["agents_unchanged"], tag);
+    assert_eq!(compact["capacity"]["active_heavy_jobs"], 1);
     let result_path = "/v1/peers?scope=result&id=del_peer";
     assert_eq!(send(&get(result_path, &header)).0, 403);
     assert_eq!(
         send(&get("/v1/peers?scope=result&id=private", &peer)).0,
         404
     );
-    let (_, login) = send(&post(
-        "/v1/auth/login",
-        "",
-        br#"{"username":"owner","password":"test","scope":"peer"}"#,
-    ));
-    let other = auth(&format!("Peer {}", login["peer_session"].as_str().unwrap()));
+    let other = login();
     assert_eq!(send(&get(result_path, &other)).0, 404);
     assert_eq!(
         send(&get("/v1/peers?scope=local", &other)).1["agents"],
         json!([])
     );
-    stub.finish_success("del_peer", "Answer from worker")
-        .unwrap();
+    assert!(poll(&other).get("agents_unchanged").is_none());
+    stub.finish_success("del_peer", "Answer from worker").unwrap();
+    assert_eq!(poll(&peer)["agents"][0]["state"], "completed");
     let (status, result) = send(&get(result_path, &peer));
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["delegate"]["state"], "completed");

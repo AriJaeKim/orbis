@@ -26,7 +26,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 mod transfer;
@@ -151,8 +151,20 @@ struct Seen {
     status: Code,
 }
 
+// Keep polling the peer during the cooldown. Its Main selection may change
+// without changing its advertised role or copy, so retry even an identical pair.
+const REJECTED_PUSH_RETRY: Duration = Duration::from_secs(60);
+
+struct RejectedPush {
+    endpoint: PeerEndpoint,
+    digest: String,
+    remote_tag: String,
+    retry_at: Instant,
+}
+
 #[derive(Default)]
 struct Live {
+    rejected_pushes: BTreeMap<String, RejectedPush>,
     peers: BTreeMap<String, Seen>,
     /// Cached verified `(ETag, Wire)` per peer for `If-None-Match` / `304 Not Modified`.
     peer_etags: BTreeMap<String, (String, Wire)>,

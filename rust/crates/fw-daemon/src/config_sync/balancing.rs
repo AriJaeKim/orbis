@@ -27,6 +27,7 @@ impl WorkloadBalancer {
         let mut live = locked(&sync.live);
         live.peers.remove(name);
         live.peer_etags.remove(name);
+        live.rejected_pushes.remove(name);
         Ok(())
     }
 
