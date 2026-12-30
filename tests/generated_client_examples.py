@@ -15,6 +15,8 @@ for (const op of ["getThreadsIdProfile", "patchThreadsIdProfile", "getThreadsIdH
 }
 if (route("postThreadsIdLifecycleEvaluate", "t3:abc") !== "/v1/threads/t3%3Aabc/lifecycle/evaluate")
     throw new Error("lifecycle evaluate t3 key encoding");
+if (route("postThreadsIdContext", "t3:abc") !== "/v1/threads/t3%3Aabc/context")
+    throw new Error("context thread encoding");
 if (routes.postThreadsIdClear !== "/v1/threads/{id}/clear")
     throw new Error("missing postThreadsIdClear route");
 if (route("postThreadsIdClear", "thr-1") !== "/v1/threads/thr-1/clear")

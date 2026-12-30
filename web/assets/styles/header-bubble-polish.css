@@ -5,6 +5,18 @@
    - Prevent mobile composer Auto/Mic/Send collision & Right Drawer footer clip
    ============================================================================ */
 
+#threadContextActions:not([hidden]) {
+  display: flex;
+  flex: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--gem-line, rgba(127,127,127,.2));
+}
+#threadContextStatus { color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
+#threadContextActions button:disabled { opacity: .55; cursor: wait; }
+
 /* 1. Docked Chat Header — Clean 3-zone hierarchy */
 #orchPage.is-docked-main .orch-top {
   display: flex !important;

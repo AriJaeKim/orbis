@@ -1,6 +1,9 @@
 //! Profile reads never create state. All edits share the existing sessions writer lock.
 #![forbid(unsafe_code)]
 
+mod pending_t3;
+
+pub(crate) use pending_t3::PendingT3Context;
 use super::{StoreError, ThreadKey, ThreadStore, model::SESSIONS_DIR, parse_strict_record};
 use crate::{context_policy::ContextPolicy, storage};
 use chrono::{DateTime, Utc};
@@ -43,6 +46,11 @@ pub struct ThreadProfile {
     pub bindings: ThreadBindings,
     pub runtime: ThreadRuntime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_t3_context: Option<PendingT3Context>,
+    /// Run that began the current clean T3 context. Later replies are exportable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) t3_reset_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) projection: Option<Projection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     projection_user: Option<String>,
@@ -58,9 +66,19 @@ impl ThreadProfile {
             overrides: ThreadOverrides::default(),
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
+            pending_t3_context: None,
+            t3_reset_run: None,
             projection: None,
             projection_user: None,
         }
+    }
+
+    /// The context saved in this bookmark may already have been cleared.
+    pub(crate) fn may_have_reset(&self, sha: Option<&str>) -> bool {
+        self.pending_t3_context.as_ref().is_some_and(|p| {
+            (p.bookmark_sha256.is_none() || p.deferred_summary.is_some())
+                && p.prior_bookmark_sha256.as_deref() == sha
+        })
     }
 
     fn has_threshold_overrides(&self) -> bool {
@@ -560,16 +578,20 @@ impl ThreadStore {
                     return None;
                 }
                 let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
-                (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
+                (on_disk.bookmark.content_sha256 == sha && !on_disk.is_context_reset())
+                    .then(|| (bm_at, sha.to_owned()))
             });
             if reused_snapshot.is_none() {
-                // A saved or clear-produced bookmark outranks a generated snapshot, which
-                // never replaces it. Its read-back at this time is the compaction receipt.
+                // Preserve a real handoff even outside the reuse window. A clean
+                // boundary contains no context and cannot serve as a snapshot.
                 reused_snapshot = self
                     .load_bookmark_locked(&key)
                     .ok()
                     .flatten()
-                    .filter(|v| v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact)
+                    .filter(|v| {
+                        v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact
+                            && !v.is_context_reset()
+                    })
                     .map(|v| (now, v.bookmark.content_sha256));
             }
             if reused_snapshot.is_none() {

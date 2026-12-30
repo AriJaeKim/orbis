@@ -18,6 +18,7 @@ mod effort_tests;
 mod delegate_pages;
 mod thread_summary;
 mod bookmark;
+mod context;
 mod profile;
 
 #[cfg(test)]
@@ -120,6 +121,9 @@ pub(super) fn respond_session(
         }
         (Resource::ThreadLifecycle(id), "POST") => profile::evaluate(svc, id, head),
         (Resource::ThreadRestore(id), "POST") => bookmark::respond_restore(svc, id, head, now),
+        (Resource::ThreadContext(id), "POST") => {
+            context::respond(svc, live, id, head, auto_policy, now)
+        }
         (Resource::ThreadClear(id), "POST") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");

@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 use crate::daemon_client::{
-    encode_json_body, request_object_client_with, valid_resource_id, DaemonClientError,
+    encode_json_body, request_object_client_deadline, request_object_client_with, valid_resource_id, DaemonClientError,
     DaemonErrorCode, DaemonNextAction, LocalApi, THREADS_ROUTE,
 };
 
@@ -21,6 +21,19 @@ pub(crate) fn allowlisted_code(
 ) -> Option<(&'static str, DaemonNextAction, &'static str)> {
     use DaemonNextAction::{CheckStatus, Configure, Wait};
     let known = match raw {
+        "thread_archived" => ("thread_archived", CheckStatus, "This thread is archived."),
+        "no_handoff_source" => ("no_handoff_source", CheckStatus, "No completed reply to restore."),
+        "context_already_empty" => ("context_already_empty", CheckStatus, "Context is already empty."),
+        "t3_context_queued" => ("t3_context_queued", Wait, "Fresh turn queued. Check T3 before retrying."),
+        "t3_context_unconfirmed" => ("t3_context_unconfirmed", CheckStatus, "Check T3 before retrying. The turn may have started."),
+        "t3_thread_not_found" => ("t3_thread_not_found", CheckStatus, "T3 thread not found."),
+        "t3_state_unavailable" => ("t3_state_unavailable", CheckStatus, "T3 thread state is unavailable."),
+        "t3_local_runtime_unavailable" => ("t3_local_runtime_unavailable", CheckStatus, "The local T3 runtime is unavailable."),
+        "t3_thread_not_sendable" => ("t3_thread_not_sendable", CheckStatus, "T3 cannot accept a turn on this thread."),
+        "t3_runtime_restricted" => ("t3_runtime_restricted", CheckStatus, "T3 blocked the requested runtime mode."),
+        "t3_send_unavailable" => ("t3_send_unavailable", Wait, "T3 is unavailable. Try again later."),
+        "bookmark_save_failed" => ("bookmark_save_failed", CheckStatus, "Could not save the thread bookmark."),
+        "t3_offline" => ("t3_offline", CheckStatus, "T3 is offline."),
         "invalid_effective_policy" => (
             "invalid_effective_policy",
             Configure,
@@ -88,10 +101,9 @@ pub(crate) fn allowlisted_code(
 }
 
 /// Validate and percent-encode a thread key (`orbis:<id>`, bare `<id>`, or `t3:<id>`).
-/// Rejects path traversal, percent escapes, control characters, and reserved names.
+/// Only a delegated T3 child ID can contain a literal %3A. Encode it once.
 pub(crate) fn encode_thread_key(raw: &str) -> Result<String, DaemonClientError> {
     if raw.is_empty()
-        || raw.contains('%')
         || raw.contains("..")
         || raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
@@ -101,13 +113,14 @@ pub(crate) fn encode_thread_key(raw: &str) -> Result<String, DaemonClientError> 
         if inner.is_empty()
             || inner.len() > MAX_T3_KEY_INNER_BYTES
             || !inner.as_bytes()[0].is_ascii_alphanumeric()
-            || !inner
+            || (inner.contains('%') && !inner.starts_with("thread:delegated-task:"))
+            || !inner.replace("%3A", ":")
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'-'))
         {
             return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
         }
-        return Ok(format!("t3%3A{}", inner.replace(':', "%3A")));
+        return Ok(format!("t3%3A{}", crate::mailbox_ipc::encode_t3_id(inner)));
     }
     let bare = raw.strip_prefix("orbis:").unwrap_or(raw);
     if !valid_resource_id(bare) {
@@ -189,6 +202,30 @@ pub fn save_thread_bookmark(
     let body = encode_object_body(payload, MAX_BOOKMARK_REQUEST_BYTES)?;
     let path = format!("{THREADS_ROUTE}/{encoded}/bookmark");
     request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
+}
+
+fn change_thread_context(api: &LocalApi, thread_key: &str, action: &str) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    if !matches!(action, "clear_context" | "clear_and_restore") {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let body = encode_json_body(&serde_json::json!({ "action": action }))?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/context");
+    // Cover local MCP session setup, delivery and cleanup for a fresh T3 turn.
+    let deadline = if thread_key.starts_with("t3:") {
+        std::time::Duration::from_secs(30)
+    } else {
+        crate::daemon_client::IO_DEADLINE
+    };
+    request_object_client_deadline(api, "POST", &path, Some(&body), true, deadline).map(Value::Object)
+}
+
+#[tauri::command]
+pub async fn daemon_change_thread_context(
+    thread_key: String,
+    action: String,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| change_thread_context(api, &thread_key, &action)).await
 }
 
 /// `POST /v1/threads/{id}/clear`
@@ -346,6 +383,8 @@ mod tests {
             "t3:..",
             "t3:a..b",
             "t3:a%3Ab",
+            "t3:thread:delegated-task:a%2Fb",
+            "t3:thread:delegated-task:a%253Ab",
             "t3:a/b",
             "t3:a\nb",
             "t3:_bad",
@@ -357,6 +396,23 @@ mod tests {
             validate_native_thread_id("t3:abc").unwrap_err().code,
             DaemonErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn context_actions_use_the_encoded_thread_key_and_reject_unknown_actions() {
+        for (key, encoded, action) in [
+            ("t3:mcp:1", "t3%3Amcp%3A1", "clear_and_restore"),
+            ("t3:thread:delegated-task:x%3A1", "t3%3Athread%3Adelegated-task%3Ax%253A1", "clear_context"),
+            ("main-console", "orbis%3Amain-console", "clear_context"),
+        ] {
+            let (port, h) = serve_once(http_reply("200 OK", r#"{"schema_version":1}"#));
+            change_thread_context(&api(port), key, action).unwrap();
+            let request = h.join().unwrap();
+            assert!(request.starts_with(&format!("POST /v1/threads/{encoded}/context HTTP/1.1\r\n")));
+            assert!(request.ends_with(&json!({"action": action}).to_string()));
+        }
+        assert_eq!(change_thread_context(&api(unused_port()), "a", "unknown").unwrap_err().code,
+            DaemonErrorCode::InvalidInput);
     }
 
     #[test]
@@ -436,6 +492,12 @@ mod tests {
     #[test]
     fn preserves_structured_http_status_and_allowlisted_error_codes() {
         for (status_line, status, code) in [
+            ("503 Unavailable", 503, "t3_state_unavailable"),
+            ("503 Unavailable", 503, "t3_local_runtime_unavailable"),
+            ("409 Conflict", 409, "t3_thread_not_sendable"),
+            ("403 Forbidden", 403, "t3_runtime_restricted"),
+            ("503 Unavailable", 503, "t3_send_unavailable"),
+            ("503 Unavailable", 503, "bookmark_save_failed"),
             ("409 Conflict", 409, "invalid_effective_policy"),
             ("409 Conflict", 409, "restore_already_in_flight"),
             ("409 Conflict", 409, "conflict"),

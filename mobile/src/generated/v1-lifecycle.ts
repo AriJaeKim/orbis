@@ -77,6 +77,17 @@ export type PreviewViewport = {
   width: number;
 };
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
+export type ThreadContextAction = "clear_and_restore" | "clear_context";
+export type ThreadContextRequest = {
+  action: ThreadContextAction;
+};
+export type ThreadContextResponse = {
+  action: ThreadContextAction;
+  bookmark_sha256?: string | null;
+  run_id?: string | null;
+  schema_version: number;
+  thread_key: string;
+};
 export type ThreadLifecycleCacheImpact = {
   cold_rebuild_tokens: number;
   prefix_bust_tokens: number;

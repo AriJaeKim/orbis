@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 313 paths / 400 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 314 paths / 401 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -347,6 +347,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/threads | `/v1/threads/{id}/archive` | POST |
 | /v1/threads | `/v1/threads/{id}/bookmark` | GET, POST |
 | /v1/threads | `/v1/threads/{id}/clear` | POST |
+| /v1/threads | `/v1/threads/{id}/context` | POST |
 | /v1/threads | `/v1/threads/{id}/handoff` | POST |
 | /v1/threads | `/v1/threads/{id}/health` | GET |
 | /v1/threads | `/v1/threads/{id}/interrupt` | POST |
@@ -940,7 +941,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
-- Tauri IPC registers 72 `#[tauri::command]` handlers across `daemon_start.rs` (1), `human_ipc.rs` (8), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (8), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
+- Tauri IPC registers 73 `#[tauri::command]` handlers across `daemon_start.rs` (1), `human_ipc.rs` (8), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (9), `mailbox_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.

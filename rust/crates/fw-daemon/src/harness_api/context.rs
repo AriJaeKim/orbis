@@ -624,7 +624,9 @@ fn assemble_for_provider_with_tail(
 fn retained_before_clear(
     thread: &ThreadRecord, post_clear_len: usize, recorded_web: bool,
 ) -> impl Iterator<Item = &crate::threads::ThreadMessage> {
-    thread.messages[..thread.messages.len() - post_clear_len].iter().filter(move |m| {
+    let earlier = &thread.messages[..thread.messages.len() - post_clear_len];
+    let start = earlier.iter().rposition(|m| m.is_context_reset()).map_or(0, |i| i + 1);
+    earlier[start..].iter().filter(move |m| {
         (pinned(m) || (recorded_web && m.role == "system")) && !m.is_handoff_snapshot()
     })
 }
@@ -781,17 +783,12 @@ mod volatile_tail_tests {
     #[test]
     fn ml_marker_in_volatile_tail_still_triggers_409_ml_provider_excluded() {
         let dir = crate::storage::tests::temp_root("harness-volatile-ml-guard");
-        let (_frozen, thread, sessions, service) =
-            setup(&dir, WorkspaceRoots::new(), None, "claude", "claude", "claude-opus-5-5");
+        let (_frozen, thread, sessions, service) = setup(&dir, WorkspaceRoots::new(), None, "claude", "claude", "claude-opus-5-5");
         let mem_files = MemoryFileStore::new(&dir);
         let slot = MemorySlot::ProjectShared { project_id: "demo".into() };
         save_obs(&mem_files, &slot, "Run qwen fine-tuning training loop with colab gpu weights");
-        let body = serde_json::json!({
-            "target": "claude", "model": "claude-opus-5-5",
-            "thread_id": thread.id, "prompt": "Summarize today's notes."
-        });
-        let resp = service
-            .prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions))
+        let body = serde_json::json!({"target": "claude", "model": "claude-opus-5-5", "thread_id": thread.id, "prompt": "Summarize today's notes."});
+        let resp = service.prepare_with_sessions(&serde_json::to_vec(&body).unwrap(), Some(&sessions))
             .expect_err("ML markers in volatile_tail must not bypass 409 ml_provider_excluded");
         assert_eq!(resp.status, 409);
         assert!(String::from_utf8_lossy(&resp.body).contains("ml_provider_excluded"));

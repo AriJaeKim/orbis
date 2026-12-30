@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { T3ThreadReader, type T3ThreadPage } from "../t3ThreadReader";
 import { parseT3Page, T3ThreadTranscript } from "./T3ThreadTranscript";
+
+vi.mock("./context-lifecycle/lifecycleClient", () => ({ changeThreadContext: vi.fn(async () => {}), formatLifecycleError: String }));
 
 afterEach(cleanup);
 
@@ -42,4 +44,15 @@ it("loads earlier messages on demand", async () => {
 it("rejects a malformed page", () => {
   expect(() => parseT3Page({ messages: [{ message_id: 1 }] })).toThrow();
   expect(() => parseT3Page({})).toThrow();
+});
+
+it("refreshes the selected transcript on a successful fresh turn", async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page("before")).mockResolvedValueOnce(page("after"));
+  const reader = new T3ThreadReader(fetch);
+  render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  await screen.findByText(/before/);
+  fireEvent.click(screen.getByRole("button", { name: "Clear & Restore" }));
+  expect(await screen.findByText(/after/)).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1][0]).toBe("a");
 });

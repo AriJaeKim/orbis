@@ -14,6 +14,7 @@ use std::{path::Path, time::Duration};
 
 pub(crate) mod cache;
 mod cli;
+pub(crate) mod context;
 use cli::{client, run};
 pub(crate) mod history;
 mod journal;
@@ -46,6 +47,41 @@ const CLI_POLL: Duration = Duration::from_millis(40);
 const RUNTIME_BYTES: usize = 8192;
 pub(crate) const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL";
+
+/// Minimum accepted integer epoch-millisecond timestamp (`1e11` ms, ~1973-03-03).
+/// Rejects smaller integers (such as Unix seconds) fail-closed so seconds are
+/// never misread as milliseconds.
+const MIN_EPOCH_MS: i64 = 100_000_000_000;
+
+fn parse_json_timestamp_ms(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return epoch_ms(n);
+    }
+    parse_str_timestamp_ms(val.as_str()?.trim())
+}
+
+fn parse_sql_timestamp_ms(val: &rusqlite::types::Value) -> Option<i64> {
+    use rusqlite::types::Value as SqlValue;
+    match val {
+        SqlValue::Integer(n) => epoch_ms(*n),
+        SqlValue::Text(s) => parse_str_timestamp_ms(s.trim()),
+        _ => None,
+    }
+}
+
+fn parse_str_timestamp_ms(raw: &str) -> Option<i64> {
+    if raw.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| raw.parse::<i64>().ok().and_then(epoch_ms))
+}
+
+fn epoch_ms(n: i64) -> Option<i64> {
+    (n >= MIN_EPOCH_MS).then_some(n)
+}
 
 pub(crate) fn valid(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES

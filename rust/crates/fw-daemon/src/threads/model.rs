@@ -241,6 +241,18 @@ pub struct ThreadRecord {
 
 impl ThreadRecord {
     pub(crate) fn post_clear_messages(&self) -> (&[ThreadMessage], bool) {
+        let (history, active) = self.history_from_boundary();
+        Self::without_reset(history, active)
+    }
+
+    pub(super) fn without_reset(history: &[ThreadMessage], active: bool) -> (&[ThreadMessage], bool) {
+        if active && history[0].is_context_reset() {
+            return (&history[1..], false);
+        }
+        (history, active)
+    }
+
+    pub(super) fn history_from_boundary(&self) -> (&[ThreadMessage], bool) {
         match self.clear_events.last() {
             Some(clear) => match self
                 .messages

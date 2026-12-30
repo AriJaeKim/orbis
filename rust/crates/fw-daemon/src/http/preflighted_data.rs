@@ -70,7 +70,7 @@ pub(super) fn respond(
             | Resource::ThreadProfile(_)
             | Resource::ThreadBookmark(_)
             | Resource::ThreadLifecycle(_)
-            | Resource::ThreadRestore(_)
+            | Resource::ThreadRestore(_) | Resource::ThreadContext(_)
             | Resource::ThreadMessages(_)
             | Resource::ThreadHandoff(_)
             | Resource::ImportHandoff

@@ -56,6 +56,25 @@ fn source(
 }
 
 #[test]
+fn context_actions_overflowing_fallback_cannot_replace_history_with_a_reset() {
+    let dir = crate::storage::tests::TempDir::new("fallback-reset");
+    let (source, save) = source(&dir, 4096);
+    save(&crate::threads::ThreadRecord::reset_marker());
+    let mut req = request();
+    req.provider = "codex".into();
+    req.model = Some("gpt-6.3-astra".into());
+    req.history = vec![ChatMessage::assistant("after reset ".repeat(2000))];
+    let before = req.history.clone();
+    assert_eq!(source.prepare(&mut req, &mut context(true).policy),
+        Err(PromptError::Unavailable("fallback_context_unavailable".into())));
+    assert_eq!(req.history, before);
+    save("new progress");
+    source.prepare(&mut req, &mut context(true).policy).unwrap();
+    assert_eq!(req.history.len(), 1);
+    assert!(req.history[0].verified_handoff && req.history[0].content.contains("new progress"));
+}
+
+#[test]
 fn auto_fallback_rebuilds_short_history_and_upgrades_legacy_claude_for_ml() {
     let dir = crate::storage::tests::TempDir::new("smaller-fallback");
     let (source, save) = source(&dir, 4096);

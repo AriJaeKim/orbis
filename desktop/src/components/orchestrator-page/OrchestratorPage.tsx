@@ -1,6 +1,7 @@
 import { ChatTarget } from "../live-chat/ChatTarget";
 import { PromptInput, attachmentEvents } from "./PromptInput";
 import { usePromptQueue } from "./usePromptQueue";
+import { ThreadContextActions } from "../context-lifecycle/ThreadContextActions";
 import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
 import { useThreadEffort } from "./useThreadEffort";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
@@ -93,6 +94,7 @@ export interface OrchestratorPageViewProps {
   sideChats?: readonly SideChatItem[];
   /** The computer that runs the open thread. */
   hostName?: string | null;
+  contextThreadId?: string;
   activeSideChatId?: string | null;
   onSelectSideChat?: (id: string, item: SideChatItem) => void;
   onInspectSubagents?: () => void;
@@ -182,6 +184,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         {output.toolbar}
         {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} customLayout={p.customLayout} className="orch-density-toggle" />}
       </header>
+      {p.contextThreadId && <ThreadContextActions key={p.contextThreadId} threadId={p.contextThreadId}
+        disabled={p.sending || p.readOnly} />}
       {p.threadPills && p.threadPills.length > 0 && (
         <div className="orch-thread-strip" role="tablist" aria-label="Chat threads">
           {p.threadPills.map((pill) => {
@@ -452,21 +456,16 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       layout={pageLayout(props.viewportWidthPx ?? width)}
       state={props.state}
       route={route} target={thread}
+      contextThreadId={thread?.id === target ? thread?.id : undefined}
       modelPinned={thread?.model !== "auto"}
       effortLevels={effort.levels}
       changeRoute={id ? patch => effort.saves && patch.effort !== undefined ? effort.pick(patch.effort)
         : setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
-      entries={props.entries}
-      draft={composer.draft}
+      entries={props.entries} draft={composer.draft}
       files={composer.files} onFilesChange={composer.onFilesChange}
-      clarify={clarify}
-      delegateMode={mode}
-      delegateStreams={streams}
-      readOnly={readOnly}
-      sending={composer.sending}
-      notice={composer.notice}
-      resume={composer.resume}
-      failure={composer.failure}
+      clarify={clarify} delegateMode={mode} delegateStreams={streams}
+      readOnly={readOnly} sending={composer.sending}
+      notice={composer.notice} resume={composer.resume} failure={composer.failure}
       error={composer.error ?? effort.error ?? syncError}
       threadPills={props.threadPills}
       onSelectThread={props.onSelectThread}

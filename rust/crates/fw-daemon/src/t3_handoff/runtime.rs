@@ -364,8 +364,8 @@ pub(super) fn drain_local(
         }
     };
     let c = &r.checkpoint;
+    let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
     let staged = if !r.stopping || r.snapshot_pending {
-        let dir = live.bridge_userdata.as_deref().ok_or(NO_T3)?;
         let mut last = transfer::checkpoint(root, dir, &c.source_node, &c.source_thread_id)
             .or_else(|| transfer::stopped(dir, &c.source_thread_id).then(|| c.clone()))
             .ok_or(INVALID)?;
@@ -391,7 +391,7 @@ pub(super) fn drain_local(
     // An archived projection only has the cached snapshot. Refresh after stop
     // on every release attempt, including retries of an already staged drain.
     let mut last = staged.checkpoint.clone();
-    transfer::prefer_bookmark(root, &mut last).ok_or(UNAVAILABLE)?;
+    transfer::prefer_bookmark(root, dir, &mut last).ok_or(UNAVAILABLE)?;
     last.sanitize()?;
     check_budget()?;
     update(root, |rows| {

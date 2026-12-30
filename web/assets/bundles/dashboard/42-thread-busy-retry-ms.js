@@ -18,6 +18,8 @@
         try {
           const rows = Array.from(document.querySelectorAll("#orchStream .orch-entry"));
           const turns = [];
+          // Keep JSON valid when an emoji straddles the UTF-16 history limit.
+          const preview = text => text.slice(0, 1400).replace(/[\uD800-\uDBFF]$/, "");
           for (const el of rows) {
             if (el.querySelector(".orch-send-state button")) continue;
             // Only real turns go back to the model: system rows (failure/stop notes) never do.
@@ -26,12 +28,12 @@
             const raw = (el.dataset && el.dataset.rawMessage) || el.querySelector(".fw-md")?.textContent || "";
             const txt = String(raw).trim();
             if (!txt) continue;
-            turns.push({ role: k, content: txt.slice(0, 1400) });
+            turns.push({ role: k, content: preview(txt) });
           }
           const current = String(prompt || "").trim();
           const shown = submitOpts?.displayText ?? current;
           const last = turns.at(-1);
-          if (last?.role === "user" && last.content === shown.slice(0, 1400)) {
+          if (last?.role === "user" && last.content === preview(shown)) {
             turns.pop();
           }
           return turns.slice(-10);
@@ -44,14 +46,21 @@
       const outboundPrompt = window.fwComplexTechSpecFirst
         ? window.fwComplexTechSpecFirst.applyPrefix(prompt, activeMode)
         : prompt;
-      const promptThreadId = submitOpts?.livePrompt && replyThreadId ? replyThreadId : "";
+      let promptThreadId = submitOpts?.livePrompt && replyThreadId ? replyThreadId : "";
+      // Orbit reuses the visible transcript. The daemon needs its native ID to apply clear boundaries.
+      if (fromOrbit && !promptThreadId && !project?.mainThreadId && ownsView()) {
+        const id = String(replyThreadId || "").replace(/^orbis:/, "");
+        if (!/^(?:adhoc_|t3del_|subs-console$)/.test(id) && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) {
+          promptThreadId = id;
+        }
+      }
       const savingEffort = window.fwThreadMainModel?.pendingEffort?.(promptThreadId);
       if (savingEffort) await savingEffort;
       const threadEffort = !project?.mainThreadId && window.fwThreadMainModel?.promptEffort?.(promptThreadId, sel.effort)
         || { effort: sel.effort, saved: false };
       const promptPayload = {
           prompt_id: activePromptId,
-          ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
+          ...(promptThreadId ? { thread_id: promptThreadId } : {}),
           prompt: outboundPrompt,
           history: historyPayload,
           provider: (() => {
@@ -182,6 +191,7 @@
         const reason = await saveNewThread();
         if (reason) return { ok: false, error: reason };
       }
+      if (!promptPayload.thread_id) delete promptPayload.history;
       if (liveTurn) {
         const { provider, model, effort } = promptPayload;
         liveTurn.sentTarget = { provider, model, effort: effort === "Auto" ? "" : effort };

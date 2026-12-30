@@ -348,7 +348,6 @@ export type ThreadToolResult = {
   tool_call_id?: string | null;
   verdict?: string | null;
 };
-
 export type V1Queries = {
   getAnalyticsDigestWeekly: { end_day?: number; };
   getAnalyticsExport: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; format?: "json" | "csv"; gzip?: boolean; };
@@ -393,11 +392,10 @@ function t3Id(id: string, message = false) {
   return encodeURIComponent(id);
 }
 function threadKey(id: string) {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
-
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
@@ -479,6 +477,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async postThreadsIdClear<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdClear, id)); },
+    async postThreadsIdContext<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdContext.replace("{id}", threadKey(id))); },
     async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {

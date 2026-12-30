@@ -362,6 +362,7 @@ mod auto_mode_tests {
 
     mod saved_route_policy_tests {
         include!("saved_route_policy_tests.rs");
+        include!("context_reset_tests.rs");
     }
 
     mod saved_route_tests {

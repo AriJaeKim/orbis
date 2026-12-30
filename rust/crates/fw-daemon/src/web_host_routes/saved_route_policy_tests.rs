@@ -399,13 +399,17 @@ fn cleared_chat(manual: bool) -> (ThreadStore, String) {
 }
 
 fn browser_history(store: ThreadStore, history: Value) -> Vec<ChatMessage> {
+    let body = json!({"thread_id":"chat", "provider":"auto", "log_in_thread":true,
+        "prompt":"Continue", "history":history});
+    prompt_history(store, body)
+}
+
+fn prompt_history(store: ThreadStore, body: Value) -> Vec<ChatMessage> {
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::new(Mutex::new(store)))
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let body = json!({"thread_id":"chat", "provider":"auto", "log_in_thread":true,
-        "prompt":"Continue", "history":history});
     let response = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {

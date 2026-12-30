@@ -28,7 +28,7 @@ pub(crate) fn packet_has_ml(text: &str, clean_snapshot: Option<&str>) -> bool {
     }
 }
 
-fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
     use fw_hooks::handoff_snapshot::MARKER;
     let header = text.strip_prefix(MARKER)?.strip_prefix(concat!(
         "\n# Handoff snapshot\n\n",

@@ -108,7 +108,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
-            None => return error(409, "thread_prompt_already_running"),
+            None => {
+                let restoring = config.prompt_threads.as_ref()
+                    .and_then(|store| store.lock().ok())
+                    .is_some_and(|store| store.has_active_thread_restore_lock(id).unwrap_or(false));
+                return error(409, if restoring { "restore_already_in_flight" } else { "thread_prompt_already_running" });
+            }
         },
         None => {
             if let Some(config) = config {

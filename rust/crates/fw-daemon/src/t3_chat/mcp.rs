@@ -213,6 +213,14 @@ fn parse_send_receipt(
         text = wire::parse(only["text"].as_str()?.as_bytes())?;
         &text
     };
+    checked_receipt(data, thread, delivery_allowed)
+}
+
+pub(super) fn checked_receipt(
+    data: &Value,
+    thread: &str,
+    delivery_allowed: impl FnOnce(&str) -> bool,
+) -> Option<Value> {
     if data["threadId"].as_str()? != thread {
         return None;
     }

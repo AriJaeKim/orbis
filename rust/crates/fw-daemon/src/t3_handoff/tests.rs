@@ -400,7 +400,7 @@ fn bookmark_checkpoint_survives_fenced_launch_retry() {
     let target = ThreadKey::parse("t3:continued").unwrap();
     let input: ThreadBookmarkSaveRequest = serde_json::from_value(serde_json::json!({"summary":"Review embeddings"})).unwrap();
     let v = store.save_bookmark(&source, input.into(), chrono::Utc::now()).unwrap();
-    crate::t3_chat::transfer::prefer_bookmark(root, &mut grant.checkpoint).unwrap();
+    crate::t3_chat::transfer::prefer_bookmark(root, root, &mut grant.checkpoint).unwrap();
     let sha = v.bookmark.content_sha256;
     assert_eq!(grant.checkpoint.handoff_summary, "Review embeddings");
     persist(root, grant.clone());

@@ -99,6 +99,7 @@ pub(super) enum Resource<'a> {
     ThreadBookmark(&'a str),
     ThreadLifecycle(&'a str),
     ThreadRestore(&'a str),
+    ThreadContext(&'a str),
     ThreadHandoff(&'a str),
     ImportHandoff,
     ThreadArchive(&'a str),

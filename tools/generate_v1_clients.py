@@ -95,7 +95,7 @@ HOOK_DOCTOR_TYPES = {
 }
 
 POOL_TYPES = {
-    "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
+    "ElasticPoolsReason", "EngineLimits", "EngineSettings", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
     "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "RefillMode", "SlotRefill",
 }
 
@@ -154,7 +154,7 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
+        elif name.startswith(("ThreadLifecycle", "ThreadContext", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",
@@ -276,7 +276,7 @@ def route_helpers(typescript):
   return encodeURIComponent(id);
 }
 """ + thread_key + """ {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
@@ -324,7 +324,7 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
-      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate || path === V1_ROUTES.postThreadsIdContext)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
@@ -361,7 +361,7 @@ const bind = (path: string, id: string, project = false): string => {
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
 """
-    threads += "\nexport type V1Queries = {\n" + "".join(
+    threads += "export type V1Queries = {\n" + "".join(
         f"  {name}: {value};\n" for name, value in queries.items()
     ) + "};\n"
     def client_header(name, params=""):
@@ -370,7 +370,7 @@ export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{p
   return {{
 """
     bind = ", bind: (path: string, id: string) => string"
-    threads += route_helpers(True) + "\n" + client_header("thread", bind)
+    threads += route_helpers(True) + client_header("thread", bind)
     onboarding += "\n" + client_header("onboarding")
     backlog += "\n" + client_header("backlog", bind)
     authoring = HEADER + client_header("authoring", ",\n  bind: (path: string, id: string, project?: boolean) => string")
@@ -398,7 +398,7 @@ export function scheduleClient(
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
         profile = path in {f"/v1/threads/{{id}}/{leaf}" for leaf in (
-            "profile", "health", "bookmark", "restore", "lifecycle/evaluate")}
+            "profile", "health", "bookmark", "restore", "context", "lifecycle/evaluate")}
         if "{id}" in path:
             if profile:
                 target += '.replace("{id}", threadKey(id))'
