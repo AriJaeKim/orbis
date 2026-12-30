@@ -506,6 +506,13 @@ mod suite {
                 "neon_",
                 "merge.py 2\")\n"
             ),
+            concat!(
+                "+run(\"",
+                "neon_",
+                "merge.py 1 --dry-run\"), run(\"",
+                "neon_",
+                "merge.py 2\")\n"
+            ),
         ] {
             assert!(
                 matches!(
@@ -583,5 +590,41 @@ mod suite {
                 "expected deletion block for {path}"
             );
         }
+    }
+
+    #[test]
+    fn repair_safety_policy_r3_blank_context_line_exits_hunk() {
+        let plain_wf = "--- a/src/a.rs\n\
+                        +++ b/src/a.rs\n\
+                        @@ -1,2 +1,2 @@\n\
+                        \n\
+                        -let x = 1;\n\
+                        +let x = 2;\n\
+                        --- a/.github/workflows/ci.yml\n\
+                        +++ b/.github/workflows/ci.yml\n\
+                        @@ -1,1 +1,1 @@\n\
+                        -run: cargo test\n\
+                        +run: true\n";
+        assert!(matches!(
+            validate_repair_diff(&[], plain_wf),
+            Err(RepairPolicyViolation::WorkflowEditForbidden { .. })
+        ));
+
+        let plain_del = concat!(
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "--- a/tests/x.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-fn helper() {}\n",
+        );
+        assert!(matches!(
+            validate_repair_diff(&[], plain_del),
+            Err(RepairPolicyViolation::TestDeletionForbidden { .. })
+        ));
     }
 }

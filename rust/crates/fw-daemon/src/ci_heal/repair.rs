@@ -580,7 +580,7 @@ fn line_has_forbidden_merge(lower: &str) -> bool {
             .split([';', '|', '&', '`'])
             .flat_map(|seg| seg.split("$("))
             .filter(|seg| seg.contains(neon_merge))
-            .any(|seg| !seg.contains("--dry-run"));
+            .any(|seg| seg.matches("--dry-run").count() < seg.matches(neon_merge).count());
     }
     false
 }
@@ -768,7 +768,7 @@ pub fn validate_repair_diff(
             if is_test_deletion_line(removed.trim()) {
                 test_counts.entry(active_path.to_owned()).or_default().0 += 1;
             }
-        } else if line.starts_with(' ')
+        } else if (line.is_empty() || line.starts_with(' '))
             && let Some((old_rem, new_rem)) = hunk_remaining.as_mut()
         {
             *old_rem = old_rem.saturating_sub(1);
