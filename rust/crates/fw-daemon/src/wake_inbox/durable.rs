@@ -98,12 +98,13 @@ impl Disk {
         if let Some(bytes) = mailbox_bytes {
             storage::atomic_private(&self.mailbox_path(), &bytes)?;
         }
-        if previous.account != current.account || previous.last_batch != current.last_batch {
+        let dispatch_changed = previous.account_dispatch != current.account_dispatch;
+        if dispatch_changed || previous.account != current.account || previous.last_batch != current.last_batch {
             // Never gate a completion on compacting already-acknowledged account
             // history. New batches and acknowledgements still require a receipt.
             let pending = |rows: &[(u64, bool)]| rows.iter()
                 .filter_map(|&(seq, applied)| (!applied).then_some(seq)).collect::<Vec<_>>();
-            let required = previous.last_batch != current.last_batch
+            let required = dispatch_changed || previous.last_batch != current.last_batch
                 || pending(&previous.account) != pending(&current.account);
             let save = || {
                 if !previous.account_available {
@@ -141,6 +142,7 @@ impl Disk {
 struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
+    account_dispatch: Vec<(u64, super::AccountDispatch)>,
     last_batch: Option<String>,
     mailbox_discarded_through: u64,
     /// Sequence, state and whether delivery stopped: all that changes after insertion.
@@ -166,6 +168,9 @@ impl Sidecars {
         Self {
             pr: keys(durable_pr),
             account: keys(account::is_account),
+            account_dispatch: state.events.iter().filter_map(|row| {
+                row.account_dispatch.clone().map(|dispatch| (row.event.sequence, dispatch))
+            }).collect(),
             last_batch: state.last_account_batch.clone(),
             mailbox_discarded_through: state.mailbox_discarded_through,
             mailbox: state.messages.iter().map(|m| (m.seq, m.state, m.delivery_stopped)).collect(),
@@ -645,17 +650,26 @@ pub(super) fn is_durable(row: &RetainedEvent) -> bool {
     !row.completed_batch_runs.is_empty() || durable_pr(row) || account::is_account(row)
 }
 
-/// Count backwards so the newest pending events in each sidecar survive.
+/// Reservations count against the cap regardless of their age.
+pub(super) fn account_slots(events: &VecDeque<RetainedEvent>) -> usize {
+    let reserved = events.iter().filter(|row| {
+        !row.applied_to_prompt && account::is_account(row) && row.account_dispatch.is_some()
+    }).count();
+    MAX_PENDING_ACCOUNT_EVENTS.saturating_sub(reserved)
+}
+
+/// Keep the newest unreserved posts in the remaining slots.
 pub(super) fn pending_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
     let mut pr = 0;
+    let slots = account_slots(events);
     let mut accounts = 0;
     events.iter().rev().filter(|row| !row.applied_to_prompt).filter_map(|row| {
         let excess = if nonterminal_pr(row) {
             pr += 1;
             pr > MAX_PENDING_PR_EVENTS
-        } else if account::is_account(row) {
+        } else if account::is_account(row) && row.account_dispatch.is_none() {
             accounts += 1;
-            accounts > MAX_PENDING_ACCOUNT_EVENTS
+            accounts > slots
         } else {
             false
         };

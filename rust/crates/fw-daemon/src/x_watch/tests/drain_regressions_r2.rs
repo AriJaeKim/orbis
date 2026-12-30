@@ -189,6 +189,7 @@ fn drain_claim_and_thread_read_failure_maintain_acyclic_lock_order() {
         .with_prompt_threads(Arc::clone(&store))
         .with_prompt_wake_inbox(Arc::clone(&inbox));
     let ctx = DrainContext {
+        delegation: None,
         web: web.clone(),
         fw_dir: None,
         auto_policy: None,
@@ -427,7 +428,7 @@ fn auto_routing_detects_older_ml_account_watch_behind_newer_delegate_completions
     assert!(
         inbox.has_pending_ml_account_watch(
             "auto-interleaved",
-            crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
+            "auto", None, true,
         ),
         "older ML account_watch_item ahead of newer delegate completions must set touches_ml"
     );
@@ -462,7 +463,7 @@ fn auto_routing_detects_older_ml_account_watch_behind_newer_delegate_completions
     assert!(
         !inbox.has_pending_ml_account_watch(
             "auto-older-delegates",
-            crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
+            "auto", None, true,
         ),
         "ML account_watch_item strictly beyond the 16 older delegate completions is outside this batch"
     );

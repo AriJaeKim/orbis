@@ -84,12 +84,13 @@ impl PromptDelegation<'_> {
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
         prompt_restore: Option<&(String, u64)>,
         prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
-        policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
+        policy: Option<&AutoPolicyStore>, review: Option<crate::auto_policy::RecordReview<'_>>,
+        now: DateTime<Utc>,
     ) -> Result<(crate::threads::DelegateRun, Option<crate::runner::CompletionEvent>), Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.
         let auto = input["target_node"] == "auto";
         let balance = BalanceContext {
-            live: self.live, prompt_fingerprint,
+            live: self.live, prompt_fingerprint, review,
             recorded: RecordedPrompt { history, restore: prompt_restore },
             authenticated: auto && self.balancer.is_some(), balancer: self.balancer.filter(|_| auto),
             telemetry: self.telemetry, portable: auto.then_some(crate::toggles::FleetCapability::Services),

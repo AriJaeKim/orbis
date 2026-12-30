@@ -4,6 +4,8 @@ use super::*;
 
 mod explicit;
 mod launch_gate;
+mod worker;
+pub(super) mod watch;
 pub(super) use explicit::{check_explicit, explicit_policy};
 pub(super) use launch_gate::{estop_dir, estopped};
 
@@ -57,7 +59,7 @@ pub(super) fn automatic_delegate<'a>(
     services: PromptServices<'_>,
     turn: &PromptTurn<'_>,
 ) -> Option<PromptRoute<'a>> {
-    if let Some(input) = worker_input(req, options, is_auto, state, services, turn) {
+    if let Some(input) = worker::worker_input(req, options, is_auto, state, services, turn) {
         return Some(PromptRoute::Worker(input));
     }
     if req.read_only != Some(true) {
@@ -70,76 +72,6 @@ pub(super) fn automatic_delegate<'a>(
         return Some(PromptRoute::ReadOnlyConsole(state));
     }
     Some(PromptRoute::Refused)
-}
-
-fn worker_input(
-    req: &PromptRequest,
-    options: &PromptOptions,
-    is_auto: bool,
-    state: Option<&ToggleState>,
-    services: PromptServices<'_>,
-    turn: &PromptTurn<'_>,
-) -> Option<Value> {
-    let state = state?;
-    let settings = state.auto_delegation.as_ref()?;
-    let parent = options.thread_id.as_deref()?;
-    let host = turn.delegation.as_ref()?;
-    if !settings.enabled
-        || (!settings.always_delegate && req.target_node.is_none())
-        || !is_auto
-        || options.delegate_mode == Some("off")
-        || services.config?.scheduled_turn
-        || req
-            .effort
-            .as_deref()
-            .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("auto"))
-        || req.core_id.is_some()
-        || !req.attachments.is_empty()
-        || req.permission_mode.is_some()
-        || req
-            .model
-            .as_deref()
-            .is_some_and(|m| !m.is_empty() && m != "auto")
-        || req
-            .resolved_model
-            .as_deref()
-            .is_some_and(|m| !m.is_empty() && m != "auto")
-    {
-        return None;
-    }
-    let store = services.auto_policy?;
-    let policy = store.load().ok()?;
-    // Read-only turns need the isolated text-only worker even at PR capacity.
-    // Normal chats fall back inline at either cap. All launches still go through admission.
-    if policy.auto_delegate_mode == crate::auto_policy::AutoDelegateMode::Off
-        || (req.read_only != Some(true) && host.at_pr_limit(&policy, state, services.now))
-    {
-        return None;
-    }
-    // Placement checks the whole outbound packet. If only older conversation
-    // triggers a guard, keep this chat inline instead of asking to delegate it.
-    // Never strip history or weaken a worker's launch checks.
-    if req.read_only != Some(true) && req.task_packet.is_none() && req.touched_paths.is_empty()
-        && let Some(history) = req.history.as_ref()
-    {
-        let protected = |text: &str| {
-            policy.classify_prompt(text, &[]).risk_level == crate::auto_policy::RiskLevel::High
-                || store.frozen_security_flags().requires_confirmation(text, &[]).unwrap_or(true)
-        };
-        if !protected(&req.prompt) && history.iter()
-            .filter_map(|item| item["content"].as_str()).any(protected)
-        {
-            return None;
-        }
-    }
-    Some(json!({
-        "id":turn.delegate_id, "parent_thread_id":parent, "provider":"auto", "touched_paths":req.touched_paths,
-        "touches_ml":req.touches_ml, "prompt_context":req.prompt_context, "task_packet":req.task_packet,
-        "permission_mode":if req.read_only == Some(true) { "read_only" } else { "supervised" },
-        "target_node":req.target_node,
-        "task_kind":req.target_node.as_ref().map(|_| "research"),
-        "text_only":req.read_only == Some(true) && req.target_node.is_none(),
-    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,13 +219,22 @@ pub(super) fn delegate_turn<'a>(
     if config.is_some_and(estopped) {
         return error(503, crate::estop::BLOCKED);
     }
-    // Placement owns prompt preparation. Never consume queued steers or wakes for a raw packet.
-    input["prompt"] = Value::String(req.prompt);
     let Some(host) = &turn.delegation else {
         return error(503, "sessions_unavailable");
     };
-    if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
+    // Ordinary delegates get the raw task. Only a drain owns a batch, and its
+    // receipt must be saved before those exact sequences can be acknowledged.
+    let mut prompt = req.prompt;
+    if let Some(batch) = turn.account_watch
+        && let Err(response) = watch::claim(batch, config, &mut input, &mut turn.prompt_fingerprint)
+    {
         return response;
+    }
+    let augmentation = turn.account_watch
+        .map(|batch| prompt_preparation::PromptAugmentation::account_watch(&mut prompt, batch));
+    input["prompt"] = Value::String(prompt);
+    if let Some(Err(response)) = turn.durable.as_mut().map(durable_turn::Running::launch) {
+        return watch::launch_failed(turn.account_watch, config, response);
     }
     // Register the child before launch when its id is known. A completion that
     // lands before registration is recorded as a delivery and applied then.
@@ -302,9 +243,10 @@ pub(super) fn delegate_turn<'a>(
     if let (Some(running), Some(parent), Some(child)) = (turn.durable.as_ref(), &parent, &known_child)
         && let Err(err) = running.register_child(parent, child)
     {
-        return err.response();
+        return watch::launch_failed(turn.account_watch, config, err.response());
     }
     let started = Instant::now();
+    let review = |decision: crate::auto_policy::DelegateReview<'_>| watch::record_review(turn.account_watch, config, decision);
     let (worker, remote) = match host.launch(
         input,
         &resolved.history,
@@ -313,11 +255,13 @@ pub(super) fn delegate_turn<'a>(
         snap,
         config.and_then(|c| c.task_routing_toggles.as_ref()),
         services.auto_policy,
+        turn.account_watch.map(|_| &review as crate::auto_policy::RecordReview<'_>),
         now,
     ) {
         Ok(worker) => worker,
-        Err(response) => return response,
+        Err(response) => return watch::launch_failed(turn.account_watch, config, response),
     };
+    turn.dispatched = true;
     if remote.is_none() && known_child.is_none()
         && let (Some(running), Some(parent)) = (turn.durable.as_ref(), &parent)
         && let Err(err) = running.register_child(parent, &worker.id)
@@ -325,16 +269,21 @@ pub(super) fn delegate_turn<'a>(
         // The child is already running; settlement then shows no wait for it.
         eprintln!("[orbis] dependency registration failed for {}: {err:?}", worker.id);
     }
-    turn.dispatched = true;
     let reply = if let Some(event) = remote {
         if !event.state.has_reply() {
             return error(502, "peer_worker_failed");
         }
         event.summary.unwrap_or_else(|| format!("Remote worker {} finished.", worker.id))
     } else {
+        let reply = if turn.account_watch.is_some() {
+            match watch::receipt(&worker) {
+                Ok(reply) => reply,
+                Err(response) => return response,
+            }
+        } else { receipt(&worker) };
         turn.worker = Some(worker.id.clone());
         turn.handoff_memory();
-        receipt(&worker)
+        reply
     };
     if let Some((cfg, id)) = config.zip(options.prompt_id.as_deref()) {
         cfg.prompt_trace_store.push_event(
@@ -357,7 +306,7 @@ pub(super) fn delegate_turn<'a>(
         }),
         attempts: vec![],
         resolved,
-        augmentation: None,
+        augmentation,
         auto_route_policy: None,
         started,
         evidence: false,
@@ -365,15 +314,7 @@ pub(super) fn delegate_turn<'a>(
         user_message,
         sent: None,
     };
-    execution_response(
-        execution,
-        options,
-        services,
-        snap,
-        admission.recording,
-        None,
-        turn,
-    )
+    execution_response(execution, options, services, snap, admission.recording, None, turn)
 }
 
 pub(super) fn dispatch(

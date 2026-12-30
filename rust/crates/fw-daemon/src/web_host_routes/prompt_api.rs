@@ -9,7 +9,8 @@ use super::prompt_provider_selection::task_target;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 pub(super) struct PromptTurn<'a> {
-    pub(super) account_watch: bool,
+    /// Only the lock-holding drainer may supply a batch, never a prompt request.
+    pub(super) account_watch: Option<&'a [crate::wake_inbox::InboxEvent]>,
     pub(super) interactive_pin: bool,
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
@@ -180,6 +181,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         snap
     };
 
+    let ml_isolation = toggle_state
+        .as_ref()
+        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     if let Some((tid, cfg)) = thread_id.as_deref().zip(config) {
         if let Some(store) = cfg.prompt_threads.as_deref()
@@ -196,9 +200,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
             }
         }
         if req.touches_ml != Some(true)
-            && cfg
-                .prompt_wake_inbox
-                .has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            && cfg.prompt_wake_inbox.has_pending_ml_account_watch(
+                tid, req.provider.as_deref().unwrap_or_default(), req.model.as_deref(), ml_isolation,
+            )
         {
             req.touches_ml = Some(true);
         }
@@ -209,11 +213,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     context_task.touches_ml = req.touches_ml;
     let is_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
-        && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
+        && recording.is_some() && !is_auto && turn.account_watch.is_none() && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
-    let ml_isolation = toggle_state
-        .as_ref()
-        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     let ml_isolation_override = config
         .and_then(|cfg| cfg.task_routing_toggles.as_ref())
         .map(|_| ml_isolation);
@@ -235,9 +236,17 @@ pub(super) fn respond_api_prompt_inner<'a>(
     };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
-    if recovery.is_none() && admission.saved_route.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
+    if recovery.is_none() && admission.saved_route.is_none() && let Some(mut input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
+        // Workers receive the claimed posts even behind other wakes. Inline turns
+        // only receive the mixed inbox window checked above.
+        if let prompt_dispatch::PromptRoute::Worker(worker) = &mut input
+            && turn.account_watch.is_some_and(|batch| batch.iter().any(batch_wake_notice::wake_is_ml_tainted))
+        {
+            worker["touches_ml"] = Value::Bool(true);
+            context_task.touches_ml = Some(true);
+        }
         // History assembly must authorize a concrete member of a restricted
         // project. Keep the worker request Auto so placement still applies its
         // own quotas, assignment checks and permitted fallbacks at launch.
@@ -325,7 +334,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         let native_pin = recording.is_some() && assignment.is_none()
             && req.project.is_none() && req.provider.is_none();
         let interactive_pin = native_pin && config.is_some_and(|cfg| cfg.interactive_browser)
-            && !turn.account_watch;
+            && turn.account_watch.is_none();
         if toggle_unavailable {
             return error(503, "auto_routing_unavailable");
         }

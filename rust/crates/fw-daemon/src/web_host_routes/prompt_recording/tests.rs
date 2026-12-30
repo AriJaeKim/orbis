@@ -43,6 +43,7 @@ fn identical_wake_crashes_halt_on_fourth_restart() {
     let threads = cfg.prompt_threads.as_ref().unwrap();
     let before = threads.lock().unwrap().get_thread(ID).unwrap().messages.len();
     let ctx = DrainContext {
+        delegation: None,
         web: cfg.clone().for_schedule(),
         fw_dir: None,
         auto_policy: None,

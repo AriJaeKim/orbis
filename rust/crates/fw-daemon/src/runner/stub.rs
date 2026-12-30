@@ -17,7 +17,7 @@ pub enum StubBehavior {
     CompleteImmediately { summary: String },
     /// Immediately emit a [`DelegateState::Failed`] event during `start()`.
     FailImmediately { summary: String },
-    /// Fail `start()` with [`RunnerError::ExecutionFailed`].
+    /// Fail `start()` with [`RunnerError::StartRejected`].
     FailStart { message: String },
 }
 
@@ -209,7 +209,7 @@ impl AgentRunner for StubAgentRunner {
             .clone();
 
         if let StubBehavior::FailStart { message } = behavior {
-            return Err(RunnerError::ExecutionFailed(message));
+            return Err(RunnerError::StartRejected(message));
         }
 
         let (state, summary, emit_now) = match behavior {

@@ -20,6 +20,11 @@ const RESUME_NOTE: &str =
 const FAILED_NOTE: &str =
     "The daemon stopped during this turn too many times. The interrupted run was marked failed.";
 
+impl DelegateRun {
+    pub(crate) const UNCERTAIN_LAUNCH_SUMMARY: &str =
+        "Daemon stopped during launch. Worker execution is uncertain.";
+}
+
 fn fail_reason(reason: FailReason) -> String {
     serde_json::to_value(reason)
         .ok()
@@ -467,6 +472,20 @@ impl ThreadStore {
         }
         // A cancel requested before the owner died is honored, never resumed.
         if self.cancel_if_requested(run, now)? {
+            return Ok(());
+        }
+        // A staggered launch has no checkpoint to resume. Parent snooze and
+        // settlement preferences must not leave an ownerless reservation alive.
+        if run.state == DelegateState::Starting {
+            if self.read_delegate_file(&run.id, &self.delegate_path(&run.id)?)?.awaiting_launch {
+                return self.fail_start_locked(run, "Daemon stopped before worker startup.", now);
+            }
+            // The child may have consumed its prompt before Working was written.
+            *run = self.transition_locked(
+                &run.id, DelegateState::Failed,
+                Some(DelegateRun::UNCERTAIN_LAUNCH_SUMMARY.into()),
+                None, now,
+            )?;
             return Ok(());
         }
         let parent_path = self.thread_path(&run.parent_thread_id)?;

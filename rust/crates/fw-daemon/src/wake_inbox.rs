@@ -123,6 +123,8 @@ struct BatchGroup {
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_dispatch: Option<AccountDispatch>,
     completed_batch_runs: Vec<String>,
 }
 
@@ -176,6 +178,7 @@ impl InboxState {
                 payload,
             },
             applied_to_prompt: false,
+            account_dispatch: None,
             completed_batch_runs,
         });
     }
@@ -268,7 +271,7 @@ pub struct WakeInbox {
 }
 
 mod account;
-pub(crate) use account::{PendingAccountThread, wake_queued_run};
+pub(crate) use account::{AccountDispatch, PendingAccountThread, wake_queued_run};
 mod durable;
 pub mod loop_chain;
 pub mod mailbox;
@@ -497,7 +500,8 @@ impl WakeInbox {
         let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
-            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
+            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id
+                && !matches!(record.account_dispatch, Some(AccountDispatch::Worker { .. })))
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
                 if m.to.starts_with("t3:") || m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)

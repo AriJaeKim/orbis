@@ -1,5 +1,6 @@
 //! Starts a stored delegate: builds its completion sink, waits for its route, then launches.
 use super::super::cancel_watch::CancelWatch;
+use super::super::execution::LaunchDisposition;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::outage_sink::{MayRun, OutageSink, Replay};
 use super::super::structured::{Corrector, StructuredSink};
@@ -49,12 +50,20 @@ impl Launch {
     /// `reserve` is permanent, so the runner calls it after its last own check.
     fn start(self, now: DateTime<Utc>, reserve: Option<LaunchReservation<'_>>) -> Result<Launched, ServiceError> {
         let Self { sink, run_sink, runner, worktrees, created, request, plan, permit, provisioned } = self;
+        let intent = sink.store.lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))
+            .and_then(|store| store.record_launch_intent(&created.id).map_err(Into::into));
+        if let Err(err) = intent {
+            release_worktree(worktrees.as_ref(), provisioned.as_ref());
+            sink.launch_failed(&created, &err.to_string(), LaunchDisposition::Rejected, now);
+            return Err(err);
+        }
         let mut refused = None;
         let started = match reserve {
             None => runner.start_reserved(&request, &plan, run_sink, permit),
             Some(reserve) => runner.start_committed(&request, &plan, run_sink, permit, &mut || {
                 reserve().map_err(|e| {
-                    let shown = RunnerError::ExecutionFailed(e.to_string());
+                    let shown = RunnerError::StartRejected(e.to_string());
                     refused = Some(e);
                     shown
                 })
@@ -64,7 +73,7 @@ impl Launch {
             Ok(handle) => handle,
             Err(err) => {
                 release_worktree(worktrees.as_ref(), provisioned.as_ref());
-                sink.launch_failed(&created, &err.to_string(), now);
+                sink.launch_failed(&created, &err.to_string(), err.launch_disposition(), now);
                 return Err(refused.unwrap_or(ServiceError::Runner(err)));
             }
         };
@@ -113,13 +122,13 @@ impl Launch {
             release_worktree(self.worktrees.as_ref(), self.provisioned.as_ref());
             // A cancel reports its own ending.
             if ours {
-                self.sink.launch_failed(&self.created, "daemon_stopping", Utc::now());
+                self.sink.launch_failed(&self.created, "daemon_stopping", LaunchDisposition::Rejected, Utc::now());
             }
         });
         if waiter.is_err() {
             ending.end(&id);
             release_worktree(worktrees.as_ref(), answer.2.as_ref());
-            sink.launch_failed(&answer.0, "delegate_worker_unavailable", now);
+            sink.launch_failed(&answer.0, "delegate_worker_unavailable", LaunchDisposition::Rejected, now);
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
         Ok(answer)
@@ -224,7 +233,7 @@ impl SessionService {
     }
 
     pub(super) fn emit_launch_failure(&self, created: &DelegateRun, err: &str, now: DateTime<Utc>) {
-        self.coordinated_sink().launch_failed(created, err, now);
+        self.coordinated_sink().launch_failed(created, err, LaunchDisposition::Rejected, now);
     }
 }
 
@@ -243,7 +252,9 @@ impl CoordinatedSink {
             .is_ok_and(|allowed| allowed == mode)
     }
 
-    fn launch_failed(&self, created: &DelegateRun, err: &str, now: DateTime<Utc>) {
+    fn launch_failed(
+        &self, created: &DelegateRun, err: &str, disposition: LaunchDisposition, now: DateTime<Utc>,
+    ) {
         // Cancellation owns the terminal event even if it raced runner registration.
         if self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&created.id)
@@ -251,6 +262,12 @@ impl CoordinatedSink {
             return;
         }
         let summary = truncate_at_char_boundary(err, MAX_SUMMARY_BYTES).0.to_owned();
+        if disposition == LaunchDisposition::Rejected
+            && let Ok(store) = self.store.lock()
+            && let Err(error) = store.fail_delegate_start(&created.id, &summary, now)
+        {
+            eprintln!("could not record delegate launch rejection: {error}");
+        }
         self.emit(CompletionEvent {
             run_id: created.id.clone(),
             parent_thread_id: created.parent_thread_id.clone(),
@@ -261,5 +278,62 @@ impl CoordinatedSink {
             emitted_at: now.to_rfc3339(),
             survivors: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{CancelOutcome, RunHandle, StubAgentRunner, tests::{delegate_request, parent_thread}};
+    use crate::storage::tests::TempDir;
+    use crate::threads::ThreadStore;
+
+    struct Interrupted {
+        stub: StubAgentRunner,
+        restart: Option<ThreadStore>,
+    }
+
+    impl AgentRunner for Interrupted {
+        fn start(
+            &self, request: &RunRequest, plan: &CommandPlan, sink: Arc<dyn CompletionSink>,
+        ) -> Result<RunHandle, RunnerError> {
+            let handle = self.stub.start(request, plan, sink)?;
+            // The runner has accepted the prompt, but Launch::start hasn't
+            // received the handle and cannot yet have persisted Working.
+            if let Some(store) = &self.restart {
+                assert_eq!(store.get_delegate(&request.run_id).unwrap().state, DelegateState::Starting);
+                store.reconcile_interrupted_runs(Utc::now()).unwrap();
+                return Ok(handle);
+            }
+            Err(RunnerError::ExecutionFailed("monitor install failed".into()))
+        }
+
+        fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> {
+            self.stub.cancel(id)
+        }
+    }
+
+    #[test]
+    fn restart_or_monitor_failure_after_acceptance_cannot_authorize_another_launch() {
+        for restart in [true, false] {
+            let root = TempDir::new("fw-launch-interruption");
+            let open = || ThreadStore::open(root.path()).unwrap();
+            let runner = Arc::new(Interrupted {
+                stub: StubAgentRunner::new(),
+                restart: restart.then(open),
+            });
+            let svc = SessionService::new(open(), runner.clone());
+            parent_thread(&svc, "parent");
+            let result = svc.create_delegate(delegate_request("child", "parent"), Utc::now());
+            assert_eq!(result.is_ok(), restart);
+            assert_eq!(runner.stub.recorded_runs().len(), 1);
+            let store = open();
+            for _ in 0..2 {
+                store.reconcile_interrupted_runs(Utc::now()).unwrap();
+                let (run, rejected) = store.delegate_launch_status("child").unwrap();
+                assert_eq!(run.state, DelegateState::Failed);
+                assert!(!rejected);
+            }
+        }
     }
 }

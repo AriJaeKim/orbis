@@ -4,6 +4,15 @@ use super::*;
 
 pub(super) const FILE: &str = "account-wake-events.json";
 
+/// Internal delivery state. Never put it in the post payload or the public inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AccountDispatch {
+    Worker { id: String, sequences: Vec<u64> },
+    NotificationPending { digest: String },
+    AwaitingConfirmation,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Saved {
@@ -60,12 +69,25 @@ fn valid_context(value: &Value) -> bool {
 
 pub(super) fn valid_row(row: &RetainedEvent) -> bool {
     is_account(row) && valid_payload(&row.event.payload)
+        && match &row.account_dispatch {
+            Some(AccountDispatch::Worker { id, sequences }) => {
+                crate::threads::validate_id(id).is_ok()
+                    && sequences.len() <= crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT
+                    && sequences.windows(2).all(|pair| pair[0] < pair[1])
+                    && sequences.contains(&row.event.sequence)
+            }
+            Some(AccountDispatch::NotificationPending { digest }) => {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            _ => true,
+        }
 }
 
 pub(super) fn apply_prompt_ack(state: &mut InboxState, sequences: &HashSet<u64>) {
     for record in &mut state.events {
         if sequences.contains(&record.event.sequence) {
             record.applied_to_prompt = true;
+            record.account_dispatch = None;
         }
     }
     for msg in &mut state.messages {
@@ -113,6 +135,49 @@ pub(crate) struct PendingAccountThread {
 }
 
 impl WakeInbox {
+    /// The caller holds the thread prompt lock and has just refreshed this batch.
+    pub(crate) fn account_dispatch(&self, first: &InboxEvent) -> Option<AccountDispatch> {
+        self.lock_state().events.iter()
+            .find(|row| row.event == *first && !row.applied_to_prompt)
+            .and_then(|row| row.account_dispatch.clone())
+    }
+
+    /// Ordinary turns must be able to consume a policy hold even on Auto threads.
+    pub(crate) fn has_account_hold(&self, thread_id: &str) -> bool {
+        self.ready_state().events.iter().any(|row| {
+            !row.applied_to_prompt && row.event.thread_id == thread_id
+                && matches!(row.account_dispatch, Some(AccountDispatch::AwaitingConfirmation
+                    | AccountDispatch::NotificationPending { .. }))
+        })
+    }
+
+    /// Commit the association before launch. Compare against the disk snapshot so
+    /// an evicted or consumed post cannot be claimed by a stale drain.
+    pub(crate) fn set_account_dispatch(
+        &self,
+        batch: &[InboxEvent],
+        dispatch: Option<AccountDispatch>,
+    ) -> std::io::Result<()> {
+        let Some(first) = batch.first() else {
+            return Err(crate::storage::invalid("empty account batch"));
+        };
+        self.update(&mut self.lock_state(), |state| {
+            let pending = state.events.iter().filter(|row| {
+                !row.applied_to_prompt && is_account(row)
+                    && row.event.thread_id == first.thread_id
+            });
+            if !pending.take(batch.len()).map(|row| &row.event).eq(batch) {
+                return Err(crate::storage::invalid("account batch changed"));
+            }
+            for row in &mut state.events {
+                if batch.iter().any(|event| event.sequence == row.event.sequence) {
+                    row.account_dispatch.clone_from(&dispatch);
+                }
+            }
+            Ok(())
+        })?
+    }
+
     /// Threads with unapplied `account_watch_item` wakes, ordered oldest-first by sequence.
     pub(crate) fn pending_account_watch_threads(&self) -> Vec<PendingAccountThread> {
         let state = self.ready_state();
@@ -252,26 +317,16 @@ impl WakeInbox {
         Ok(())
     }
 
-    /// Returns `true` when any unapplied `account_watch_item` eligible for the next prompt
-    /// batch on `thread_id` (matching `PromptSteerQueue::try_apply_to_prompt`'s interleaved
-    /// `emitted_at` delivery order across `DelegatedCompletion` and `Wake` lanes) carries ML
-    /// signals in its complete, un-truncated payload.
-    pub(crate) fn has_pending_ml_account_watch(
+    /// Mailbox messages share the wake budget. User steers have their own budget
+    /// and interleaving them cannot change the relative order of these two lanes.
+    pub(crate) fn prompt_window(
         &self,
         thread_id: &str,
-        max_notices: usize,
-    ) -> bool {
-        if max_notices == 0 {
-            return false;
-        }
-        let state = self.ready_state();
-        let mut wakes: Vec<&InboxEvent> = state
-            .events
-            .iter()
-            .filter(|row| !row.applied_to_prompt && row.event.thread_id == thread_id)
-            .map(|row| &row.event)
-            .collect();
-        wakes.sort_by_key(|ev| ev.sequence);
+        provider: &str,
+        model: Option<&str>,
+        ml_isolation: bool,
+    ) -> Vec<InboxEvent> {
+        let wakes = self.pending_for_target(thread_id, provider, model, ml_isolation);
         let runs: Vec<_> = wakes
             .iter()
             .enumerate()
@@ -279,12 +334,18 @@ impl WakeInbox {
             .collect();
         crate::queued_run_order::queued_runs_in_delivery_order(&runs)
             .into_iter()
-            .take(max_notices)
-            .any(|run| {
-                let ev = wakes[run.ordinal as usize];
-                ev.kind == KIND_ACCOUNT_WATCH_ITEM
-                    && crate::web_host_routes::account_watch_payload_has_ml(&ev.payload)
-            })
+            .take(crate::web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            .map(|run| wakes[run.ordinal as usize].clone())
+            .collect()
+    }
+
+    pub(crate) fn has_pending_ml_account_watch(
+        &self, thread_id: &str, provider: &str, model: Option<&str>, ml_isolation: bool,
+    ) -> bool {
+        self.prompt_window(thread_id, provider, model, ml_isolation).iter().any(|ev| {
+            ev.kind == KIND_ACCOUNT_WATCH_ITEM
+                && crate::web_host_routes::account_watch_payload_has_ml(&ev.payload)
+        })
     }
 
     /// A partial batch cannot be visible. The cursor may advance on a failed
@@ -306,7 +367,12 @@ impl WakeInbox {
         }
         self.update(&mut self.lock_state(), |state| {
             if state.last_account_batch.as_deref() == Some(id) {
-                return;
+                return true;
+            }
+            // Preserve the existing newest-window rule for an oversized feed.
+            // If reservations would shrink that window, retry the entire batch.
+            if items.len().min(durable::MAX_PENDING_ACCOUNT_EVENTS) > durable::account_slots(&state.events) {
+                return false;
             }
             for payload in items {
                 state.append(
@@ -319,9 +385,12 @@ impl WakeInbox {
             }
             state.last_account_batch = Some(id.to_owned());
             state.trim_history();
+            true
         })
-        .map_err(|e| eprintln!("account wake persistence failed: {e}"))
-        .is_ok()
+        .unwrap_or_else(|e| {
+            eprintln!("account wake persistence failed: {e}");
+            false
+        })
     }
 }
 
@@ -329,6 +398,61 @@ impl WakeInbox {
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn overflow_preserves_claims_and_holds_and_retries_a_full_batch_after_restart() {
+        let tmp = TempDir::new("fw-account-reserved");
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let submit = |inbox: &WakeInbox, id: &str, thread: &str, n: usize| {
+            let items = (0..n).map(|i| json!({
+                "account": "example", "source": "x_watch", "source_kind": "github_atom",
+                "id": i.to_string(), "title": "post", "url": null,
+            })).collect();
+            inbox.push_account_batch(id, thread, "2026-12-12T00:00:00Z", items)
+        };
+        let nonce = || crate::storage::nonce().unwrap();
+        let reservations = [
+            ("worker", AccountDispatch::Worker { id: "del123".into(), sequences: vec![1, 2] }),
+            ("review", AccountDispatch::NotificationPending { digest: "a".repeat(64) }),
+            ("held", AccountDispatch::AwaitingConfirmation),
+        ];
+        for (thread, dispatch) in &reservations {
+            assert!(submit(&inbox, &nonce(), thread, 2));
+            let batch = inbox.pending_for_prompt(thread);
+            inbox.set_account_dispatch(&batch, Some(dispatch.clone())).unwrap();
+        }
+        let free = durable::MAX_PENDING_ACCOUNT_EVENTS - 6;
+        assert!(submit(&inbox, &nonce(), "other", free));
+        assert!(submit(&inbox, &nonce(), "new", 1));
+        let reopened = WakeInbox::open(tmp.path()).unwrap();
+        for (thread, dispatch) in &reservations {
+            let rows = reopened.pending_account_watch_for_thread_fresh(thread).unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(reopened.account_dispatch(&row).as_ref(), Some(dispatch));
+            }
+        }
+        assert!(reopened.pending_for_prompt("worker").is_empty());
+        assert_eq!(reopened.pending_for_prompt("other")[0].payload["id"], "1");
+        for thread in ["other", "new"] {
+            let rows = reopened.pending_for_prompt(thread);
+            reopened.set_account_dispatch(&rows, Some(AccountDispatch::AwaitingConfirmation)).unwrap();
+        }
+        let id = nonce();
+        let cursor = reopened.latest_sequence();
+        assert!(!submit(&reopened, &id, "retry", 2));
+        let restored = WakeInbox::open(tmp.path()).unwrap();
+        assert_eq!(restored.latest_sequence(), cursor);
+        assert!(restored.pending_for_prompt("retry").is_empty());
+        let held = restored.pending_for_prompt("held");
+        restored.mark_applied_to_prompt(&HashSet::from([held[0].sequence]));
+        assert!(!submit(&restored, &id, "retry", 2));
+        restored.mark_applied_to_prompt(&HashSet::from([held[1].sequence]));
+        assert!(submit(&restored, &id, "retry", 2));
+        let restored = WakeInbox::open(tmp.path()).unwrap();
+        assert!(submit(&restored, &id, "retry", 2));
+        assert_eq!(restored.pending_for_prompt("retry").len(), 2);
+    }
 
     #[test]
     fn batch_over_history_limit_survives_restart_and_replay_after_eviction() {

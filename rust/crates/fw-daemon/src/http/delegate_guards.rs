@@ -9,6 +9,23 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
+pub(super) fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
+    let mut requirements = required.to_vec();
+    for cap in &mut requirements {
+        if matches!(cap.as_str(), "provider:gemini" | "provider:antigravity") {
+            *cap = "provider:agy".into();
+        }
+    }
+    let capability = format!("provider:{provider}");
+    if !requirements.contains(&capability) {
+        requirements.push(capability);
+    }
+    if !crate::workload_balancer::valid_capabilities(&requirements) {
+        return Err(error(400, "invalid_delegate_placement"));
+    }
+    Ok(requirements)
+}
+
 // Keep the role check and balancer on the same peer observation.
 struct Eligible(Vec<FleetPeer>);
 impl FleetPeersBackend for Eligible {
@@ -303,7 +320,7 @@ pub(super) fn admit_placement(
 }
 
 #[cfg(test)]
-pub(super) fn healthy() -> LiveServices {
+pub(crate) fn healthy() -> LiveServices {
     sample(Some(20.), Some(200.), Some(0))
 }
 #[cfg(test)]

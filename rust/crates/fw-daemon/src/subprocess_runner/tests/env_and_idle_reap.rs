@@ -645,7 +645,7 @@ fn assert_limited_delegates_stop(
         } else {
             // The refusal also frees the only slot, or the next start would hit capacity.
             assert!(
-                matches!(&result, Err(RunnerError::ExecutionFailed(got)) if got == code),
+                matches!(&result, Err(RunnerError::StartRejected(got)) if got == code),
                 "{program} {mode:?}: {result:?}"
             );
         }

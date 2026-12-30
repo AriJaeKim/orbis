@@ -10,7 +10,7 @@ fn guard_error(error: std::io::Error) -> RunnerError {
             RunnerError::LaunchRefused(code),
         Some(ServiceError::ManagedProviderDenied) => RunnerError::LaunchRefused(crate::managed::DENIED),
         Some(ServiceError::RuntimeModeCeiling) => RunnerError::LaunchRefused(crate::managed::MODE_DENIED),
-        _ => RunnerError::ExecutionFailed(format!("worker launch: {error}")),
+        _ => RunnerError::StartRejected(format!("worker launch: {error}")),
     }
 }
 
@@ -30,6 +30,7 @@ impl SubprocessAgentRunner {
                 RunnerError::ExecutionFailed(_) if request.run_id.starts_with("sched-") => {
                     RunnerError::CliNotFound
                 }
+                RunnerError::ExecutionFailed(reason) => RunnerError::StartRejected(reason),
                 other => other,
             })?;
         let is_agy = request.provider == crate::runner::AgentProvider::Agy;
@@ -48,7 +49,7 @@ impl SubprocessAgentRunner {
                     &request.parent_thread_id,
                     &["delegate"],
                 )
-                .map_err(|reason| RunnerError::ExecutionFailed(reason.into()))?;
+                .map_err(|reason| RunnerError::StartRejected(reason.into()))?;
             }
             Some(reservation)
         } else {
@@ -57,14 +58,14 @@ impl SubprocessAgentRunner {
 
         let mut generation = [0; 16];
         getrandom::fill(&mut generation).map_err(|err| {
-            RunnerError::ExecutionFailed(format!("log capture generation: {err}"))
+            RunnerError::StartRejected(format!("log capture generation: {err}"))
         })?;
 
         // Reserve or promote the run slot under one lock BEFORE spawning to prevent duplicate-run races.
         // Note: `permit` lives in the outer scope so any early error drops `runs` before `permit`.
         let (seq, entry, consumed_release) = {
             let mut runs = self.runs.lock().map_err(|_| {
-                RunnerError::ExecutionFailed("subprocess runner lock poisoned".into())
+                RunnerError::StartRejected("subprocess runner lock poisoned".into())
             })?;
             if let Some(existing) = runs.entries.get(&request.run_id)
                 && existing.control.lock().map(|c| !c.done).unwrap_or(false)
@@ -120,13 +121,13 @@ impl SubprocessAgentRunner {
         let auth = crate::t3_provider::resolve_delegate_env(&child_env, plan.provider.as_str(), quota)
             .map_err(|_| {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                RunnerError::ExecutionFailed("provider home unavailable".into())
+                RunnerError::StartRejected("provider home unavailable".into())
             })?;
         // Without its own directory the child starts in the daemon's.
         let effective_cwd = plan.cwd.clone().or_else(|| std::env::current_dir().ok());
         if effective_cwd.is_none() && request.permission_mode != PermissionMode::FullAccess {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed("mcp_json_config_unreadable".into()));
+            return Err(RunnerError::StartRejected("mcp_json_config_unreadable".into()));
         }
         let extra_leading_args = if plan.provider == crate::runner::AgentProvider::Codex
             && plan.program == "codex"
@@ -139,7 +140,7 @@ impl SubprocessAgentRunner {
             )
             .map_err(|code| {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                RunnerError::ExecutionFailed(code.into())
+                RunnerError::StartRejected(code.into())
             })?
         } else {
             Vec::new()
@@ -154,7 +155,7 @@ impl SubprocessAgentRunner {
         )
         .map_err(|code| {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            RunnerError::ExecutionFailed(code.into())
+            RunnerError::StartRejected(code.into())
         })?;
         let mut cmd = build_std_command(
             &resolved_program,
@@ -170,7 +171,7 @@ impl SubprocessAgentRunner {
             .map(Option::flatten)
             .map_err(|_| {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                RunnerError::ExecutionFailed("provider home unavailable".into())
+                RunnerError::StartRejected("provider home unavailable".into())
             })?;
         // Checked once before a commit that cannot be undone, and again when the process starts.
         // The guard is not kept: a commit may call other computers.
@@ -181,7 +182,7 @@ impl SubprocessAgentRunner {
         };
         let ready = checked
             .and_then(|()| sink.worker_launching(&request.run_id)
-                .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}"))))
+                .map_err(|e| RunnerError::StartRejected(format!("worker launch: {e}"))))
             .and_then(|()| commit.map_or(Ok(()), |commit| commit()));
         if let Err(e) = ready {
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
@@ -205,13 +206,15 @@ impl SubprocessAgentRunner {
                 if request.run_id.starts_with("sched-") && err.kind() == std::io::ErrorKind::NotFound {
                     return Err(RunnerError::CliNotFound);
                 }
-                return Err(RunnerError::ExecutionFailed(format!(
+                return Err(RunnerError::StartRejected(format!(
                     "failed to spawn {}: {err}",
                     plan.program
                 )));
             }
         };
 
+        // From this point the child may have read its argv or stdin. Even an
+        // aborted install (including the monitor) is an execution failure.
         if let Err(e) = sink.worker_started(&request.run_id, child_guard.child_mut().id()) {
             drop(child_guard);
             abort_reserved_run(&self.runs, &request.run_id, seq, &entry);

@@ -2,7 +2,7 @@ use crate::runner::PermissionModeExt;
 use super::super::command::build_command_plan_with_effort;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::{
-    CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
+    CommandPlan, CompletionEvent, MAX_PROMPT_BYTES, PermissionMode,
     ProvisionedWorktree, RunRequest, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_delegate_fields,
 };
@@ -284,10 +284,11 @@ impl SessionService {
             survivors: None,
         };
         let parent = fw_core::trace_context::current();
-        let spawn_failure = event.clone();
-        let guard = sink.guard_launch(
-            &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
-        );
+        let guard = self.read_store()
+            .and_then(|store| store.record_launch_intent(&run.id).map_err(ServiceError::from))
+            .and_then(|()| sink.guard_launch(
+                &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
+            ));
         let worker = guard.map_err(std::io::Error::other).and_then(|guard| std::thread::Builder::new()
             .name("loopback-delegate".into())
             .spawn(move || {
@@ -346,7 +347,7 @@ impl SessionService {
             self.loopback_cancels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&run.id);
             if !self.cancellation_pending(&run.id) {
-                sink.emit(spawn_failure);
+                self.emit_launch_failure(&run, unavailable, now);
             }
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }

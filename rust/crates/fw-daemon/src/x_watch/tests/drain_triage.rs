@@ -47,7 +47,7 @@ fn patch(fw: &Path, patch: Value) -> Response {
 fn wake_prompt_carries_the_default_contract() {
     let tmp = TempDir::new("fw-xwatch-triage-default");
     let prompt = wake(tmp.path(), json!({})).prompt;
-    assert!(prompt.contains("[Account watch wake] Triage 1 queued update(s)"), "{prompt}");
+    assert!(prompt.contains("[Account watch wake] Triage 1 queued post(s)"), "{prompt}");
     assert!(prompt.contains(DEFAULT_INSTRUCTIONS) && prompt.contains(UNTRUSTED), "{prompt}");
     for rule in ["read-only", "`utm_*`", "`si`", "`s`", "`t`", "verdict"] {
         assert!(DEFAULT_INSTRUCTIONS.contains(rule), "{rule}");
