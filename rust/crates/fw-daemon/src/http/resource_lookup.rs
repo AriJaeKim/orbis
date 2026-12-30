@@ -291,7 +291,13 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/feature-requests" => Some(Resource::FeatureRequests),
         "/v1/backlog" => Some(Resource::Backlog),
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
+        // These writes share the close route's POST-only policy and body limit.
+        "/v1/backlog/propose" => Some(Resource::BacklogClose),
         _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/promote"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/dismiss"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
         _ if crate::backlog::is_lease_path(path) => Some(Resource::BacklogLease),
         _ => {

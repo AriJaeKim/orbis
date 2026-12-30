@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 314 paths / 401 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 317 paths / 404 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -136,12 +136,15 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/auto | `/v1/auto/policy` | GET, PUT |
 | /v1/backlog | `/v1/backlog/bookmarks` | GET, PUT |
 | /v1/backlog | `/v1/backlog/claim-next` | POST |
+| /v1/backlog | `/v1/backlog/propose` | POST |
 | /v1/backlog | `/v1/backlog/split-slice` | POST |
 | /v1/backlog | `/v1/backlog/status-summary` | GET |
 | /v1/backlog | `/v1/backlog/{id}/claim` | POST |
 | /v1/backlog | `/v1/backlog/{id}/close` | POST |
 | /v1/backlog | `/v1/backlog/{id}/complete` | POST |
+| /v1/backlog | `/v1/backlog/{id}/dismiss` | POST |
 | /v1/backlog | `/v1/backlog/{id}/heartbeat` | POST |
+| /v1/backlog | `/v1/backlog/{id}/promote` | POST |
 | /v1/backlog | `/v1/backlog/{id}/release` | POST |
 | /v1/coach | `/v1/coach/lessons` | GET |
 | /v1/coach | `/v1/coach/lessons/propose` | POST |
