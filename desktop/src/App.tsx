@@ -13,6 +13,9 @@ import {
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
 import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
+import { HomeCockpit, loadHomeCockpitSignals, type HomeCardActionTarget, type HomeCockpitSignals } from "./components/home";
+import type { OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
+import type { FleetSettingsSectionId } from "./settings/FleetSettingsView";
 import { restoreModalFocus } from "./modalFocus";
 import type { CreatedProjectPayload } from "./components/project-create";
 import { firstProjectPayload } from "./components/onboarding/readinessModel";
@@ -191,6 +194,9 @@ export function App(
   // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
   const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const [homeSignals, setHomeSignals] = useState<HomeCockpitSignals | null>(null);
+  const [panelNav, setPanelNav] = useState<{ panelId?: string; seq: number }>({ seq: 0 });
+  const [fleetSectionNav, setFleetSectionNav] = useState<{ section: FleetSettingsSectionId; seq: number }>({ section: "all", seq: 0 });
   const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
   const [prompter, setPrompter] = useState(() => start === "chats" ? openPrompter() : PROMPTER_CLOSED);
   const destination = prompter.open ? "chats" : destinationOf(view);
@@ -522,6 +528,19 @@ export function App(
 
   const live = prompterLive(source, connStatus);
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
+  useEffect(() => { // Refresh read-only Home cockpit signals on the shell's visible clock when Home is active.
+    if (!live || view !== "overview" || prompter.open) {
+      if (!live) setHomeSignals(null);
+      return undefined;
+    }
+    let current = true;
+    void loadHomeCockpitSignals({
+      live,
+      isTauri: isLiveTauri(),
+      isBrowserDaemon: isBrowserDaemonActive(),
+    }).then((next) => { if (current) setHomeSignals(next); });
+    return () => { current = false; };
+  }, [live, view, prompter.open, now]);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
   const visited = useRef({ prompter: false, workbench: false, subagents: false });
@@ -1030,6 +1049,20 @@ export function App(
     setPrompter(next.prompter);
     setView(next.view);
   };
+  const handleHomeNavigate = (target: HomeCardActionTarget) => {
+    if (target === "subagents") { setSubagentsOpen(true); return; }
+    if (target === "chats") { selectView("chats"); return; }
+    if (target === "fleet") { setFleetSectionNav((prev) => ({ section: "all", seq: prev.seq + 1 })); selectView("updates"); return; }
+    if (target === "peers") { setFleetSectionNav((prev) => ({ section: "fleet", seq: prev.seq + 1 })); selectView("updates"); return; }
+    if (target === "usage") { selectView("providers"); return; }
+    if (target === "backlog") { setPanelNav((prev) => ({ panelId: "queue-bookmarks", seq: prev.seq + 1 })); selectView("panels"); return; }
+    if (target === "approvals") { setPanelNav((prev) => ({ panelId: "approval-inbox", seq: prev.seq + 1 })); selectView("panels"); return; }
+    if (target === "schedules") { selectView("schedules"); return; }
+    if (target === "settings") { selectView("panels"); return; }
+    if (target === "doctor") { selectView("diagnostics"); return; }
+    if (target === "flowchart") { selectView("flowchart"); return; }
+    selectView("work");
+  };
   const selectViewRef = useRef(selectView);
   selectViewRef.current = selectView;
   useEffect(() => {
@@ -1302,6 +1335,12 @@ export function App(
               cachedSnapshotAtMs={cachedSnapshotAtMs}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
+              live={live}
+              homeSignals={live ? homeSignals : null}
+              runningWorkers={delegatesReady && !delegateError ? workingSubagentsCount : null}
+              totalDelegates={delegatesReady && !delegateError ? delegateList.length : null}
+              orbisSnapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
+              onHomeNavigate={handleHomeNavigate}
             /></PanelErrorBoundary>
           )}
           {view === "work" && (
@@ -1388,8 +1427,8 @@ export function App(
             <PanelErrorBoundary name="Panels">
               <Suspense fallback={null}>
                 <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
-                  <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
-                    visible={view === "panels" && !prompter.open} />
+                  <PanelWorkbench key={panelNav.seq} sourceKind={source?.kind ?? null} live={connStatus?.live === true}
+                    visible={view === "panels" && !prompter.open} initialPanelId={panelNav.panelId} />
                 </WorkbenchChatContext.Provider>
               </Suspense>
             </PanelErrorBoundary>
@@ -1431,10 +1470,12 @@ export function App(
               </Suspense>
             </PanelErrorBoundary>
           </KeepAlive>
-          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode]}>
+          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode, fleetSectionNav.seq]}>
             <PanelErrorBoundary name="Fleet">
               <Suspense fallback={null}>
                 <FleetSettingsView
+                  key={fleetSectionNav.seq}
+                  initialSection={fleetSectionNav.section}
                   envelope={onboarding.proEnvelope}
                   minimized={minimized}
                   onToggleMinimize={handleToggleMinimize}
@@ -1570,6 +1611,12 @@ export function Overview(props: {
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
   onOpenProject?: (id: string) => void;
+  live?: boolean;
+  homeSignals?: HomeCockpitSignals | null;
+  runningWorkers?: number | null;
+  totalDelegates?: number | null;
+  orbisSnapshot?: OrbisFlowSnapshot | null;
+  onHomeNavigate?: (target: HomeCardActionTarget) => void;
 }) {
   const {
     snap,
@@ -1593,6 +1640,12 @@ export function Overview(props: {
     onDismissProjectNotice,
     createdProjects = [],
     onOpenProject,
+    live = false,
+    homeSignals = null,
+    runningWorkers = null,
+    totalDelegates = null,
+    orbisSnapshot = null,
+    onHomeNavigate,
   } = props;
   const s = snap?.data ?? null;
   const hasLiveData = s !== null && snap?.offline === null;
@@ -1670,6 +1723,17 @@ export function Overview(props: {
           )}
         </div>
       )}
+      <HomeCockpit
+        snapshot={s}
+        providers={providers}
+        nowMs={now}
+        live={live}
+        signals={homeSignals}
+        runningWorkers={runningWorkers}
+        totalDelegates={totalDelegates}
+        orbisSnapshot={orbisSnapshot}
+        onNavigate={onHomeNavigate}
+      />
       {props.activity}
       <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <StableGuideBanner
