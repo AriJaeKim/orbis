@@ -1,0 +1,369 @@
+//! Git commands that run other commands, move the current branch, or write a symbolic ref.
+#![forbid(unsafe_code)]
+
+use super::{
+    command_context::short_value,
+    directories,
+    git_branches::{check_ref, global_option_takes_value, is_long, normalize_ref},
+    wrappers::quote_word,
+};
+
+/// The verb of a Git command with its arguments, and the directories of its `-C` options.
+pub(super) struct Invocation<'a> {
+    pub verb: &'a str,
+    pub rest: &'a [String],
+    dirs: Vec<&'a str>,
+}
+
+impl Invocation<'_> {
+    /// The directory that the command reads its paths in.
+    pub(super) fn dir(&self, current: Option<&str>) -> Option<String> {
+        let start = current.map(str::to_owned);
+        self.dirs.iter().fold(start, |dir, to| {
+            Some(directories::resolve(dir.as_deref(), to))
+        })
+    }
+
+    /// Whether the command removes or moves files of the working tree.
+    pub(super) fn removes(&self) -> bool {
+        let verb = self.verb.to_ascii_lowercase();
+        if !matches!(verb.as_str(), "rm" | "mv" | "clean") {
+            return false;
+        }
+        // The last one of an option and its opposite counts.
+        let (mut previews, mut cached) = (false, false);
+        let mut it = self.rest.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = it.next() {
+            if is_long(arg, "--no-dry-run", 6) {
+                previews = false;
+            } else if is_long(arg, "--dry-run", 3) {
+                previews = true;
+            } else if is_long(arg, "--no-cached", 6) {
+                cached = false;
+            } else if is_long(arg, "--cached", 3) {
+                cached = true;
+            } else if let Some(flags) = arg.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+                previews |= flags.split('e').next().unwrap_or("").contains('n');
+            }
+            if verb == "clean" && takes_exclusion(arg) {
+                it.next();
+            }
+        }
+        !(previews || (verb == "rm" && cached))
+    }
+}
+
+/// Whether the next word is the pattern of an option of `git clean` that names what it keeps.
+pub(super) fn takes_exclusion(arg: &str) -> bool {
+    (is_long(arg, "--exclude", 3) && !arg.contains('='))
+        || matches!(short_value(arg, "e"), Some((_, "")))
+}
+
+/// Read the options before the verb of `git`. `exe` can also be a dashed name such as `git-rm`.
+pub(super) fn invocation<'a>(exe: &'a str, mut args: &'a [String]) -> Option<Invocation<'a>> {
+    let mut dirs = Vec::new();
+    if let Some(verb) = exe.strip_prefix("git-") {
+        return Some(Invocation {
+            verb,
+            rest: args,
+            dirs,
+        });
+    }
+    if exe != "git" {
+        return None;
+    }
+    while let Some((option, tail)) = args.split_first() {
+        if !option.is_empty() && !option.starts_with('-') {
+            return Some(Invocation {
+                verb: option,
+                rest: tail,
+                dirs,
+            });
+        }
+        if option == "-C" {
+            dirs.extend(tail.first().map(String::as_str));
+        }
+        let skip = usize::from(global_option_takes_value(option));
+        args = tail.get(skip..).unwrap_or(&[]);
+    }
+    None
+}
+
+/// Commands that `git` runs: `submodule foreach`, `rebase --exec`, `bisect run`, and the filters
+/// of `filter-branch`.
+pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
+    let Some(Invocation { verb, rest, .. }) = invocation(exe, args) else {
+        return Vec::new();
+    };
+    let quoted = |words: &[String]| words.iter().map(|w| quote_word(w).into_owned()).collect();
+    // A shell reads the first word of `submodule foreach` as text and gets the others as they are.
+    // `bisect run` quotes each of several words.
+    let joined = |words: &[String]| {
+        let (first, rest) = words.split_first()?;
+        let mut out: Vec<String> = quoted(rest);
+        let raw = rest.is_empty() || verb.eq_ignore_ascii_case("submodule");
+        out.insert(
+            0,
+            if raw {
+                first.clone()
+            } else {
+                quote_word(first).into_owned()
+            },
+        );
+        Some(out.join(" "))
+    };
+    let after = |name: &str| {
+        let at = rest.iter().position(|word| word == name)?;
+        let options = rest[at + 1..]
+            .iter()
+            .take_while(|word| word.starts_with('-'));
+        joined(&rest[at + 1 + options.count()..])
+    };
+    let is_command = |option: &str| match verb {
+        "rebase" => is_long(option, "--exec", 4),
+        _ => option == "--setup" || (option.starts_with("--") && option.ends_with("-filter")),
+    };
+    match verb.to_ascii_lowercase().as_str() {
+        "submodule" => after("foreach").into_iter().collect(),
+        "bisect" => after("run").into_iter().collect(),
+        "rebase" | "filter-branch" => {
+            let mut out = Vec::new();
+            let mut it = rest.iter();
+            while let Some(arg) = it.next() {
+                let (option, value) = match arg.split_once('=') {
+                    Some((option, value)) => (option, Some(value)),
+                    None => (arg.as_str(), None),
+                };
+                let value = if is_command(option) {
+                    value
+                } else if let Some((letter, value)) =
+                    short_value(arg, "xXsCS").filter(|_| verb == "rebase")
+                {
+                    if letter != 'x' {
+                        // `-s` and `-X` take the next word. The others only take attached text.
+                        if value.is_empty() && matches!(letter, 'X' | 's') {
+                            it.next();
+                        }
+                        continue;
+                    }
+                    Some(value).filter(|value| !value.is_empty())
+                } else {
+                    continue;
+                };
+                out.extend(value.map(str::to_owned).or_else(|| it.next().cloned()));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Long options with the shortest abbreviation that is read as one.
+type Names = &'static [(&'static str, usize)];
+
+/// The options of a history command that take a value: short options with their value in the same
+/// or the next word, short options that only take it in the same word, and long options.
+fn value_options(verb: &str) -> (&'static str, &'static str, Names) {
+    match verb {
+        "merge" => (
+            "msXF",
+            "S",
+            &[
+                ("--message", 3),
+                ("--file", 4),
+                ("--strategy", 5),
+                ("--strategy-option", 11),
+                ("--cleanup", 4),
+                ("--into-name", 3),
+            ],
+        ),
+        "cherry-pick" | "revert" => (
+            "mX",
+            "S",
+            &[
+                ("--mainline", 3),
+                ("--strategy", 5),
+                ("--strategy-option", 11),
+                ("--cleanup", 4),
+                ("--empty", 4),
+            ],
+        ),
+        "am" => (
+            "pC",
+            "S",
+            &[
+                ("--directory", 3),
+                ("--exclude", 4),
+                ("--include", 5),
+                ("--whitespace", 3),
+                ("--patch-format", 6),
+                ("--resolvemsg", 7),
+                ("--empty", 4),
+                ("--quoted-cr", 5),
+            ],
+        ),
+        "rebase" => (
+            "xXsC",
+            "Sr",
+            &[
+                ("--exec", 4),
+                ("--onto", 4),
+                ("--strategy", 5),
+                ("--strategy-option", 11),
+                ("--empty", 4),
+                ("--whitespace", 3),
+                ("--trailer", 3),
+            ],
+        ),
+        "reset" => (
+            "U",
+            "",
+            &[
+                ("--unified", 3),
+                ("--inter-hunk-context", 5),
+                ("--pathspec-from-file", 13),
+            ],
+        ),
+        _ => ("", "", &[]),
+    }
+}
+
+/// Whether a command such as `git merge` adds commits to the branch that is checked out, or moves
+/// it. The branch that `git rebase` checks out first becomes the current one.
+pub(super) fn check_history(
+    verb: &str,
+    args: &[String],
+    protected: &dyn Fn(&str) -> bool,
+    current: &mut String,
+) -> Option<&'static str> {
+    let (letters, attached, long) = value_options(verb);
+    let letters_all = [letters, attached].concat();
+    let mut operands = Vec::new();
+    // Without one of three options, `git reset` changes no files.
+    let mut keeps = verb == "reset";
+    let mut root = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            operands.extend(it);
+            break;
+        }
+        let is = |names: Names| names.iter().any(|(name, min)| is_long(arg, name, *min));
+        if arg.starts_with("--") {
+            if is(long) {
+                if !arg.contains('=') {
+                    it.next();
+                }
+                continue;
+            }
+            // These leave the branch as it is, or put it back.
+            if arg == "--help" || (verb != "reset" && is(&[("--abort", 4), ("--quit", 3)])) {
+                return None;
+            }
+            let (on, off): (Names, Names) = match verb {
+                "merge" => (&[("--squash", 4)], &[("--no-squash", 7)]),
+                "cherry-pick" | "revert" => (&[("--no-commit", 6)], &[("--commit", 4)]),
+                "am" | "rebase" => (&[("--show-current-patch", 4), ("--edit-todo", 4)], &[]),
+                "reset" => (&[], &[("--hard", 3), ("--keep", 3), ("--merge", 3)]),
+                _ => (&[], &[]),
+            };
+            keeps = (keeps || is(on)) && !is(off);
+            root |= is(&[("--root", 4)]);
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            if arg == "-h" {
+                return None;
+            }
+            let value = short_value(arg, &letters_all);
+            let flags = value.map_or(&arg[1..], |(letter, text)| {
+                &arg[1..arg.len() - text.len() - letter.len_utf8()]
+            });
+            keeps |= matches!(verb, "cherry-pick" | "revert") && flags.contains('n');
+            if value.is_some_and(|(letter, text)| text.is_empty() && letters.contains(letter)) {
+                it.next();
+            }
+        } else {
+            operands.push(arg);
+        }
+    }
+    if keeps {
+        return None;
+    }
+    if verb == "rebase" {
+        // `git rebase --root` has no other branch to start from.
+        if let Some(branch) = operands.get(usize::from(!root)) {
+            normalize_ref(branch).clone_into(current);
+        }
+    }
+    protected(current).then_some("protected-commit")
+}
+
+/// `git symbolic-ref` with a name and a target. `HEAD` then stands for another branch.
+pub(super) fn check_symbolic_ref(
+    args: &[String],
+    protected: &dyn Fn(&str) -> bool,
+    current: &mut String,
+) -> Option<&'static str> {
+    let mut names = Vec::new();
+    let mut deletes = false;
+    let mut options = true;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg.starts_with('-') {
+            deletes |=
+                is_long(arg, "--delete", 3) || matches!(short_value(arg, "dm"), Some(('d', _)));
+            if matches!(short_value(arg, "m"), Some((_, ""))) {
+                it.next();
+            }
+        } else if !arg.is_empty() {
+            names.push(arg.as_str());
+        }
+    }
+    let name = names.first()?;
+    if !deletes && names.len() < 2 {
+        return None;
+    }
+    if *name == "@" || name.eq_ignore_ascii_case("HEAD") {
+        if let Some(target) = names.get(1).filter(|_| !deletes) {
+            normalize_ref(target).clone_into(current);
+        }
+        return None;
+    }
+    // Writes to a branch that stands for a protected one also reach it.
+    let target = names.get(1).filter(|_| name.starts_with("refs/heads/"));
+    std::iter::once(name)
+        .chain(target)
+        .find_map(|name| check_ref(normalize_ref(name), protected, "protected-branch"))
+}
+
+/// Whether `git config` gives a command to an alias, which a later `git` can run.
+pub(super) fn sets_alias(args: &[String]) -> bool {
+    let reads = |word: &String| {
+        let word = word.to_ascii_lowercase();
+        let action = word.strip_prefix("--").unwrap_or(&word);
+        matches!(action, "list" | "remove-section") || {
+            let named = action.starts_with("get") || action.starts_with("unset");
+            named && (word.starts_with("--") || args.first().is_some_and(|x| *x == *action))
+        }
+    };
+    let at = args
+        .iter()
+        .position(|word| word.to_ascii_lowercase().starts_with("alias."));
+    at.is_some_and(|at| {
+        let value = args[at + 1..].iter().any(|word| !word.starts_with("--"));
+        value && !args[..at].iter().any(reads)
+    })
+}
+
+/// Whether the words set an alias through the variables that Git reads its settings from.
+pub(super) fn sets_alias_variable(words: &[String]) -> bool {
+    let named = words.iter().any(|word| {
+        let word = word.to_ascii_uppercase();
+        word.contains("GIT_CONFIG_KEY_") || word.contains("GIT_CONFIG_PARAMETERS")
+    });
+    named && {
+        let alias = |word: &String| word.to_ascii_lowercase().contains("alias.");
+        words.iter().any(alias)
+    }
+}

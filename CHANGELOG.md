@@ -2,6 +2,10 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+- **Stricter command guards:** The shell and protected-branch guards find dangerous commands behind more Bash and PowerShell syntax, such as aliases, here-documents, `eval`, `xargs`, computed scripts, Git settings, and command options of `tar`, `ssh`, `sed`, `awk`, `perl` and `vim`. When a guard cannot read a command to the end, it asks. It also asks when `awk`, `perl`, `vim`, or a computed PowerShell type or alias path runs a command that is only known at run time. The guards read text and are not a sandbox.
+
 ## [0.8.1] - 2026-12-29
 
 **Before you upgrade:** Upgrading from `0.8.0` to `0.8.1` preserves existing state and peer-wire formats (upgrade linked computers together before saving `0.8.1` routing tiers, model pins, or efforts, as `0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field` and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Two behavioral changes take effect immediately: previously saved Pro Routing Rules now execute in Auto dispatch when enabled, and Burn mode now enforces the 85% hard cap across all worker paths. Downgrading from `0.8.1` back to `0.8.0` requires restoring built-in `light`/`standard`/`complex` rules with `0.8.0`-compatible models/efforts and removing any saved `classifier_label` policy fields first; see the [release checklist](docs/RELEASE_CHECKLIST.md#5-rollback-procedure).

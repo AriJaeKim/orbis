@@ -121,6 +121,58 @@
       ]
     },
     {
+      "id": "command-guards",
+      "status": "Live & Wired",
+      "summary": "**Deobfuscated command guards** · {status}. `guard_commands`, `guard_protected_branches`, and `POST /v1/hooks/guard-preview` use bounded shell parsing. Commands and preview also check destructive operations and sensitive paths. Credential reads and writes to startup files, Git hooks or agent instructions require approval. See [hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), [windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), [fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), [fetch_subst](../rust/crates/fw-hooks/src/guards/fetch_subst.rs), [guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs). Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi Unicode controls, per-statement PowerShell `-WhatIf` validation and Windows destructive commands, and remote fetch-and-execute chains (`curl|sh`, `sh <(curl ...)`, `irm|iex`).",
+      "title": "Deobfuscated command guards",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-hooks/src/guards/preview.rs",
+          "pub fn preview_builtin_command_with_shell("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/commands.rs",
+          "deobfuscate::deobfuscated_variants("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/protected_branches.rs",
+          "deobfuscate::deobfuscated_variants("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "unicode::has_invisible_or_bidi("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "heredoc::mask_inert_heredoc_bodies("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "hardline::inspect_hardline("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/hardline.rs",
+          "whatif::whatif_preview_is_real("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/hardline.rs",
+          "fetch_exec::detect_fetch_exec("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/hardline.rs",
+          "fetch_subst::runs_fetched_substitution("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/hardline.rs",
+          "heredoc::hidden_commands("
+        ],
+        [
+          "rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs",
+          "guards::preview_builtin_command"
+        ]
+      ]
+    },
+    {
       "id": "preview-url-policy",
       "status": "Live & Wired",
       "summary": "**Preview URL safety** · {status}. Preview open and screenshot requests check URLs with [browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) (`parse_preview_url`) before a browser starts (allowing loopback, LAN, Tailscale and public addresses while refusing cloud metadata, link-local, secret-bearing, and malformed URLs). Public extraction routes (`POST /v1/preview/snapshot` and `POST /v1/preview/fetch`) enforce `parse_public_url`, post-DNS IP pinning, redirect validation, and an in-daemon loopback HTTP/CONNECT filtering proxy for headless Chromium snapshots. Refusals return HTTP 400 without echoing the URL: `preview_url_metadata_blocked`, `preview_url_link_local_blocked`, `preview_url_private_blocked`, `preview_url_contains_secret`, and `invalid_preview_url`.",

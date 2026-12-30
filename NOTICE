@@ -52,8 +52,9 @@ redaction (agent/redaction/field_dumps.py), exact-value streaming secret
 scrubbing (agent/redaction/exact_stream.py), URL sk- slug filtering
 (agent/redaction/url.py), preview URL safety checks
 (tools/browser_url_policy.py, utils/url_safety.py), bounded hook output
-spilling (agent/hook_output_spill.py, utils/spill_safety.py), process-tree
-stop order with a survivor check
+spilling (agent/hook_output_spill.py, utils/spill_safety.py), deobfuscated
+command-guard detection (approval/floors.py and approval/detection/*),
+process-tree stop order with a survivor check
 (terminal_backends/process_registry_termination.py), bounded event replay
 (tui_gateway/event_replay.py), open server-request re-delivery
 (tui_gateway/server_requests.py), prompt-cache divergence attribution
