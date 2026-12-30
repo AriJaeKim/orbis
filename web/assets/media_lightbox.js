@@ -1,11 +1,13 @@
 (() => {
   "use strict";
+  const active = new WeakSet();
   function open(button, image, url, name) {
     const { miniButton, previewDialog, showPreview, downloadButton } = window.fwThreadDocuments;
     const root = button.closest(".orch-entry, article, .fw-md") || button.parentNode;
     const items = [...root.querySelectorAll(".fw-media-thumb")].filter(b => b.fwMedia?.image.src);
     if (!items.includes(button)) items.push(button);
-    let index = items.indexOf(button), scale, x, y, drag;
+    let index = items.indexOf(button), scale, x, y;
+    const pointers = new Map();
     const dialog = previewDialog("Image viewer");
     const bar = document.createElement("div"), stage = document.createElement("div");
     bar.className = "fw-card-tools";
@@ -28,9 +30,11 @@
       view.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
       reset.textContent = Math.round(scale * 100) + "% · Fit";
     }
-    function fit() { x = y = 0; drag = null; transform(1); }
+    function fit() { x = y = 0; pointers.clear(); transform(1); }
     function move(step) {
+      active.delete(items[index]);
       index = (index + step + items.length) % items.length;
+      active.add(items[index]);
       const item = items[index].fwMedia || { image, url, name };
       const title = item.name.split(/[\\/]/).pop();
       caption.textContent = title;
@@ -79,25 +83,35 @@
       transform(scale - Math.sign(e.deltaY) * .25);
     }, { passive: false });
     stage.ondblclick = () => scale === 1 ? transform(2) : fit();
+    dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
+    function distance() {
+      const [a, b] = pointers.values();
+      return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    }
     stage.onpointerdown = e => {
+      if (pointers.size >= 2) return;
       stage.setPointerCapture(e.pointerId);
-      drag = [e.clientX - x, e.clientY - y];
+      pointers.set(e.pointerId, e);
     };
     stage.onpointermove = e => {
-      if (!drag) return;
-      x = e.clientX - drag[0];
-      y = e.clientY - drag[1];
+      const last = pointers.get(e.pointerId);
+      if (!last) return;
+      const before = pointers.size === 2 && distance();
+      pointers.set(e.pointerId, e);
+      if (before) return transform(scale * distance() / before);
+      x += e.clientX - last.clientX;
+      y += e.clientY - last.clientY;
       transform(scale);
     };
-    stage.onlostpointercapture = () => { drag = null; };
+    stage.onlostpointercapture = stage.onpointerup = stage.onpointercancel = e => pointers.delete(e.pointerId);
     dialog.onkeydown = e => {
       const fn = new Map([["ArrowLeft", () => move(-1)], ["ArrowRight", () => move(1)],
-        ["+", () => transform(scale + .25)], ["-", () => transform(scale - .25)],
+        ["=", () => transform(scale + .25)], ["+", () => transform(scale + .25)], ["-", () => transform(scale - .25)],
         ["0", fit], ["Escape", () => dialog.close()]]).get(e.key);
       if (fn) { e.preventDefault(); fn(); }
     };
     move(0);
-    showPreview(button, dialog, () => view.removeAttribute("src"));
+    showPreview(button, dialog, () => { active.delete(items[index]); view.removeAttribute("src"); });
   }
-  window.fwLightbox = { open };
+  window.fwLightbox = { open, active: node => active.has(node) };
 })();

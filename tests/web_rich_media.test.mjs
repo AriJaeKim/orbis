@@ -11,6 +11,7 @@ function fixture(t) {
   t.after(() => w.close());
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event("close")); };
+  w.HTMLMediaElement.prototype.load = () => {};
   Object.assign(w, { TextEncoder, TextDecoder });
   w.routes = { V1_ROUTES: { getMediaProbe: "/v1/media/probe", postPreviewHtmlPrepare: "/v1/preview/html/prepare" } };
   for (const name of ["thread_documents", "media_lightbox", "media_players", "artifact_cards",
@@ -51,7 +52,17 @@ test("SVG stays in img, gallery keys clamp zoom, reset and restore focus", t => 
   assert.match(image.style.transform, /10px,20px/);
   key("0");
   assert.match(image.style.transform, /0px,0px.*scale\(1\)/);
-  key("Escape");
+  key("=");
+  assert.match(image.style.transform, /scale\(1.25\)/);
+  stage.onpointerdown({ pointerId: 1, clientX: 0, clientY: 0 });
+  stage.onpointerdown({ pointerId: 2, clientX: 10, clientY: 0 });
+  stage.onpointermove({ pointerId: 2, clientX: 20, clientY: 0 });
+  assert.match(image.style.transform, /scale\(2.5\)/);
+  assert.equal(w.fwLightbox.active(thumb), true);
+  dialog.click();
+  assert.equal(w.fwLightbox.active(thumb), false);
+  thumb.click();
+  w.document.querySelector("dialog").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape" }));
   assert.equal(w.document.activeElement, thumb);
 });
 
@@ -117,6 +128,10 @@ test("diff fences, JSON, workspace markdown and path line highlights use inert D
   w.fwFetchWorkspaceFile = async () => reply({ ok: true, content: "# Heading\n<svg>" });
   w.fwThreadMedia.documentLink(root, "/repo/test.md", "doc");
   w.fwThreadMedia.standalone(root, "/repo/file.js:2");
+  for (const card of root.querySelectorAll("details:not([open])")) {
+    card.open = true;
+    card.dispatchEvent(new w.Event("toggle"));
+  }
   await tick();
   assert.equal(root.querySelector("mark").textContent, "<svg>");
   assert.equal(root.querySelector("h1").textContent, "Heading");
@@ -160,4 +175,135 @@ test("an older successful prepare cannot revive a rejected reload", async t => {
   pending.resolve(reply({ ok: true, sandbox: "allow-scripts", srcdoc: w.__fwBuildSandboxedSrcdoc("<p>old</p>") }));
   await tick();
   assert.equal(root.querySelector("iframe").hasAttribute("srcdoc"), false);
+});
+
+test("workspace links keep labels and fetch once on expansion, with inert Markdown and downloads", async t => {
+  const { w, root, click } = fixture(t);
+  const calls = [], raw = "# Plan\n" + "details\n".repeat(35);
+  w.fwFetchWorkspaceFile = async (path, root) => { calls.push([path, root]); return reply({ ok: true, content: raw }); };
+  w.fwRenderRichText(root, "[the migration plan](workspace://project/plan.md)");
+  const card = root.querySelector("details");
+  assert.equal(card.open, false);
+  assert.match(card.textContent, /the migration plan/);
+  assert.equal(card.querySelector("summary").title, "workspace://project/plan.md");
+  assert.deepEqual(calls, []);
+  const opened = new Promise(resolve => card.addEventListener("toggle", resolve, { once: true }));
+  card.open = true;
+  await opened;
+  await tick();
+  assert.equal(card.querySelector("h1").textContent, "Plan");
+  click("Raw");
+  assert.equal(card.querySelector("pre").textContent, raw);
+  click("Rendered");
+  assert.equal(card.querySelector("pre").hidden, true);
+  let copied, saved;
+  w.navigator.clipboard = { writeText: text => { copied = text; } };
+  w.URL.createObjectURL = () => "blob:download";
+  w.HTMLAnchorElement.prototype.click = function () { if (this.isConnected) saved = this.download; };
+  click("Copy");
+  click("Download");
+  assert.equal(copied, raw);
+  assert.equal(saved, "plan.md");
+  assert.equal(w.document.querySelector("a[download]"), null);
+  assert.deepEqual(calls, [["plan.md", "project"]]);
+});
+
+test("paired playback waits for expansion, retries and releases its blob on collapse", async t => {
+  const { w, root, click } = fixture(t);
+  let attempts = 0, revoked;
+  w.fwPrivateFetch = async url => {
+    if (url.includes("probe")) return reply({ ok: true, bytes: 20000000, kind: "video" });
+    if (!attempts++) return { ok: false, status: 416, json: async () => ({}) };
+    return { ok: true, blob: async () => new w.Blob(["test"], { type: "video/mp4" }) };
+  };
+  w.fwPrivateFetch.hasBearer = () => true;
+  w.URL.createObjectURL = () => "blob:paired";
+  w.URL.revokeObjectURL = src => { revoked = src; };
+  w.fwThreadMedia.append(root, "/v1/uploads/att-example.mp4");
+  await tick();
+  const card = root.querySelector("details"), video = root.querySelector("video");
+  assert.equal(video.hasAttribute("src"), false);
+  assert.equal(attempts, 0);
+  const opened = new Promise(resolve => card.addEventListener("toggle", resolve, { once: true }));
+  card.open = true;
+  await opened;
+  await tick();
+  assert.match(root.textContent, /byte range/);
+  click("Retry");
+  await tick();
+  assert.equal(video.src, "blob:paired");
+  card.open = false;
+  card.dispatchEvent(new w.Event("toggle"));
+  assert.equal(video.hasAttribute("src"), false);
+  assert.equal(revoked, "blob:paired");
+});
+
+test("PDF uses an isolated tab and offers authenticated Download when blocked", async t => {
+  const { w, root, click } = fixture(t);
+  let opened, last;
+  w.open = (...args) => { opened = args; return null; };
+  w.URL.createObjectURL = () => "blob:pdf";
+  w.HTMLAnchorElement.prototype.click = () => {};
+  w.fwPrivateFetch = async url => {
+    last = url;
+    if (url.includes("probe")) return reply({ ok: true, kind: "pdf" });
+    return { ok: true, blob: async () => new w.Blob([], { type: "application/pdf" }) };
+  };
+  w.fwThreadMedia.append(root, "/v1/uploads/att-a.pdf");
+  await tick();
+  click("Preview PDF");
+  await tick();
+  assert.deepEqual(opened, ["blob:pdf", "_blank", "noopener,noreferrer"]);
+  assert.match(root.querySelector('[role="status"]').textContent, /Download/);
+  click("Download");
+  await tick();
+  assert.match(last, /&download=1$/);
+});
+
+test("legacy HTML validation sends raw HTML only after prepare is unavailable", async t => {
+  const { w, root } = fixture(t);
+  const calls = [];
+  w.fwPrivateFetch = async (url, init) => {
+    calls.push([url, init.body]);
+    return calls.length === 1 ? { status: 501 } : reply({ ok: true });
+  };
+  w.fwHtmlPreview.render(root, { html: "<p>safe</p>" });
+  await tick();
+  assert.equal(calls[1][0], "/v1/preview/html/validate");
+  assert.equal(calls[1][1], JSON.parse(calls[0][1]).html);
+  assert.match(root.querySelector("iframe").srcdoc, /Content-Security-Policy/);
+  assert.match(root.querySelector("small").textContent, / B$/);
+  assert.equal(root.querySelector("[aria-pressed]").getAttribute("aria-pressed"), "false");
+});
+
+test("fences without the artifact module remain plain code", t => {
+  const { w, root } = fixture(t);
+  delete w.fwArtifacts;
+  w.fwRenderRichText(root, ["\x60\x60\x60md", "<svg>", "\x60\x60\x60"].join("\n"));
+  assert.equal(root.querySelector("pre code").textContent, "<svg>");
+});
+
+test("document dialogs render structured cards and keep long line targets collapsed", async t => {
+  const { w, root } = fixture(t);
+  const ui = w.fwThreadDocuments;
+  w.fwFetchWorkspaceFile = async path => reply({ ok: true, content:
+    path.endsWith(".json") ? '{"value":42}' : "first\nsecond\n" + "more\n".repeat(31) });
+  await ui.viewDocument(root, { path: "/repo/results.json" }, ui);
+  assert.match(w.document.querySelector("dialog details pre").textContent, /"value": 42/);
+  w.document.querySelector("dialog").close();
+  await ui.viewDocument(root, { path: "/repo/a.js", line: 2 }, ui);
+  const card = w.document.querySelector("dialog details");
+  assert.equal(card.open, false);
+  assert.equal(card.querySelector("mark").textContent, "second");
+  w.document.querySelector("dialog").close();
+});
+
+test("all supported upload suffixes reach the local media route", t => {
+  const { w } = fixture(t);
+  for (const ext of ["png", "svg", "mp4", "webm", "mov", "mp3", "wav", "ogg", "oga", "opus", "m4a", "pdf"]) {
+    const path = "/v1/uploads/att-example." + ext;
+    assert.equal(w.__fwIsSafeMediaUrl(path), true);
+    assert.equal(w.fwThreadMedia.canRender(path), true);
+    assert.equal(w.__fwMediaImageSource(path), w.fwThreadMedia.localMediaUrl(path));
+  }
 });

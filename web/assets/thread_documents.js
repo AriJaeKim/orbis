@@ -25,7 +25,7 @@
   function parseDocument(raw) {
     if (typeof raw !== "string") return null;
     let path = raw;
-    if ((ready || window.fwPlayers) && /\.(?:mp4|mov|webm|wav|mp3|ogg|m4a|pdf)$/i.test(path)
+    if ((ready || window.fwPlayers) && /\.(?:mp4|mov|webm|wav|mp3|ogg|oga|opus|m4a|pdf)$/i.test(path)
         && window.fwThreadMedia?.canRender(path)) return { path, media: true };
     if (/^file:\/\/\//i.test(path) || /^\/?[a-z]:\//i.test(path)) {
       try { path = decodeURIComponent(path.replace(/^file:\/\//i, "")); } catch { return null; }
@@ -34,40 +34,52 @@
     const match = /:([1-9]\d{0,7})$/.exec(path);
     if (match) path = path.slice(0, match.index);
     const mirror = /[\\/]\.fleet-watch[\\/]ARCHITECTURE_MAP\.md$/.test(path);
-    if (!/^(?:[a-z]:[\\/]|\/(?![\\/])|(?:output|artifacts|reports|scratch|media)\/)/i.test(path) ||
-        /[\x00-\x1f:]/.test(path.replace(/^[a-z]:/i, "")) ||
+    if (!/^(?:workspace:\/\/[a-z0-9_-]+\/(?=[^/])|[a-z]:[\\/]|\/(?![\\/])|(?:output|artifacts|reports|scratch|media)\/)/i.test(path) ||
+        /[\x00-\x1f:]/.test(path.replace(/^(?:workspace:|[a-z]:)/i, "")) ||
         path.split(/[\\/]/).some(part => part.startsWith(".") && !(mirror && part === ".fleet-watch")) ||
-        !/\.(?:md|mdx|txt|rst|rs|py|[cm]?[jt]sx?|css|html?|diff|patch|tsv|toml|json|ya?ml|csv|log|sql|sh|ps1|go|java|kt|swift|cpp|c|h)$/i.test(path)) return null;
+        !/\.(?:md|mdx|markdown|txt|rst|rs|py|[cm]?[jt]sx?|css|html?|diff|patch|tsv|toml|json|ya?ml|csv|log|sql|sh|ps1|go|java|kt|swift|cpp|c|h)$/i.test(path)) return null;
     return { path, line: match ? Number(match[1]) : null };
+  }
+
+  function fetchDocument(path, signal) {
+    const scoped = /^workspace:\/\/([a-z0-9_-]+)\/(.+)$/i.exec(path);
+    return window.fwFetchWorkspaceFile(scoped ? scoped[2] : path, scoped?.[1] || null, signal);
   }
 
   async function viewDocument(button, { path, line }, { previewDialog, showPreview }) {
     const dialog = previewDialog(path);
     const controller = new AbortController();
-    const body = document.createElement("pre");
+    const body = document.createElement("div");
     body.className = "fw-document-preview";
     body.textContent = "Loading…";
     dialog.append(document.createTextNode(path), body);
     showPreview(button, dialog, () => controller.abort());
     try {
-      const response = await window.fwFetchWorkspaceFile(path, null, controller.signal);
+      const response = await fetchDocument(path, controller.signal);
       if (controller.signal.aborted) return;
       if (!response.ok) throw new Error();
       const data = await response.json();
       if (controller.signal.aborted) return;
       if (!data.ok || data.binary || typeof data.content !== "string") throw new Error();
+      if (ready) await ready;
+      if (controller.signal.aborted) return;
+      body.replaceChildren();
+      if (window.fwArtifacts) {
+        window.fwArtifacts.documentCard(body, path, line, data);
+        return;
+      }
+      const pre = document.createElement("pre");
+      body.append(pre);
       const lines = data.content.split("\n");
-      body.textContent = "";
       if (line && line <= lines.length) {
         const mark = document.createElement("mark");
         mark.textContent = lines[line - 1] || " ";
-        body.append(lines.slice(0, line - 1).join("\n") + (line > 1 ? "\n" : ""),
+        pre.append(lines.slice(0, line - 1).join("\n") + (line > 1 ? "\n" : ""),
           mark, "\n" + lines.slice(line).join("\n"));
-        mark.scrollIntoView({ block: "center" });
       } else {
-        body.textContent = (line ? "Line outside preview\n" : "") + data.content;
+        pre.textContent = (line ? "Line outside preview\n" : "") + data.content;
       }
-      if (data.truncated) body.append("\n[Preview truncated]");
+      if (data.truncated) pre.append("\n[Preview truncated]");
     } catch {
       if (controller.signal.aborted) return;
       body.textContent = "Document unavailable or blocked by file policy.";
@@ -86,7 +98,7 @@
         const send = typeof window.fwPrivateFetch === "function" ? window.fwPrivateFetch
           : (typeof fwPrivateFetch === "function" ? fwPrivateFetch : fetch);
         const response = url.startsWith("data:") ? await fetch(url)
-          : await send((ready || window.fwLightbox) && url.startsWith("/v1/media/local?") ? url + "&download=1" : url, { cache: "no-store" });
+          : await send((ready || window.fwLightbox) && url.startsWith(window.fwThreadMedia.localMediaUrl("")) ? url + "&download=1" : url, { cache: "no-store" });
         if (!response.ok) throw new Error("Image unavailable");
         const blob = await response.blob();
         const type = /^image\/(png|jpeg|gif|webp|svg\+xml)$/i.exec(blob.type.split(";")[0]);
@@ -254,7 +266,7 @@
   });
 
   window.fwThreadDocuments = Object.freeze({
-    rich: Boolean(ready), mountCard, parseDocument, viewDocument, documentLink, miniButton, downloadButton,
+    rich: Boolean(ready), mountCard, parseDocument, fetchDocument, viewDocument, documentLink, miniButton, downloadButton,
     previewDialog, showPreview, zoom, outputPaths, shellText
   });
 })();

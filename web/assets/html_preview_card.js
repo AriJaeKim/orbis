@@ -31,7 +31,9 @@
     const title = document.createElement("strong");
     title.className = "fw-visual-title";
     title.textContent = spec.title || "HTML Preview";
-    header.append("HTML · ", title, " · Sandboxed");
+    const size = document.createElement("small");
+    if (spec.path) header.title = spec.path;
+    header.append("HTML · ", title, " · Sandboxed", size);
     const tools = document.createElement("div");
     tools.className = "fw-card-tools";
     const status = document.createElement("p");
@@ -66,6 +68,7 @@
       toggle.textContent = source.hidden ? "View source" : "Show preview";
       toggle.setAttribute("aria-pressed", String(!source.hidden));
     });
+    toggle.setAttribute("aria-pressed", "false");
     toggle.classList.add("fw-visual-toggle-btn");
     for (const width of ["390px", "768px", "100%"]) action(width, () => { frame.style.width = width; });
     const full = action("Fullscreen", () => {
@@ -82,15 +85,13 @@
       catch { copy.textContent = "Retry copy"; }
     });
     const download = action("Download", () => {
-      const link = document.createElement("a");
-      link.download = title.textContent.replace(/\.html?$/i, "") + ".html";
-      link.href = URL.createObjectURL(new Blob([code.textContent], { type: "text/html" }));
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      const name = (spec.path?.split(/[\\/]/).pop() || title.textContent).replace(/\.html?$/i, "") + ".html";
+      window.fwArtifacts.download(URL.createObjectURL(new Blob([code.textContent], { type: "text/html" })), name);
     });
     let revision = 0;
     async function load() {
       const current = ++revision;
+      size.textContent = "";
       frame.hidden = true;
       frame.removeAttribute("srcdoc");
       copy.disabled = download.disabled = true;
@@ -109,19 +110,46 @@
             ? raw : "<!doctype html><html><head></head><body>" + raw + "</body></html>";
         }
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
-        const response = await (window.fwPrivateFetch || window.fetch)(V1_ROUTES.postPreviewHtmlPrepare, {
+        const send = window.fwPrivateFetch || window.fetch;
+        const response = await send(V1_ROUTES.postPreviewHtmlPrepare, {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request)
         });
-        const result = await response.json();
+        let result;
+        if (response.status === 404 || response.status === 501) {
+          if (current !== revision) return;
+          let html = request.html;
+          if (spec.path) {
+            const file = await window.fwThreadDocuments.fetchDocument(spec.path);
+            if (!file.ok) throw await window.fwArtifacts.refusal(file);
+            const data = await file.json();
+            if (!data.ok || data.binary || data.truncated || typeof data.content !== "string")
+              throw window.fwArtifacts.reason(data);
+            html = data.content;
+          }
+          // Older daemons expose the raw validator alongside the generated prepare route.
+          const validate = V1_ROUTES.postPreviewHtmlPrepare.replace(/\/prepare$/, "/validate");
+          const check = await send(validate, {
+            method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: html
+          });
+          if (!check.ok) throw await window.fwArtifacts.refusal(check);
+          const verdict = await check.json();
+          if (verdict.ok !== true) throw window.fwArtifacts.reason(verdict);
+          result = { ok: true, sandbox: "allow-scripts", srcdoc: buildSandboxedSrcdoc(html),
+            source: html, byte_len: new Blob([html]).size };
+        } else {
+          if (!response.ok) throw await window.fwArtifacts.refusal(response);
+          result = await response.json();
+        }
         if (current !== revision) return;
-        if (!response.ok || !locked(result) || (spec.path && typeof result.source !== "string")) throw Error();
+        if (!locked(result) || (spec.path && typeof result.source !== "string")) throw window.fwArtifacts.reason(result);
+        if (Number.isSafeInteger(result.byte_len)) size.textContent = " " + result.byte_len.toLocaleString() + " B";
         if (spec.path) code.textContent = result.source;
         frame.srcdoc = result.srcdoc;
         frame.hidden = !source.hidden;
         copy.disabled = download.disabled = false;
         status.hidden = true;
-      } catch {
-        if (current === revision) status.textContent = "HTML preview could not be validated.";
+      } catch (error) {
+        if (current === revision) status.textContent = error.reason || "HTML preview could not be validated.";
       }
     }
     load();

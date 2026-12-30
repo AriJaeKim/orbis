@@ -12,9 +12,9 @@
   }
   const localMediaUrl = path => mediaRoute + "?path=" + encodeURIComponent(path);
   const rich = window.fwThreadDocuments?.rich || window.fwLightbox;
-  const PLAYER = /\.(?:mp4|mov|webm|wav|mp3|ogg|m4a|pdf)$/i;
+  const PLAYER = /\.(?:mp4|mov|webm|wav|mp3|ogg|oga|opus|m4a|pdf)$/i;
   const IMAGE = rich ? /\.(?:png|jpe?g|gif|webp|svg)$/i : /\.(?:png|jpe?g|gif|webp)$/i;
-  const UPLOAD = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)$/i;
+  const UPLOAD = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp|svg|mp4|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf)$/i;
   const UPLOADS = API_VERSION + "/uploads/";
   const T3_ATTACHMENT_ID = /^[a-z0-9][a-z0-9_-]{0,255}$/i;
   const isT3Attachment = url => typeof url === "string" && url.startsWith(t3Prefix) && T3_ATTACHMENT_ID.test(url.slice(t3Prefix.length));
@@ -102,7 +102,10 @@
       return thumbnail(parent, raw, alt, true, alt || "", null, t3Id);
     }
     const player = rich && localPath(raw, PLAYER);
-    if (player) return window.fwThreadDocuments.mountCard(parent, node => window.fwPlayers.render(node, player));
+    if (player) return window.fwThreadDocuments.mountCard(parent, node => {
+      if (player.startsWith(UPLOADS)) node.dataset.fwUploadId = player.slice(UPLOADS.length);
+      window.fwPlayers.render(node, player);
+    });
     const path = localPath(raw);
     if (!path) return false;
     return thumbnail(parent, localMediaUrl(path), alt, true, path, path.startsWith(UPLOADS) ? path.slice(UPLOADS.length) : null);
@@ -253,7 +256,7 @@
       while (liveBlobs.size > MAX_LIVE_BLOBS) {
         let victim = null;
         for (const [node, entry] of liveBlobs) {
-          if (node !== button && !entry.image.closest?.("dialog[open]") && entry.image.parentNode === node) {
+          if (node !== button && !window.fwLightbox?.active?.(node) && !entry.image.closest?.("dialog[open]") && entry.image.parentNode === node) {
             victim = entry.evict;
             break;
           }

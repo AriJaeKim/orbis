@@ -153,7 +153,7 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 | fwW5Script | `__fw5PulseOn` |
 | fwNotifyBubblePrefs | — |
 | fwProjectsOverhaulScript | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
-| fwUxPolishWaveScript | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwMediaImageSource`, `__fwSyncGuideDismissState` |
+| fwUxPolishWaveScript | `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwMediaImageSource`, `__fwSyncGuideDismissState` |
 | fwSubThreadStatus | — |
 | fwThreadInspectorScript | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwRefreshOrchSubagentStrip`, `__fwSetOrchThreadsMinimized` |
 | fwImportExportScript | — |
@@ -211,7 +211,7 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 
 `assets/bundles/tour.js`, `assets/bundles/orbis-trace-orbit.js` · each is a `rel="lazy-script"` link that `window.fwLoadScript(id)` runs once.
 
-Dynamic ES module imports: `assets/token_efficiency.js`.
+Dynamic ES module imports: `assets/html_preview_card.js`, `assets/token_efficiency.js`.
 
 ### Settings groups
 
@@ -389,7 +389,6 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwLoadChatThread`
 - `__fwLoadRightFiles`
 - `__fwLoadRightGit`
-- `__fwLoadSandboxedVisual`
 - `__fwMainConsoleRoute`
 - `__fwMarkLiveHeartbeat`
 - `__fwMediaImageSource`
