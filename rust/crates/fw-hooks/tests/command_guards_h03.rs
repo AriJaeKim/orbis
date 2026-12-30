@@ -343,6 +343,8 @@ fn custom_regex_rules_and_protected_branches_share_deobfuscation() {
         "message": "Blocked prod deploy."
     }]);
     for cmd in [
+        &format!("rg {}x; dep''loy prod", "--pre=cat ".repeat(17)),
+        &format!("cat <<'EOF'\n{}\nEOF\nde\\ploy prod", "x".repeat(51 * 1024)),
         r"de\ploy prod",
         r"$'\x64eploy' prod",
         r#"""deploy"" prod"#,
@@ -650,4 +652,39 @@ fn the_hook_reads_commands_with_names_outside_ascii() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(harmless, ALLOW);
     assert!(removal.contains("\"deny\""), "{removal}");
+}
+
+#[test]
+fn for_each_repo_preserves_explicit_branch_prompts() {
+    for (cmd, action, rule) in [
+        (
+            "git for-each-repo --config=r.p push",
+            "deny",
+            "unqualified-push",
+        ),
+        (
+            "git for-each-repo --config=r.p push origin main",
+            "ask",
+            "protected-push",
+        ),
+    ] {
+        let cfg = guards::config(
+            &json!({"enabled": true, "modules": {(BRANCHES): {
+                "enabled": true, "branches": ["main"], "action": action
+            }}}),
+            BRANCHES,
+        )
+        .unwrap();
+        let event = json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        });
+        let raw = guards::evaluate(BRANCHES, &cfg, &event).unwrap();
+        let out: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecision"], "ask",
+            "{cmd}: {raw}"
+        );
+        assert!(raw.contains(rule), "{cmd}: {raw}");
+    }
 }

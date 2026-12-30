@@ -47,7 +47,10 @@ fn matches(text: &str, mut scan: impl FnMut(&str) -> Vec<SkillGuardFinding>) -> 
             let mut open = false;
             for mut found in std::mem::take(&mut next) {
                 // A line that is already blank cannot be told apart from the last match.
-                let line = found.line.and_then(|n| lines.get_mut(n - 1));
+                let line = found
+                    .line
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| lines.get_mut(i));
                 match line.filter(|line| !line.is_empty() && can_waive(&found)) {
                     Some(line) => *line = "",
                     None => open = true,

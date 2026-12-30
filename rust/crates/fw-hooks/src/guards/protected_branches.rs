@@ -461,23 +461,29 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     if !matches!(&found, Ok(raw) if raw == ALLOW) {
         return found;
     }
-    // The policy parser understands static wrappers and expands brace lists.
-    // A literal reader can mistake the opening brace for the end of a push.
-    // Only defer on static syntax, never on a deny or a parser budget failure.
-    if matches!(literal, Err(Failure::ParserBudgetExceeded)) {
-        return literal;
+    // The literal reader can mistake an opening brace for the end of a push.
+    // Only a real brace expansion can override that specific rule.
+    match &literal {
+        Ok(raw)
+            if raw != ALLOW
+                && raw.ends_with(":unqualified-push]\"}}\n")
+                && resolved_brace_args(&joined) =>
+        {
+            found
+        }
+        Err(Failure::Invalid) if resolved_static_args(&joined) || inert_substitution(&joined) => {
+            found
+        }
+        _ => literal,
     }
-    if !matches!(literal, Ok(ref raw) if raw == ALLOW)
-        && (resolved_static_args(&joined) || inert_substitution(&joined))
-    {
-        return found;
-    }
-    literal
+}
+
+fn plain_arg_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " -_./'=".contains(c)
 }
 
 fn resolved_static_args(text: &str) -> bool {
-    let plain = |c: char| c.is_ascii_alphanumeric() || " -_./'=".contains(c);
-    if text.chars().all(plain) {
+    if text.chars().all(plain_arg_char) {
         return true;
     }
     // An empty expansion in command position can expose a read-only Git command.
@@ -485,14 +491,22 @@ fn resolved_static_args(text: &str) -> bool {
         if let Some((var, tail)) = rest.split_once(' ') {
             if !var.is_empty()
                 && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && tail.chars().all(plain)
+                && tail.chars().all(plain_arg_char)
                 && !tail.split_whitespace().any(git_branches::is_git_write_verb)
             {
                 return true;
             }
         }
     }
-    if !text.contains('{') || !text.chars().all(|c| plain(c) || "{,}|".contains(c)) {
+    resolved_brace_args(text)
+}
+
+fn resolved_brace_args(text: &str) -> bool {
+    if !text.contains('{')
+        || !text
+            .chars()
+            .all(|c| plain_arg_char(c) || "{,}|".contains(c))
+    {
         return false;
     }
     let words: Vec<_> = text.split_whitespace().map(String::from).collect();

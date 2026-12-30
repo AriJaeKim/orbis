@@ -42,7 +42,9 @@ export async function loadSkills() {
 export async function applySkills(draft: SkillEntry[], read = s4Json) {
   const skills = parseSkills(draft);
   const saved = snapshot(await read("PUT", V1_ROUTES.putSkills, { skills }));
-  return { ok: JSON.stringify(saved) === JSON.stringify(skills) };
+  // The daemon omits the default trust tier on readback.
+  const canonical = (skill: SkillEntry) => ({ ...skill, trustTier: skill.trustTier ?? "trusted_local" });
+  return { ok: saved !== null && JSON.stringify(saved.map(canonical)) === JSON.stringify(skills.map(canonical)) };
 }
 
 export function useSkillSettings(load: typeof loadSkills | undefined, dispatch: Dispatch<AgentBrainAction>) {
