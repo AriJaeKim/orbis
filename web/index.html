@@ -784,14 +784,24 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
     <!-- ═══ HOME AND CHATS (legacy #tab-overview) ═══ -->
     <section class="tab-panel is-active" id="tab-home" aria-label="Home">
-      <div class="stack">
-        <h1 class="display-head">Home</h1>
-        <div class="kpi-grid">
-          <div class="panel"><h2 class="panel-title">Health</h2><p id="homeHealth">Unknown</p></div>
-          <div class="panel"><h2 class="panel-title">Pending decisions</h2><p id="homeDecisions">Unknown</p></div>
-          <div class="panel"><h2 class="panel-title">Running jobs</h2><p id="homeJobs">Unknown</p></div>
+      <div class="stack fw-hc-shell">
+        <div class="fw-hc-head">
+          <div class="fw-hc-head-copy">
+            <h1 class="display-head">Home</h1>
+            <p class="fw-hc-subtitle">Live operational state &amp; one-click navigation</p>
+          </div>
+          <div class="fw-hc-head-meta">
+            <span class="fw-hc-status-pill" id="homeHealth" role="status" aria-live="polite">Unknown</span>
+            <span class="fw-hc-updated mono" id="homeCockpitUpdated">Waiting for live data</span>
+            <button class="mini-btn" id="homeCockpitRefreshBtn" type="button" title="Refresh operational status">Refresh</button>
+          </div>
         </div>
-        <div class="panel"><h2 class="panel-title">Usage</h2><p id="homeUsage">Unknown</p></div>
+        <div id="homeCockpit" class="fw-hc-root" aria-label="Operational cockpit"></div>
+        <div class="fw-hc-summary-grid">
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Pending decisions</h2><p id="homeDecisions">Unknown</p></div>
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Running jobs</h2><p id="homeJobs">Unknown</p></div>
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Usage</h2><p id="homeUsage">Unknown</p></div>
+        </div>
         <div class="panel"><h2 class="panel-title">Pinned projects</h2><div id="homeProjects" class="fw-proj-pills">Loading…</div></div>
       </div>
     </section>
