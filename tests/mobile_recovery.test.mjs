@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { dashboardPage } from "./support/web_page.cjs";
@@ -226,6 +227,83 @@ function chats(t, fetch) {
   ].join("\n"), ctx);
   return ctx;
 }
+
+function progressiveChats(t) {
+  const summaries = [];
+  const ctx = chats(t, async url => {
+    if (!url.includes("view=summary")) return ctx.primary;
+    const read = Promise.withResolvers();
+    summaries.push(read);
+    return read.promise;
+  });
+  vm.runInContext(readFileSync(new URL("../web/assets/thread_transcript.js", import.meta.url), "utf8"), ctx);
+  return Object.assign(ctx, {
+    bareSubagentId: String, mergeSubagents: rows => rows, firstScheduledTimestampMs: () => 0,
+    primary: response(200, { threads: [{ id: "root", title: "Primary", permission_ceiling: "supervised" }],
+      has_more: true, total: 87 }),
+    poll: () => ctx.pollChatList("active", "/v1/threads?archived=false"),
+    summaries, child: response(200, { threads: [{ id: "kid", title: "Child", parent_thread_id: "root" }] })
+  });
+}
+
+test("primary rows and pagination render before delayed child summaries", async t => {
+  const ctx = progressiveChats(t);
+  ctx.poll();
+  await tick();
+  assert.match(ctx.listEl.innerHTML, /Primary/);
+  assert.match(ctx.listEl.innerHTML, /87 total/);
+  assert.doesNotMatch(ctx.listEl.innerHTML, /Child/);
+  ctx.summaries[0].resolve(ctx.child);
+  await tick();
+  assert.match(ctx.listEl.innerHTML, /data-chat-parent-tid="root"/);
+  assert.equal(ctx.renderedThreads.get("root").thread.permission_ceiling, "supervised");
+  assert.equal(ctx.renderedThreads.get("kid").title, "Child");
+});
+
+for (const failure of ["timeout", "503"]) {
+  test("child " + failure + " retains the primary and previously loaded children", async t => {
+    const ctx = progressiveChats(t);
+    ctx.poll();
+    ctx.summaries[0].resolve(ctx.child);
+    await tick();
+    const pending = ctx.poll();
+    await tick();
+    assert.match(ctx.listEl.innerHTML, /Child/);
+    if (failure === "503") ctx.summaries[1].resolve(response(503));
+    else t.mock.timers.tick(vm.runInContext("THREAD_FETCH_TIMEOUT_MS", ctx));
+    await pending;
+    await tick();
+    assert.match(ctx.listEl.innerHTML, /Primary[\s\S]*Child/);
+    assert.equal(ctx.banner.hidden, true);
+    ctx.poll();
+    ctx.summaries[2].resolve(response(200, []));
+    await tick();
+    assert.doesNotMatch(ctx.listEl.innerHTML, /Child/);
+  });
+}
+
+test("failed background refresh leaves the rendered drawer alone", async t => {
+  const ctx = progressiveChats(t);
+  await ctx.poll();
+  const previous = ctx.renderedThreads.get("root");
+  ctx.primary = response(503);
+  await ctx.poll();
+  assert.equal(ctx.renderedThreads.get("root"), previous);
+  assert.equal(ctx.banner.hidden, true);
+});
+
+test("late child summaries cannot amend a newer primary list", async t => {
+  const ctx = progressiveChats(t);
+  ctx.poll();
+  await tick();
+  ctx.primary = response(200, [{ id: "root", title: "Updated" }]);
+  ctx.poll();
+  await tick();
+  ctx.summaries[0].resolve(ctx.child);
+  await tick();
+  assert.match(ctx.listEl.innerHTML, /Updated/);
+  assert.doesNotMatch(ctx.listEl.innerHTML, /Child/);
+});
 
 for (const failure of ["hang", "503"]) {
   test("threads render during overlapping polls with delegates " + failure, async t => {
