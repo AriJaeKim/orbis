@@ -50,6 +50,7 @@
 
 /* The theme supplies the surface and text pair, including light presets. */
 :root[data-design-theme="glass"] { --fw-control-radius: var(--fw-space-3); }
+:root[data-design-theme="gallery"] { --fw-control-radius: var(--fw-radius-md); }
 :root[data-design-theme="instrument"] { --fw-control-radius: var(--fw-radius-sm); }
 :root[data-design-theme="material"] { --fw-control-radius: 999px; }
 

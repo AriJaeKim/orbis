@@ -8,6 +8,7 @@
 import { isLiveTauri } from "../../api";
 import { browserDaemonFetchJson } from "../../browserDaemonTransport";
 import { V1_ROUTES } from "../../generated/v1-client";
+import "./glassTokens.css";
 import "./materialTokens.css";
 
 export const INTERFACE_STYLE_OPTIONS = [
@@ -16,7 +17,7 @@ export const INTERFACE_STYLE_OPTIONS = [
   { id: "material", label: "Material 3" },
 ] as const;
 
-/** Values the daemon stores; `gallery` is a web-only look with no desktop stylesheet. */
+/** Values the daemon stores; `gallery` stays device-isolated from daemon sync when Web uses it. */
 const STORED_STYLES = ["gallery", "instrument", "glass", "material"] as const;
 export type StoredInterfaceStyle = (typeof STORED_STYLES)[number];
 export type StyleStorageScope = "daemon" | "device";
@@ -34,14 +35,10 @@ function isStoredStyle(value: unknown): value is StoredInterfaceStyle {
 export function currentInterfaceStyle(): StoredInterfaceStyle {
   const root = document.documentElement;
   const applied = root.getAttribute("data-design-theme") ?? root.getAttribute("data-interface-style");
-  return isStoredStyle(applied) && applied !== "gallery" ? applied : "glass";
+  return isStoredStyle(applied) ? applied : "glass";
 }
 
 export function applyInterfaceStyle(style: StoredInterfaceStyle): void {
-  // Never write the desktop fallback back to the shared Gallery preference.
-  if (style === "gallery") {
-    style = "glass";
-  }
   document.documentElement.setAttribute("data-design-theme", style);
   document.documentElement.setAttribute("data-interface-style", style);
   try {
