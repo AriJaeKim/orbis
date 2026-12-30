@@ -34,6 +34,7 @@ impl std::fmt::Debug for OnnxGliClassClassifier {
 struct Model {
     tokenizer: Tokenizer,
     scorer: Scorer,
+    min_margin: f64,
 }
 
 /// Turns token IDs and their attention mask into one logit per label.
@@ -136,6 +137,11 @@ impl Model {
             .ok()?;
         Some(Self {
             tokenizer,
+            min_margin: match std::env::var("FW_GLICLASS_MIN_MARGIN") {
+                Ok(raw) => parse_margin(&raw)?,
+                Err(std::env::VarError::NotPresent) => DEFAULT_MIN_MARGIN_PROBABILITY,
+                Err(_) => return None,
+            },
             scorer: Scorer::Ort(Mutex::new(session)),
         })
     }
@@ -146,11 +152,61 @@ impl OnnxGliClassClassifier {
     pub fn fixture(json: &str, score: fn(&[u32]) -> Vec<f32>) -> Self {
         Self(Ok(Model {
             tokenizer: Tokenizer::from_bytes(json).unwrap(),
+            min_margin: DEFAULT_MIN_MARGIN_PROBABILITY,
             scorer: Scorer::Fixture(score),
         }))
     }
     pub fn predict(&self, prompt: &str, labels: &[String]) -> Option<(usize, f64)> {
-        let model = self.0.as_ref().ok()?;
+        self.predict_checked(prompt, labels).ok()
+    }
+
+    /// Preserve the abstention reason for Auto without sharing state across requests.
+    pub fn predict_checked(
+        &self,
+        prompt: &str,
+        labels: &[String],
+    ) -> Result<(usize, f64), &'static str> {
+        let model = self.0.as_ref().map_err(|&reason| reason)?;
+        let logits = model
+            .logits(prompt, labels)
+            .ok_or("prediction_unavailable")?;
+        let (index, confidence) = best(&logits).ok_or("prediction_unavailable")?;
+        check_margin(&logits, index, confidence, model.min_margin)?;
+        Ok((index, confidence))
+    }
+}
+
+fn check_margin(
+    logits: &[f32],
+    index: usize,
+    confidence: f64,
+    min_margin: f64,
+) -> Result<(), &'static str> {
+    if logits.len() > 1 {
+        let runner = logits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
+        // Same softmax denominator as the winner, including all other labels.
+        let second = confidence * (f64::from(runner) - f64::from(logits[index])).exp();
+        if confidence - second < min_margin {
+            return Err("low_margin");
+        }
+    }
+    Ok(())
+}
+
+/// Absolute difference in probability (0.15 = 15 percentage points).
+const DEFAULT_MIN_MARGIN_PROBABILITY: f64 = 0.15;
+
+fn parse_margin(raw: &str) -> Option<f64> {
+    raw.parse().ok().filter(|v| (0.0..=1.0).contains(v))
+}
+
+impl Model {
+    fn logits(&self, prompt: &str, labels: &[String]) -> Option<Vec<f32>> {
         let mut text = String::new();
         for label in labels {
             text.push_str(LABEL);
@@ -158,26 +214,56 @@ impl OnnxGliClassClassifier {
         }
         text.push_str(SEP);
         text.push_str(prompt);
-        let encoded = model.tokenizer.encode(text, true).ok()?;
+        let encoded = self.tokenizer.encode(text, true).ok()?;
         let ids = encoded.get_ids();
         let count = labels.len();
         // Reject injected markers and incompatible tokenizers instead of
         // shifting the association between output columns and labels.
-        let label_id = model.tokenizer.token_to_id(LABEL)?;
-        let sep_id = model.tokenizer.token_to_id(SEP)?;
+        let label_id = self.tokenizer.token_to_id(LABEL)?;
+        let sep_id = self.tokenizer.token_to_id(SEP)?;
         if ids.len() > MAX_POSITIONS
             || ids.iter().filter(|&&id| id == label_id).count() != count
             || ids.iter().filter(|&&id| id == sep_id).count() != 1
         {
             return None;
         }
-        let logits = model.scorer.logits(ids, encoded.get_attention_mask())?;
+        let logits = self.scorer.logits(ids, encoded.get_attention_mask())?;
         if logits.len() != count {
             return None;
         }
-        best(&logits)
+        Some(logits)
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn margin_uses_runner_up_and_full_softmax() {
+        let check = |scores: &[f32], minimum| {
+            let (i, p) = best(scores).unwrap();
+            check_margin(scores, i, p, minimum)
+        };
+        assert_eq!(check(&[0., 0.], 0.), Ok(()));
+        assert_eq!(
+            check(&[0., 0.], DEFAULT_MIN_MARGIN_PROBABILITY),
+            Err("low_margin")
+        );
+        assert_eq!(check(&[0., 0.4, 0.], 0.15), Err("low_margin"));
+        assert_eq!(check(&[0., 0.4], 0.15), Ok(()));
+        assert_eq!(check(&[2., 0.], 0.8), Err("low_margin"));
+        assert_eq!(check(&[2.], 1.), Ok(()));
+    }
+
+    #[test]
+    fn only_probability_margins_are_valid() {
+        for invalid in ["", "NaN", "inf", "-0.1", "1.1"] {
+            assert_eq!(parse_margin(invalid), None);
+        }
+        assert_eq!(parse_margin("0.25"), Some(0.25));
+    }
+}
+
 // Stable single-label softmax. A sole candidate requires independent
 // sigmoid evidence, since a one-element softmax always returns one.
 pub(crate) fn best(logits: &[f32]) -> Option<(usize, f64)> {

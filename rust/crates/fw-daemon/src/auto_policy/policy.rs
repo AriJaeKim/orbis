@@ -81,6 +81,7 @@ impl AutoPolicy {
         let suggested_category = self.suggest_category(risk_level, &prompt_lower, &paths_lower);
 
         ClassifyPromptResponse {
+            domain: PromptDomain::detect(&prompt_lower, &paths_lower),
             risk_level,
             matched_rules,
             requires_action_confirmation,
@@ -234,6 +235,8 @@ impl ClassifyPromptRequest {
 /// Prompt classification with deterministic risk and an advisory category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassifyPromptResponse {
+    #[serde(default)]
+    pub domain: PromptDomain,
     pub risk_level: RiskLevel,
     pub matched_rules: Vec<String>,
     pub requires_action_confirmation: bool,

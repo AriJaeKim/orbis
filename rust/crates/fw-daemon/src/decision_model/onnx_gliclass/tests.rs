@@ -128,6 +128,7 @@ fn configured_auto_classify_keeps_ml_isolation() {
         assert!(store.model.get().is_some());
         assert_eq!(response.status, 200);
         let result: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(result["domain"], "ml_rag");
         if std::env::var_os("ORT_DYLIB_PATH").is_some() {
             assert_eq!(result["backend"], "local_onnx");
             assert_eq!(result["suggested_category"], "high");
@@ -232,6 +233,25 @@ fn auto_classify_route_falls_back_when_model_output_does_not_match_the_policy() 
     let recovered = classify();
     assert_eq!(recovered["backend"], "local_onnx");
     assert_eq!(recovered["suggested_category"], "high");
+}
+
+#[test]
+fn low_margin_abstains_without_overriding_category_or_domain() {
+    use crate::auto_policy::{AutoPolicyStore, tests::post_classify};
+
+    let f = RedirectFixture::new("gli-margin");
+    let store = AutoPolicyStore::new(&f.target);
+    let model = OnnxGliClassClassifier::fixture(JSON, |_| vec![0., 0.1]);
+    assert!(decide(&model, &["low", "high"], 0.).escalated);
+    store.model.set(model).unwrap();
+    write_two_label_policy(&store);
+    let response = post_classify(&store, br#"{"prompt":"notes","touched_paths":["UI/panel.tsx"]}"#);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["fallback_reason"], "low_margin");
+    assert_eq!(body["backend"], "deterministic_heuristic");
+    assert_eq!(body["suggested_category"], "low");
+    assert_eq!(body["domain"], "ui");
+    assert_eq!(body["confidence"], serde_json::Value::Null);
 }
 
 fn assert_auto_classify_route(
