@@ -46,9 +46,12 @@ export class ThreadPreviews {
     return () => { this.listeners.delete(listener); };
   };
   snapshot = (id: string) => this.rows.get(id);
-  cachedUri = (reference: string): string | undefined => {
+  cachedResult = (reference: string): Result | undefined => {
     const key = managedUpload(reference) ?? reference;
-    const result = this.results.get(key);
+    return this.results.get(key);
+  };
+  cachedUri = (reference: string): string | undefined => {
+    const result = this.cachedResult(reference);
     return result && 'uri' in result ? result.uri : undefined;
   };
 

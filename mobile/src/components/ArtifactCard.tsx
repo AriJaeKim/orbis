@@ -17,9 +17,17 @@ const KIND_PILLS: Record<ArtifactKind, string> = {
 };
 const MAX_SHARE_CHARS = 32_000;
 const MAX_DIFF_RENDER_LINES = 400;
+const MAX_CODE_RENDER_LINES = 400;
+
+function isLightHex(hex: string): boolean {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+  if (!m) return false;
+  return (parseInt(m[1], 16) * 299 + parseInt(m[2], 16) * 587 + parseInt(m[3], 16) * 114) / 1000 > 140;
+}
 
 export function ArtifactCard({ item, client }: { item: ArtifactRef; client: DaemonClient }) {
   const colors = usePalette();
+  const diffAddColor = isLightHex(colors.bg) ? '#146C2E' : '#4ADE80';
   const initialExpanded = Boolean(
     item.inlineContent && item.inlineContent.split('\n').length <= COLLAPSE_DEFAULT_LINE_COUNT,
   );
@@ -28,6 +36,7 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
   const [busy, setBusy] = useState(false);
   const [fileData, setFileData] = useState<WorkspaceFileResult | null>(null);
   const [error, setError] = useState('');
+  const [shareError, setShareError] = useState('');
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -82,9 +91,12 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
 
   async function handleShare() {
     if (!content) return;
+    setShareError('');
     try {
       await Share.share({ title: item.title, message: content.slice(0, MAX_SHARE_CHARS) });
-    } catch { /* Ignore cancelled share sheet. */ }
+    } catch {
+      setShareError('Could not open share sheet.');
+    }
   }
 
   const metaParts = [
@@ -111,8 +123,10 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
             }
             if (block.type === 'code') {
               return (
-                <ScrollView key={idx} horizontal style={[localStyles.codeBox, { borderColor: colors.line }]}>
-                  <Text selectable style={[localStyles.mono, { color: colors.text }]}>{block.text}</Text>
+                <ScrollView key={idx} nestedScrollEnabled style={[localStyles.codeBox, { borderColor: colors.line }]}>
+                  <ScrollView horizontal nestedScrollEnabled>
+                    <Text selectable style={[localStyles.mono, { color: colors.text }]}>{block.text}</Text>
+                  </ScrollView>
                 </ScrollView>
               );
             }
@@ -137,37 +151,46 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
           {(csvTable.truncatedRows || csvTable.truncatedCols) && (
             <Copy tone="muted">{`Bounded to ${MAX_CSV_ROWS} rows × ${MAX_CSV_COLS} cols.`}</Copy>
           )}
-          <ScrollView horizontal style={[localStyles.tableScroll, { borderColor: colors.line }]}>
-            <View>
-              <View style={[localStyles.tableRow, { borderColor: colors.line, backgroundColor: colors.card }]}>
-                {csvTable.headers.map((header, colIdx) => (
-                  <Text key={colIdx} numberOfLines={2} style={[localStyles.tableHeader, { color: colors.text }]}>
-                    {header}
-                  </Text>
-                ))}
-              </View>
-              {csvTable.rows.map((row, rowIdx) => (
-                <View key={rowIdx} style={[localStyles.tableRow, { borderColor: colors.line }]}>
-                  {csvTable.headers.map((_, colIdx) => (
-                    <Text key={colIdx} numberOfLines={3} style={[localStyles.tableCell, { color: colors.text }]}>
-                      {row[colIdx] ?? ''}
+          <ScrollView nestedScrollEnabled style={[localStyles.tableScroll, { borderColor: colors.line }]}>
+            <ScrollView horizontal nestedScrollEnabled>
+              <View>
+                <View style={[localStyles.tableRow, { borderColor: colors.line, backgroundColor: colors.card }]}>
+                  {csvTable.headers.map((header, colIdx) => (
+                    <Text key={colIdx} numberOfLines={2} style={[localStyles.tableHeader, { color: colors.text }]}>
+                      {header}
                     </Text>
                   ))}
                 </View>
-              ))}
-            </View>
+                {csvTable.rows.map((row, rowIdx) => (
+                  <View key={rowIdx} style={[localStyles.tableRow, { borderColor: colors.line }]}>
+                    {csvTable.headers.map((_, colIdx) => (
+                      <Text key={colIdx} numberOfLines={3} style={[localStyles.tableCell, { color: colors.text }]}>
+                        {row[colIdx] ?? ''}
+                      </Text>
+                    ))}
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
           </ScrollView>
         </View>
       );
     }
 
     if (mode === 'rendered' && prettyJson) {
+      const jsonLines = prettyJson.formatted.split('\n');
+      const shownJson = jsonLines.slice(0, MAX_CODE_RENDER_LINES).join('\n');
       return (
         <View style={localStyles.section}>
           {!prettyJson.valid && <Copy tone="muted">Invalid JSON; showing raw text.</Copy>}
-          <ScrollView horizontal style={[localStyles.codeBox, { borderColor: colors.line }]}>
-            <Text selectable style={[localStyles.mono, { color: colors.text }]}>{prettyJson.formatted}</Text>
+          <ScrollView nestedScrollEnabled style={[localStyles.codeBox, { borderColor: colors.line }]}>
+            <ScrollView horizontal nestedScrollEnabled>
+              <Text selectable style={[localStyles.mono, { color: colors.text }]}>{shownJson}</Text>
+            </ScrollView>
           </ScrollView>
+          {jsonLines.length > MAX_CODE_RENDER_LINES && (
+            <Copy tone="muted">{`Showing first ${MAX_CODE_RENDER_LINES} of ${jsonLines.length} lines.`}</Copy>
+          )}
         </View>
       );
     }
@@ -176,18 +199,20 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
       const shown = diffLines.slice(0, MAX_DIFF_RENDER_LINES);
       return (
         <View style={localStyles.section}>
-          <ScrollView horizontal style={[localStyles.codeBox, { borderColor: colors.line }]}>
-            <View>
-              {shown.map((line, idx) => {
-                const color = line.kind === 'add' ? '#4ADE80'
-                  : line.kind === 'remove' ? colors.error
-                    : line.kind === 'hunk' ? colors.accent
-                      : line.kind === 'meta' ? colors.muted : colors.text;
-                return (
-                  <Text key={idx} selectable style={[localStyles.mono, { color }]}>{line.text || ' '}</Text>
-                );
-              })}
-            </View>
+          <ScrollView nestedScrollEnabled style={[localStyles.codeBox, { borderColor: colors.line }]}>
+            <ScrollView horizontal nestedScrollEnabled>
+              <View>
+                {shown.map((line, idx) => {
+                  const color = line.kind === 'add' ? diffAddColor
+                    : line.kind === 'remove' ? colors.error
+                      : line.kind === 'hunk' ? colors.accent
+                        : line.kind === 'meta' ? colors.muted : colors.text;
+                  return (
+                    <Text key={idx} selectable style={[localStyles.mono, { color }]}>{line.text || ' '}</Text>
+                  );
+                })}
+              </View>
+            </ScrollView>
           </ScrollView>
           {diffLines.length > MAX_DIFF_RENDER_LINES && (
             <Copy tone="muted">{`Showing first ${MAX_DIFF_RENDER_LINES} of ${diffLines.length} diff lines.`}</Copy>
@@ -198,26 +223,38 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
 
     const lines = content.split('\n');
     const highlightIdx = item.line && item.line >= 1 && item.line <= lines.length ? item.line - 1 : -1;
+    const startIdx = highlightIdx >= MAX_CODE_RENDER_LINES
+      ? Math.max(0, Math.min(lines.length - MAX_CODE_RENDER_LINES, highlightIdx - Math.floor(MAX_CODE_RENDER_LINES / 2)))
+      : 0;
+    const shownLines = lines.slice(startIdx, startIdx + MAX_CODE_RENDER_LINES);
     return (
       <View style={localStyles.section}>
         {item.line && highlightIdx < 0 && <Copy tone="muted">{`Line ${item.line} is outside preview.`}</Copy>}
-        <ScrollView horizontal style={[localStyles.codeBox, { borderColor: colors.line }]}>
-          <View>
-            {lines.map((line, idx) => (
-              <Text
-                key={idx}
-                selectable
-                style={[
-                  localStyles.mono,
-                  { color: idx === highlightIdx ? colors.onAccent : colors.text },
-                  idx === highlightIdx && { backgroundColor: colors.accent },
-                ]}
-              >
-                {line || ' '}
-              </Text>
-            ))}
-          </View>
+        <ScrollView nestedScrollEnabled style={[localStyles.codeBox, { borderColor: colors.line }]}>
+          <ScrollView horizontal nestedScrollEnabled>
+            <View>
+              {shownLines.map((line, offset) => {
+                const idx = startIdx + offset;
+                return (
+                  <Text
+                    key={idx}
+                    selectable
+                    style={[
+                      localStyles.mono,
+                      { color: idx === highlightIdx ? colors.onAccent : colors.text },
+                      idx === highlightIdx && { backgroundColor: colors.accent },
+                    ]}
+                  >
+                    {line || ' '}
+                  </Text>
+                );
+              })}
+            </View>
+          </ScrollView>
         </ScrollView>
+        {lines.length > MAX_CODE_RENDER_LINES && (
+          <Copy tone="muted">{`Showing lines ${startIdx + 1}–${startIdx + shownLines.length} of ${lines.length}.`}</Copy>
+        )}
         {fileData?.truncated && <Copy tone="muted">[Preview truncated at daemon limit]</Copy>}
       </View>
     );
@@ -252,9 +289,10 @@ export function ArtifactCard({ item, client }: { item: ArtifactRef; client: Daem
                 onPress={() => setMode(prev => prev === 'rendered' ? 'raw' : 'rendered')}
               />
             )}
-            {!!content && <Button label="Share" onPress={() => void handleShare()} />}
+            {!!content && <Button label="Share / Copy" onPress={() => void handleShare()} />}
             {!!error && <Button label="Retry" onPress={() => setAttempt(value => value + 1)} />}
           </View>
+          {!!shareError && <Copy tone="error">{shareError}</Copy>}
           {renderBody()}
         </View>
       )}

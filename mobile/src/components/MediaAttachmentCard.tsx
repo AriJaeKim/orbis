@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Linking, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { UNKNOWN } from '../api/formatters';
@@ -27,14 +27,20 @@ export function MediaAttachmentCard({ item, client, threadId }: {
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   const [probeError, setProbeError] = useState('');
   const [probeEpoch, setProbeEpoch] = useState(0);
-  const [downloadBusy, setDownloadBusy] = useState(false);
-  const [downloadNotice, setDownloadNotice] = useState('');
-  const [downloadError, setDownloadError] = useState('');
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionNotice, setActionNotice] = useState('');
+  const [actionError, setActionError] = useState('');
   const [svgSource, setSvgSource] = useState<string | null>(null);
   const [showSvgSource, setShowSvgSource] = useState(false);
+  const actionControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded) {
+      actionControllerRef.current?.abort();
+      actionControllerRef.current = null;
+      setActionBusy(false);
+      return;
+    }
     const controller = new AbortController();
     setProbeBusy(true);
     setProbeError('');
@@ -53,55 +59,101 @@ export function MediaAttachmentCard({ item, client, threadId }: {
         setProbeBusy(false);
       },
     );
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      actionControllerRef.current?.abort();
+      actionControllerRef.current = null;
+    };
   }, [expanded, client, item.path, probeEpoch]);
 
-  async function handleAuthenticatedDownload() {
-    if (downloadBusy) return;
-    setDownloadBusy(true);
-    setDownloadError('');
-    setDownloadNotice('');
+  async function openWebThread() {
+    const webUrl = client.webThreadUrl(threadId);
+    const safe = webUrl ? isSafeExternalUrl(webUrl) : null;
+    if (!safe) {
+      setActionError('Host web address is unavailable.');
+      return false;
+    }
     try {
-      const result = await client.downloadMedia(item.path);
-      setDownloadNotice(`Verified ${result.filename} (${formatByteSize(result.byteLength)}, ${result.mime}).`);
-      if (item.kind === 'svg' || result.mime === 'image/svg+xml') {
-        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(result.bytes);
-        setSvgSource(decoded);
-        setShowSvgSource(true);
-      }
+      await Linking.openURL(safe);
+      return true;
+    } catch {
+      setActionError('Could not open Orbis Web on this device.');
+      return false;
+    }
+  }
+
+  async function handleLoadSvgSource() {
+    if (actionBusy) return;
+    actionControllerRef.current?.abort();
+    const controller = new AbortController();
+    actionControllerRef.current = controller;
+    setActionBusy(true);
+    setActionError('');
+    setActionNotice('');
+    try {
+      const result = await client.downloadMedia(item.path, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(result.bytes);
+      setSvgSource(decoded);
+      setShowSvgSource(true);
+      setActionNotice(`Loaded ${result.filename} (${formatByteSize(result.byteLength)}, ${result.mime}).`);
     } catch (failure) {
+      if (controller.signal.aborted) return;
       const code = failure instanceof DaemonError ? failure.code : null;
       const status = failure instanceof DaemonError ? failure.status : undefined;
-      setDownloadError(mediaRefusalMessage(code, status));
+      setActionError(mediaRefusalMessage(code, status));
     } finally {
-      setDownloadBusy(false);
+      if (actionControllerRef.current === controller) actionControllerRef.current = null;
+      if (!controller.signal.aborted) setActionBusy(false);
+    }
+  }
+
+  async function handleVerifyAndOpenWeb() {
+    if (actionBusy) return;
+    actionControllerRef.current?.abort();
+    const controller = new AbortController();
+    actionControllerRef.current = controller;
+    setActionBusy(true);
+    setActionError('');
+    setActionNotice('');
+    try {
+      const verified = await client.probeMedia(item.path, controller.signal);
+      if (controller.signal.aborted) return;
+      setProbe(verified);
+      if (verified.refusalReason) {
+        setActionError(mediaRefusalMessage(verified.refusalReason));
+        return;
+      }
+      const opened = await openWebThread();
+      if (opened && !controller.signal.aborted) {
+        setActionNotice(`Verified ${verified.filename} (${formatByteSize(verified.bytes)}, ${verified.mime}); opened Orbis Web.`);
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      const code = failure instanceof DaemonError ? failure.code : null;
+      const status = failure instanceof DaemonError ? failure.status : undefined;
+      setActionError(mediaRefusalMessage(code, status));
+    } finally {
+      if (actionControllerRef.current === controller) actionControllerRef.current = null;
+      if (!controller.signal.aborted) setActionBusy(false);
     }
   }
 
   async function handleOpenInWeb() {
-    setDownloadError('');
-    const webUrl = client.webThreadUrl(threadId);
-    const safe = webUrl ? isSafeExternalUrl(webUrl) : null;
-    if (!safe) {
-      setDownloadError('Host web address is unavailable.');
-      return;
-    }
-    try {
-      await Linking.openURL(safe);
-    } catch {
-      setDownloadError('Could not open Orbis Web on this device.');
-    }
+    setActionError('');
+    await openWebThread();
   }
 
   async function handleShareSvg() {
     if (!svgSource) return;
+    setActionError('');
     try {
       await Share.share({
         title: probe?.filename || item.label,
         message: svgSource.slice(0, MAX_SVG_DISPLAY_CHARS),
       });
     } catch {
-      setDownloadError('Could not open share sheet.');
+      setActionError('Could not open share sheet.');
     }
   }
 
@@ -157,34 +209,50 @@ export function MediaAttachmentCard({ item, client, threadId }: {
               <Metric label="Streaming" value={probe.rangeSupported ? '206 Range ready' : 'Full read'} />
             </>
           )}
-          {!!downloadNotice && <Copy tone="muted">{downloadNotice}</Copy>}
-          {!!downloadError && <Copy tone="error">{downloadError}</Copy>}
+          {item.kind !== 'svg' && (
+            <Copy tone="muted">Mobile verifies metadata via Bearer auth and opens playback/download in Orbis Web.</Copy>
+          )}
+          {!!actionNotice && <Copy tone="muted">{actionNotice}</Copy>}
+          {!!actionError && <Copy tone="error">{actionError}</Copy>}
           <View style={localStyles.actions}>
-            <Button
-              label={downloadBusy ? 'Downloading…' : 'Authenticated download'}
-              disabled={downloadBusy || !!probe?.refusalReason}
-              selected
-              onPress={() => void handleAuthenticatedDownload()}
-            />
-            <Button label="Open in Orbis Web" onPress={() => void handleOpenInWeb()} />
-            {item.kind === 'svg' && svgSource && (
+            {item.kind === 'svg' ? (
               <>
-                <Button label={showSvgSource ? 'Hide SVG source' : 'SVG source'}
-                  onPress={() => setShowSvgSource(prev => !prev)} />
-                <Button label="Share SVG" onPress={() => void handleShareSvg()} />
+                <Button
+                  label={actionBusy ? 'Loading SVG…' : 'Load SVG source'}
+                  disabled={actionBusy || !!probe?.refusalReason}
+                  selected
+                  onPress={() => void handleLoadSvgSource()}
+                />
+                <Button label="Open in Orbis Web" onPress={() => void handleOpenInWeb()} />
+                {svgSource && (
+                  <>
+                    <Button label={showSvgSource ? 'Hide SVG source' : 'SVG source'}
+                      onPress={() => setShowSvgSource(prev => !prev)} />
+                    <Button label="Share / Copy SVG" onPress={() => void handleShareSvg()} />
+                  </>
+                )}
               </>
+            ) : (
+              <Button
+                label={actionBusy ? 'Verifying…' : 'Verify & Open in Orbis Web'}
+                disabled={actionBusy || !!probe?.refusalReason}
+                selected
+                onPress={() => void handleVerifyAndOpenWeb()}
+              />
             )}
             {!!probeError && (
               <Button label="Retry probe" onPress={() => setProbeEpoch(value => value + 1)} />
             )}
           </View>
           {showSvgSource && svgSource && (
-            <ScrollView horizontal style={[localStyles.codeWrap, { borderColor: colors.line }]}>
-              <Text selectable style={[localStyles.code, { color: colors.text }]}>
-                {svgSource.length > MAX_SVG_DISPLAY_CHARS
-                  ? svgSource.slice(0, MAX_SVG_DISPLAY_CHARS) + '\n[Truncated]'
-                  : svgSource}
-              </Text>
+            <ScrollView nestedScrollEnabled style={[localStyles.codeWrap, { borderColor: colors.line }]}>
+              <ScrollView horizontal nestedScrollEnabled>
+                <Text selectable style={[localStyles.code, { color: colors.text }]}>
+                  {svgSource.length > MAX_SVG_DISPLAY_CHARS
+                    ? svgSource.slice(0, MAX_SVG_DISPLAY_CHARS) + '\n[Truncated]'
+                    : svgSource}
+                </Text>
+              </ScrollView>
             </ScrollView>
           )}
         </View>

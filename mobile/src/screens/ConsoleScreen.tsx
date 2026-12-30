@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Image, Linking, Pressable, Share, Text, View } from 'react-native';
 import { boundCards, type ApprovalController } from '../api/approvalController';
 import { InteractionCard } from './InteractionCard';
@@ -9,8 +9,8 @@ import { scoped, type DestinationReads } from '../routeRegistry';
 import { formatListTruncation, formatPercent, formatReset, UNKNOWN } from '../api/formatters';
 import { imageGroups, mediaBasename } from '../api/threadImages';
 import {
-  extractMessageRichMedia, type ExternalLinkRef, isSafeExternalUrl, type MediaProbeResult,
-  type ThreadLinkRef,
+  extractMessageRichMedia, type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
+  type MediaProbeResult, resolveThreadLinkId, type ThreadLinkRef,
 } from '../api/threadMedia';
 import { ArtifactCard } from '../components/ArtifactCard';
 import { DeliveryList, UnlistedDeliveries } from '../components/DeliveryList';
@@ -57,6 +57,11 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
     if (fallback) void controller.select(fallback);
   }, [controller, fallback]);
   const previews = useMemo(() => new ThreadPreviews(client.fetchThreadImage), [client, activeThread?.id]);
+  const resolveThread = useCallback((link: ThreadLinkRef) => resolveThreadLinkId(link, threads), [threads]);
+  const selectResolvedThread = useCallback((link: ThreadLinkRef) => {
+    const resolved = resolveThreadLinkId(link, threads);
+    if (resolved) void controller.select(resolved);
+  }, [controller, threads]);
   const refreshThread = useRef<() => void>(undefined);
   const shiftScroll = useRef<((delta: number) => void) | null>(null);
 
@@ -79,7 +84,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
     {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
       approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
       previews={previews} refreshThread={refreshThread} outbox={outbox}
-      onSelectThread={id => void controller.select(id)} />}
+      resolveThread={resolveThread} onSelectThread={selectResolvedThread} />}
     {boxes.filter(box => !threads.some(thread => thread.id === box.threadId))
       .map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
   </Page>;
@@ -111,7 +116,10 @@ function LightboxHost({ client, previews, images, index, onIndexChange, onClose 
   index: number; onIndexChange: (next: number) => void; onClose: () => void;
 }) {
   const activeRef = images[index] ?? images[0] ?? '';
-  const activeUri = useSyncExternalStore(previews.subscribe, () => activeRef ? previews.cachedUri(activeRef) : undefined);
+  const activeResult = useSyncExternalStore(
+    previews.subscribe,
+    () => (activeRef ? previews.cachedResult(activeRef) : undefined),
+  );
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   useEffect(() => {
     previews.focus(activeRef || undefined);
@@ -127,31 +135,58 @@ function LightboxHost({ client, previews, images, index, onIndexChange, onClose 
     );
     return () => controller.abort();
   }, [client, activeRef]);
-  const items = useMemo(() => images.map((reference, idx) => ({
-    reference, label: reference, uri: idx === index ? activeUri : previews.cachedUri(reference),
-  })), [images, index, activeUri, previews]);
+  const items = useMemo(() => images.map((reference, idx) => {
+    const res = idx === index ? activeResult : previews.cachedResult(reference);
+    return {
+      reference,
+      label: reference,
+      uri: res && 'uri' in res ? res.uri : undefined,
+      failed: Boolean(res && 'failed' in res),
+    };
+  }), [images, index, activeResult, previews]);
   return <ImageLightboxModal visible items={items} index={index} onIndexChange={onIndexChange}
-    onClose={onClose} probe={probe} />;
+    onClose={onClose} onRetry={ref => previews.retry(ref)} probe={probe} />;
 }
 
-function MessageLinks({ externalLinks, threadLinks, onSelectThread }: {
+function MessageLinks({ externalLinks, threadLinks, resolveThread, onSelectThread }: {
   externalLinks: readonly ExternalLinkRef[]; threadLinks: readonly ThreadLinkRef[];
-  onSelectThread: (id: string) => void;
+  resolveThread: (link: ThreadLinkRef) => string | null;
+  onSelectThread: (link: ThreadLinkRef) => void;
 }) {
   const colors = usePalette();
+  const [linkError, setLinkError] = useState('');
   if (!externalLinks.length && !threadLinks.length) return null;
-  return <View style={styles.row}>
-    {threadLinks.map(link => (
-      <Button key={'t:' + link.threadId} label={link.label} onPress={() => onSelectThread(link.threadId)} />
-    ))}
-    {externalLinks.map(link => (
-      <Pressable key={'u:' + link.url} accessibilityRole="link" hitSlop={6}
-        onPress={() => { const safe = isSafeExternalUrl(link.url); if (safe) void Linking.openURL(safe); }}
-        onLongPress={() => { void Share.share({ message: link.url }); }}
-        style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
-        <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>{link.label}</Text>
-      </Pressable>
-    ))}
+  return <View style={{ gap: 6 }}>
+    <View style={styles.row}>
+      {threadLinks.map(link => {
+        const resolved = resolveThread(link);
+        return <Button key={'t:' + (link.scheme ?? 'orbis') + ':' + link.threadId} label={link.label}
+          disabled={!resolved}
+          onPress={() => {
+            if (resolved) { setLinkError(''); onSelectThread(link); }
+            else setLinkError('Thread not found on this host.');
+          }} />;
+      })}
+      {externalLinks.map(link => (
+        <Pressable key={'u:' + link.url} accessibilityRole="link" hitSlop={6}
+          onPress={() => {
+            setLinkError('');
+            const safe = isSafeExternalUrl(link.url);
+            if (!safe) { setLinkError('Blocked unsafe link.'); return; }
+            void Linking.openURL(safe).catch(() => setLinkError('Could not open link on this device.'));
+          }}
+          onLongPress={() => {
+            setLinkError('');
+            void Share.share({ message: link.url }).catch(() => setLinkError('Could not open share sheet.'));
+          }}
+          style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
+          <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>
+            {formatExternalLinkLabel(link.url, link.label)}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
+    {!!linkError && <Copy tone="error">{linkError}</Copy>}
   </View>;
 }
 
@@ -167,13 +202,14 @@ function ThreadApprovals({ controller, thread }: { controller: ApprovalControlle
   </>;
 }
 
-function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, onSelectThread }: {
+function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, resolveThread, onSelectThread }: {
   approvals?: ApprovalController;
   shiftScroll: (delta: number) => void;
   active: boolean; live: boolean; tail: ThreadPage | null;
   previews: ThreadPreviews;
   client: DaemonClient; thread: ThreadSummary; refreshThread: React.RefObject<(() => void) | undefined>;
-  outbox: ThreadOutbox; onSelectThread: (id: string) => void;
+  outbox: ThreadOutbox; resolveThread: (link: ThreadLinkRef) => string | null;
+  onSelectThread: (link: ThreadLinkRef) => void;
 }) {
   const [lightbox, setLightbox] = useState<{ images: readonly string[]; index: number } | null>(null);
   useEffect(() => { if (!active) setLightbox(null); }, [active, thread.id]);
@@ -228,7 +264,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
     }}>
       <Copy>{content}</Copy>
       {rich && <MessageLinks externalLinks={rich.externalLinks} threadLinks={rich.threadLinks}
-        onSelectThread={onSelectThread} />}
+        resolveThread={resolveThread} onSelectThread={onSelectThread} />}
       {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length}
         onOpen={imgIndex => setLightbox({ images, index: imgIndex })} />}
       {rich?.attachments.map(item => <MediaAttachmentCard key={item.path} item={item} client={client}

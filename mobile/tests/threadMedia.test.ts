@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createDaemonClient, DaemonError } from '../src/api/daemonClient';
+import { createDaemonClient, DAEMON_DOWNLOAD_TIMEOUT_MS, DaemonError } from '../src/api/daemonClient';
 import { UNKNOWN } from '../src/api/formatters';
+import { normalizeLocalMediaPath } from '../src/api/threadImages';
 import {
-  buildWebThreadUrl, extractMessageRichMedia, formatByteSize, formatDurationMs, formatPrettyJson,
-  isSafeExternalUrl, MAX_CSV_COLS, MAX_CSV_ROWS, mediaRefusalMessage, normalizeAttachmentPath,
-  normalizeHtmlPath, parseCsvTable, parseDiffLines, parseDocumentPath, parseMarkdownBlocks,
-  prepareInlineHtmlCandidate,
+  buildWebThreadUrl, extractMessageRichMedia, formatByteSize, formatDurationMs,
+  formatExternalLinkLabel, formatPrettyJson, isBlockedPath, isSafeExternalUrl, isValidWorkspaceRoot,
+  MAX_CSV_COLS, MAX_CSV_ROWS, mediaRefusalMessage, normalizeAttachmentPath, normalizeHtmlPath,
+  normalizeProbePath, parseCsvTable, parseDiffLines, parseDocumentPath, parseMarkdownBlocks,
+  prepareInlineHtmlCandidate, resolveThreadLinkId,
 } from '../src/api/threadMedia';
 import { V1_ROUTES } from '../src/generated/v1-client';
 
@@ -63,30 +65,61 @@ test('extracts video, audio, PDF, SVG, HTML, and workspace artifacts with folder
     ],
   );
   assert.deepEqual(rich.externalLinks, [{ url: 'https://example.org/docs', label: 'Orbis Docs' }]);
-  assert.deepEqual(rich.threadLinks, [{ threadId: 't3_abc123', label: 'Other thread' }]);
+  assert.deepEqual(rich.threadLinks, [{ threadId: 't3_abc123', label: 'Other thread', scheme: 't3' }]);
 });
 
-test('rejects path traversal, secret files, blocked directories, and unsafe URL schemes', () => {
+test('rejects path traversal, file:///, secret files, blocked roots/devices, and unsafe URL schemes', () => {
   const blocked = [
     '../secret.mp4',
     'output/%2e%2e/secret.pdf',
     'output/double%252e.svg',
     '//server/share/video.mp4',
     '\\\\host\\share\\audio.mp3',
+    'file:///C:/repo/demo.mp4',
+    'file:///C:/repo/report.html',
+    'file:///C:/repo/notes.md',
+    '/v1/media/local?path=file%3A%2F%2F%2FC%3A%2Frepo%2Fdemo.mp4',
+    'workspace://.git/notes.md',
+    'workspace://CON/notes.md',
+    'workspace://bad..root/notes.md',
     'C:/repo/.git/config.json',
     'C:/repo/.env',
     'C:/repo/certs/private.pem',
     'C:/repo/local-api.json',
     'C:/repo/id_rsa.txt',
     'C:/repo/CON.txt',
+    'C:/repo/CON .mp4',
+    'C:/repo/conin$.txt',
+    'C:/repo/conout$.log',
+    'C:/repo/clock$.md',
     'C:/repo/file.txt:ads',
     'output/bad\0name.mp4',
   ];
   for (const path of blocked) {
     assert.equal(normalizeAttachmentPath(path), null, path);
     assert.equal(normalizeHtmlPath(path), null, path);
+    assert.equal(normalizeProbePath(path), null, path);
     assert.equal(parseDocumentPath(path), null, path);
   }
+  assert.equal(normalizeLocalMediaPath('file:///C:/repo/demo.mp4', { extensionRe: /\.mp4$/i }), null);
+  assert.equal(isBlockedPath('workspace://.git/notes.md'), true);
+  assert.equal(isBlockedPath('workspace://CON/notes.md'), true);
+  assert.equal(isBlockedPath('C:/repo/CON .mp4'), true);
+  assert.equal(isBlockedPath('C:/repo/conin$.txt'), true);
+  assert.equal(isBlockedPath('C:/repo/conout$.txt'), true);
+  assert.equal(isBlockedPath('C:/repo/clock$.txt'), true);
+  assert.equal(isBlockedPath('file:///C:/repo/notes.md'), true);
+  assert.equal(isValidWorkspaceRoot('docs'), true);
+  assert.equal(isValidWorkspaceRoot('.git'), false);
+  assert.equal(isValidWorkspaceRoot('CON'), false);
+  assert.equal(isValidWorkspaceRoot('../escape'), false);
+
+  const fileMsg = extractMessageRichMedia('[clip](file:///C:/repo/demo.mp4)\nfile:///C:/repo/report.html\nfile:///C:/repo/notes.md');
+  assert.deepEqual(fileMsg.attachments, []);
+  assert.deepEqual(fileMsg.htmlPreviews, []);
+  assert.deepEqual(fileMsg.artifacts, []);
+  assert.deepEqual(fileMsg.externalLinks, []);
+
   for (const url of ['javascript:alert(1)', 'data:text/html,<h1>x</h1>', 'vbscript:msgbox(1)', 'file:///etc/passwd', 'blob:https://a/b']) {
     assert.equal(isSafeExternalUrl(url), null, url);
   }
@@ -204,7 +237,7 @@ test('daemonClient probes media, downloads via Bearer header only, prepares HTML
         csp: "default-src 'none';", sandbox: 'allow-scripts', warnings: [],
       });
     }
-    if (url.includes('/v1/workspace/file')) {
+    if (url.includes(V1_ROUTES.getWorkspaceFile)) {
       assert.match(url, /path=docs%2Fmy%20note\.md/);
       assert.match(url, /root=repo/);
       return jsonResponse({
@@ -245,6 +278,23 @@ test('daemonClient probes media, downloads via Bearer header only, prepares HTML
   assert.equal(doc.binary, false);
 
   await assert.rejects(client.fetchWorkspaceFile('../secret.txt'), /Invalid workspace file path/);
+  for (const badPath of [
+    '.env', 'C:/repo/id_rsa.txt', 'C:/repo/CON .txt', 'C:/repo/conin$.log',
+    'file:///C:/repo/doc.md', 'workspace://.git/doc.md', 'a'.repeat(4097), 'docs/a%2e%2e/b.md',
+  ]) {
+    await assert.rejects(
+      client.fetchWorkspaceFile(badPath),
+      (err: unknown) => err instanceof DaemonError && err.code === 'blocked_path',
+      badPath,
+    );
+  }
+  for (const badRoot of ['', '.git', '../evil', 'CON', 'bad/root', 'bad root']) {
+    await assert.rejects(
+      client.fetchWorkspaceFile('docs/guide.md', badRoot),
+      (err: unknown) => err instanceof DaemonError && err.code === 'blocked_path',
+      badRoot,
+    );
+  }
 
   const webUrl = client.webThreadUrl('t3:abc_1');
   assert.equal(webUrl, 'https://orbis.example.org/?thread=t3%3Aabc_1');
@@ -253,7 +303,96 @@ test('daemonClient probes media, downloads via Bearer header only, prepares HTML
   assert.ok(seenUrls.every(url => !url.includes(TOKEN)));
 });
 
-test('mobile rich media wiring keeps package.json exclusions intact and mounts all Slice 9D cards', () => {
+test('downloadMedia streams with byte-cap abort without Content-Length and honors AbortSignal', async () => {
+  assert.equal(DAEMON_DOWNLOAD_TIMEOUT_MS, 60_000);
+  let reads = 0;
+  let cancelled = false;
+  const streamingClient = createDaemonClient(connection, async () => ({
+    status: 200,
+    ok: true,
+    json: async () => null,
+    headers: new Headers({ 'Content-Type': 'image/svg+xml' }),
+    body: {
+      getReader() {
+        return {
+          async read() {
+            reads++;
+            if (reads <= 4) return { done: false, value: new Uint8Array(64) };
+            return { done: true, value: undefined };
+          },
+          async cancel() { cancelled = true; },
+        };
+      },
+    },
+  }));
+
+  await assert.rejects(
+    streamingClient.downloadMedia('output/large.svg', { maxBytes: 100 }),
+    (err: unknown) => err instanceof DaemonError && err.code === 'media_too_large',
+  );
+  assert.equal(reads, 2, 'must abort streaming immediately after cap is exceeded');
+  assert.equal(cancelled, true);
+
+  const ac = new AbortController();
+  let abortCancelled = false;
+  const slowClient = createDaemonClient(connection, async () => ({
+    status: 200,
+    ok: true,
+    json: async () => null,
+    headers: new Headers({ 'Content-Type': 'image/svg+xml' }),
+    body: {
+      getReader() {
+        return {
+          async read() {
+            ac.abort();
+            return { done: false, value: new Uint8Array(10) };
+          },
+          async cancel() { abortCancelled = true; },
+        };
+      },
+    },
+  }));
+  await assert.rejects(slowClient.downloadMedia('output/icon.svg', { signal: ac.signal }), /cancelled/i);
+  assert.equal(abortCancelled, true);
+});
+
+test('resolves t3-thread:// prefixes, guards unknown threads, handles balanced-paren URLs, and flags spoofed hosts', () => {
+  const threads = [{ id: 'main-console' }, { id: 't3:abc123' }];
+  const rich = extractMessageRichMedia([
+    'Jump to t3-thread://abc123 or orbis-thread://main-console or t3-thread://missing_99',
+    'See (https://en.wikipedia.org/wiki/A_(b)) and https://en.wikipedia.org/wiki/C_(d).',
+    'Also [https://bank.com](https://evil.com) and [www.bank.com](https://evil.com/login)',
+    'Legit [README.md](https://github.com/AriJaeKim/orbis) and [https://example.org](https://example.org/ok)',
+  ].join('\n'));
+
+  const resolved = rich.threadLinks.map(link => [link.threadId, link.scheme, resolveThreadLinkId(link, threads)]);
+  assert.deepEqual(resolved, [
+    ['abc123', 't3', 't3:abc123'],
+    ['main-console', 'orbis', 'main-console'],
+    ['missing_99', 't3', null],
+  ]);
+  assert.equal(resolveThreadLinkId({ threadId: 't3:abc123', scheme: 't3' }, threads), 't3:abc123');
+  assert.equal(resolveThreadLinkId({ threadId: 'abc123', scheme: 'orbis' }, threads), null);
+
+  assert.deepEqual(
+    rich.externalLinks.map(link => link.url),
+    [
+      'https://en.wikipedia.org/wiki/A_(b)',
+      'https://en.wikipedia.org/wiki/C_(d)',
+      'https://evil.com/',
+      'https://evil.com/login',
+      'https://github.com/AriJaeKim/orbis',
+      'https://example.org/ok',
+    ],
+  );
+  assert.match(rich.externalLinks[2].label, /^evil\.com\b/);
+  assert.match(rich.externalLinks[3].label, /^evil\.com\b/);
+  assert.equal(rich.externalLinks[4].label, 'README.md');
+  assert.equal(rich.externalLinks[5].label, 'https://example.org');
+  assert.match(formatExternalLinkLabel('https://evil.com', 'https://bank.com'), /^evil\.com\b/);
+});
+
+test('mobile rich media wiring keeps package.json exclusions, nested scrolls, lightbox capture, and honest labels', () => {
   const pkg = JSON.parse(readFileSync(join(__dirname, '../package.json'), 'utf8'));
   assert.deepEqual(pkg.expo.autolinking.exclude, ['@expo/dom-webview']);
   assert.deepEqual(pkg.expo.autolinking.android.exclude, ['@expo/dom-webview', 'react-native-webview']);
@@ -261,4 +400,31 @@ test('mobile rich media wiring keeps package.json exclusions intact and mounts a
   for (const name of ['ImageLightboxModal', 'MediaAttachmentCard', 'HtmlPreviewCard', 'ArtifactCard']) {
     assert.match(consoleSrc, new RegExp(name), 'ConsoleScreen must mount ' + name);
   }
+  assert.match(consoleSrc, /Linking\.openURL\(safe\)\.catch\(/);
+  assert.match(consoleSrc, /Share\.share\(\{ message: link\.url \}\)\.catch\(/);
+  assert.match(consoleSrc, /resolveThreadLinkId/);
+
+  const lightboxSrc = readFileSync(join(__dirname, '../src/components/ImageLightboxModal.tsx'), 'utf8');
+  assert.match(lightboxSrc, /onMoveShouldSetPanResponderCapture/);
+  assert.doesNotMatch(lightboxSrc, /onStartShouldSetPanResponder/);
+  assert.match(lightboxSrc, /SafeAreaView/);
+  assert.match(lightboxSrc, /Share\.share/);
+  assert.match(lightboxSrc, /current\.failed/);
+
+  for (const file of ['ArtifactCard.tsx', 'HtmlPreviewCard.tsx', 'MediaAttachmentCard.tsx']) {
+    const src = readFileSync(join(__dirname, '../src/components/' + file), 'utf8');
+    assert.match(
+      src,
+      /<ScrollView[^>]*nestedScrollEnabled[^>]*>[\s\S]*?<ScrollView[^>]*horizontal[^>]*>/,
+      file + ' must nest horizontal ScrollView inside vertical nestedScrollEnabled ScrollView',
+    );
+  }
+  const artifactSrc = readFileSync(join(__dirname, '../src/components/ArtifactCard.tsx'), 'utf8');
+  assert.match(artifactSrc, /MAX_CODE_RENDER_LINES = 400/);
+  assert.match(artifactSrc, /Share \/ Copy/);
+
+  const mediaSrc = readFileSync(join(__dirname, '../src/components/MediaAttachmentCard.tsx'), 'utf8');
+  assert.doesNotMatch(mediaSrc, /Authenticated download/);
+  assert.match(mediaSrc, /Verify & Open in Orbis Web/);
+  assert.match(mediaSrc, /downloadMedia\(item\.path, \{ signal: controller\.signal \}\)/);
 });

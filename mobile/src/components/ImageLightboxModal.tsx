@@ -1,20 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Image, Modal, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View,
+  Image, Modal, PanResponder, Platform, Pressable, ScrollView, Share, StyleSheet, Text, View,
   type LayoutChangeEvent,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { UNKNOWN } from '../api/formatters';
-import { mediaBasename } from '../api/threadImages';
+import { LOCAL_MEDIA_PREFIX, mediaBasename } from '../api/threadImages';
 import { formatByteSize, type MediaProbeResult } from '../api/threadMedia';
 import { Button, Copy, usePalette } from '../ui';
 
 const ZOOM_STEPS = [1, 1.5, 2, 3, 4] as const;
 const DOUBLE_TAP_WINDOW_MS = 300;
+const MAX_SHARE_REF_CHARS = 200;
 
 export interface LightboxItem {
   reference: string;
   uri?: string;
   label: string;
+  failed?: boolean;
 }
 
 export interface ImageLightboxModalProps {
@@ -23,6 +26,7 @@ export interface ImageLightboxModalProps {
   index: number;
   onIndexChange: (nextIndex: number) => void;
   onClose: () => void;
+  onRetry?: (reference: string) => void;
   probe?: MediaProbeResult | null;
 }
 
@@ -30,8 +34,17 @@ function clampOffset(value: number, limit: number): number {
   return Math.max(-limit, Math.min(limit, value));
 }
 
+function sanitizeSharePath(reference: string): string {
+  let clean = reference.trim();
+  if (clean.startsWith(LOCAL_MEDIA_PREFIX)) {
+    const raw = clean.slice(LOCAL_MEDIA_PREFIX.length).split('&')[0];
+    try { clean = decodeURIComponent(raw.replace(/\+/g, ' ')); } catch { clean = raw; }
+  }
+  return clean.replace(/[?#].*$/, '').replace(/[\x00-\x1f\x7f]/g, '').slice(0, MAX_SHARE_REF_CHARS);
+}
+
 export function ImageLightboxModal({
-  visible, items, index, onIndexChange, onClose, probe,
+  visible, items, index, onIndexChange, onClose, onRetry, probe,
 }: ImageLightboxModalProps) {
   const colors = usePalette();
   const safeIndex = items.length ? Math.max(0, Math.min(index, items.length - 1)) : 0;
@@ -39,6 +52,7 @@ export function ImageLightboxModal({
   const [scale, setScale] = useState<number>(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [stage, setStage] = useState({ width: 320, height: 320 });
+  const [shareError, setShareError] = useState('');
   const scaleRef = useRef(scale);
   const panRef = useRef(pan);
   const stageRef = useRef(stage);
@@ -52,6 +66,7 @@ export function ImageLightboxModal({
   useEffect(() => {
     setScale(1);
     setPan({ x: 0, y: 0 });
+    setShareError('');
   }, [safeIndex, visible]);
 
   const applyScale = (next: number) => {
@@ -84,9 +99,9 @@ export function ImageLightboxModal({
   };
 
   const panResponder = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => scaleRef.current > 1,
-    onMoveShouldSetPanResponder: (_, gesture) =>
+    onMoveShouldSetPanResponderCapture: (_, gesture) =>
       scaleRef.current > 1 && (Math.abs(gesture.dx) > 4 || Math.abs(gesture.dy) > 4),
+    onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: () => {
       dragOrigin.current = { ...panRef.current };
     },
@@ -115,6 +130,24 @@ export function ImageLightboxModal({
     size && size !== UNKNOWN ? size : null,
   ].filter(Boolean);
 
+  async function handleShare() {
+    if (!current) return;
+    setShareError('');
+    const name = mediaBasename(current.label);
+    const safePath = sanitizeSharePath(current.reference);
+    const details = [
+      name,
+      safePath && safePath !== name ? safePath : null,
+      probe?.mime ?? null,
+      ...metaParts,
+    ].filter(Boolean).join('\n');
+    try {
+      await Share.share({ title: name, message: details });
+    } catch {
+      setShareError('Could not open share sheet.');
+    }
+  }
+
   const imageView = current.uri ? (
     <Pressable onPress={handleStageTap} style={localStyles.imagePressable}
       accessibilityRole="imagebutton" accessibilityLabel={'Zoom ' + mediaBasename(current.label)}>
@@ -127,13 +160,18 @@ export function ImageLightboxModal({
         ]}
       />
     </Pressable>
+  ) : current.failed ? (
+    <View style={localStyles.center}>
+      <Copy tone="error">Image unavailable.</Copy>
+      {onRetry && <Button label="Retry" onPress={() => onRetry(current.reference)} />}
+    </View>
   ) : (
     <View style={localStyles.center}><Copy tone="muted">Loading image…</Copy></View>
   );
 
   return (
     <Modal visible={visible} animationType="fade" presentationStyle="fullScreen" onRequestClose={onClose}>
-      <View style={[localStyles.backdrop, { backgroundColor: colors.bg }]}>
+      <SafeAreaView style={[localStyles.backdrop, { backgroundColor: colors.bg }]}>
         <View style={[localStyles.bar, { borderColor: colors.line, backgroundColor: colors.card }]}>
           <View style={localStyles.titleWrap}>
             <Text numberOfLines={1} style={[localStyles.title, { color: colors.text }]}>
@@ -145,8 +183,14 @@ export function ImageLightboxModal({
               </Text>
             )}
           </View>
+          <Button label="Share" onPress={() => void handleShare()} />
           <Button label="Close" onPress={onClose} />
         </View>
+        {!!shareError && (
+          <View style={[localStyles.noticeBar, { backgroundColor: colors.card, borderColor: colors.line }]}>
+            <Copy tone="error">{shareError}</Copy>
+          </View>
+        )}
 
         <View style={localStyles.stage} onLayout={onStageLayout} {...panResponder.panHandlers}>
           {Platform.OS === 'ios' && scale === 1 && current.uri ? (
@@ -175,7 +219,7 @@ export function ImageLightboxModal({
             <Button label="Next" disabled={safeIndex >= items.length - 1} onPress={() => onIndexChange(safeIndex + 1)} />
           )}
         </View>
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }
@@ -187,6 +231,7 @@ const localStyles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     gap: 10, paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  noticeBar: { paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth },
   titleWrap: { flex: 1, gap: 2 },
   title: { fontSize: 16, fontWeight: '700' },
   meta: { fontSize: 13 },
@@ -194,7 +239,7 @@ const localStyles = StyleSheet.create({
   iosScrollContent: { flexGrow: 1, justifyContent: 'center', alignItems: 'center', width: '100%' },
   imagePressable: { width: '100%', height: '100%', justifyContent: 'center', alignItems: 'center' },
   image: { width: '100%', height: '100%' },
-  center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20, gap: 10 },
   controls: {
     flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center',
     gap: 8, paddingHorizontal: 12, paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth,

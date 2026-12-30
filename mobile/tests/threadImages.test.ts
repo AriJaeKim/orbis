@@ -130,13 +130,16 @@ test('absolute filenames are literal while image URLs are decoded once', async (
 test('shared media path helpers and lightbox focus cache prioritize tapped images', async () => {
   assert.equal(normalizeLocalMediaPath('output/demo.mp4', { extensionRe: /\.mp4$/i }), 'output/demo.mp4');
   assert.equal(normalizeLocalMediaPath('output/../demo.mp4', { extensionRe: /\.mp4$/i }), null);
+  assert.equal(normalizeLocalMediaPath('file:///C:/work/demo.mp4', { extensionRe: /\.mp4$/i }), null);
   assert.equal(mediaBasename('/v1/media/local?path=output%2Fchart%201.png'), 'chart 1.png');
   assert.equal(mediaBasename('C:\\work\\views\\shot.webp'), 'shot.webp');
   assert.equal(mediaBasename(t3('pic_42')), 'pic_42');
 
   const calls: string[] = [];
+  let shouldFail = false;
   const previews = new ThreadPreviews(async ref => {
     calls.push(ref);
+    if (shouldFail) throw new Error('boom');
     return 'data:image/png;base64,' + Buffer.from(ref).toString('base64');
   });
   const refs = Array.from({ length: 12 }, (_, idx) => 'output/' + idx + '.png');
@@ -147,6 +150,10 @@ test('shared media path helpers and lightbox focus cache prioritize tapped image
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.ok(previews.cachedUri(refs[11])?.startsWith('data:image/png;base64,'));
   assert.ok(calls.includes(refs[11]));
+  shouldFail = true;
+  previews.focus(refs[10]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(previews.cachedResult(refs[10]), { failed: true });
   previews.focus(undefined);
   previews.pause();
 });

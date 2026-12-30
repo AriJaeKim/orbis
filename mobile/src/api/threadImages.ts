@@ -13,26 +13,79 @@ const T3_PREFIX = V1_ROUTES.getIntegrationsT3AttachmentsId.replace('{id}', '');
 export const ABSOLUTE_FILE_PATH = /^(?:(?:[a-z]:|%userprofile%)[\\/]|\/(?!(?:v1|api)\/))/i;
 const ABSOLUTE_FILE = ABSOLUTE_FILE_PATH;
 const RASTER = /\.(?:png|jpe?g|gif|webp)$/i;
-export const STANDALONE_PATH = /^(?:file:\/\/\/|workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
-const STANDALONE = STANDALONE_PATH;
+export const STANDALONE_PATH = /^(?:workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
+const STANDALONE = /^(?:file:\/\/\/|workspace:\/\/|\/|(?:%userprofile%|[a-z]:|uploads|output|media|artifacts|reports|scratch|\.)[\\/])/i;
 export const MAX_MEDIA_PATH_LENGTH = 4096;
 const MAX_PATH_LENGTH = MAX_MEDIA_PATH_LENGTH;
 export const IMAGE_BATCH_SIZE = 8;
 
+const BLOCKED_SEGMENTS = new Set([
+  '.git', 'node_modules', 'target', '.venv', 'venv', '__pycache__', '.ssh', '.aws',
+  '.gnupg', '.azure', '.kube', '.config', '.codex', '.claude', '.gemini',
+]);
+const RESERVED_DEVICES = new Set([
+  'con', 'prn', 'aux', 'nul', 'conin$', 'conout$', 'clock$',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+]);
+const SECRET_FILENAME = new RegExp([
+  '^\\.env(?:\\.|$)', '\\.env$', '^(?:local-api(?:\\.staging)?|config)\\.json$',
+  '^\\.(?:npmrc|netrc|pypirc|htpasswd)$', '\\.(?:pem|key|p8|p12|pfx|jks|keystore|seed|der|kdbx)$',
+  'secret', 'token', 'credential', 'private_key', 'id_(?:rsa|ed25519|dsa|ecdsa)',
+].join('|'), 'i');
+const WORKSPACE_ROOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function isValidWorkspaceRoot(root: string): boolean {
+  if (!WORKSPACE_ROOT_RE.test(root) || root.includes('..')) return false;
+  const low = root.toLowerCase();
+  const stem = low.split('.')[0].trim();
+  return !BLOCKED_SEGMENTS.has(low) && !RESERVED_DEVICES.has(stem);
+}
+
+export function isBlockedPath(path: string): boolean {
+  const norm = path.replace(/\\/g, '/');
+  if (!norm || /^file:/i.test(norm)) return true;
+  const mirror = /(?:^|\/)\.fleet-watch\/ARCHITECTURE_MAP\.md$/i.test(norm);
+  let rest: string;
+  if (/^workspace:\/\//i.test(norm)) {
+    const ws = /^workspace:\/\/([^/]+)\/(.+)$/i.exec(norm);
+    if (!ws || !isValidWorkspaceRoot(ws[1])) return true;
+    rest = ws[2];
+  } else {
+    rest = norm.replace(/^(?:[a-z]:\/|%USERPROFILE%\/|\/)/i, '');
+  }
+  if (!rest || rest.startsWith('/') || rest.includes(':')) return true;
+  const parts = rest.split('/').filter(Boolean);
+  if (!parts.length) return true;
+  for (const part of parts) {
+    const trimmed = part.trim();
+    const low = trimmed.toLowerCase();
+    const stem = low.split('.')[0].trim();
+    if (!trimmed || part === '.' || part === '..' || BLOCKED_SEGMENTS.has(low) || RESERVED_DEVICES.has(stem)) {
+      return true;
+    }
+    if (trimmed.startsWith('.') && !(mirror && low === '.fleet-watch')) return true;
+  }
+  return SECRET_FILENAME.test(parts[parts.length - 1].trim());
+}
+
 export function normalizeLocalMediaPath(
   reference: string,
-  options: { markdown?: boolean; extensionRe: RegExp; uploadIdRe?: RegExp },
+  options: { markdown?: boolean; extensionRe: RegExp; uploadIdRe?: RegExp; allowFileScheme?: boolean },
 ): string | null {
-  const { markdown = false, extensionRe, uploadIdRe } = options;
+  const { markdown = false, extensionRe, uploadIdRe, allowFileScheme = false } = options;
   if (!reference || reference.length > MAX_PATH_LENGTH) return null;
   let path = reference.trim();
+  if (!allowFileScheme && /^file:/i.test(path)) return null;
   // Absolute paths in text are filenames. Only URL destinations have escapes
   // and query separators. Check separators before decoding a literal %26.
   if (markdown || !ABSOLUTE_FILE.test(path)) {
     if (path.includes('&')) return null;
     if (path.startsWith(LOCAL_MEDIA)) path = path.slice(LOCAL_MEDIA.length).replace(/\+/g, ' ');
-    path = path.replace(/^file:\/\/\//i, '/').replace(/^%userprofile%[\\/]/i, '%25USERPROFILE%25/');
+    if (allowFileScheme) path = path.replace(/^file:\/\/\//i, '/');
+    path = path.replace(/^%userprofile%[\\/]/i, '%25USERPROFILE%25/');
     try { path = decodeURIComponent(path); } catch { return null; }
+    if (!allowFileScheme && /^file:/i.test(path)) return null;
   } else {
     path = path.replace(/^%userprofile%[\\/]/i, '%USERPROFILE%/');
   }
@@ -63,7 +116,9 @@ export function mediaBasename(reference: string): string {
 }
 
 function localImagePath(reference: string, markdown = false): string | null {
-  return normalizeLocalMediaPath(reference, { markdown, extensionRe: RASTER, uploadIdRe: UPLOAD_ID });
+  return normalizeLocalMediaPath(reference, {
+    markdown, extensionRe: RASTER, uploadIdRe: UPLOAD_ID, allowFileScheme: true,
+  });
 }
 
 export function managedUpload(reference: string) {

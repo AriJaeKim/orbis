@@ -1,7 +1,9 @@
 import { V1_CLIENT, V1_ROUTES } from '../generated/v1-client';
 import type { MediaKind } from '../generated/v1-lifecycle';
 import { type Connection, validateConnection } from './connection';
-import { mediaBasename, threadImageRoute } from './threadImages';
+import {
+  isBlockedPath, isValidWorkspaceRoot, MAX_MEDIA_PATH_LENGTH, mediaBasename, threadImageRoute,
+} from './threadImages';
 import {
   buildWebThreadUrl, type HtmlPreviewPrepared, MAX_INLINE_HTML_BYTES, type MediaProbeResult,
   normalizeAttachmentPath, normalizeHtmlPath, normalizeProbePath, prepareInlineHtmlCandidate,
@@ -14,6 +16,7 @@ import {
 } from './contracts';
 
 export const DAEMON_REQUEST_TIMEOUT_MS = 12_000;
+export const DAEMON_DOWNLOAD_TIMEOUT_MS = 60_000;
 const DAEMON_PROMPT_TIMEOUT_MS = 180_000;
 const THREAD_LIST_LIMIT = 30;
 const MAX_THREAD_LIST_PAGES = 100;
@@ -63,7 +66,6 @@ export type DaemonFetch = (url: string, init: {
 const IMAGE_ACCEPT = 'image/png, image/jpeg, image/gif, image/webp';
 const MAX_LOCAL_MEDIA_BYTES = 15 * 1024 * 1024;
 const MAX_DOWNLOAD_MEDIA_BYTES = 25 * 1024 * 1024;
-const WORKSPACE_FILE_ROUTE = '/v1/workspace/file';
 const MEDIA_KINDS = new Set<MediaKind>(['image', 'svg', 'video', 'audio', 'pdf', 'html', 'document']);
 
 function positiveInt(value: unknown): number | null {
@@ -146,6 +148,57 @@ function parseDownloadFilename(disposition: string | null | undefined, fallbackR
     if (quoted && !/[\\/\x00-\x1f]/.test(quoted)) return quoted;
   }
   return mediaBasename(fallbackRef);
+}
+
+async function readBoundedBytes(response: DaemonResponse, cap: number, signal: AbortSignal): Promise<Uint8Array> {
+  const rawLength = response.headers?.get('Content-Length');
+  const declared = rawLength !== null && rawLength !== undefined && rawLength.trim() !== '' ? Number(rawLength) : NaN;
+  if (Number.isFinite(declared) && declared > cap) {
+    throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+  }
+  const reader = response.body?.getReader?.();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      while (true) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => {});
+          throw new DaemonError('Download cancelled.');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        total += value.byteLength;
+        if (total > cap) {
+          await reader.cancel().catch(() => {});
+          throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      if (signal.aborted && !(error instanceof DaemonError)) throw new DaemonError('Download cancelled.');
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+    if (signal.aborted) throw new DaemonError('Download cancelled.');
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  }
+  if (!response.arrayBuffer) throw new InvalidDaemonResponse();
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (signal.aborted) throw new DaemonError('Download cancelled.');
+  if (bytes.length > cap) throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+  return bytes;
 }
 
 async function imageDataUri(response: DaemonResponse, signal: AbortSignal) {
@@ -310,23 +363,17 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
       if (!path) throw new DaemonError('Invalid media path.');
       return V1_CLIENT.getMediaProbe((_, route) => request(route, parseMediaProbe, { signal }), path);
     },
-    downloadMedia: async (reference: string, options: { signal?: AbortSignal; maxBytes?: number } = {}) => {
+    downloadMedia: async (reference: string, options: { signal?: AbortSignal; maxBytes?: number; timeoutMs?: number } = {}) => {
       const path = normalizeAttachmentPath(reference) ?? normalizeProbePath(reference);
       if (!path) throw new DaemonError('Invalid media path.');
       const cap = options.maxBytes ?? MAX_DOWNLOAD_MEDIA_BYTES;
       return V1_CLIENT.getMediaLocal((_, route) => read(route, '*/*', async (response, signal) => {
-        const declared = Number(response.headers?.get('Content-Length'));
-        if (!response.arrayBuffer || (Number.isFinite(declared) && declared > cap)) {
-          throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
-        }
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (signal.aborted) throw new DaemonError('Download cancelled.');
-        if (bytes.length > cap) throw new DaemonError('File exceeds the mobile download cap.', 413, 'media_too_large');
+        const bytes = await readBoundedBytes(response, cap, signal);
         const mime = response.headers?.get('Content-Type')?.split(';')[0].trim().toLowerCase()
           || 'application/octet-stream';
         const filename = parseDownloadFilename(response.headers?.get('Content-Disposition'), path);
         return { filename, mime, bytes, byteLength: bytes.length };
-      }, { signal: options.signal }), path, 1);
+      }, { signal: options.signal, timeoutMs: options.timeoutMs ?? DAEMON_DOWNLOAD_TIMEOUT_MS }), path, 1);
     },
     prepareHtmlPreview: async (input: { html?: string; path?: string; title?: string }, signal?: AbortSignal) => {
       const hasHtml = typeof input.html === 'string';
@@ -351,12 +398,19 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     },
     fetchWorkspaceFile: async (path: string, root?: string, signal?: AbortSignal) => {
       const clean = path.trim();
-      if (!clean || /[\x00-\x1f\x7f]/.test(clean) || clean.replace(/\\/g, '/').split('/').includes('..')) {
+      const cleanRoot = root === undefined ? undefined : root.trim();
+      if (
+        !clean || clean.length > MAX_MEDIA_PATH_LENGTH || /[\x00-\x1f\x7f?#]/.test(clean)
+        || /%[a-f0-9]{2}/i.test(clean) || clean.replace(/\\/g, '/').split('/').includes('..')
+        || isBlockedPath(clean) || (cleanRoot !== undefined && !isValidWorkspaceRoot(cleanRoot))
+      ) {
         throw new DaemonError('Invalid workspace file path.', 403, 'blocked_path');
       }
-      const query = 'path=' + encodeURIComponent(clean)
-        + (root ? '&root=' + encodeURIComponent(root) : '');
-      return request(WORKSPACE_FILE_ROUTE + '?' + query, parseWorkspaceFile, { signal });
+      return V1_CLIENT.getWorkspaceFile(
+        (_, route) => request(route, parseWorkspaceFile, { signal }),
+        clean,
+        cleanRoot,
+      );
     },
     webThreadUrl: (threadId?: string) => buildWebThreadUrl(serverUrl, threadId),
     fetchStatus: (signal?: AbortSignal) => V1_CLIENT.getStatus((_, path) => request(path, parseStatus, { signal })),

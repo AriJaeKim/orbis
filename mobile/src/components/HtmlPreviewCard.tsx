@@ -138,10 +138,12 @@ export function HtmlPreviewCard({ item, client, threadId }: {
           </View>
 
           {showSource && !!displaySource && (
-            <ScrollView horizontal style={[localStyles.sourceBox, { borderColor: colors.line }]}>
-              <Text selectable style={[localStyles.sourceText, { color: colors.text }]}>
-                {truncatedSource}
-              </Text>
+            <ScrollView nestedScrollEnabled style={[localStyles.sourceBox, { borderColor: colors.line }]}>
+              <ScrollView horizontal nestedScrollEnabled>
+                <Text selectable style={[localStyles.sourceText, { color: colors.text }]}>
+                  {truncatedSource}
+                </Text>
+              </ScrollView>
             </ScrollView>
           )}
         </View>

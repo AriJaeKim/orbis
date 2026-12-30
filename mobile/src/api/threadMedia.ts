@@ -1,9 +1,10 @@
 import type { MediaKind } from '../generated/v1-lifecycle';
 import { UNKNOWN } from './formatters';
 import {
-  ABSOLUTE_FILE_PATH, LOCAL_MEDIA_PREFIX, MANAGED_UPLOAD_PREFIX, MAX_MEDIA_PATH_LENGTH,
-  mediaBasename, normalizeLocalMediaPath, STANDALONE_PATH,
+  ABSOLUTE_FILE_PATH, isBlockedPath, isValidWorkspaceRoot, LOCAL_MEDIA_PREFIX, MANAGED_UPLOAD_PREFIX,
+  MAX_MEDIA_PATH_LENGTH, mediaBasename, normalizeLocalMediaPath, STANDALONE_PATH,
 } from './threadImages';
+export { isBlockedPath, isValidWorkspaceRoot };
 
 export const MAX_CSV_ROWS = 200;
 export const MAX_CSV_COLS = 24;
@@ -25,7 +26,7 @@ export interface ArtifactRef {
   line?: number | null; inlineContent?: string;
 }
 export interface ExternalLinkRef { url: string; label: string }
-export interface ThreadLinkRef { threadId: string; label: string }
+export interface ThreadLinkRef { threadId: string; label: string; scheme?: 't3' | 'orbis' }
 export interface MessageRichMedia {
   attachments: MediaAttachmentRef[]; htmlPreviews: HtmlPreviewRef[]; artifacts: ArtifactRef[];
   externalLinks: ExternalLinkRef[]; threadLinks: ThreadLinkRef[];
@@ -67,56 +68,67 @@ const PROBE_EXTRA_EXT = [
 const ANY_PROBE_EXT = new RegExp(`\\.(?:${[...PROBE_EXTRA_EXT, ...DOC_EXT_LIST].join('|')})$`, 'i');
 const ATTACHMENT_UPLOAD_ID = /^att-[a-z0-9_-]{1,85}\.(?:svg|mp4|m4v|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf)$/i;
 const ALL_UPLOAD_ID = /^att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp|svg|mp4|m4v|webm|mov|mp3|wav|ogg|oga|opus|m4a|pdf|txt|md|json|csv|zip)$/i;
-const BLOCKED_SEGMENTS = new Set([
-  '.git', 'node_modules', 'target', '.venv', 'venv', '__pycache__', '.ssh', '.aws',
-  '.gnupg', '.azure', '.kube', '.config', '.codex', '.claude', '.gemini',
-]);
-const RESERVED_DEVICES = new Set([
-  'con', 'prn', 'aux', 'nul', 'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
-  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
-]);
-const SECRET_FILENAME = new RegExp([
-  '^\\.env(?:\\.|$)', '\\.env$', '^(?:local-api(?:\\.staging)?|config)\\.json$',
-  '^\\.(?:npmrc|netrc|pypirc|htpasswd)$', '\\.(?:pem|key|p8|p12|pfx|jks|keystore|seed|der|kdbx)$',
-  'secret', 'token', 'credential', 'private_key', 'id_(?:rsa|ed25519|dsa|ecdsa)',
-].join('|'), 'i');
 const INLINE_TOKEN_RE = new RegExp([
-  '(!?)\\[([^\\[\\]]*)\\]\\(([^()]+)\\)', '`([^`]+)`',
-  '\\b(?:orbis|t3)-thread:\\/\\/([A-Za-z0-9._:-]+)', '\\bthread:([A-Za-z0-9._:-]+)',
-  '\\b(https?:\\/\\/[^\\s<>()]+)', '(?:^|\\s)"([^"`\\[]+)"', "(?:^|\\s)'([^'`\\[]+)'",
+  '(!?)\\[([^\\[\\]]*)\\]\\(((?:[^()]|\\([^()]*\\))+)\\)', '`([^`]+)`',
+  '\\b((?:orbis|t3)-thread:\\/\\/[A-Za-z0-9._:-]+)', '\\bthread:([A-Za-z0-9._:-]+)',
+  '\\b(https?:\\/\\/[^\\s<>"\']+)', '(?:^|\\s)"([^"`\\[]+)"', "(?:^|\\s)'([^'`\\[]+)'",
 ].join('|'), 'g');
 const THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const PREVIEW_MARKER_RE = /^\s*(?:\uFEFF)?(?:<!--\s*orbis_html_(?:preview|render)\s*-->\s*)+/i;
 const FULL_HTML_DOC_RE = /^\s*(?:\uFEFF)?(?:<!doctype\s+html\b|<html\b)/i;
 const FRAGMENT_TAG_RE = /^<[a-z][a-z0-9-]*(?:[\s/>]|$)/i;
+const URL_LIKE_LABEL_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.[a-z0-9.-]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|app|gov|edu|co|ai|gg|me|xyz|info|biz)(?:[/:?#]|$))/i;
 
-function isBlockedPath(path: string): boolean {
-  const mirror = /(?:^|\/)\.fleet-watch\/ARCHITECTURE_MAP\.md$/i.test(path);
-  const rest = path.replace(/^(?:[a-z]:\/|workspace:\/\/[^/]+\/|%USERPROFILE%\/|\/)/i, '');
-  const parts = rest.split('/').filter(Boolean);
-  if (!parts.length) return true;
-  for (const part of parts) {
-    const low = part.toLowerCase();
-    if (BLOCKED_SEGMENTS.has(low) || RESERVED_DEVICES.has(low.split('.')[0])) return true;
-    if (part.startsWith('.') && !(mirror && low === '.fleet-watch')) return true;
+function trimBareUrl(raw: string): string {
+  let url = raw.replace(/[.,;:!?]+$/, '');
+  while (url.endsWith(')')) {
+    const opens = (url.match(/\(/g) ?? []).length;
+    const closes = (url.match(/\)/g) ?? []).length;
+    if (closes > opens) url = url.slice(0, -1).replace(/[.,;:!?]+$/, '');
+    else break;
   }
-  return SECRET_FILENAME.test(parts[parts.length - 1]);
+  return url;
 }
 
-export function attachmentKindForPath(path: string): AttachmentMediaKind | null {
-  if (VIDEO_EXT.test(path)) return 'video';
-  if (AUDIO_EXT.test(path)) return 'audio';
-  if (PDF_EXT.test(path)) return 'pdf';
-  if (SVG_EXT.test(path)) return 'svg';
+export function formatExternalLinkLabel(url: string, rawLabel?: string): string {
+  const safe = isSafeExternalUrl(url);
+  const label = rawLabel?.trim() || '';
+  if (!safe) return (label || url).slice(0, 80);
+  const destHost = new URL(safe).host.toLowerCase();
+  if (!label) return safe.slice(0, 80);
+  if (URL_LIKE_LABEL_RE.test(label)) {
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(label) ? label : 'https://' + label;
+    try {
+      const labelHost = new URL(candidate).host.toLowerCase();
+      if (labelHost && labelHost !== destHost) return `${destHost} (${label})`.slice(0, 80);
+    } catch {
+      return destHost.slice(0, 80);
+    }
+  }
+  return label.slice(0, 80);
+}
+
+export function resolveThreadLinkId(
+  link: Pick<ThreadLinkRef, 'threadId' | 'scheme'>,
+  threads: readonly { id: string }[],
+): string | null {
+  const exact = threads.find(thread => thread.id === link.threadId);
+  if (exact) return exact.id;
+  if (link.scheme === 't3' && !link.threadId.startsWith('t3:')) {
+    const prefixed = threads.find(thread => thread.id === 't3:' + link.threadId);
+    if (prefixed) return prefixed.id;
+  }
   return null;
 }
 
+export function attachmentKindForPath(path: string): AttachmentMediaKind | null {
+  return VIDEO_EXT.test(path) ? 'video' : AUDIO_EXT.test(path) ? 'audio'
+    : PDF_EXT.test(path) ? 'pdf' : SVG_EXT.test(path) ? 'svg' : null;
+}
+
 export function artifactKindForPath(path: string): ArtifactKind {
-  if (/\.(?:md|mdx|markdown)$/i.test(path)) return 'markdown';
-  if (/\.(?:csv|tsv)$/i.test(path)) return 'csv';
-  if (/\.json$/i.test(path)) return 'json';
-  if (/\.(?:diff|patch)$/i.test(path)) return 'diff';
-  return 'code';
+  return /\.(?:md|mdx|markdown)$/i.test(path) ? 'markdown' : /\.(?:csv|tsv)$/i.test(path) ? 'csv'
+    : /\.json$/i.test(path) ? 'json' : /\.(?:diff|patch)$/i.test(path) ? 'diff' : 'code';
 }
 
 export function normalizeAttachmentPath(reference: string, markdown = false): string | null {
@@ -242,7 +254,7 @@ export function extractMessageRichMedia(content: string, uploadIds: readonly str
   function qualify(raw: string): string {
     const ref = raw.trim();
     if (!folder || ref.startsWith(LOCAL_MEDIA_PREFIX) || /[`"]/.test(ref)
-      || /^(?:\/|[a-z]:[\\/]|workspace:\/\/|file:\/\/\/|%userprofile%[\\/]|https?:\/\/|uploads\/)/i.test(ref)) {
+      || /^(?:\/|[a-z]:[\\/]|workspace:\/\/|file:|%userprofile%[\\/]|https?:\/\/|uploads\/)/i.test(ref)) {
       return ref;
     }
     const relative = ref.replace(/^\.[\\/]/, '');
@@ -283,14 +295,15 @@ export function extractMessageRichMedia(content: string, uploadIds: readonly str
   function addExternalLink(url: string, label?: string) {
     const safe = isSafeExternalUrl(url);
     if (safe && !externalLinks.has(safe) && externalLinks.size < MAX_LINKS_PER_MESSAGE) {
-      externalLinks.set(safe, { url: safe, label: (label?.trim() || safe).slice(0, 80) });
+      externalLinks.set(safe, { url: safe, label: formatExternalLinkLabel(safe, label) });
     }
   }
 
-  function addThreadLink(id: string, label?: string) {
+  function addThreadLink(id: string, label?: string, scheme: 't3' | 'orbis' = 'orbis') {
     const clean = id.trim().replace(/[.,;:!?]+$/, '');
-    if (THREAD_ID_RE.test(clean) && !threadLinks.has(clean) && threadLinks.size < MAX_LINKS_PER_MESSAGE) {
-      threadLinks.set(clean, { threadId: clean, label: (label?.trim() || 'thread:' + clean).slice(0, 80) });
+    const key = scheme + ':' + clean;
+    if (THREAD_ID_RE.test(clean) && !threadLinks.has(key) && threadLinks.size < MAX_LINKS_PER_MESSAGE) {
+      threadLinks.set(key, { threadId: clean, label: (label?.trim() || 'thread:' + clean).slice(0, 80), scheme });
     }
   }
 
@@ -343,13 +356,16 @@ export function extractMessageRichMedia(content: string, uploadIds: readonly str
       if (match[3]) {
         const dest = match[3].trim().replace(/^<(.+)>$/, '$1');
         const linkLabel = match[2] || undefined;
-        const threadUri = /^(?:orbis|t3)-thread:\/\/([A-Za-z0-9._:-]+)$/i.exec(dest);
-        if (threadUri) addThreadLink(threadUri[1], linkLabel);
+        const threadUri = /^(orbis|t3)-thread:\/\/([A-Za-z0-9._:-]+)$/i.exec(dest);
+        if (threadUri) addThreadLink(threadUri[2], linkLabel, threadUri[1].toLowerCase() as 't3' | 'orbis');
         else if (/^https?:\/\//i.test(dest)) addExternalLink(dest, linkLabel);
         else addPathCandidate(dest, 'link', linkLabel);
       } else if (match[4]) addPathCandidate(match[4], 'text');
-      else if (match[5] || match[6]) addThreadLink(match[5] ?? match[6]);
-      else if (match[7]) addExternalLink(match[7].replace(/[.,;:!?]+$/, ''));
+      else if (match[5]) {
+        const threadUri = /^(orbis|t3)-thread:\/\/([A-Za-z0-9._:-]+)$/i.exec(match[5]);
+        if (threadUri) addThreadLink(threadUri[2], undefined, threadUri[1].toLowerCase() as 't3' | 'orbis');
+      } else if (match[6]) addThreadLink(match[6], undefined, 'orbis');
+      else if (match[7]) addExternalLink(trimBareUrl(match[7]));
       else if (folder) addPathCandidate(match[8] ?? match[9] ?? '', 'text');
     }
   }
@@ -404,13 +420,11 @@ export function formatPrettyJson(text: string): { formatted: string; valid: bool
 }
 
 export function parseDiffLines(text: string): DiffLine[] {
-  return text.replace(/\r\n/g, '\n').split('\n').map(line => {
-    if (line.startsWith('@@')) return { kind: 'hunk', text: line };
-    if (/^(?:\+\+\+|---|diff |index )/.test(line)) return { kind: 'meta', text: line };
-    if (line.startsWith('+')) return { kind: 'add', text: line };
-    if (line.startsWith('-')) return { kind: 'remove', text: line };
-    return { kind: 'context', text: line };
-  });
+  return text.replace(/\r\n/g, '\n').split('\n').map(line => ({
+    kind: line.startsWith('@@') ? 'hunk' : /^(?:\+\+\+|---|diff |index )/.test(line) ? 'meta'
+      : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : 'context',
+    text: line,
+  }));
 }
 
 export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
@@ -448,42 +462,35 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
 
 export function formatByteSize(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return UNKNOWN;
-  if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB';
-  return (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
+  return bytes < 1024 ? bytes + ' B'
+    : bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + ' KiB'
+      : (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
 }
 
 export function formatDurationMs(ms: number | null | undefined): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return UNKNOWN;
-  const totalSec = Math.round(ms / 1000);
-  return Math.floor(totalSec / 60) + ':' + String(totalSec % 60).padStart(2, '0');
+  const s = Math.round(ms / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
+const REFUSAL_POLICY = 'Access blocked by daemon file policy.';
+const REFUSAL_LARGE = 'File exceeds the daemon preview size limit.';
+const REFUSAL_FORMAT = 'Unsupported media format or mismatched file header.';
+const REFUSAL_VH = 'Refused: viewport height units (vh/dvh/lvh/svh) are disallowed in HTML previews.';
+const REFUSAL_HTML = 'Refused: content is not a valid HTML document.';
+const REFUSAL_NOT_FOUND = 'File not found in allowlisted workspace roots.';
 const REFUSAL_BY_CODE: Record<string, string> = {
-  media_denied: 'Access blocked by daemon file policy.',
-  file_policy_blocked: 'Access blocked by daemon file policy.',
-  blocked_path: 'Access blocked by daemon file policy.',
-  blocked_file: 'Access blocked by daemon file policy.',
-  symlink_blocked: 'Access blocked by daemon file policy.',
-  path_escapes_root: 'Access blocked by daemon file policy.',
-  media_too_large: 'File exceeds the daemon preview size limit.',
-  payload_too_large: 'File exceeds the daemon preview size limit.',
-  unsupported_media_type: 'Unsupported media format or mismatched file header.',
-  unsupported_preview: 'Unsupported media format or mismatched file header.',
-  viewport_height_unit: 'Refused: viewport height units (vh/dvh/lvh/svh) are disallowed in HTML previews.',
-  viewport_height_not_allowed: 'Refused: viewport height units (vh/dvh/lvh/svh) are disallowed in HTML previews.',
-  not_html_document: 'Refused: content is not a valid HTML document.',
-  invalid_html_document: 'Refused: content is not a valid HTML document.',
+  media_denied: REFUSAL_POLICY, file_policy_blocked: REFUSAL_POLICY, blocked_path: REFUSAL_POLICY,
+  blocked_file: REFUSAL_POLICY, symlink_blocked: REFUSAL_POLICY, path_escapes_root: REFUSAL_POLICY,
+  media_too_large: REFUSAL_LARGE, payload_too_large: REFUSAL_LARGE,
+  unsupported_media_type: REFUSAL_FORMAT, unsupported_preview: REFUSAL_FORMAT,
+  viewport_height_unit: REFUSAL_VH, viewport_height_not_allowed: REFUSAL_VH,
+  not_html_document: REFUSAL_HTML, invalid_html_document: REFUSAL_HTML,
   range_not_satisfiable: 'Requested byte range is outside the file bounds.',
-  not_found: 'File not found in allowlisted workspace roots.',
-  not_a_file: 'File not found in allowlisted workspace roots.',
-  unknown_workspace_root: 'File not found in allowlisted workspace roots.',
+  not_found: REFUSAL_NOT_FOUND, not_a_file: REFUSAL_NOT_FOUND, unknown_workspace_root: REFUSAL_NOT_FOUND,
 };
 const REFUSAL_BY_STATUS: Record<number, string> = {
-  403: 'Access blocked by daemon file policy.',
-  404: 'File not found in allowlisted workspace roots.',
-  413: 'File exceeds the daemon preview size limit.',
-  415: 'Unsupported media format or mismatched file header.',
+  403: REFUSAL_POLICY, 404: REFUSAL_NOT_FOUND, 413: REFUSAL_LARGE, 415: REFUSAL_FORMAT,
   416: 'Requested byte range is outside the file bounds.',
 };
 
