@@ -42,10 +42,10 @@ Found client requests for **266 of 270** distinct literals or dynamic prefixes a
 | Tauri commands | 72 | 0 | 0 | 0 | 72 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 34 | 0 | 1 | 0 | 35 |
-| Hook modes | 9 | 6 | 0 | 0 | 15 |
+| Hook modes | 15 | 0 | 0 | 0 | 15 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 7 | 1 | 0 | 0 | 8 |
-| **Total** | 384 | 9 | 7 | 0 | 400 |
+| **Total** | 390 | 3 | 7 | 0 | 400 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -64,8 +64,7 @@ Found client requests for **266 of 270** distinct literals or dynamic prefixes a
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AccountWatch`, `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `TurnEvents`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
-| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `rag_inject`, `usage_hook`, `usage_statusline` |
-| Hook modes | Built / Unwired | `guard_commands`, `guard_paths`, `guard_protected_branches`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan` |
+| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
@@ -85,7 +84,6 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `ProPowerPanel` | [oss_reuse.rs](../rust/crates/fw-daemon/src/oss_reuse.rs) · Worktree scans, pruning, updater controls and the air-gap preference are live. air_gap_mode restricts the oss_reuse search directive to local only (oss_reuse.rs) and does not block cloud provider dispatch. Build rollback is a preview. |
-| Hook modes | `guard_commands`, `guard_paths`, `guard_protected_branches`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan` | Missing or inconsistent evidence for matching config consumer. |
 
 ### Known scope limits & local-only controls
 
