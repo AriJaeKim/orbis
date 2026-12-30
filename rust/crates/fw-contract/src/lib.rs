@@ -78,6 +78,7 @@ const T3_STATUS: &str = "/v1/integrations/t3";
 /// One T3 message image, served from T3 userdata by attachment ID.
 pub const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 pub const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
+pub const ROUTE_WORKSPACE_FILE: &str = "/v1/workspace/file";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
@@ -180,6 +181,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, T3_ATTACHMENT, Ui, "Read one T3 message image attachment", true),
     route(GET, media::ROUTE_MEDIA_PROBE, Ui, "Inspect local media metadata from up to 8 KiB", true),
     route(GET, ROUTE_MEDIA_LOCAL, Ui, "Read verified local media by path", true),
+    route(GET, ROUTE_WORKSPACE_FILE, Ui, "Read a bounded, redacted workspace file preview", true),
     route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
     route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
     route(GET, MEMORY_FILES, Ui, "List memory files", true),

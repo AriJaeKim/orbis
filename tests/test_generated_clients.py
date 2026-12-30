@@ -213,7 +213,7 @@ def expected_routes():
 def bind_ids(path):
     if path == "/v1/thread-output":
         return path + "?id=apr-test"
-    if path in {"/v1/media/local", "/v1/media/probe"}:
+    if path in {"/v1/media/local", "/v1/media/probe", "/v1/workspace/file"}:
         return path + "?path=apr-test"
     if "{message_id}" in path:
         return path.replace("{id}", "apr-test").replace("{message_id}", "mem-test")
@@ -269,6 +269,21 @@ class GeneratedClients(unittest.TestCase):
         ])
         for method in ("get", "post"):
             self.assertFalse(routes[method].get("parameters"))
+
+    def test_workspace_file_contract(self):
+        spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
+        operation = spec["paths"]["/v1/workspace/file"]["get"]
+        self.assertEqual(operation["parameters"], [
+            {"in": "query", "name": name, "required": name == "path", "schema": {"type": "string"}}
+            for name in ("path", "root")
+        ])
+        response = operation["responses"]["2XX"]["content"]["application/json"]["schema"]
+        self.assertEqual(response["$ref"], "#/components/schemas/WorkspaceFileResponse")
+        schema = spec["components"]["schemas"]["WorkspaceFileResponse"]
+        self.assertEqual(set(schema["required"]), {
+            "schema_version", "ok", "root", "path", "size", "size_bytes", "binary", "mime", "truncated", "content",
+        })
+        self.assertEqual(set(schema["properties"]["mime"]["type"]), {"string", "null"})
 
     def test_local_media_path_query(self):
         path = "/v1/media/local"

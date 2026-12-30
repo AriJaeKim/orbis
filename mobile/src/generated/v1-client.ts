@@ -268,6 +268,7 @@ export const V1_ROUTES = Object.freeze({
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
+  getWorkspaceFile: "/v1/workspace/file",
   postWorktreesPrune: "/v1/worktrees/prune",
   getXWatch: "/v1/x-watch",
   patchXWatch: "/v1/x-watch",

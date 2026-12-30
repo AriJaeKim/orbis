@@ -262,6 +262,7 @@ export const V1_ROUTES = Object.freeze({
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
+  getWorkspaceFile: "/v1/workspace/file",
   postWorktreesPrune: "/v1/worktrees/prune",
   getXWatch: "/v1/x-watch",
   patchXWatch: "/v1/x-watch",
@@ -273,21 +274,18 @@ function withQuery(path, query) {
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 /** @param {string} path @param {string | undefined} id */
 function threadOutputPath(path, id) {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 /** @param {string | undefined} id */
 function t3Id(id, message = false) {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 /** @param {string | undefined} id */
 function threadKey(id) {
   if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
@@ -297,7 +295,7 @@ function threadKey(id) {
 
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter, required thread output ID or local media path
+ * @param {string} [id] First path parameter, required thread output ID or media or workspace file path
  * @param {string} [itemId] Optional second path parameter
  * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
@@ -305,8 +303,9 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal" || operation === "getMediaProbe") {
-    if (!id) throw new Error("Missing media path");
+  if (operation === "getMediaLocal" || operation === "getMediaProbe" || operation === "getWorkspaceFile") {
+    if (!id) throw new Error(operation === "getWorkspaceFile" ? "Missing workspace path" : "Missing media path");
+    if (operation === "getWorkspaceFile") return withQuery(path, { path: id, root: query?.root });
     return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth

@@ -3,7 +3,7 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    APPROVAL_CHECK, APPROVAL_RESPOND, AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
+    APPROVAL_CHECK, APPROVAL_RESPOND, AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, ROUTE_WORKSPACE_FILE, Route,
     backlog_claims::*, delivery::*, hook_health::*, mailbox::*, media::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
@@ -311,6 +311,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<PreviewSnapshotRequest>(schemas),
             content::<PreviewSnapshotResponse>(schemas),
         ),
+        ("GET", ROUTE_WORKSPACE_FILE) => read(content::<WorkspaceFileResponse>(schemas)),
         ("GET", ROUTE_MEDIA_PROBE) => read(content::<MediaProbeResponse>(schemas)),
         ("POST", ROUTE_PREVIEW_HTML_PREPARE) => write(
             content::<HtmlPreviewPrepareRequest>(schemas),
@@ -406,7 +407,7 @@ fn main() {
             ]
         } else if matches!(
             route.path,
-            ROUTE_MEDIA_PROBE | ROUTE_PREVIEW_HTML_PREPARE
+            ROUTE_MEDIA_PROBE | ROUTE_PREVIEW_HTML_PREPARE | ROUTE_WORKSPACE_FILE
                 | "/v1/rag/threads/search"
                 | "/v1/rag/engine"
                 | "/v1/prompt"
@@ -630,6 +631,7 @@ fn main() {
                 "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string"), ("download", "integer")],
+                ROUTE_WORKSPACE_FILE => &[("path", "string"), ("root", "string")],
                 ROUTE_MEDIA_PROBE => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
@@ -692,7 +694,7 @@ fn main() {
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
-                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | ROUTE_MEDIA_PROBE)).into()),
+                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | ROUTE_MEDIA_PROBE | ROUTE_WORKSPACE_FILE)).into()),
                     ("schema", schema),
                 ]));
             }
