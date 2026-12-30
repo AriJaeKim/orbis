@@ -43,7 +43,9 @@ function linkWords(text: string, key: string): ReactNode[] {
   if (!/:\/\/|:\d|#L\d|BL-\d|[/\\]/.test(text)) return [text];
   const nodes: ReactNode[] = [];
   let plain = "";
+  let openEmphasis: string | undefined;
   text.split(/(\s+)/).forEach((word, i) => {
+    if (/[\r\n]/.test(word)) openEmphasis = undefined;
     const match = word.length <= MAX_WORD_CHARS && WORD.exec(word);
     if (!match) {
       plain += word;
@@ -51,8 +53,11 @@ function linkWords(text: string, key: string): ReactNode[] {
     }
     const [, before, core, suffix] = match;
     // Only a matching emphasis delimiter can take stars out of a URL or path.
-    const opening = before.match(/\*+$/)?.[0];
+    const openingHere = core ? before.match(/\*+/)?.[0] : undefined;
+    const opening = openingHere ?? openEmphasis;
     const closing = opening ? suffix.lastIndexOf(opening) : -1;
+    if (openingHere && closing < 0) openEmphasis = openingHere;
+    if (!openingHere && closing >= 0 && core) openEmphasis = undefined;
     const literalEnd = (closing < 0 ? suffix : suffix.slice(0, closing)).lastIndexOf("*") + 1;
     const body = core + suffix.slice(0, literalEnd);
     const after = suffix.slice(literalEnd);
@@ -102,8 +107,8 @@ export function renderInline(input: string, depth: number = 0, inLink = false): 
   const addText = (text: string) => {
     nodes.push(...(inLink ? [text] : linkWords(text, `rt-word-${depth}-${nodes.length}`)));
   };
-  // Order matters: inline code first (no nested formatting), then links, then **bold**, then *italic*.
-  const tokenRe = /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*|\*([^\n*]+)\*/g;
+  // Order matters: code, links, bold, italic. An emphasis opener has no trailing whitespace.
+  const tokenRe = /`([^`\n]+)`|\[([^\]]+)\]\(([^)\s]+)\)|\*\*(?!\s)([^\n*]+(?:\*(?!\*)[^\n*]*)*)\*\*|\*(?!\s)([^\n*]+)\*/g;
 
   let lastIndex = 0;
   let keyIdx = 0;
