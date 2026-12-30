@@ -24,6 +24,7 @@ fn work(tier: TaskTier) -> Work {
         critical: false,
         pinned: false,
         ml: false,
+        escalated: false,
     }
 }
 
@@ -572,4 +573,78 @@ fn step_down_keeps_bands_in_memory_when_the_save_fails() {
     let mut process = Process::start(&path);
     assert_eq!(process.observe(82.0, 1), ModelDowngrade);
     assert_eq!(process.observe(80.0, 2), ModelDowngrade);
+}
+
+#[test]
+fn step_down_daemons_sharing_a_state_directory_keep_each_others_bands() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-shared");
+    let path = dir.path().join(store::FILE_NAME);
+    let codex = |process: &mut Process, pct: f64, at_ms| {
+        let now = DateTime::from_timestamp_millis(at_ms).unwrap();
+        process.0.update(Some(path.clone()), now, |ladder| {
+            ladder.observe(Codex, pct, None)
+        })
+    };
+    // Both read the directory before either has anything to save.
+    let (mut prod, mut staging) = (Process::start(&path), Process::start(&path));
+    assert_eq!(prod.observe(50.0, 1), Normal);
+    assert_eq!(codex(&mut staging, 50.0, 1), Normal);
+
+    assert_eq!(prod.observe(86.0, 2), HardHold);
+    assert_eq!(codex(&mut staging, 86.0, 3), HardHold);
+    let mut restarted = Process::start(&path);
+    assert_eq!(restarted.observe(83.0, 4), HardHold);
+    assert_eq!(codex(&mut restarted, 83.0, 4), HardHold);
+    // Each running daemon follows the other's hold, and its release.
+    assert_eq!(staging.observe(83.0, 5), HardHold);
+    assert_eq!(codex(&mut prod, 83.0, 5), HardHold);
+    assert_eq!(staging.observe(20.0, 6), Normal);
+    assert_eq!(prod.observe(83.0, 7), ModelDowngrade);
+    assert_eq!(codex(&mut Process::start(&path), 83.0, 8), HardHold);
+}
+
+#[test]
+fn step_down_daemons_saving_at_once_lose_no_provider() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-race");
+    let path = dir.path().join(store::FILE_NAME);
+    let start = std::sync::Barrier::new(ProviderKind::ALL.len());
+    std::thread::scope(|scope| {
+        for provider in ProviderKind::ALL {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let mut slot = store::Slot::default();
+                start.wait();
+                for pct in [71.0, 50.0, 86.0] {
+                    slot.update(Some(path.clone()), Utc::now(), |ladder| {
+                        ladder.observe(provider, pct, None)
+                    });
+                }
+            });
+        }
+    });
+    let mut slot = store::Slot::default();
+    for provider in ProviderKind::ALL {
+        let band = slot.update(Some(path.clone()), Utc::now(), |ladder| {
+            ladder.observe(provider, 83.0, None)
+        });
+        assert_eq!(band, HardHold, "{provider:?}");
+    }
+}
+
+#[test]
+fn step_down_warns_about_and_keeps_an_unknown_saved_provider() {
+    let dir = crate::storage::tests::TempDir::new("fw-step-down-unknown");
+    let path = dir.path().join(store::FILE_NAME);
+    let theirs = json!({
+        "used": "hard_hold", "gap": "normal", "entered_at_ms": 1, "last_transition_ms": 1
+    });
+    let file = json!({"version": 1, "providers": {"someone-else": theirs}});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut process = Process::start(&path);
+    assert_eq!(process.observe(71.0, 2), EffortDrop);
+    let warning = process.0.warned().unwrap();
+    assert!(warning.contains("someone-else"), "{warning}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["providers"]["someone-else"], theirs);
+    assert_eq!(saved["providers"]["claude"]["used"], "effort_drop");
 }

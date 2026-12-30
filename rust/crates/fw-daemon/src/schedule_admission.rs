@@ -239,12 +239,14 @@ pub(in crate::web_host_routes) fn step_down_auto(
 }
 
 /// Apply the ladder to a route whose provider is fixed. `None` means the ladder holds that
-/// provider. `model_pinned` keeps the model, and `critical` work keeps model and effort.
+/// provider, or that an `escalated` route's model does not offer the lower effort it needs.
+/// `model_pinned` keeps the model, and `critical` work keeps model and effort.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::web_host_routes) fn step_down_route(
     route: dispatch_eval::FallbackRoute,
     model_pinned: bool,
     critical: bool,
+    escalated: bool,
     snap: &Snapshot<'_>,
     toggle_state: Option<&ToggleState>,
     policy: &AutoRoutePolicy,
@@ -256,7 +258,7 @@ pub(in crate::web_host_routes) fn step_down_route(
         return Some(route);
     };
     let risk = if critical { RiskLevel::High } else { RiskLevel::Medium };
-    let decision = ladder::apply_to_route(route, risk, toggles, snap, &rule, policy, now);
+    let decision = ladder::apply_to_route(route, escalated, risk, toggles, snap, &rule, policy, now);
     log_step_down(&decision);
     Some(dispatch_eval::FallbackRoute {
         provider: decision.provider?,
@@ -369,6 +371,7 @@ pub(crate) fn admit_pin(
             },
             model_pinned,
             context.high_risk || context.blind_review || policy.is_high_risk,
+            false,
             snap,
             toggle_state,
             policy,

@@ -11,7 +11,8 @@ use crate::{
     auto_task_routing::{AutoRoutingRule, TaskTier},
     dispatch_eval::{
         DispatchDecision, EffortLevel, FallbackRoute, MeterReading, ModelTier,
-        ProviderConsideration, ProviderKind, RiskLevel, TaskKind, effort_matrix::served_effort, read_cloud_meter,
+        ProviderConsideration, ProviderKind, RiskLevel, TaskKind, canonical_id, capability_id,
+        effort_matrix::served_effort, read_cloud_meter,
         usage::provider_pace,
     },
     slot_refill_concurrency::burn_requests_parallel,
@@ -178,6 +179,9 @@ struct Work {
     /// The rule names a model, so neither provider order nor model may change.
     pinned: bool,
     ml: bool,
+    /// A trigger raised the effort, so a route that cannot drop to the ladder's level is
+    /// refused. Other work keeps the lowest effort its model offers.
+    escalated: bool,
 }
 
 impl Work {
@@ -284,19 +288,24 @@ fn step_down(
             routes.sort_by_key(|route| route.provider.has_weekly_quota());
         }
     }
-    for route in &mut routes {
+    routes.retain_mut(|route| {
         let band = band_of(route.provider);
         if band >= Band::EffortDrop {
             let lower = drop_effort(route.effort, work.effort_floor());
             // A discovery clamp must not cross the floor or skip a notch.
-            if lower != route.effort && served(route.provider, &route.model, lower) == Some(lower) {
-                route.effort = lower;
+            if lower != route.effort {
+                if served(route.provider, &route.model, lower) == Some(lower) {
+                    route.effort = lower;
+                } else if work.escalated {
+                    return false;
+                }
             }
         }
         if band >= Band::ModelDowngrade && work.may_change_model() {
             downgrade_model(route, work, served);
         }
-    }
+        true
+    });
     // A Pro chain can hold several models of one provider that step down to the same one.
     let mut seen = BTreeSet::new();
     routes.retain(|route| seen.insert((route.provider.as_str(), route.model.clone())));
@@ -308,6 +317,9 @@ fn step_down(
         if band_of(row.provider) == Band::HardHold {
             row.eligible = false;
             row.reason = "step_down_hold".into();
+        } else if work.escalated && !routes.iter().any(|route| route.provider == row.provider) {
+            row.eligible = false;
+            row.reason = "step_down_effort_unavailable".into();
         } else if let Some(route) = routes.iter().find(|route| route.provider == row.provider) {
             row.model = Some(route.model.clone());
             row.effort = Some(route.effort);
@@ -321,6 +333,7 @@ fn step_down(
         return;
     }
     decision.reason = match &primary {
+        None if work.escalated && primary_band < Band::HardHold => "step_down_effort_unavailable",
         None => "step_down_hold",
         Some(next) if next.provider != provider && primary_band < Band::CrossFamilyFailover => {
             "step_down_offload"
@@ -342,6 +355,18 @@ fn step_down(
 /// [`Band::Normal`], so a decision over those providers is unchanged.
 pub(crate) fn apply(
     decision: &mut DispatchDecision,
+    toggles: &ToggleState,
+    snap: &crate::http::Snapshot<'_>,
+    rule: &AutoRoutingRule,
+    policy: &AutoRoutePolicy,
+    now: DateTime<Utc>,
+) {
+    apply_as(decision, false, toggles, snap, rule, policy, now);
+}
+
+fn apply_as(
+    decision: &mut DispatchDecision,
+    escalated: bool,
     toggles: &ToggleState,
     snap: &crate::http::Snapshot<'_>,
     rule: &AutoRoutingRule,
@@ -377,8 +402,15 @@ pub(crate) fn apply(
         critical: review || decision.effective_risk == RiskLevel::High,
         pinned: rule.is_pinned(),
         ml: policy.ml_isolation(),
+        escalated,
     };
-    let served = |provider, model: &str, wanted| {
+    let served = |provider: ProviderKind, model: &str, wanted| {
+        // A replacement must meet the capability floor that admission applies.
+        let name = provider.as_str();
+        let score_id = capability_id(policy, name, model, canonical_id(model));
+        if !policy.is_candidate_capable(name, score_id) {
+            return None;
+        }
         let effort = served_effort(provider, model, wanted)?;
         crate::dispatch_eval::catalog_allows(snap.providers, provider, model, Some(effort.as_str()))
             .then_some(effort)
@@ -390,8 +422,11 @@ pub(crate) fn apply(
 
 /// Ladder answer for one route the caller already chose, at its provider's current reading.
 /// `rule` says whether the model is pinned. High `risk` keeps the effort and the model.
+/// `escalated` refuses the route when its model does not offer the ladder's lower effort.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_to_route(
     route: FallbackRoute,
+    escalated: bool,
     risk: RiskLevel,
     toggles: &ToggleState,
     snap: &crate::http::Snapshot<'_>,
@@ -426,7 +461,7 @@ pub(crate) fn apply_to_route(
         fallback: None,
         eligible_fallbacks: Vec::new(),
     };
-    apply(&mut decision, toggles, snap, rule, policy, now);
+    apply_as(&mut decision, escalated, toggles, snap, rule, policy, now);
     decision
 }
 

@@ -295,7 +295,7 @@ pub(super) fn admit_thread<'a>(
                         &policy,
                         state.as_ref(),
                         toggle_unavailable,
-                        Default::default(),
+                        config.map(|cfg| cfg.schedule_context).unwrap_or_default(),
                         orchestrator,
                         is_local_provider(provider)
                             .then(crate::host::sample_memory)

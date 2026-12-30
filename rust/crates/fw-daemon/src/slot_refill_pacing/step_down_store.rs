@@ -1,11 +1,14 @@
 //! Saves the ladder's bands in the daemon state directory across restarts.
+//!
+//! Daemons can share that directory. Each reads, changes and writes the file under one
+//! file lock, so the file, not a daemon's memory, is the current ladder.
 use super::{Band, Bands, Ladder};
 use crate::dispatch_eval::ProviderKind;
 use chrono::{DateTime, Utc};
 use fw_core::daemon_fs;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -28,6 +31,10 @@ struct Saved {
 pub(super) struct Slot {
     path: Option<PathBuf>,
     ladder: Ladder,
+    /// Providers whose bands here are not in the file yet.
+    unsaved: BTreeSet<&'static str>,
+    /// The last logged problem, so a lasting one is not logged at every reading.
+    warned: Option<String>,
 }
 
 impl Slot {
@@ -36,11 +43,13 @@ impl Slot {
         Self {
             path: None,
             ladder: Ladder(BTreeMap::new()),
+            unsaved: BTreeSet::new(),
+            warned: None,
         }
     }
 
-    /// Run `f`, then save if it moved a provider to another band. A failed save keeps the
-    /// bands in memory, and the next transition writes the whole ladder again.
+    /// Run `f` on the shared ladder, then save if it moved a provider to another band. A
+    /// failed save keeps the bands in memory, and the next transition writes them again.
     pub(super) fn update<T>(
         &mut self,
         path: Option<PathBuf>,
@@ -48,34 +57,95 @@ impl Slot {
         f: impl FnOnce(&mut Ladder) -> T,
     ) -> T {
         if self.path != path {
-            self.ladder = path.as_deref().map(load).unwrap_or_default();
-            self.path = path;
+            *self = Self {
+                path: path.clone(),
+                ..Self::default()
+            };
         }
+        // Held until the save, so another daemon's change is never overwritten unseen.
+        let lock = path
+            .as_deref()
+            .map(|path| daemon_fs::store_lock(&path.with_extension("lock")));
+        let unknown = path
+            .as_deref()
+            .map(|path| self.refresh(load(path)))
+            .unwrap_or_default();
         let before = self.ladder.clone();
         let out = f(&mut self.ladder);
-        if stamp(&before, &mut self.ladder, now.timestamp_millis())
-            && let Some(path) = &self.path
-            && let Err(err) = save(path, &self.ladder)
+        let changed = stamp(&before, &mut self.ladder, now.timestamp_millis());
+        if let Some((path, lock)) = path.zip(lock)
+            && !changed.is_empty()
         {
-            eprintln!("[step_down] cannot save the ladder: {err}");
+            self.unsaved.extend(changed);
+            match lock.and_then(|_lock| save(&path, &self.ladder, unknown)) {
+                Ok(()) => self.unsaved.clear(),
+                Err(err) => self.warn(format!("cannot save the ladder: {err}")),
+            }
         }
         out
     }
+
+    /// Take every provider's bands from the file, except unsaved ones that are at least as
+    /// new. Without a usable file the bands in memory stay. Returns the file's records for
+    /// providers this version does not know, which the next save keeps.
+    fn refresh(&mut self, file: io::Result<Saved>) -> BTreeMap<String, Bands> {
+        let mut saved = match file {
+            Ok(saved) => saved,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    self.warn(format!("ignoring the saved ladder: {err}"));
+                }
+                self.unsaved.extend(self.ladder.0.keys());
+                return BTreeMap::new();
+            }
+        };
+        for name in ProviderKind::ALL.map(ProviderKind::as_str) {
+            let theirs = saved.providers.remove(name);
+            let ours = self.ladder.0.get(name).map(|bands| bands.last_transition_ms);
+            if self.unsaved.contains(name) && ours >= theirs.map(|bands| bands.last_transition_ms) {
+                continue;
+            }
+            self.unsaved.remove(name);
+            match theirs {
+                Some(bands) => self.ladder.0.insert(name, bands),
+                None => self.ladder.0.remove(name),
+            };
+        }
+        if !saved.providers.is_empty() {
+            let names: Vec<_> = saved.providers.keys().map(String::as_str).collect();
+            self.warn(format!("unknown providers in {FILE_NAME}: {names:?}"));
+        }
+        saved.providers
+    }
+
+    fn warn(&mut self, problem: String) {
+        if self.warned.as_ref() != Some(&problem) {
+            eprintln!("[step_down] {problem}");
+            self.warned = Some(problem);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn warned(&self) -> Option<&str> {
+        self.warned.as_deref()
+    }
 }
 
-/// Record when bands changed. Returns whether any did.
-fn stamp(before: &Ladder, after: &mut Ladder, now_ms: i64) -> bool {
+/// Record when bands changed. Returns the providers whose bands did.
+fn stamp(before: &Ladder, after: &mut Ladder, now_ms: i64) -> BTreeSet<&'static str> {
     let old = |name: &str| before.0.get(name).copied().unwrap_or_default();
-    let mut changed = before
+    let mut changed: BTreeSet<_> = before
         .0
         .iter()
-        .any(|(name, bands)| bands.active() != Band::Normal && !after.0.contains_key(name));
+        .filter(|(name, bands)| bands.active() != Band::Normal && !after.0.contains_key(*name))
+        .map(|(name, _)| *name)
+        .collect();
     for (name, bands) in &mut after.0 {
         let old = old(name);
         if (old.used, old.gap) == (bands.used, bands.gap) {
             continue;
         }
-        changed = true;
+        changed.insert(*name);
         bands.last_transition_ms = now_ms;
         if old.active() != bands.active() {
             bands.entered_at_ms = now_ms;
@@ -84,40 +154,26 @@ fn stamp(before: &Ladder, after: &mut Ladder, now_ms: i64) -> bool {
     changed
 }
 
-fn load(path: &Path) -> Ladder {
-    let saved = daemon_fs::read(path, MAX_FILE_BYTES).and_then(|bytes| {
-        let saved: Saved = serde_json::from_slice(&bytes)?;
-        if saved.version == FORMAT_VERSION {
-            Ok(saved)
-        } else {
-            Err(daemon_fs::invalid("unsupported version"))
-        }
-    });
-    match saved {
-        Ok(mut saved) => Ladder(
-            ProviderKind::ALL
-                .into_iter()
-                .filter_map(|kind| Some((kind.as_str(), saved.providers.remove(kind.as_str())?)))
-                .collect(),
-        ),
-        Err(err) => {
-            if err.kind() != io::ErrorKind::NotFound {
-                eprintln!("[step_down] ignoring the saved ladder: {err}");
-            }
-            Ladder::default()
-        }
+fn load(path: &Path) -> io::Result<Saved> {
+    let saved: Saved = serde_json::from_slice(&daemon_fs::read(path, MAX_FILE_BYTES)?)?;
+    if saved.version != FORMAT_VERSION {
+        return Err(daemon_fs::invalid("unsupported version"));
     }
+    Ok(saved)
 }
 
-fn save(path: &Path, ladder: &Ladder) -> io::Result<()> {
-    let saved = Saved {
-        version: FORMAT_VERSION,
-        providers: ladder
+/// `providers` starts as the records to keep for providers this version does not know.
+fn save(path: &Path, ladder: &Ladder, mut providers: BTreeMap<String, Bands>) -> io::Result<()> {
+    providers.extend(
+        ladder
             .0
             .iter()
             .filter(|(_, bands)| bands.active() != Band::Normal)
-            .map(|(name, bands)| ((*name).to_owned(), *bands))
-            .collect(),
+            .map(|(name, bands)| ((*name).to_owned(), *bands)),
+    );
+    let saved = Saved {
+        version: FORMAT_VERSION,
+        providers,
     };
     daemon_fs::atomic_private(path, &serde_json::to_vec(&saved)?)
 }

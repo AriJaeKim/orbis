@@ -117,7 +117,8 @@ impl PromptExecutorScheduleDispatcher {
             let endpoint = local.as_ref().map(|(name, _, _)| *name);
             // Compute triggers request Astra at a specific effort, independently of
             // which models might serve an ordinary fast-cloud task.
-            // The step-down ladder may lower that effort or hold Codex, never raise it.
+            // The step-down ladder may lower that effort or hold Codex, never raise it. When
+            // Astra does not offer the lower effort, the escalation is unavailable.
             let snap = Snapshot { status: &status, providers: &providers };
             let astra_effort = astra_trigger_effort
                 .filter(|_| enabled("codex") && policy.allows_endpoint("codex"))
@@ -129,6 +130,7 @@ impl PromptExecutorScheduleDispatcher {
                     },
                     true,
                     context.high_risk || context.blind_review,
+                    true,
                     &snap,
                     toggle_state.as_ref(),
                     &policy,
