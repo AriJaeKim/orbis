@@ -464,6 +464,17 @@ mod tests {
     }
 
     #[test]
+    fn stored_opus_5_5_entry_remains_valid() {
+        let mut d = default_document();
+        assert_eq!(d.profiles[0].reviewers[2].model, "claude-opus-5-6");
+        d.profiles[0].reviewers[2].model = "claude-opus-5-5".into();
+        let json = serde_json::to_string(&d).expect("serialize legacy doc");
+        let parsed: Document = serde_json::from_str(&json).expect("deserialize legacy doc");
+        assert_eq!(parsed.validate(), Ok(()));
+        assert_eq!(parsed.profiles[0].reviewers[2].model, "claude-opus-5-5");
+    }
+
+    #[test]
     fn profile_validation_names_the_field() {
         let base = seeded_profiles().remove(0);
         let cases: Vec<(&str, Mutation)> = vec![

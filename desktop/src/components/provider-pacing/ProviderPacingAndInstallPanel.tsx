@@ -10,6 +10,7 @@ import {
   pacingProviderIds,
   providerDisplayName,
   providerNames,
+  reserve5hWarning,
   validateProviderPacing,
   type InstallPlatform,
   type ProviderId,
@@ -130,6 +131,8 @@ export function ProviderPacingAndInstallPanel({
       <h2 id={heading}>Provider pacing and setup</h2>
       {rowIds.map((id) => {
         const pacing = draft[id] ?? createDefaultProviderPacingEntry();
+        const reserveWarning = reserve5hWarning(pacing.reserve5hPct);
+        const reserveWarnId = `${heading}-${id}-reserve-warn`;
         const errors = validateProviderPacing(pacing, saved[id]);
         const builtIn = isBuiltInProviderId(id);
         const command = builtIn ? buildProviderInstallScript(id, platform).command : null;
@@ -147,8 +150,10 @@ export function ProviderPacingAndInstallPanel({
                   ))}
                 </div>
               </div>
-              <label>5h Reserve %
-                <input type="number" min={50} max={99} step="any" value={displayNumber(pacing.reserve5hPct)}
+              <label>Keep free (5h) %
+                <input type="number" min={50} max={99} step="any"
+                  aria-describedby={reserveWarning ? reserveWarnId : undefined}
+                  value={displayNumber(pacing.reserve5hPct)}
                   onChange={(event) => update({ reserve5hPct: event.currentTarget.valueAsNumber })} />
               </label>
               <label>Hard Cap %
@@ -168,6 +173,11 @@ export function ProviderPacingAndInstallPanel({
                 </label>
               </div>
             </div>
+            {reserveWarning && (
+              <p id={reserveWarnId} className="provider-pacing-reserve-warn" role="status" data-testid={`reserve-5h-warn-${id}`}>
+                {reserveWarning}
+              </p>
+            )}
             {errors.length > 0 && <ul className="provider-pacing-errors">{errors.map((error) => <li key={error}>{error}</li>)}</ul>}
             {builtIn && command && (
               <div className="provider-pacing-install">
