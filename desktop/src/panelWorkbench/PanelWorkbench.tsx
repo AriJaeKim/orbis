@@ -10,6 +10,11 @@ import {
 import { useLocalEstop } from "../components/settings-shell/LocalEstop";
 import "./panelWorkbench.css";
 
+export interface PanelNavRequest {
+  id?: string;
+  seq: number;
+}
+
 export interface PanelWorkbenchProps {
   /// Where the dashboard data came from; `null` while the first load is in flight or after it failed.
   sourceKind: DataSourceKind | null;
@@ -19,6 +24,8 @@ export interface PanelWorkbenchProps {
   /// Keep pending chat work attached to the shell while other tabs are active.
   visible?: boolean;
   initialPanelId?: string;
+  /// External navigation request; incrementing `seq` switches panels without remounting the workbench.
+  requestedPanel?: PanelNavRequest;
 }
 
 /// Fixed, user-facing text per connection state. Never a token, path or raw error.
@@ -91,10 +98,18 @@ function RetainedChat({ connected, panel }: { connected: boolean; panel: Workben
   ), [panel, thread, writable]);
 }
 
-export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId }: PanelWorkbenchProps) {
-  const [selectedId, setSelectedId] = useState<string>(
-    () => (initialPanelId && findWorkbenchPanel(initialPanelId) ? initialPanelId : WORKBENCH_PANELS[0].id),
-  );
+export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId, requestedPanel }: PanelWorkbenchProps) {
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    const candidate = requestedPanel && requestedPanel.seq > 0 ? requestedPanel.id : initialPanelId;
+    return candidate && findWorkbenchPanel(candidate) ? candidate : WORKBENCH_PANELS[0].id;
+  });
+  const [appliedPanelSeq, setAppliedPanelSeq] = useState<number>(requestedPanel?.seq ?? 0);
+  if (requestedPanel && requestedPanel.seq > 0 && requestedPanel.seq !== appliedPanelSeq) {
+    setAppliedPanelSeq(requestedPanel.seq);
+    if (requestedPanel.id && findWorkbenchPanel(requestedPanel.id)) {
+      setSelectedId(requestedPanel.id);
+    }
+  }
   const selected = findWorkbenchPanel(selectedId) ?? WORKBENCH_PANELS[0];
   // Create the portal target only when the chat slot first enters the document.
   // Reattach the same target on return, preserving React state and pending receipts.

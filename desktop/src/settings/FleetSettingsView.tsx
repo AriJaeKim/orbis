@@ -35,6 +35,11 @@ export const FLEET_SETTINGS_SECTIONS: readonly SettingsSectionItem<FleetSettings
   { id: "updates", label: "Updates & Rollback", advanced: true },
 ];
 
+export interface FleetSectionRequest {
+  section: FleetSettingsSectionId;
+  seq: number;
+}
+
 export interface FleetSettingsViewProps {
   envelope: ProOperatorEnvelope;
   minimized: Record<string, boolean>;
@@ -45,6 +50,8 @@ export interface FleetSettingsViewProps {
   onOpenOnboarding: () => void;
   fleetEnvelopeCard: ReactNode;
   initialSection?: FleetSettingsSectionId;
+  /// External section request; incrementing `seq` switches sections without remounting the view.
+  requestedSection?: FleetSectionRequest;
 }
 
 export function FleetSettingsView(props: FleetSettingsViewProps) {
@@ -58,8 +65,16 @@ export function FleetSettingsView(props: FleetSettingsViewProps) {
     onOpenOnboarding,
     fleetEnvelopeCard,
     initialSection = "all",
+    requestedSection,
   } = props;
-  const [section, setSection] = useState<FleetSettingsSectionId>(initialSection);
+  const [section, setSection] = useState<FleetSettingsSectionId>(
+    () => (requestedSection && requestedSection.seq > 0 ? requestedSection.section : initialSection),
+  );
+  const [appliedSectionSeq, setAppliedSectionSeq] = useState<number>(requestedSection?.seq ?? 0);
+  if (requestedSection && requestedSection.seq > 0 && requestedSection.seq !== appliedSectionSeq) {
+    setAppliedSectionSeq(requestedSection.seq);
+    setSection(requestedSection.section);
+  }
   const show = (id: Exclude<FleetSettingsSectionId, "all">) => section === "all" || section === id;
 
   return (

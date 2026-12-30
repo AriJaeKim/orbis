@@ -427,6 +427,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | components/dynamic-rag | `DynamicRagSettingsCard` |
 | components/fleet-telemetry-bar | `FleetTelemetryBar` |
 | components/glass-theme | `InterfaceStylePicker` |
+| components/home | `HomeCockpit` |
 | components/layout-canvas | `DesktopLayoutCanvas` |
 | components/license | `LicenseCard` |
 | components/live-chat | `ChatComposer`, `ChatTarget`, `LiveChatAttachments`, `LiveChatComposerPanel`, `LiveChatDensityFrame` |
