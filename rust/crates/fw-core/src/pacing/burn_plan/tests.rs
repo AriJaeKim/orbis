@@ -252,3 +252,61 @@ fn pacing_prioritizes_eligible_work_before_host_preference() {
     assert_eq!(run(&[Heavy, PortableLight]).hosts[1].heavy_build_slots, 1);
     assert_eq!(run(&[PortableLight, Heavy]).hosts[0].light_swarm_slots, 1);
 }
+
+#[test]
+fn two_hosts_keep_independent_cpu_ram_and_heavy_limits() {
+    let r = reading();
+    for (local, remote) in [("Ariels-PC", "DESKTOP-5PR6M9A"), ("DESKTOP-5PR6M9A", "Ariels-PC")] {
+        // The daemon normalizes its own pool to "local". Only portable reads can leave it.
+        let mut hosts = [host(), host()];
+        hosts[0].active_heavy = 2;
+        hosts[1].id = remote.into();
+        hosts[1].cpu_limit_pct = 100.;
+        let limit = if remote == "Ariels-PC" { 95. } else { 90. };
+        hosts[1].cpu_pct = Some(limit);
+        let plan = |hosts: &[Host], task| History::default().plan(r.observed_at, r, Demand {
+            tasks: &[task], ..demand(hosts, 0)
+        });
+        assert_eq!(plan(&hosts, Task::Heavy).new_admissions, 0, "{local}");
+        hosts[0].active_heavy = 1;
+        assert_eq!(plan(&hosts, Task::Heavy).heavy_build_slots, 1);
+        hosts[0].cpu_pct = Some(90.1);
+        let p = plan(&hosts, Task::PortableLight);
+        assert_eq!(p.new_admissions, 1);
+        assert_eq!(p.hosts[1].host_id, remote);
+        assert_eq!(p.hosts[1].light_swarm_slots, 1);
+        for cpu in [91., 95.] {
+            hosts[1].cpu_pct = Some(cpu);
+            assert_eq!(plan(&hosts, Task::PortableLight).new_admissions,
+                usize::from(remote == "Ariels-PC"), "{remote} at {cpu}");
+        }
+        hosts[1].cpu_pct = Some(limit + 0.1);
+        assert_eq!(plan(&hosts, Task::PortableLight).state, State::Hold);
+        hosts[1].cpu_pct = Some(30.);
+        hosts[1].ram_pct = Some(85.1);
+        assert_eq!(plan(&hosts, Task::PortableLight).new_admissions, 0);
+        hosts[1].ram_pct = Some(30.);
+        hosts[1].streams = 0;
+        assert_eq!(plan(&hosts, Task::PortableLight).new_admissions, 0);
+    }
+}
+
+#[test]
+fn worker_ceiling_survives_higher_provider_and_operator_caps() {
+    let mut r = reading();
+    r.authorized_cap = 100.;
+    r.weekly.reserved_pct = None;
+    let plan = |r: Reading| History::default().plan(r.observed_at, r, demand(&[host()], 0));
+    r.weekly.used_pct = 84.99;
+    assert_eq!(plan(r).new_admissions, 1);
+    r.weekly.used_pct = 85.;
+    assert_eq!(plan(r).state, State::Hold);
+    r.five_hour = ShortWindow::Active {
+        window: Window { reset_at: r.observed_at + Duration::hours(2), ..r.weekly },
+        reserve_pct: 0.,
+        k: None,
+    };
+    r.weekly.used_pct = 5.;
+    let p = plan(r);
+    assert_eq!((p.state, p.new_admissions), (State::Hold, 0));
+}

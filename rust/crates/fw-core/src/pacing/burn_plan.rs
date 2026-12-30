@@ -5,10 +5,19 @@ use crate::resource_scaling::valid_utilization_pct as pct;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub const WORKER_CAP_PCT: f64 = 85.0;
 pub const MAX_HEAVY: usize = 2;
 pub const RAM_START_PCT: f64 = 85.0;
 pub const RAM_STOP_PCT: f64 = 90.0;
 pub const CPU_MAX_PCT: f64 = 95.0;
+
+pub fn cpu_ceiling_pct(host: &str) -> f64 {
+    if host.split('.').next().is_some_and(|name| name.eq_ignore_ascii_case("DESKTOP-5PR6M9A")) {
+        90.0
+    } else {
+        CPU_MAX_PCT
+    }
+}
 const SECONDS_PER_HOUR: f64 = 3600.0;
 const LOW: f64 = 0.90;
 const HIGH: f64 = 1.10;
@@ -257,6 +266,7 @@ impl History {
         {
             return BurnPlan::hold("invalid_weekly_telemetry");
         }
+        let cap = r.authorized_cap.min(WORKER_CAP_PCT);
         let reset = r
             .burn_deadline_at
             .map_or(r.weekly.reset_at, |t| t.min(r.weekly.reset_at));
@@ -279,14 +289,14 @@ impl History {
                 {
                     return BurnPlan::hold("invalid_five_hour_telemetry");
                 }
-                let budget = window.budget(r.authorized_cap.min(100.0 - reserve_pct));
+                let budget = window.budget(cap.min(100.0 - reserve_pct));
                 if budget <= 0.0 {
                     return BurnPlan::hold("five_hour_cap");
                 }
                 short = Some((window.reset_at, budget, k));
             }
         }
-        let available = r.weekly.budget(r.authorized_cap);
+        let available = r.weekly.budget(cap);
         if available <= 0.0 {
             return BurnPlan::hold("weekly_cap");
         }
@@ -306,7 +316,7 @@ impl History {
             observed_at: Some(r.observed_at),
             meter_reset_at: Some(r.weekly.reset_at),
             effective_reset_at: Some(reset),
-            effective_cap: Some(r.weekly.configured_cap.min(r.authorized_cap)),
+            effective_cap: Some(r.weekly.configured_cap.min(cap)),
             required_burn_rate_pct_per_hr: Some(required),
             allowed_rate_pct_per_hr: Some(allowed),
             ..Default::default()
@@ -396,7 +406,7 @@ impl History {
                         && h.ram_pct.is_some_and(|v| pct(v) && v <= RAM_START_PCT)
                         && pct(h.cpu_limit_pct)
                         && h.cpu_pct
-                            .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(CPU_MAX_PCT))
+                            .is_some_and(|v| pct(v) && v <= h.cpu_limit_pct.min(cpu_ceiling_pct(&h.id)))
                         && (task == Task::PortableLight || h.id == crate::elastic_pools::LOCAL_HOST)
                         && (task != Task::Heavy || h.active_heavy < h.max_heavy.min(MAX_HEAVY))
                 });

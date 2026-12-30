@@ -21,7 +21,7 @@ mod pacing;
 #[cfg(test)]
 use {crate::slot_refill_concurrency::burn_raises_quota_cap, pacing::pacing_gate};
 pub(crate) use pacing::{pacing_gate_with_toggles, step_down};
-use pacing::ProviderStreams;
+use pacing::{ProviderStreams, candidate_capacity};
 #[path = "slot_refill_pools.rs"]
 pub(crate) mod pools;
 
@@ -114,11 +114,13 @@ fn open_backlog(dir: &Path) -> Option<Option<Connection>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn backlog(
     dir: &Path,
     t: &ToggleState,
     policy: Option<&SlotRefillPolicy>,
     automatic: bool,
+    allowed: impl Fn(&str, &str) -> bool,
     active: Option<usize>,
     routes: &mut Routes,
     input: &mut Input,
@@ -260,6 +262,10 @@ fn backlog(
             }
             continue;
         };
+        if automatic && !allowed(&provider, &routes.selected.get(&candidate.task_id)?.model) {
+            routes.selected.remove(&candidate.task_id);
+            continue;
+        }
         if automatic
             && let Some(policy) = policy
             && active.is_some_and(|n| n >= candidate_capacity(t, policy, &input.snapshot, &provider))
@@ -367,28 +373,13 @@ fn local(
         routes.burn_queued |= burn && budget.queued;
         routes.budget = Some(budget);
     }
-    backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
+    let allowed = burn::filter_models(t, status, config, routes.providers);
+    backlog(dir, t, policy.as_ref(), automatic_refill(t), allowed, active, routes, &mut input)?;
     Some(input)
 }
 
 fn automatic_refill(t: &ToggleState) -> bool {
     t.engine_settings.as_ref().is_some_and(|e| e.slot_refill.enabled)
-}
-
-fn candidate_capacity(
-    t: &ToggleState,
-    policy: &SlotRefillPolicy,
-    snapshot: &SlotSnapshot,
-    provider: &str,
-) -> usize {
-    let cap = crate::engine_limits_gate::refill_capacity(
-        t,
-        policy,
-        snapshot.burn_mode_providers.contains(provider),
-        snapshot.current_ram_pct,
-        snapshot.current_cpu_pct,
-    );
-    if snapshot.serial_providers.contains(provider) { cap.min(1) } else { cap }
 }
 
 pub(crate) use routing::MeterUpdates;
@@ -549,6 +540,7 @@ pub(crate) fn tick(
     let mut current = active;
     let mut launched = 0;
     let mut invalidate_plan = false;
+    let mut held_providers = std::collections::BTreeSet::new();
     let dispatch_status = match (automatic, sessions, active, planned) {
         _ if stopped => crate::estop::BLOCKED,
         (false, _, _, _) => "advisory",
@@ -575,6 +567,7 @@ pub(crate) fn tick(
                     if checks.exhausted() || launched >= planned || approvals >= routing::CLASSIFICATIONS_PER_PHASE {
                         break;
                     }
+                    if held_providers.contains(&candidate.provider) { continue; }
                     let allowance = if let Some(pool) = &mut budget {
                         let Some(slots) = pool.remaining(&candidate.task_id) else { continue };
                         Some(slots)
@@ -589,9 +582,7 @@ pub(crate) fn tick(
                     {
                         continue;
                     }
-                    let Some(route) = routes.selected.get(&candidate.task_id) else {
-                        continue;
-                    };
+                    let Some(route) = routes.selected.get(&candidate.task_id) else { continue };
                     if !batch.permits(candidate) || !routes.available(&candidate.provider) {
                         continue;
                     }
@@ -617,7 +608,7 @@ pub(crate) fn tick(
                                     }
                                     // The heartbeat may have reported a hold or failed during planning.
                                     let latest = runtime.meters.current()?;
-                                    let status = latest.as_deref().unwrap_or(status);
+                                    let status = batch.checked_status(&candidate.provider, status, latest.as_deref())?;
                                     let modes = route.admitted_modes(
                                         status, &config, settings, routes.providers, &candidate.provider,
                                     )?;
@@ -677,13 +668,17 @@ pub(crate) fn tick(
                             || {
                                 // batch.recheck already matched locked provider settings to t.
                                 let latest = runtime.meters.current()?;
-                                route.admitted_modes(latest.as_deref().unwrap_or(status), &config, &t,
+                                let checked = batch.checked_status(&candidate.provider, status, latest.as_deref())?;
+                                route.admitted_modes(checked, &config, &t,
                                     routes.providers, &candidate.provider).map(|_| ())
                             },
                         )
                         .unwrap_or("ledger_error");
-                    invalidate_plan |= matches!(outcome, "provider_held" | "draining");
-                    if candidate.remote_eligible && outcome != "launched"
+                    invalidate_plan |= outcome == "draining";
+                    if outcome == "provider_held" {
+                        held_providers.insert(candidate.provider.clone());
+                        batch.plans.remove(&candidate.provider);
+                    } else if candidate.remote_eligible && outcome != "launched"
                         && let Some(local) = batch.local_alternatives.remove(&candidate.provider)
                     {
                         batch.plans.insert(candidate.provider.clone(), local);
@@ -735,7 +730,7 @@ pub(crate) fn tick(
     let active = current;
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
-    let (mut snapshot, candidates) = if refresh {
+    let (mut snapshot, mut candidates) = if refresh {
         routes.burn_queued = false;
         let Some(updated) = local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
@@ -749,6 +744,11 @@ pub(crate) fn tick(
     } else {
         (snapshot, candidates)
     };
+    for provider in &held_providers {
+        snapshot.provider_gates.remove(provider);
+    }
+    candidates.retain(|c| !held_providers.contains(&c.provider));
+    let planned = planned.map(|n| if held_providers.is_empty() { n } else { n.min(launched + candidates.len()) });
     runtime.classifications = routes.classifications;
     // A stop can also be observed during a claim or the post-claim refresh.
     let estop_blocked = dispatch_status == crate::estop::BLOCKED || crate::estop::active(dir);
@@ -773,7 +773,7 @@ pub(crate) fn tick(
         "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
     if !invalid && automatic {
-        summary["burn_plan"] = json!(batch.plans);
+        summary["burn_plan"] = json!(batch.published_plans());
     }
     summary["burn_active"] = json!(burn_active);
     summary["empty_backlog_paused"] = json!(dispatch_status == "empty_backlog_paused");

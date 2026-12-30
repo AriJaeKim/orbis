@@ -5,7 +5,7 @@ use crate::runner::SessionService;
 use crate::slot_refill_concurrency::burn_deadline;
 use chrono::{DateTime, Utc};
 use fw_core::pacing::burn_plan::{
-    BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow,
+    BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow, cpu_ceiling_pct,
     State, Task, Window, same_reset,
 };
 
@@ -253,6 +253,27 @@ pub(super) fn stop_overloaded(dir: &Path, sessions: Option<&SessionService>, ram
     }
 }
 
+pub(super) fn enabled(t: &ToggleState, key: &str) -> bool {
+    crate::web_host_routes::provider_name_aliases(key)
+        .iter().any(|name| t.is_model_burn_enabled(name, ""))
+}
+
+fn burn_active(
+    status: &Value,
+    modes: &Value,
+    providers: &Value,
+    t: &ToggleState,
+    kind: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    let key = kind.as_str();
+    burn_deadline(status, Some(t), key, now).is_some_and(|at| at > now)
+        || eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
+        || (enabled(t, key) && eval::pre_reset_burn_active_with_toggles(
+            status, Some(t), kind, &eval::read_cloud_meter(status, kind, now), now,
+        ) == Some(true))
+}
+
 pub(super) fn auto(
     status: &Value,
     modes: &Value,
@@ -261,7 +282,7 @@ pub(super) fn auto(
     now: DateTime<Utc>,
 ) -> bool {
     let aliases = crate::web_host_routes::provider_name_aliases(key);
-    burn_deadline(status, Some(t), key, now).is_some()
+    enabled(t, key) || burn_deadline(status, Some(t), key, now).is_some()
         || aliases.iter().all(|&n| {
             matches!(
                 modes["provider_pacing_modes"][n].as_str(),
@@ -277,9 +298,41 @@ pub(super) struct Batch {
     pub local_alternatives: Plans,
     pub controlled: std::collections::BTreeSet<String>,
     pub heavy: usize,
+    // Keep the tick's actual admission for telemetry, independently of
+    // the mutable budget used to authorize the next claim.
+    admitted: Plans,
+}
+
+pub(super) fn filter_models(
+    t: &ToggleState, status: &Value, config: &Value, providers: &Value,
+) -> impl Fn(&str, &str) -> bool + use<> {
+    let modes = pacing_modes(status, config, t);
+    let now = Utc::now();
+    let overrides = eval::model_burn_modes(t);
+    let controlled: Vec<_> = CLOUD.into_iter()
+        .filter(|&kind| burn_active(status, &modes, providers, t, kind, now))
+        .map(|kind| kind.as_str()).collect();
+    move |key, model| !controlled.contains(&key)
+        || (eval::burn_model_allowed(model)
+            && eval::model_burn_override(&overrides, model) != Some(false))
 }
 
 impl Batch {
+    pub fn checked_status<'a>(
+        &self, key: &str, old: &'a Value, latest: Option<&'a Value>,
+    ) -> Result<&'a Value, &'static str> {
+        let latest = latest.unwrap_or(old);
+        if self.controlled.contains(key) && !self.plans.get(key).is_some_and(|p| p.fresh(Utc::now())) {
+            return Err("provider_held");
+        }
+        if self.controlled.contains(key) && crate::web_host_routes::provider_name_aliases(key)
+            .iter().any(|&name| old["meters"][name] != latest["meters"][name])
+        {
+            return Err("provider_held");
+        }
+        Ok(latest)
+    }
+
     pub fn permits(&self, c: &RefillCandidate) -> bool {
         if c.is_heavy_local && self.heavy >= MAX_HEAVY {
             return false;
@@ -338,23 +391,26 @@ impl Batch {
         }
     }
 
+    pub fn published_plans(mut self) -> Plans {
+        for plan in self.plans.values_mut() {
+            if plan.new_admissions > 0 {
+                *plan = BurnPlan::hold("not_launched");
+            }
+        }
+        self.plans.append(&mut self.admitted);
+        self.plans
+    }
+
     pub fn consume(&mut self, c: &RefillCandidate, controller: &mut Controller) {
         if c.is_heavy_local {
             self.heavy += 1;
         }
-        if let Some(p) = self.plans.get_mut(&c.provider) {
-            if self.controlled.contains(&c.provider)
-                && let Some(at) = p.observed_at
-            {
-                controller.spent.insert(c.provider.clone(), at);
-            }
-            p.new_admissions = 0;
-            p.heavy_build_slots = 0;
-            p.light_swarm_slots = 0;
-            for h in &mut p.hosts {
-                h.heavy_build_slots = 0;
-                h.light_swarm_slots = 0;
-            }
+        if self.controlled.contains(&c.provider)
+            && let Some(plan) = self.plans.remove(&c.provider)
+            && let Some(at) = plan.observed_at
+        {
+            controller.spent.insert(c.provider.clone(), at);
+            self.admitted.insert(c.provider.clone(), plan);
         }
     }
 }
@@ -404,7 +460,7 @@ pub(super) fn prepare(
         id: LOCAL_POOL.into(),
         ram_pct: ram,
         cpu_pct: cpu,
-        cpu_limit_pct: policy.effective_max_cpu_pct(),
+        cpu_limit_pct: policy.effective_max_cpu_pct().min(cpu_ceiling_pct(crate::host::name())),
         streams: capacity.saturating_sub(active.unwrap_or(capacity)),
         active_heavy: batch.heavy,
         max_heavy: policy
@@ -414,11 +470,14 @@ pub(super) fn prepare(
     };
     for kind in CLOUD {
         let key = kind.as_str();
-        let controlled = auto(status, &modes, t, key, now);
+        let controlled = burn_active(status, &modes, providers, t, kind, now);
         if controlled {
             batch.controlled.insert(key.into());
         }
         let mut evaluate = || -> Option<BurnPlan> {
+            if !controlled {
+                return Some(BurnPlan::hold("burn_inactive"));
+            }
             let r = reading(status, providers, &modes, t, kind, now)?;
             let meter = eval::cloud_meter(status, kind)?;
             let identity = json!([
@@ -465,9 +524,6 @@ pub(super) fn prepare(
                 }
             }
             let mut hosts = additional_hosts.get(key).cloned().unwrap_or_default();
-            if !controlled {
-                hosts.clear();
-            }
             hosts.push(local.clone());
             let inputs = Demand {
                 active: work.active,
@@ -476,7 +532,7 @@ pub(super) fn prepare(
                 hosts: &hosts,
                 worker_hours,
             };
-            if controlled && hosts.len() > 1
+            if hosts.len() > 1
                 && let Some(index) = tasks.iter().position(|t| *t == Task::PortableLight)
                 && index + 1 < tasks.len()
             {
@@ -511,8 +567,13 @@ pub(crate) fn published(
     let config = read_config(dir).unwrap_or_default();
     let modes = pacing_modes(status, &config, t);
     let mut result = json!({});
+    let stopped = crate::estop::active(dir);
     for kind in CLOUD {
         let key = kind.as_str();
+        if stopped || !burn_active(status, &modes, providers, t, kind, now) {
+            result[key] = json!(BurnPlan::hold(if stopped { crate::estop::BLOCKED } else { "burn_inactive" }));
+            continue;
+        }
         // Even with refill disabled, show the live budgets. A read-only
         // request never advances learning or grants an admission.
         let Some(r) = reading(status, providers, &modes, t, kind, now) else {
@@ -594,6 +655,7 @@ impl Batch {
     ) -> Result<(), &'static str> {
         if locked.is_some_and(|s| {
             s.provider_pacing != old.provider_pacing || s.providers != old.providers
+                || s.burn_mode_models != old.burn_mode_models
         }) {
             return Err("provider_held");
         }
@@ -605,11 +667,12 @@ impl Batch {
         {
             return Err("provider_held");
         }
-        if ram.is_none_or(|v| c.is_heavy_local && v > RAM_START_PCT) {
+        let guarded = c.is_heavy_local || self.controlled.contains(&c.provider);
+        if ram.is_none_or(|v| guarded && !(0.0..=RAM_START_PCT).contains(&v)) {
             return Err("ram_guard");
         }
-        if cpu.map_or(c.is_heavy_local, |v| {
-            !(0.0..=fw_core::pacing::burn_plan::CPU_MAX_PCT).contains(&v)
+        if cpu.map_or(guarded, |v| {
+            !(0.0..=cpu_ceiling_pct(crate::host::name())).contains(&v)
         }) {
             return Err("cpu_guard");
         }

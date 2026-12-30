@@ -375,24 +375,30 @@ impl<'a> Selector<'a> {
     }
 
     fn burn(&self, id: &str, auto_burn: bool, inherited: bool) -> u8 {
-        let modes = &self.status["model_burn_modes"];
-        let explicit = modes
-            .get(id)
-            .or_else(|| {
-                modes
-                    .as_object()?
-                    .iter()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case(id))
-                    .min_by_key(|(key, _)| *key)
-                    .map(|(_, v)| v)
-            })
-            .and_then(Value::as_bool);
+        if !super::burn_model_allowed(id) {
+            return 0;
+        }
+        let explicit = model_burn_override(&self.status["model_burn_modes"], id);
         if explicit == Some(true) {
             2
         } else {
-            u8::from(auto_burn || explicit.unwrap_or(inherited))
+            u8::from(explicit.unwrap_or(auto_burn || inherited))
         }
     }
+}
+
+pub(crate) fn model_burn_override(modes: &Value, id: &str) -> Option<bool> {
+    modes
+        .get(id)
+        .or_else(|| {
+            modes
+                .as_object()?
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(id))
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, v)| v)
+        })
+        .and_then(Value::as_bool)
 }
 
 /// Keep unconfigured CLI defaults unless the caller needs a concrete model
