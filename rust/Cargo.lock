@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "fw-auth"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "caseless",
  "chrono",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "fw-contract"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "schemars",
  "serde",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "caseless",
  "chrono",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "fw-http-proto"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "flate2",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "criterion",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "fw-ml-onnx"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "fw-core",
  "hex",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "fw-workspace-hack"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "chrono",
  "libc",
