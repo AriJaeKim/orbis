@@ -1,4 +1,5 @@
 use super::*;
+mod startup;
 use crate::storage::tests::TempDir;
 
 fn setup() -> (TempDir, Connection, Mutex<ThreadStore>) {

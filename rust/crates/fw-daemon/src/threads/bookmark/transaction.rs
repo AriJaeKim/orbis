@@ -45,15 +45,7 @@ impl ThreadStore {
         inspect: impl FnOnce(&str, &str) -> Option<T>,
     ) -> Result<Option<(BookmarkTransaction, T)>, StoreError> {
         let _lock = self.thread_lock()?;
-        let mut input = BookmarkInput::summary(BookmarkSource::Manual, summary);
-        input.generation = Some(
-            self.thread_profile(key)?
-                .runtime
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?,
-        );
-        let (bookmark, previous) = self.build_bookmark(key, input, now)?;
+        let (bookmark, previous) = self.build_t3_snapshot(key, summary, now)?;
         let Some(packet) = inspect(
             &bookmark.summary,
             &render::render_restore_prompt(&bookmark, None),
@@ -62,6 +54,23 @@ impl ThreadStore {
         };
         let tx = self.publish_bookmark(key, bookmark, previous, false, default_bookmark_writer)?;
         Ok(Some((tx, packet)))
+    }
+
+    fn build_t3_snapshot(
+        &self,
+        key: &ThreadKey,
+        summary: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(ThreadBookmark, bool), StoreError> {
+        let mut input = BookmarkInput::summary(BookmarkSource::Manual, summary);
+        input.generation = Some(
+            self.thread_profile(key)?
+                .runtime
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("thread generation exhausted".into()))?,
+        );
+        self.build_bookmark(key, input, now)
     }
 
     /// A separate writer may have saved a newer bookmark during the MCP call.
@@ -103,9 +112,12 @@ impl ThreadStore {
             p.pending_t3_context = Some(PendingT3Context {
                 run_id: None,
                 bookmark_sha256: None,
+                deferred_summary: None,
                 prior_bookmark_sha256: prior.map(str::to_owned),
                 lost_after: Some(earliest.unwrap_or_else(|| source.to_owned())),
-                reset_attempts: previous.as_ref().map_or(1, |p| p.attempts().saturating_add(1)),
+                reset_attempts: previous
+                    .as_ref()
+                    .map_or(1, |p| p.attempts().saturating_add(1)),
                 recorded_at: now,
             });
             Ok(())
@@ -132,14 +144,28 @@ impl ThreadStore {
     pub(crate) fn retain_t3_submission(
         &self,
         key: &ThreadKey,
-        digest: Option<&str>,
+        tx: Option<BookmarkTransaction>,
         queued_run: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
-        let staged = match digest {
-            Some(sha) => match self.verify_t3_snapshot(key, sha) {
-                Ok(_) => Some(sha),
+        let digest = tx
+            .as_ref()
+            .map(|t| t.verified.bookmark.content_sha256.clone());
+        let mut deferred_summary = None;
+        let mut prior = None;
+        let staged = match tx {
+            Some(tx) => match self.verify_t3_snapshot(key, &tx.verified.bookmark.content_sha256) {
+                Ok(bookmark) if queued_run.is_some() => {
+                    // Keep the previous files active until this exact run starts.
+                    tx.rollback()?;
+                    prior = self
+                        .load_bookmark_locked(key)?
+                        .map(|v| v.bookmark.content_sha256);
+                    deferred_summary = Some(bookmark.summary);
+                    None
+                }
+                Ok(bookmark) => Some(bookmark.content_sha256),
                 // A concurrent save already superseded this queued snapshot.
                 Err(StoreError::HistoryChanged) if queued_run.is_some() => None,
                 Err(err) => return Err(err),
@@ -155,16 +181,21 @@ impl ThreadStore {
             if let Some(sha) = digest {
                 p.pending_t3_context = queued_run.map(|run| PendingT3Context {
                     run_id: Some(run.to_owned()),
-                    bookmark_sha256: Some(sha.to_owned()),
-                    prior_bookmark_sha256: None,
+                    bookmark_sha256: Some(sha),
+                    deferred_summary,
+                    prior_bookmark_sha256: prior,
                     lost_after: None,
                     reset_attempts: 0,
                     recorded_at: now,
                 });
             } else {
                 // Attach the receipt to the exact boundary persisted before send.
-                let pending = p.pending_t3_context.as_mut()
-                    .filter(|p| p.run_id.is_none() && p.bookmark_sha256.is_none() && p.recorded_at == now)
+                let pending = p
+                    .pending_t3_context
+                    .as_mut()
+                    .filter(|p| {
+                        p.run_id.is_none() && p.bookmark_sha256.is_none() && p.recorded_at == now
+                    })
                     .ok_or(StoreError::HistoryChanged)?;
                 pending.run_id = queued_run.map(str::to_owned);
             }
@@ -186,7 +217,27 @@ impl ThreadStore {
         if self.thread_profile(key)?.pending_t3_context.as_ref() != Some(pending) {
             return Ok(());
         }
-        if let Some(run) = started
+        if let (Some(_), Some(summary)) = (started, &pending.deferred_summary) {
+            let current = self.load_bookmark_locked(key)?;
+            if current.as_ref().map(|v| &v.bookmark.content_sha256)
+                == pending.prior_bookmark_sha256.as_ref()
+            {
+                let (bookmark, previous) =
+                    self.build_t3_snapshot(key, summary, pending.recorded_at)?;
+                if Some(&bookmark.content_sha256) != pending.bookmark_sha256.as_ref() {
+                    return Err(StoreError::HistoryChanged);
+                }
+                let tx =
+                    self.publish_bookmark(key, bookmark, previous, false, default_bookmark_writer)?;
+                if let Err(err) =
+                    self.record_clear_locked(key, now, &tx.verified.bookmark, true, None, None)
+                {
+                    tx.rollback()?;
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        } else if let Some(run) = started
             && self.confirm_t3_clear_locked(
                 key,
                 pending.bookmark_sha256.as_deref(),
@@ -199,7 +250,8 @@ impl ThreadStore {
         }
         self.edit_profile_locked(key, now, |p| {
             // Only a first-attempt cancellation settles the whole reset.
-            p.pending_t3_context = (started.is_none() && pending.run_id.is_some()
+            p.pending_t3_context = (started.is_none()
+                && pending.run_id.is_some()
                 && pending.attempts() > 1)
                 .then(|| PendingT3Context {
                     run_id: None,

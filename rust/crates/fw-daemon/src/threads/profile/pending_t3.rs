@@ -12,7 +12,10 @@ pub(crate) struct PendingT3Context {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     pub bookmark_sha256: Option<String>,
-    // A clean turn stages no snapshot. Bind it to the bookmark it may replace.
+    /// Rebuild a queued handoff only after startup, checking its original digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_summary: Option<String>,
+    // Bind the pending change to the bookmark it may replace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_bookmark_sha256: Option<String>,
     /// Newest message before the first unresolved clean reset.

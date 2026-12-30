@@ -19,13 +19,14 @@
   ];
   const TRI_OPTS = [["", "Inherit"], ["true", "Enabled"], ["false", "Disabled"]];
 
-  async function request(path, method = "GET", payload) {
+  async function request(path, method = "GET", payload, signal) {
     const headers = payload === undefined ? {} : {"Content-Type": "application/json"};
     const body = payload === undefined ? undefined : JSON.stringify(payload);
     const res = await host.fetch(path, {
-      method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body,
+      method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body, signal,
     });
     const data = await res.json().catch(() => null);
+    signal?.throwIfAborted();
     if (!res.ok || !isObj(data) || data.error) {
       const msg = data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response";
       throw Object.assign(new Error("HTTP " + res.status + " · " + msg), {status: res.status, data});
@@ -55,7 +56,6 @@
     try { const parsed = parseThreadKey(active); return {raw: parsed.key, parsed, error: ""}; }
     catch (err) { return {raw: active, parsed: null, error: err.message}; }
   }
-
   function makeInput(opts = {}) {
     const ctrl = el(opts.tag || "input", null, opts.type === "checkbox" ? undefined : "tool-select");
     for (const [k, v] of Object.entries(opts)) if (k !== "tag" && v !== undefined) ctrl[k] = v;

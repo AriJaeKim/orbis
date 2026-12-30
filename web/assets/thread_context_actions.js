@@ -1,5 +1,7 @@
 import { v1Route } from "./generated/v1-routes.js";
 
+const CONTEXT_CHANGE_TIMEOUT_MS = 30_000;
+
 // Runs independently of the settings panel, including on the docked chat page.
 export function mountContextActions(host, actions, parseThreadKey, request) {
   const restore = host.document.getElementById("threadClearRestore");
@@ -28,9 +30,10 @@ export function mountContextActions(host, actions, parseThreadKey, request) {
     if (clean && !host.confirm("Clear this thread’s context without restoring a handoff? The transcript will stay visible.")) return;
     pending.add(key);
     sync();
-    let notice;
+    let notice, signal;
     try {
-      const result = await request(v1Route("postThreadsIdContext", key), "POST", {action});
+      signal = host.AbortSignal.timeout(CONTEXT_CHANGE_TIMEOUT_MS);
+      const result = await request(v1Route("postThreadsIdContext", key), "POST", {action}, signal);
       const t3 = key.startsWith("t3:");
       if (result.schema_version !== 1 || result.thread_key !== key || result.action !== action ||
           (t3 && !(typeof result.run_id === "string" && result.run_id.trim())) ||
@@ -41,7 +44,9 @@ export function mountContextActions(host, actions, parseThreadKey, request) {
         : clean ? "Context cleared." : "Context cleared and handoff restored.";
     } catch (err) {
       const code = err.data?.error?.code;
-      notice = ({
+      notice = signal?.aborted
+        ? "Request timed out. The context may have changed. Check this thread before retrying."
+        : ({
         thread_busy: "Thread is busy. Wait for the turn to finish.",
         thread_archived: "This thread is archived.",
         no_handoff_source: "No completed reply to restore.",

@@ -36,7 +36,7 @@ async function setup(id, respond) {
   const actions = await import(asModule(asset("thread_context_actions.js")
     .replace("./generated/v1-routes.js", asModule(asset("generated/v1-routes.js")))));
   const window = {
-    __fwActiveChatThreadId: id,
+    AbortSignal, __fwActiveChatThreadId: id,
     FWOperatorPanel: { mount() {} },
     document: { getElementById: name => nodes[name] },
     addEventListener(event, fn) { this[event] = fn; },
@@ -44,7 +44,7 @@ async function setup(id, respond) {
     async fetch(path, init) {
       const body = JSON.parse(init.body);
       calls.push([init.method, path, body]);
-      const data = await respond(body);
+      const data = await respond(body, init.signal);
       return { ok: !data.error, status: data.error ? 409 : 200, json: async () => data };
     },
   };
@@ -209,4 +209,24 @@ test("delegated thread keys keep literal %3A through one layer of path encoding"
   ui.window.__fwActiveChatThreadId = child.replaceAll("%3A", "%253A");
   ui.window["fw:active-thread-changed"]();
   assert.equal(ui.group.hidden, true);
+});
+
+test("a stalled context change unlocks both controls without retrying", async () => {
+  const controller = new AbortController();
+  const ui = await setup("t3:mcp:1", (_, signal) => new Promise((_, reject) => {
+    assert.equal(signal, controller.signal);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  ui.window.AbortSignal = { timeout(ms) {
+    assert.equal(ms, 30_000);
+    return controller.signal;
+  } };
+  const pending = ui.restore.click();
+  assert.ok(ui.clear.disabled && ui.restore.disabled);
+  controller.abort(new DOMException("Timed out", "TimeoutError"));
+  await pending;
+  assert.match(ui.status.textContent, /timed out.*may have changed.*before retrying/i);
+  assert.equal(ui.clear.disabled, false);
+  assert.equal(ui.restore.disabled, false);
+  assert.equal(ui.calls.length, 1);
 });

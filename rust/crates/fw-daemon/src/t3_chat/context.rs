@@ -390,14 +390,14 @@ fn start_with(
         }
         Ok(Submission::Queued(run)) => {
             store
-                .retain_t3_submission(key, digest, Some(&run), now)
+                .retain_t3_submission(key, tx, Some(&run), now)
                 .map_err(|_| uncertain())?;
             Err(error(409, "t3_context_queued"))
         }
         Err(DeliveryError::Unconfirmed) => {
             if digest.is_some() {
                 store
-                    .retain_t3_submission(key, digest, None, now)
+                    .retain_t3_submission(key, tx, None, now)
                     .map_err(|_| uncertain())?;
             }
             Err(uncertain())
@@ -451,7 +451,9 @@ fn receipt(
     {
         return Err(DeliveryError::Unconfirmed);
     }
-    let queued = receipt["delivery"] == "queued" || receipt["status"] == "queued";
+    // Delivery can precede provider startup. Only a running or completed turn confirms it.
+    let queued = receipt["delivery"] == "queued"
+        || !matches!(receipt["status"].as_str(), Some("running" | "completed"));
     let run_id = receipt["run_id"]
         .as_str()
         .ok_or(DeliveryError::Unconfirmed)?;
