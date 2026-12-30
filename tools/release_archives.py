@@ -1,4 +1,5 @@
 """Archive comparison, promotion and release verification."""
+import hashlib
 import io
 import json
 import os
@@ -7,6 +8,8 @@ import time
 import zipfile
 from .release_profiles import (UU, TOP, BINARIES, DEFAULT_PROFILE, RELEASE_PROFILES, Stop,
     manifest_filename, archive_filename, patch_filename)
+
+ARCHIVE_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def write_text(path, text):
@@ -18,8 +21,8 @@ def utc_now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
-def zip_entries(path):
-    """{package-relative path: (sha256, data, ZipInfo)} of a full zip (its one top folder stripped)."""
+def zip_entries(path, *, patch_base=False):
+    """Index (sha256, data, ZipInfo) by relative path. Patch bases retain only VERSION data."""
     out = {}
     prefix = TOP + '/'
     with zipfile.ZipFile(path) as zf:
@@ -31,8 +34,18 @@ def zip_entries(path):
             rel = UU.safe_rel(info.filename[len(prefix):])
             if rel in out:
                 raise Stop('duplicate archive entry: ' + rel)
-            data = zf.read(info)
-            out[rel] = (UU.sha256_bytes(data), data, info)
+            if patch_base:
+                digest = hashlib.sha256()
+                data = bytearray() if rel == 'VERSION' else None
+                with zf.open(info) as member:
+                    while chunk := member.read(ARCHIVE_STREAM_CHUNK_BYTES):
+                        digest.update(chunk)
+                        if data is not None:
+                            data.extend(chunk)
+                out[rel] = (digest.hexdigest(), data, info)
+            else:
+                data = zf.read(info)
+                out[rel] = (UU.sha256_bytes(data), data, info)
     if 'VERSION' not in out:
         raise Stop('%s has no VERSION file' % path)
     return out
@@ -49,7 +62,7 @@ def build_patch(out, stage, prev_version, version, new_entries, base, profile=DE
     data = UU.read_bytes(prev_zip, 'patch base', base['size'])
     if len(data) != base['size'] or UU.sha256_bytes(data) != base['sha256']:
         raise Stop('patch base does not match the signed manifest: ' + prev_zip)
-    old_entries = zip_entries(io.BytesIO(data))
+    old_entries = zip_entries(io.BytesIO(data), patch_base=True)
     old_version = old_entries['VERSION'][1].decode('utf-8', 'replace').strip()
     if old_version != prev_version:
         raise Stop('%s holds VERSION %s, not %s' % (prev_zip, old_version, prev_version))
