@@ -437,9 +437,24 @@ impl AutoRoutingRule {
         if primary {
             pro.primary.clear();
         }
-        let removed = primary || pro.fallbacks.len() < before;
+        let offloaded = pro.offload.as_deref().map(str::trim).is_some_and(attempted);
+        if offloaded {
+            pro.offload = None;
+        }
+        let removed = primary || offloaded || pro.fallbacks.len() < before;
         pro.retrying |= removed;
         removed
+    }
+
+    pub(crate) fn offload_target(&self) -> Option<&str> {
+        self.pro
+            .as_ref()?
+            .offload
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| {
+                !id.is_empty() && !id.eq_ignore_ascii_case("none") && !id.eq_ignore_ascii_case("auto")
+            })
     }
 
     pub(crate) fn retrying_chain(&self) -> bool {

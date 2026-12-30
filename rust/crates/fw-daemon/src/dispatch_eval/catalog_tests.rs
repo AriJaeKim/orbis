@@ -6,6 +6,71 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 #[test]
+fn offload_after_chain_respects_admission() {
+    let run =
+        |target: Option<&str>, task: &DispatchEvalRequest, status: &Value, providers: &Value| {
+            let row = serde_json::from_value(json!({
+                "name":"Code","id":"code","enabled":true,"priority":10,
+                "task_match":"rust","primary":"claude-opus-5-6","fallbacks":["gpt-6.2-sol"],
+                "offload":target
+            }))
+            .unwrap();
+            let rule = crate::auto_task_routing::resolve_rule(&[row], "rust", &[], false);
+            evaluate_for_tier(
+                task,
+                status,
+                providers,
+                None,
+                now(),
+                TierSelection {
+                    rule: Some(&rule),
+                    ..Default::default()
+                },
+                |_| true,
+            )
+        };
+    let task = req(TaskKind::Implementation, RiskLevel::Medium);
+    let capped = healthy_meters(86., 86., 20.);
+    let target = Some("gemini-4-neon");
+    let empty = json!({});
+    let healthy = healthy_meters(20., 20., 20.);
+    let legacy = run(None, &task, &healthy, &empty);
+    assert_eq!(legacy.model.as_deref(), Some("claude-opus-5-6"));
+    assert_eq!(legacy.eligible_fallbacks.len(), 1);
+    assert_eq!(legacy.fallback.unwrap().model, "gpt-6.2-sol");
+    assert!(!run(None, &task, &capped, &empty).allowed);
+    assert_eq!(run(target, &task, &capped, &empty).model.as_deref(), target);
+    assert_eq!(
+        run(target, &task, &healthy, &empty).eligible_fallbacks[1].model,
+        "gemini-4-neon"
+    );
+    assert!(!run(target, &task, &healthy_meters(86., 86., 86.), &empty).allowed);
+    assert!(
+        !run(
+            target,
+            &task,
+            &capped,
+            &json!({"antigravity":{"enabled":false}})
+        )
+        .allowed
+    );
+    assert!(!run(Some("gemini-4-blocked"), &task, &capped, &empty).allowed);
+    let mut ml = task.clone();
+    ml.touches_ml = Some(true);
+    assert!(!run(Some("gemini-4-hydrogen"), &ml, &capped, &empty).allowed);
+    let high = req(TaskKind::Implementation, RiskLevel::High);
+    assert!(!run(target, &high, &capped, &empty).allowed);
+    let mut blind = req(TaskKind::BlindReview, RiskLevel::Medium);
+    blind.author_provider = Some(ProviderKind::Antigravity);
+    blind.reviewer_family = Some(ProviderKind::Antigravity);
+    assert!(!run(target, &blind, &capped, &empty).allowed);
+    blind.author_provider = Some(ProviderKind::Claude);
+    blind.reviewer_family = Some(ProviderKind::Codex);
+    assert_eq!(run(target, &blind, &healthy, &empty).provider, Some(ProviderKind::Codex));
+    assert!(!run(target, &blind, &capped, &empty).allowed);
+}
+
+#[test]
 fn provider_ids_preserve_offered_spelling_and_reject_ambiguous_pins() {
     let mut providers = json!({
         "codex":{"models":["Vendor/Model@v2", "vendor/gemini-4-blocked:latest", "bad id", "../bad"]},

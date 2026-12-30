@@ -133,17 +133,6 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Pro Routing Rules"
-      ],
-      "source": "web/assets/bundles/ux-w2/05-on-applied.js",
-      "route": "/v1/toggles",
-      "source_token": "The offload target is saved but not used yet.",
-      "note": "Rules save to the daemon as auto_routing_rules and Auto dispatch evaluates primary and fallback models in order; offload is saved but not wired yet."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Quick Connect"
       ],
       "source": "web/assets/bundles/ux5/02-init-providers.js",
@@ -200,7 +189,7 @@
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Fallback chains, offload, queue depth and hourly limits are unsupported.",
-      "note": "Fallback chains, offload, queue depth and hourly limits are unsupported on the daemon, and saved Pro rules do not drive dispatch."
+      "note": "The desktop editor preserves existing Pro rules but cannot edit their fallback chains or offload targets, queue depth or hourly limits."
     },
     {
       "surface": "Desktop panels",

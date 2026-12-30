@@ -29,7 +29,6 @@
   "Settings groups": {
     "Built / Unwired": [],
     "Partially Wired / Drifted": [
-      "Pro Routing Rules",
       "Quick Connect"
     ],
     "Dead / Legacy": []

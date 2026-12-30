@@ -308,6 +308,18 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
+    /// Resolve against all configured endpoints before health or policy filtering.
+    /// An unavailable text target must stay pinned, while cloud targets leave text routing alone.
+    pub(crate) fn text_offload_target<'a>(&self, target: &'a str) -> Option<&'a str> {
+        if let Some(provider) = crate::runner::targets::built_in_text(&target.to_ascii_lowercase()) {
+            return Some(provider);
+        }
+        self.loopback_endpoints
+            .iter()
+            .any(|ep| ep.model.eq_ignore_ascii_case(target))
+            .then_some(target)
+    }
+
     /// Apply Auto policy before pinning a single healthy text endpoint.
     pub(crate) fn preferred_text_delegate(
         &self,

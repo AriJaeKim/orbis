@@ -231,7 +231,12 @@ impl<'a> Plan<'a> {
             status,
             providers,
         };
-        Self::resolve(&selector, s, now, discovery())
+        let offload = s.rule.and_then(|rule| rule.offload_target()).filter(|_| {
+            tier != ModelTier::Flagship
+                && resolve_risk(req).0 != RiskLevel::High
+                && !s.policy.is_some_and(|policy| policy.is_high_risk)
+        });
+        Self::resolve(&selector, s, now, discovery(), offload)
     }
 
     fn resolve(
@@ -239,6 +244,7 @@ impl<'a> Plan<'a> {
         s: &TierSelection<'_>,
         now: DateTime<Utc>,
         discover: impl Fn(P) -> Option<ProviderDiscovery>,
+        offload: Option<&str>,
     ) -> Self {
         let catalogs: Vec<_> = P::ALL
             .into_iter()
@@ -263,8 +269,11 @@ impl<'a> Plan<'a> {
         let mut choices = Vec::new();
         // Ordered routes still pass the same ownership, offer, discovery and capability
         // checks. Keep every admitted sibling until provider quota gates have run.
-        let add = |choices: &mut Vec<RankedChoice<'a>>, name: &str| {
+        let add = |choices: &mut Vec<RankedChoice<'a>>, name: &str, cloud_only: bool| {
             for (p, catalog, meter) in &catalogs {
+                if cloud_only && !p.has_weekly_quota() {
+                    continue;
+                }
                 if let Some(choice) = selector.select(
                     *p,
                     meter.as_ref().map(|m| (m, now)),
@@ -283,7 +292,12 @@ impl<'a> Plan<'a> {
             let mut named = false;
             for id in rule.chain().filter(|id| !id.is_empty()) {
                 named = true;
-                add(&mut choices, successor(&id.to_ascii_lowercase()));
+                add(&mut choices, successor(&id.to_ascii_lowercase()), false);
+            }
+            // Cloud offload is the last resort after the configured chain. Text-only
+            // endpoints require a live executor and are admitted by preferred_loopback.
+            if let Some(id) = offload {
+                add(&mut choices, successor(&id.to_ascii_lowercase()), true);
             }
             // Only a wholly unserved initial chain can use tier defaults. A retry
             // may still name unavailable models after consuming the last viable one.
@@ -296,7 +310,7 @@ impl<'a> Plan<'a> {
         }
         if ordered && selector.ml {
             for &id in ML {
-                add(&mut choices, id);
+                add(&mut choices, id, false);
             }
             return Self {
                 choices,
@@ -408,7 +422,7 @@ mod tests {
             status: &Value::Null,
             providers: &Value::Null,
         };
-        Plan::resolve(&selector, s, now(), discover)
+        Plan::resolve(&selector, s, now(), discover, None)
             .choices
             .into_iter()
             .map(|c| (c.provider, c.model, c.effort))
@@ -771,7 +785,7 @@ mod tests {
                 rule,
                 ..Default::default()
             };
-            let plan = Plan::resolve(&selector, &s, now(), discover);
+            let plan = Plan::resolve(&selector, &s, now(), discover, None);
             let choice = plan.first(P::Codex).unwrap();
             assert_eq!((choice.model, choice.effort), (TERRA_MODEL, E::Low));
             assert_eq!(plan.choices.len(), 1);
