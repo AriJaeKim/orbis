@@ -174,6 +174,8 @@ struct Live {
     fallback: bool,
     synced: Option<i64>,
     error: Option<Code>,
+    /// Bumped whenever role, peers, or an incoming push supersedes in-flight cycles.
+    epoch: u64,
 }
 
 /// Simulated peers, each with the name it knows this computer by.

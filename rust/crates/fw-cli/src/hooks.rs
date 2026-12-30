@@ -5,7 +5,10 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const HELP: &str = concat!(
     "Usage: fleet-watch hooks install --client claude|codex|antigravity ",
@@ -391,9 +394,19 @@ fn install(args: &[String]) -> BoxResult<String> {
         .into());
     }
     let root = host_root(&req)?;
+    let target_path = root.join(req.client.host_file().1);
+    let _lock = if req.dry {
+        None
+    } else {
+        let (safe, _) =
+            path_safety::prepare_safe_path(&target_path, false).map_err(|e| e.as_code())?;
+        fs::create_dir_all(&root)?;
+        let (safe, _) = path_safety::prepare_safe_path(&safe, false).map_err(|e| e.as_code())?;
+        let name = safe.file_name().and_then(|s| s.to_str()).ok_or("invalid client filename")?;
+        Some(fw_core::daemon_fs::store_lock(&safe.with_file_name(format!("{name}.lock")))?)
+    };
     let (path, exists) =
-        path_safety::prepare_safe_path(&root.join(req.client.host_file().1), false)
-            .map_err(|e| e.as_code())?;
+        path_safety::prepare_safe_path(&target_path, false).map_err(|e| e.as_code())?;
     let original = if exists {
         path_safety::read_bytes_safe(&path, None, MAX_CLIENT_FILE_BYTES).map_err(|e| e.as_code())?
     } else {
@@ -441,52 +454,42 @@ fn install(args: &[String]) -> BoxResult<String> {
     }
     // Config first: a failed client commit then leaves only an unused copy.
     if let Some((config, bytes)) = copy {
-        write_private(&config, &bytes)?;
+        match write_private(&config, &bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    commit(&root, &path, exists, &original, &doc, &plan)
+    commit(&path, exists, &original, &doc, &plan)
 }
 
-fn commit(
-    root: &Path,
-    path: &Path,
-    exists: bool,
-    original: &[u8],
-    doc: &Value,
-    plan: &str,
-) -> BoxResult<String> {
-    fs::create_dir_all(root)?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let backup = path.with_extension(format!("json.{nonce}.bak"));
-    if exists {
-        write_private(&backup, original)?;
+fn write_backup(path: &Path, original: &[u8]) -> BoxResult<PathBuf> {
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or("invalid client filename")?;
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    for _ in 0..16 {
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup = path.with_file_name(format!("{name}.{pid}-{nonce}-{seq}.bak"));
+        match write_private(&backup, original) {
+            Ok(()) => return Ok(backup),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let temp = path.with_extension(format!("json.{nonce}.tmp"));
-    let bytes = serde_json::to_vec_pretty(doc)?;
-    write_private(&temp, &bytes)?;
-    let result = (|| -> BoxResult<()> {
-        if exists {
-            if fs::read(path)? != original {
-                return Err("client file changed".into());
-            }
-            crate::diagnostics::replace_file_atomic(&temp, path)?;
-        } else {
-            fs::hard_link(&temp, path)?;
-        }
-        if fs::read(path)? != bytes {
-            return Err("verification failed".into());
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_file(temp);
-    result?;
-    Ok(format!(
-        "Verified {plan}{}",
-        if exists {
-            format!(" backup {}", backup.display())
-        } else {
-            String::new()
-        }
-    ))
+    Err("could not create unique backup file".into())
 }
+
+fn commit(path: &Path, exists: bool, original: &[u8], doc: &Value, plan: &str) -> BoxResult<String> {
+    let backup = exists.then(|| write_backup(path, original)).transpose()?;
+    let bytes = serde_json::to_vec_pretty(doc)?;
+    fw_core::daemon_fs::atomic_private(path, &bytes)?;
+    if fs::read(path)? != bytes {
+        return Err("verification failed".into());
+    }
+    let suffix = backup.map(|b| format!(" backup {}", b.display())).unwrap_or_default();
+    Ok(format!("Verified {plan}{suffix}"))
+}
+
+#[cfg(test)]
+#[path = "hooks_tests.rs"]
+mod tests;

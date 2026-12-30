@@ -11,7 +11,14 @@ impl WorkloadBalancer {
             state.assign(peer, role);
             Ok(())
         })?;
-        *locked(&sync.live) = Live::default();
+        {
+            let mut live = locked(&sync.live);
+            let epoch = live.epoch.wrapping_add(1);
+            *live = Live {
+                epoch,
+                ..Live::default()
+            };
+        }
         sync.publish(None).map(drop)
     }
 
@@ -28,6 +35,7 @@ impl WorkloadBalancer {
         live.peers.remove(name);
         live.peer_etags.remove(name);
         live.rejected_pushes.remove(name);
+        live.epoch = live.epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -46,10 +54,13 @@ impl WorkloadBalancer {
                 sync.follow(&state, &links)
             }
         };
+        let before_epoch = locked(&sync.live).epoch;
         let outcome = cycle();
         let mut live = locked(&sync.live);
-        live.fallback = outcome == Ok(true);
-        live.error = outcome.err();
+        if live.epoch == before_epoch {
+            live.fallback = outcome == Ok(true);
+            live.error = outcome.err();
+        }
     }
 
     pub(crate) fn poll_config_sync(self: &Arc<Self>) {
@@ -106,6 +117,7 @@ impl WorkloadBalancer {
             let mut live = locked(&sync.live);
             live.fallback = false;
             live.error = None;
+            live.epoch = live.epoch.wrapping_add(1);
         }
         sync.see(sender, Some(PeerRole::Main), "in_sync");
         self.serve_config()
