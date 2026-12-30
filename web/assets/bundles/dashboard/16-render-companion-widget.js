@@ -268,7 +268,8 @@
       connected ? "Daemon connected" : "Unknown";
     const active = connected && data.active_prompts;
     const gates = connected && data.gate_queue?.running;
-    const count = rows => Array.isArray(rows) ? rows.length : "Unknown";
+    const count = rows => Array.isArray(rows) ? rows.length :
+      Number.isInteger(rows) && rows >= 0 ? rows : "Unknown";
     $("homeJobs").textContent = "Prompts " + count(active) + " · Gates " + count(gates);
     const meters = Object.entries(connected && data.providers || {}).flatMap(([name, row]) => {
       if (!row?.ok) return [];

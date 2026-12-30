@@ -260,7 +260,7 @@
   let homeAuxInFlight = null;
   const HOME_ACTIVE_DELEGATE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
   const HOME_TERMINAL_DELEGATE_STATES = new Set(["completed", "blocked", "no_change", "failed", "cancelled", "continued"]);
-  function fwHomeCount(v) { return Array.isArray(v) ? v.length : (typeof v === "number" && Number.isFinite(v) ? v : null); }
+  function fwHomeCount(v) { return Array.isArray(v) ? v.length : (Number.isInteger(v) && v >= 0 ? v : null); }
   function fwHomeActiveDelegates(value) {
     if (!Array.isArray(value)) return typeof value === "number" && Number.isFinite(value) ? value : null;
     let count = 0;

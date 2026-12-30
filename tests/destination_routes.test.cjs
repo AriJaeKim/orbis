@@ -44,6 +44,17 @@ test("both navigation bars start on Home, with Settings available from the heade
   assert.equal($("homeProjects").textContent, "<One>");
   assert.ok(!$("homeProjects").querySelector("one"));
 });
+test("Home summary accepts live prompt counts and legacy arrays, hiding disconnected values", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  for (const [active_prompts, expected] of [[3, "3"], [0, "0"], [[{}, {}], "2"], [null, "Unknown"], [-1, "Unknown"]]) {
+    w.renderHome({ active_prompts });
+    assert.equal($("homeJobs").textContent, "Prompts " + expected + " \u00b7 Gates Unknown");
+  }
+  w.liveFetchErr = "offline";
+  w.renderHome({ active_prompts: 3 });
+  assert.match($("homeJobs").textContent, /^Prompts Unknown /);
+});
 test("restore uses the original Web keys, including overview, quotas and timeline", t => {
   const saved = { tab: "overview" };
   const { w, dom } = shell(saved);

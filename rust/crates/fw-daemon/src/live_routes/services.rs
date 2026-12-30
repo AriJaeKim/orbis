@@ -38,6 +38,7 @@ pub(super) struct LiveSnapshotFingerprint {
     fw_dir: Option<PathBuf>,
     lessons_path: Option<PathBuf>,
     policy_dir: Option<PathBuf>,
+    active_prompts: Option<usize>,
     has_schedules: bool,
     toggles_stamp: FileStatStamp,
     team_gate_stamp: FileStatStamp,
@@ -61,6 +62,7 @@ pub(super) fn build_live_snapshot_fingerprint(
     toggles: Option<&ToggleStore>,
     live: Option<&LiveServices>,
     schedules: Option<&ScheduleAccess>,
+    active_prompts: Option<usize>,
 ) -> LiveSnapshotFingerprint {
     let toggles_stamp = toggles.map(|store| file_stat_stamp(&store.path())).unwrap_or(None);
     let team_gate_stamp = effective_daemon_dir
@@ -100,6 +102,7 @@ pub(super) fn build_live_snapshot_fingerprint(
         lessons_path: effective_lessons_path.map(Path::to_path_buf),
         policy_dir: effective_policy_dir.map(Path::to_path_buf),
         has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_) | ScheduleAccess::EditOnly(_))),
+        active_prompts,
         toggles_stamp,
         team_gate_stamp,
         gate_queue_stamp,

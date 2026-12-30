@@ -38,6 +38,32 @@ fn stub() -> LiveServices {
 }
 
 #[test]
+fn active_prompts_distinguishes_unwired_idle_and_running() {
+    let unwired = parse(&send(&stub(), &json!({}), "/v1/live", ""));
+    assert_eq!(unwired.get("active_prompts"), Some(&Value::Null));
+
+    let web = crate::web_host_routes::WebHostConfig::new();
+    let poll = |target| {
+        parse(&crate::http::route_with_web_host(
+            &http_get(target, &auth_hdr()),
+            &Snapshot { status: &json!({}), providers: &json!({}) },
+            &web,
+            Some(&BearerToken::new(TOKEN).unwrap()),
+            Utc::now(),
+        ))
+    };
+    assert_eq!(poll("/v1/live")["active_prompts"], 0);
+    let prompt = web.hold_schedule_test_prompt("live-test");
+    assert_eq!(poll("/v1/live")["active_prompts"], 1);
+    assert_eq!(
+        poll("/v1/live?fields=active_prompts"),
+        json!({"schema_version": crate::http::SCHEMA_VERSION, "active_prompts": 1}),
+    );
+    drop(prompt);
+    assert_eq!(poll("/v1/live?view=summary")["active_prompts"], 0);
+}
+
+#[test]
 fn full_view_revalidates_and_keeps_one_encoding_per_coding() {
     let live = stub();
     let status = json!({"ok": true, "padding": "x".repeat(4096)});
@@ -499,6 +525,7 @@ fn live_cache_invalidates_without_refresh_when_policy_changes() {
             &snap,
             None,
             Some(&live),
+            None,
             None,
             None,
             None,

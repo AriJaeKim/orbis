@@ -32,6 +32,7 @@ pub(super) struct LiveInputs<'a> {
     pub(super) status: &'a Value,
     pub(super) providers: &'a Value,
     pub(super) toggles: Option<&'a ToggleStore>,
+    pub(super) active_prompts: Option<usize>,
     pub(super) live: Option<&'a LiveServices>,
     pub(super) daemon_dir: Option<&'a Path>,
     pub(super) skill_dir: Option<&'a Path>,
@@ -68,6 +69,7 @@ impl LiveInputs<'_> {
             self.toggles,
             self.live,
             self.schedules,
+            self.active_prompts,
         )
     }
 
@@ -87,6 +89,7 @@ impl LiveInputs<'_> {
         build: Arc<SnapshotBuild>,
         previous: Arc<LiveBody>,
     ) {
+        let active_prompts = self.active_prompts;
         let (status, providers) = (self.status.clone(), self.providers.clone());
         let (toggles, live, schedules) =
             (self.toggles.cloned(), services.clone(), self.schedules.cloned());
@@ -106,6 +109,7 @@ impl LiveInputs<'_> {
                     providers: &providers,
                     toggles: toggles.as_ref(),
                     live: Some(&live),
+                    active_prompts,
                     daemon_dir: daemon_dir.as_deref(),
                     skill_dir: skill_dir.as_deref(),
                     fw_dir: fw_dir.as_deref(),
@@ -125,6 +129,7 @@ impl LiveInputs<'_> {
             providers,
             toggles,
             live,
+            active_prompts,
             daemon_dir: effective_daemon_dir,
             skill_dir: effective_skill_dir,
             fw_dir: effective_fw_dir,
@@ -360,6 +365,7 @@ impl LiveInputs<'_> {
         payload.insert("generated_at".into(), json!(now.to_rfc3339()));
         payload.insert("refresh".into(), json!(refresh));
         payload.insert("status".into(), crate::http::sanitize(status));
+        payload.insert("active_prompts".into(), json!(active_prompts));
         payload.insert("providers".into(), providers_val);
         payload.insert("colab".into(), colab_pacing);
         if let Some(dir) = effective_daemon_dir {

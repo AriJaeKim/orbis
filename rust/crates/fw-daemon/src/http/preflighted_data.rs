@@ -274,7 +274,7 @@ pub(super) fn respond(
         );
     }
     if let Some(response) = live_rag_routes::respond(
-        res, head, snap, rw, sessions, toggles, live_services, effective_daemon_dir,
+        res, head, snap, rw, sessions, toggles, live_services, web_host, effective_daemon_dir,
         custom_providers, coach_lessons_path, schedules, t3_quota, rag_policy, policy_dir, now,
     ) {
         return response;

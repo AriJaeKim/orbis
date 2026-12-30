@@ -26,6 +26,7 @@ const LIVE_FIELDS: &[&str] = &[
     "providers",
     "model_registry",
     "colab",
+    "active_prompts",
     "slot_refill",
     "toggles",
     "pre_reset_burn",
@@ -186,6 +187,7 @@ pub(crate) fn respond_live(
     snap: &Snapshot<'_>,
     toggles: Option<&ToggleStore>,
     live: Option<&LiveServices>,
+    active_prompts: Option<usize>,
     daemon_dir: Option<&Path>,
     skill_dir: Option<&Path>,
     coach_lessons_path: Option<&Path>,
@@ -210,6 +212,7 @@ pub(crate) fn respond_live(
             "generated_at": now.to_rfc3339(),
             "status": crate::demo::synthetic_status(now),
             "providers": crate::demo::synthetic_providers(),
+            "active_prompts": null,
         });
         if projection.summary {
             value.as_object_mut().unwrap().remove("providers");
@@ -231,6 +234,7 @@ pub(crate) fn respond_live(
         providers: snap.providers,
         toggles,
         live,
+        active_prompts,
         daemon_dir: effective_daemon_dir,
         skill_dir: skill_dir
             .or_else(|| live.and_then(|s| s.skill_dir.as_deref()))
@@ -365,6 +369,7 @@ mod tests {
             &snapshot,
             None,
             Some(live),
+            None,
             None,
             None,
             None,
