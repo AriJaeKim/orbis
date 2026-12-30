@@ -429,6 +429,65 @@ fn claude_streamed_copies_consolidate_component_counts_without_exposing_content(
     }
 }
 
+fn claude_chunk(total: u64, thinking: u64) -> Value {
+    let mut row = claude_reply("stream", 0);
+    let usage = &mut row["message"]["usage"];
+    usage["cache_creation_input_tokens"] = json!(0);
+    usage["output_tokens"] = json!(total);
+    usage["output_tokens_details"] = json!({"thinking_tokens": thinking});
+    row
+}
+
+fn merged_claude_tokens(first: &Value, second: &Value) -> TokenCounts {
+    let rows = format!("{first}\n{second}");
+    let ledger = read_ledger(rows.as_bytes(), LedgerFormat::Claude).unwrap();
+    assert_eq!(ledger.entries().len(), 1);
+    assert_eq!(ledger.entries()[0].tokens, ledger.tokens());
+    ledger.tokens()
+}
+
+#[test]
+fn claude_thinking_reclassifies_output_in_either_arrival_order() {
+    let early = claude_chunk(100, 0);
+    let detailed = claude_chunk(100, 40);
+    for (first, second) in [(&early, &detailed), (&detailed, &early)] {
+        let tokens = merged_claude_tokens(first, second);
+        assert_eq!(tokens.components(), [0, 0, 0, 60, 40]);
+        assert_eq!(tokens.total(), Some(100));
+    }
+}
+
+#[test]
+fn claude_stream_merges_billed_output_and_thinking_independently() {
+    let growing = merged_claude_tokens(&claude_chunk(100, 20), &claude_chunk(150, 40));
+    assert_eq!(growing.components(), [0, 0, 0, 110, 40]);
+    assert_eq!(growing.total(), Some(150));
+
+    let split = merged_claude_tokens(&claude_chunk(100, 40), &claude_chunk(150, 20));
+    assert_eq!(split, growing);
+}
+
+#[test]
+fn claude_stream_preserves_independent_input_and_cache_maxima() {
+    let mut first = claude_chunk(100, 0);
+    let mut second = claude_chunk(100, 40);
+    first["message"]["usage"]["input_tokens"] = json!(12);
+    first["message"]["usage"]["cache_creation_input_tokens"] = json!(7);
+    second["message"]["usage"]["cache_read_input_tokens"] = json!(9);
+    let tokens = merged_claude_tokens(&first, &second);
+    assert_eq!(tokens.components(), [12, 9, 7, 60, 40]);
+}
+
+#[test]
+fn claude_stream_can_reclassify_the_entire_maximum_output() {
+    let tokens = merged_claude_tokens(
+        &claude_chunk(u64::MAX, 0),
+        &claude_chunk(u64::MAX, u64::MAX),
+    );
+    assert_eq!(tokens.components(), [0, 0, 0, 0, u64::MAX]);
+    assert_eq!(tokens.total(), Some(u64::MAX));
+}
+
 fn read_ledger_unfiltered(input: &[u8], format: LedgerFormat) -> Result<Ledger, LedgerError> {
     let mut reader = input;
     let mut first = true;
@@ -617,10 +676,8 @@ fn read_ledger_file_handles_multi_buffer_transcript() {
         body.push('\n');
     }
 
-    let path = std::env::temp_dir().join(format!(
-        "fw-meters-multi-buf-{}.jsonl",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("fw-meters-multi-buf-{}.jsonl", std::process::id()));
     std::fs::write(&path, &body).unwrap();
     let result = read_ledger_file(&path, LedgerFormat::Claude);
     let _ = std::fs::remove_file(&path);
@@ -647,7 +704,8 @@ fn prefilter_skips_large_non_usage_stream_within_budget() {
     .to_string();
     assert!(can_skip_line(claude_noise.as_bytes(), LedgerFormat::Claude));
 
-    let mut claude_buf = Vec::with_capacity((NOISE_LINES + USAGE_LINES) * (NOISE_PAYLOAD_BYTES + 128));
+    let mut claude_buf =
+        Vec::with_capacity((NOISE_LINES + USAGE_LINES) * (NOISE_PAYLOAD_BYTES + 128));
     for i in 0..NOISE_LINES {
         claude_buf.extend_from_slice(claude_noise.as_bytes());
         claude_buf.push(b'\n');
