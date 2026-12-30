@@ -45,6 +45,9 @@ struct DispatchPlan {
     worker_role: &'static str,
     model_family: Option<ModelFamily>,
     model_id: Option<String>,
+    /// Configured model overrides, including resolved legacy IDs. These are
+    /// preferences only. The provider burn plan still controls admissions.
+    model_burn_modes: Value,
     isolation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
@@ -111,6 +114,7 @@ impl DispatchPlan {
             };
         Self {
             schema_version: SCHEMA_VERSION,
+            model_burn_modes: Value::Null,
             action,
             worker_role,
             oss_reuse_check: None,
@@ -181,6 +185,14 @@ pub(super) fn preferred_loopback(
     svc.loopback_executor
         .as_ref()?
         .preferred_text_delegate(policy, |name, model| {
+            if let Some(target) = rule.offload_target()
+                && (orchestrator || policy.is_high_risk
+                    || !(target.eq_ignore_ascii_case(name) || target.eq_ignore_ascii_case(model))
+                    || crate::model_catalog_routes::is_denied_model(model)
+                    || !policy.is_candidate_capable(name, model))
+            {
+                return false;
+            }
             if rule.is_pinned()
                 && (pin.is_none_or(|p| p.as_str() != name) || !rule.model.eq_ignore_ascii_case(model))
             {
@@ -374,6 +386,7 @@ pub(super) fn respond_dispatch_evaluate(
             }
         }
         let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
+        plan.model_burn_modes = snap.status["model_burn_modes"].clone();
         plan.oss_reuse_check = reuse;
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
@@ -448,9 +461,10 @@ pub(super) fn respond_dispatch_evaluate(
                 }
             }
             let mut response = json!(plan);
-            let plan_for_provider = plan.decision.provider
+            let plan_for_provider = plan.loopback_endpoint
+                .or_else(|| plan.decision.provider.map(|kind| kind.as_str()))
                 .filter(|_| matches!(plan.action, Action::Delegate))
-                .and_then(|kind| snap.status["burn_plan"].get(kind.as_str()));
+                .and_then(|name| snap.status["burn_plan"].get(name));
             response["burn_plan"] = plan_for_provider.cloned().unwrap_or_else(||
                 json!(fw_core::pacing::burn_plan::BurnPlan::hold("dispatch_unavailable")));
 
@@ -464,6 +478,31 @@ pub(super) fn respond_dispatch_evaluate(
         }
         Err(response) => response,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn offload_text_delegate_obeys_target_and_provider_gates() {
+    let root = crate::storage::tests::temp_root("dispatch-offload");
+    let store = crate::threads::ThreadStore::open(&root).unwrap();
+    let mut svc = SessionService::new(store, std::sync::Arc::new(crate::runner::StubAgentRunner::new()));
+    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
+    let policy = AutoRoutePolicy {
+        task: Some(DispatchEvalRequest::inferred("", &[])),
+        ..Default::default()
+    };
+    let row = serde_json::from_value(json!({
+        "name":"Docs","id":"docs","enabled":true,"priority":10,
+        "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
+        "offload":"bonsai"
+    })).unwrap();
+    let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
+    let select = |providers: &Value| preferred_loopback(
+        &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
+        Some(40.), Utc::now(), false, |_| true,
+    ).map(|(name, _, _)| name);
+    assert_eq!(select(&json!({})), Some("bonsai"));
+    assert_eq!(select(&json!({"bonsai":{"enabled":false}})), None);
 }
 
 #[cfg(test)]
@@ -497,6 +536,10 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
     ).unwrap();
     assert_eq!(json!(plan), result["burn_plan"]);
     assert_eq!(plan.new_admissions, 0);
+    let patch = serde_json::from_value(json!({"burn_mode_models":{"claude-opus-5-5":true}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    let report = evaluate(r#""stall_count":0"#);
+    assert_eq!(report["model_burn_modes"]["claude-opus-5-6"], true);
     let codex_reason = || {
         evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
             .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()

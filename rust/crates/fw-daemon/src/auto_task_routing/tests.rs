@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn offload_retry_consumes_legacy_target_once() {
+    let mut rule = ml_retry_rule(None);
+    rule.pro.as_mut().unwrap().offload = Some("Claude-Opus-5-5".into());
+    assert!(rule.skip_attempted_model("claude-opus-5-6"));
+    assert!(!rule.skip_attempted_model("claude-opus-5-6"));
+    assert!(rule.pro.unwrap().offload.is_none());
+}
+
+#[test]
 fn five_tier_rules_and_legacy_complex_both_validate() {
     let legacy = default_rules();
     validate_rules(&legacy).unwrap();
