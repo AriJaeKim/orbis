@@ -154,7 +154,7 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "Trace")):
+        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",
@@ -213,7 +213,6 @@ def contract_types(spec, routes):
                 declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
     return HEADER + "".join(declarations) + output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog, peers
 
-
 QUERY_PATHS = {
     ("GET", "/v1/peers"), ("GET", "/v1/analytics/fleet-scorecard"),
     ("GET", "/v1/analytics/export"), ("GET", "/v1/analytics/digest/weekly"),
@@ -266,19 +265,16 @@ def route_helpers(typescript):
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 """ + output_path + """ {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 """ + identifier + """ {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 """ + thread_key + """ {
   if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
@@ -313,7 +309,7 @@ def generate(root, *, check=False):
     web = shared + "});\n" + route_helpers(False) + """
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter, required thread output ID or local media path
+ * @param {string} [id] First path parameter, required thread output ID or media or workspace file path
  * @param {string} [itemId] Optional second path parameter
  * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
@@ -321,8 +317,9 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal" || operation === "getMediaProbe") {
-    if (!id) throw new Error("Missing media path");
+  if (operation === "getMediaLocal" || operation === "getMediaProbe" || operation === "getWorkspaceFile") {
+    if (!id) throw new Error(operation === "getWorkspaceFile" ? "Missing workspace path" : "Missing media path");
+    if (operation === "getWorkspaceFile") return withQuery(path, { path: id, root: query?.root });
     return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
@@ -417,10 +414,14 @@ export function scheduleClient(
             target += '.replace("{message_id}", t3Id(messageId, true))'
             parameters += ", messageId: string"
         guard = ""
-        if name in {"getMediaLocal", "getMediaProbe"}:
+        if name in {"getMediaLocal", "getMediaProbe", "getWorkspaceFile"}:
             parameters += ", path: string"
             guard = '    if (!path) throw new Error("Missing media path");\n'
-            if name == "getMediaLocal":
+            if name == "getWorkspaceFile":
+                guard = '    if (!path) throw new Error("Missing workspace path");\n'
+                parameters += ", root?: string"
+                target = f"withQuery({target}, {{ path, root }})"
+            elif name == "getMediaLocal":
                 parameters += ", download?: 1"
                 target = f"withQuery({target}, {{ path, download }})"
             else:
@@ -451,7 +452,7 @@ export function scheduleClient(
             schedules += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (profile or name in queries or path.startswith(
                     ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
-                or name in {"getMediaLocal", "getMediaProbe", "getThreadOutput"}):
+                or name in {"getMediaLocal", "getMediaProbe", "getWorkspaceFile", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (path.startswith(("/v1/auth/", "/v1/hygiene/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/cutover/readiness", "/v1/doctor", "/v1/estop", "/v1/peers/estop", "/v1/standalone/cutover"}):

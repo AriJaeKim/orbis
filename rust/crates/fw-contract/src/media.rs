@@ -2,6 +2,23 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Workspace text previews are capped at 128 KiB. Binary files return empty content.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileResponse {
+    pub schema_version: u8,
+    #[schemars(extend("const" = true))]
+    pub ok: bool,
+    pub root: String,
+    pub path: String,
+    pub size: u64,
+    pub size_bytes: u64,
+    pub binary: bool,
+    #[schemars(required, extend("type" = ["string", "null"]))]
+    pub mime: Option<String>,
+    pub truncated: bool,
+    pub content: String,
+}
+
 pub const ROUTE_MEDIA_PROBE: &str = "/v1/media/probe";
 pub const ROUTE_PREVIEW_HTML_PREPARE: &str = "/v1/preview/html/prepare";
 

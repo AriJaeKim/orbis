@@ -24,6 +24,8 @@ if (route(expand, "mcp:launch:1", "turn%3A2") !== t3 + "mcp%3Alaunch%3A1/message
     throw new Error("T3 IDs must be encoded exactly once");
 if (route("getMediaLocal", "a/b &?.png") !== "/v1/media/local?path=a%2Fb%20%26%3F.png")
     throw new Error("media query");
+if (route("getWorkspaceFile", "a/b ?", undefined, {root:"A&B"}) !== "/v1/workspace/file?path=a%2Fb%20%3F&root=A%26B")
+    throw new Error("workspace query");
 if (route("getMediaProbe", "a/b &?.png") !== "/v1/media/probe?path=a%2Fb%20%26%3F.png")
     throw new Error("probe query");
 if (route("getMediaLocal", "a.pdf", undefined, {download:1}) !== "/v1/media/local?path=a.pdf&download=1")
@@ -173,7 +175,7 @@ if (exportPath !== "/v1/analytics/export?repo=a%2Fb&format=csv") throw new Error
 const calls = {};
 for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
     const route = mod.V1_ROUTES[key];
-    const args = route.includes("{") || ["getMediaLocal", "getMediaProbe", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
+    const args = route.includes("{") || ["getMediaLocal", "getMediaProbe", "getWorkspaceFile", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
     if (route.includes("{message_id}") || route.includes("{run}")
             || (route.includes("{project_id}") && route.includes("{id}")))
         args.push("mem-test");
@@ -191,6 +193,8 @@ for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
 }
 const client = mod.V1_CLIENT;
 const pathOnly = async (_, path) => path;
+if (await client.getWorkspaceFile(pathOnly, "a/b ?", "A&B") !== "/v1/workspace/file?path=a%2Fb%20%3F&root=A%26B")
+    throw new Error("workspace path encoding");
 if (await client.getMediaProbe(pathOnly, "a/b &?.wav") !== "/v1/media/probe?path=a%2Fb%20%26%3F.wav")
     throw new Error("probe path encoding");
 if (await client.getMediaLocal(pathOnly, "a.pdf", 1) !== "/v1/media/local?path=a.pdf&download=1")

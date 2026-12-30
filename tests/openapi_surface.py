@@ -44,6 +44,7 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/workspace/file": {"get": ("Ui", None, "WorkspaceFileResponse")},
     "/v1/media/probe": {"get": ("Ui", None, "MediaProbeResponse")},
     "/v1/preview/html/prepare": {"post": ("Ui", "HtmlPreviewPrepareRequest", "HtmlPreviewPrepareResponse")},
     "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},

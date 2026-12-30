@@ -39,7 +39,8 @@ import type {
   HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse, MediaProbeResponse, PreviewFetchRequest,
   PreviewFetchResponse, PreviewSnapshotRequest, PreviewSnapshotResponse, ThreadLifecycleEvaluation,
   ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
-  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse
+  TracePolicyResponse, TraceRetentionPolicy, TurnEventsResponse, TurnSettlementResponse,
+  WorkspaceFileResponse
 } from "./v1-lifecycle";
 export type {
   DependencyKind, DependencyStatus, HtmlPreviewPrepareRequest, HtmlPreviewPrepareResponse,
@@ -48,7 +49,7 @@ export type {
   ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
   ThreadLifecycleObservation, TraceDeletedResponse, TraceDetailResponse, TraceListResponse,
   TracePolicyResponse, TraceRetentionPolicy, TraceSummaryRow, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse, WorkspaceFileResponse
 } from "./v1-lifecycle";
 import type {
   AckMessageRequest, AckMessageResponse, DeadTargetsClearRequest, DeadTargetsClearResponse,
@@ -485,4 +486,5 @@ export type V1Responses = {
   getTracesId: TraceDetailResponse;
   getTurnsEvents: TurnEventsResponse;
   getTurnsSettlement: TurnSettlementResponse;
+  getWorkspaceFile: WorkspaceFileResponse;
 } & import("./v1-onboarding").HygieneV1Responses;

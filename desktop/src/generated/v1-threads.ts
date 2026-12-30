@@ -382,19 +382,16 @@ export function withQuery(path: string, query?: Record<string, string | number |
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 function threadOutputPath(path: string, id: string) {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 function t3Id(id: string, message = false) {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 function threadKey(id: string) {
   if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
@@ -496,5 +493,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("PATCH", V1_ROUTES.patchThreadsIdProfile.replace("{id}", threadKey(id))); },
     async postThreadsIdRestore<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", V1_ROUTES.postThreadsIdRestore.replace("{id}", threadKey(id))); },
+    async getWorkspaceFile<T>(request: Request<"GET", string, T>, path: string, root?: string) {
+      if (!path) throw new Error("Missing workspace path");
+      return request("GET", withQuery(V1_ROUTES.getWorkspaceFile, { path, root })); },
   };
 }

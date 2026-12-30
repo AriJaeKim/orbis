@@ -220,3 +220,15 @@ export type TurnSettlementResponse = {
   truncated: boolean;
   waiting_runtime_requests: Array<string>;
 };
+export type WorkspaceFileResponse = {
+  binary: boolean;
+  content: string;
+  mime: string | null;
+  ok: true;
+  path: string;
+  root: string;
+  schema_version: number;
+  size: number;
+  size_bytes: number;
+  truncated: boolean;
+};
