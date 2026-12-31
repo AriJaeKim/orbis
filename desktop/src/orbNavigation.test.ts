@@ -140,11 +140,11 @@ it("keeps Inbox and the original footer on desktop", () => {
 
 it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
   const { nav, mode, settings, newChat, doc, orb } = openMenu();
-  const orbis = nav.querySelector('[data-tab="constellation"]')!;
+  const tabs = Array.from(nav.querySelectorAll(".bottom-tab[data-tab]"));
   expect(orb.title).toContain("Mode, Settings, New Chat");
   const computed = applyStyles(doc, width, "fwGeminiDesignSystem");
   expect(computed(nav).gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))");
-  expect(computed(orbis).gridArea).toBe("1 / 3");
+  expect(tabs.map(tab => tab.getAttribute("data-tab"))).toEqual(["home", "chats", "work", "fleet", "usage"]);
   expect(computed(nav.querySelector("#fwNavPillClose")!).position).toBe("absolute");
   expect(computed(nav.querySelector("#fwNavPillClose")!).bottom).toBe("calc(100% + 8px)");
   const actions = [mode, settings, newChat];

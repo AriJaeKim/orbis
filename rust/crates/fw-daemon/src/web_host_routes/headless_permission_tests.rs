@@ -596,7 +596,7 @@ mod headless_permission_tests {
                             assert!(result.is_ok(), "{case}");
                             let args = fs::read_to_string(&argv).unwrap().replace(['"', '\\', '^'], "");
                             assert_eq!(
-                                args.contains("mcp_servers.tools.env_vars=[FW_PERMISSION_MODE,FW_MCP_TOOL_PROFILE]"),
+                                args.contains("mcp_servers.tools.env_vars=[FW_PERMISSION_MODE,FW_MCP_TOOL_PROFILE,TRACEPARENT,TRACESTATE]"),
                                 code.is_none(),
                                 "{case}: {args}"
                             );

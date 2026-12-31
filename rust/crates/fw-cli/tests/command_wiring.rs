@@ -5,7 +5,7 @@ fn cli() -> Command {
 #[test]
 fn documented_commands_reach_the_binary() {
     let top = cli().arg("--help").output().unwrap();
-    for name in ["backlog", "compact-output", "harness", "version", "update", "hooks"] {
+    for name in ["backlog", "compact-output", "harness", "version", "update", "hooks", "onboard"] {
         assert!(String::from_utf8_lossy(&top.stdout).contains(name));
         let out = cli().args([name, "--help"]).output().unwrap();
         assert!(
@@ -79,16 +79,19 @@ fn install_preview_backup_verify_and_repeat() {
         let bytes = fs::read(&file).unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(doc["other"], 123);
-        assert!(doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--module usage_hook"));
+        let handler = if client == "antigravity" {
+            assert!(doc.get("hooks").is_none());
+            &doc["fleet-watch:usage_hook"]["PreInvocation"][0]
+        } else {
+            &doc["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        };
+        assert!(handler["command"].as_str().unwrap().contains("--module usage_hook"));
         assert!(run(false).status.success());
         assert_eq!(fs::read(&file).unwrap(), bytes);
         let backups: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p != &file)
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bak"))
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), original);
@@ -101,6 +104,7 @@ fn install_preview_backup_verify_and_repeat() {
 
 mod hook_modes {
     use super::cli;
+    use fw_core::context_precedence::hook_command::{arguments, for_cmd};
     use serde_json::{json, Value};
     use std::{
         fs,
@@ -176,7 +180,7 @@ mod hook_modes {
         (
             "antigravity",
             ".gemini/config/hooks.json",
-            &["SessionStart", "PreInvocation", "UserPromptSubmit", "PreToolUse", "Stop"],
+            &["SessionStart", "PreInvocation", "PreToolUse", "Stop"],
         ),
     ];
 
@@ -248,6 +252,23 @@ mod hook_modes {
                 found.push(("statusLine".to_owned(), cmd.to_owned()));
             }
         }
+        if let Some(pack) = doc.get(format!("fleet-watch:{module}")) {
+            assert_eq!(pack["enabled"], true);
+            assert!(doc.get("hooks").is_none());
+            for (event, entries) in pack.as_object().unwrap() {
+                if event == "enabled" {
+                    continue;
+                }
+                assert_eq!(entries.as_array().unwrap().len(), 1);
+                let handler = if event == "PreToolUse" {
+                    assert_eq!(entries[0]["matcher"], "*");
+                    &entries[0]["hooks"][0]
+                } else {
+                    &entries[0]
+                };
+                found.push((event.clone(), handler["command"].as_str().unwrap().into()));
+            }
+        }
         for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
             for group in groups.as_array().unwrap() {
                 for entry in group["hooks"].as_array().unwrap() {
@@ -269,7 +290,7 @@ mod hook_modes {
                 "tool_name":"Bash","tool_input":tool}),
             "PostToolUse" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "tool_name":"Bash","tool_input":tool,"tool_response":{}}),
-            "UserPromptSubmit" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+            "UserPromptSubmit" | "PreInvocation" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "prompt":"summarise the release notes"}),
             "PreCompact" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "trigger":"auto","custom_instructions":null}),
@@ -282,13 +303,40 @@ mod hook_modes {
         }
     }
 
+    fn antigravity_event(event: &str, skill: &Path) -> Value {
+        let mut input = json!({
+            "hookEventName":event, "cwd":skill,
+            "conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
+            "rootConversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587",
+            "workspacePaths":[skill], "lastUserInput":"Fix the failing unit test"
+        });
+        if event == "PreToolUse" {
+            input["toolCall"] = json!({"id":"toolu_01","name":"run_command",
+                "args":{"CommandLine":DENY_PATTERN,"WaitMsBeforeAsync":5000}});
+            input["stepIdx"] = json!(19);
+        }
+        input
+    }
+
+    /// The form a client gets on this platform. windows_hook_command.rs runs the
+    /// Antigravity form through a real cmd.exe.
+    fn registered(client: &str, command: &str) -> String {
+        if cfg!(windows) && client == "antigravity" { for_cmd(command) } else { command.to_owned() }
+    }
+
     /// Run a registered `fw-hook-shim ... "<target>"` command with a fixture event.
     fn run_registered(command: &str, stdin: &Value, home: &Path) -> Output {
-        let rest = command.strip_prefix("fw-hook-shim ").unwrap();
-        let (flags, target) = rest.split_once(" \"").unwrap();
-        let mut child = Command::new(shim())
-            .args(flags.split_whitespace())
-            .arg(target.strip_suffix('"').unwrap())
+        let mut quoted = false;
+        let end = command.find(|c| {
+            quoted ^= c == '"';
+            c == ' ' && !quoted
+        });
+        let program = command[..end.unwrap()].replace('"', "");
+        let program = if program == "fw-hook-shim" { shim() } else { Path::new(&program) };
+        assert!(program.is_absolute());
+        let mut child = Command::new(program)
+            .env_remove("PATH")
+            .args(arguments(command).unwrap())
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
@@ -324,8 +372,10 @@ mod hook_modes {
     fn every_mode_registers_each_supported_event_and_its_command_runs() {
         let root = scratch("modes");
         for (client, rel, host_events) in CLIENTS {
-            let (home, skill) = (root.join(client), root.join(client).join("skill"));
-            fs::create_dir_all(&skill).unwrap();
+            let (home, skill) = (root.join(client), root.join(client).join("skill with spaces"));
+            fs::create_dir_all(skill.join("bin")).unwrap();
+            let installed = skill.join("bin").join(shim().file_name().unwrap());
+            fs::copy(shim(), &installed).unwrap();
             write_guard_config(&skill);
             let file = home.join(rel);
             for (module, events) in EXPECTED {
@@ -333,6 +383,12 @@ mod hook_modes {
                     module != NEEDS_POST_TOOL_USE || host_events.contains(&"PostToolUse");
                 let want: Vec<_> = events
                     .iter()
+                    .copied()
+                    .map(|e| if client == "antigravity" && e == "UserPromptSubmit" {
+                        "PreInvocation"
+                    } else {
+                        e
+                    })
                     .filter(|e| hosted && host_events.contains(e))
                     .collect();
                 let before = fs::read(&file).ok();
@@ -361,7 +417,7 @@ mod hook_modes {
                 let doc: Value = serde_json::from_slice(&bytes).unwrap();
                 let found = commands_for(&doc, module);
                 let mut got: Vec<_> = found.iter().map(|(e, _)| e.as_str()).collect();
-                let mut want_sorted: Vec<_> = want.iter().map(|e| **e).collect();
+                let mut want_sorted = want;
                 got.sort_unstable();
                 want_sorted.sort_unstable();
                 assert_eq!(got, want_sorted, "{client} {module}");
@@ -375,9 +431,11 @@ mod hook_modes {
                 };
                 let flag = if guard { "--config" } else { "--skill-dir" };
                 let expected = format!(
-                    "fw-hook-shim --module {module} {flag} \"{}\"",
+                    "\"{}\" --module {module} {flag} \"{}\"",
+                    installed.display(),
                     std::path::absolute(&target).unwrap().display()
                 );
+                let expected = registered(client, &expected);
                 assert!(found.iter().all(|(_, cmd)| *cmd == expected), "{found:?}");
                 let again = install(&home, &skill, client, module, false);
                 assert!(String::from_utf8_lossy(&again.stdout).starts_with("Already installed"));
@@ -387,8 +445,19 @@ mod hook_modes {
                     "{client} {module} not idempotent"
                 );
                 for (event, cmd) in &found {
-                    let out = run_registered(cmd, &event_fixture(event, &skill), &home);
+                    let input = if client == "antigravity" {
+                        antigravity_event(event, &skill)
+                    } else {
+                        event_fixture(event, &skill)
+                    };
+                    let out = run_registered(cmd, &input, &home);
                     assert!(out.status.success(), "{client} {module} {event}: {out:?}");
+                    if client == "antigravity" && module == "guard_commands" {
+                        let denied = decision(&out);
+                        assert_eq!(denied["decision"], "deny");
+                        assert!(denied["reason"].as_str().unwrap().contains("publish"));
+                        assert!(denied.get("hookSpecificOutput").is_none());
+                    }
                     if event != "statusLine" && !out.stdout.is_empty() {
                         serde_json::from_slice::<Value>(&out.stdout)
                             .unwrap_or_else(|e| panic!("{client} {module} {event}: {e} {out:?}"));
@@ -407,6 +476,171 @@ mod hook_modes {
                 .count();
             assert!(backups > 0, "{client}: no backups");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_migrates_only_our_legacy_groups_and_refuses_custom_packs() {
+        let home = scratch("agy-migrate");
+        let skill = home.join("skill");
+        fs::create_dir_all(&skill).unwrap();
+        let file = home.join(".gemini/config/hooks.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let module = "handoff_snapshot";
+        let cmd = format!("fw-hook-shim --module {module} --skill-dir \"{}\"", skill.display());
+        let old = json!({"type":"command", "name":"fw-handoff_snapshot", "command":cmd});
+        let user = json!({"type":"command", "command":"keep-me"});
+        let doc = json!({"hooks":{
+            "UserPromptSubmit":[{"hooks":[old]}], "SessionStart":[{"hooks":[old]}],
+            "Stop":[{"hooks":[old, user]}]
+        }, "local:mine":{"enabled":false, "Stop":[user]}});
+        fs::write(&file, doc.to_string()).unwrap();
+        let apply = || install(&home, &skill, "antigravity", module, false);
+        assert!(apply().status.success());
+        let mut actual: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual["hooks"], json!({"Stop":[{"hooks":[user]}]}));
+        assert_eq!(actual["local:mine"], doc["local:mine"]);
+        let pack = &mut actual["fleet-watch:handoff_snapshot"];
+        assert!(pack.get("UserPromptSubmit").is_none());
+        assert_eq!(pack["enabled"], true);
+        for event in ["PreInvocation", "SessionStart", "Stop"] {
+            assert!(pack[event][0]["command"].as_str().unwrap().contains("--module handoff_snapshot "));
+        }
+        pack["Stop"] = json!([user]);
+        fs::write(&file, actual.to_string()).unwrap();
+        assert!(!apply().status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), actual.to_string());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn reinstall_upgrades_moved_shims_but_keeps_arguments_and_user_commands() {
+        let home = scratch("moved-shim");
+        let skill = home.join("skill with spaces");
+        fs::create_dir_all(skill.join("bin")).unwrap();
+        let installed = skill.join("bin").join(shim().file_name().unwrap());
+        fs::copy(shim(), &installed).unwrap();
+        for (client, rel, module) in [
+            ("claude", ".claude/settings.json", "handoff_snapshot"),
+            ("claude", ".claude/settings.json", "usage_statusline"),
+            ("codex", ".codex/hooks.json", "guard_paths"),
+            ("antigravity", ".gemini/config/hooks.json", "guard_paths"),
+            ("antigravity", ".gemini/config/hooks.json", "handoff_snapshot"),
+        ] {
+            let apply = || install(&home, &skill, client, module, false);
+            assert!(apply().status.success());
+            let file = home.join(rel);
+            let expected = fs::read_to_string(&file).unwrap();
+            let program = registered(client, &format!("\"{}\"", installed.display()));
+            let program = serde_json::to_string(&program).unwrap();
+            let pattern = format!("{} --module {module}", &program[1..program.len() - 1]);
+            let old = expected.replace(&pattern, &format!(r#"\"/old bin/fw-hook-shim.exe\" --module {module}"#));
+            assert_ne!(old, expected);
+            fs::write(&file, old).unwrap();
+            assert!(apply().status.success());
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+            let custom = expected.replace(&pattern, &format!(r#"\"/old bin/other-tool\" --module {module}"#));
+            fs::write(&file, &custom).unwrap();
+            assert!(!apply().status.success());
+            assert_eq!(fs::read_to_string(&file).unwrap(), custom);
+            fs::write(&file, expected).unwrap();
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn relocating_a_guard_preserves_both_edit_and_write_matchers() {
+        let root = scratch("moved-guard-matchers");
+        let skill = std::path::absolute(root.join("skill")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        let apply = || install(&root, &skill, "claude", "guard_paths", false);
+        assert!(apply().status.success());
+        let file = root.join(".claude/settings.json");
+        let initial: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let (_, canonical) = commands_for(&initial, "guard_paths").pop().unwrap();
+        let old = format!(
+            r#""/old bin/fw-hook-shim.exe" --module guard_paths --config "{}""#,
+            skill.join(GUARD_CONFIG).display()
+        );
+        assert_ne!(old, canonical);
+        let handler = |command: &str, timeout| {
+            json!({"type":"command","command":command,"timeout":timeout})
+        };
+        let sibling = json!({"type":"command","command":"user-tool"});
+        let expected = json!([
+            {"matcher":"Edit","hooks":[handler(&canonical, 7), sibling]},
+            {"matcher":"Write","hooks":[handler(&canonical, 9)]}
+        ]);
+        for first in [&old, &canonical] {
+            settings(&root, &json!({"hooks":{"PreToolUse":[
+                {"matcher":"Edit","hooks":[handler(first, 7), sibling, handler(&old, 7)]},
+                {"matcher":"Write","hooks":[handler(&old, 9)]}
+            ]}}));
+            assert!(apply().status.success());
+            let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(doc["hooks"]["PreToolUse"], expected);
+            assert!(String::from_utf8_lossy(&apply().stdout).starts_with("Already installed"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registered_antigravity_guard_blocks_paths_and_both_mcp_forms() {
+        let root = scratch("native-safety");
+        let skill = root.join("skill");
+        fs::create_dir_all(skill.join("daemon")).unwrap();
+        fs::create_dir(skill.join("bin")).unwrap();
+        let installed = skill.join("bin").join(shim().file_name().unwrap());
+        fs::copy(shim(), &installed).unwrap();
+        write_guard_config(&skill);
+        let mut rules = json!({"rules":[
+            {"id":"delegation","enabled":true,"action":"block",
+             "matchTools":["mcp__T3-Code__delegate_task"],"patterns":["deny fixture"]},
+            {"id":"private","enabled":true,"action":"block",
+             "matchTools":["Edit"],"protectedPaths":["glob:**/.env*"]},
+            {"id":"warn","enabled":true,"action":"warn",
+             "matchTools":["Bash"],"patterns":["deploy"]}
+        ]});
+        fs::write(skill.join("daemon/pretool_rules.json"), rules.to_string()).unwrap();
+        assert!(install(&root, &skill, "antigravity", "guard_commands", false)
+            .status
+            .success());
+        let path = root.join(".gemini/config/hooks.json");
+        let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let (_, cmd) = commands_for(&doc, "guard_commands").pop().unwrap();
+        assert!(cmd.starts_with(&registered("antigravity", &format!("\"{}\" ", installed.display()))));
+        let mut event = antigravity_event("PreToolUse", &skill);
+        let check = |event: &Value, rule: &str| {
+            let reply = decision(&run_registered(&cmd, event, &root));
+            assert_eq!(reply["decision"], "deny", "{reply}");
+            assert!(reply.get("hookSpecificOutput").is_none());
+            let reason = reply["reason"].as_str().unwrap();
+            assert!(reason.contains(rule), "{reason}");
+            reason.to_owned()
+        };
+        assert!(check(&event, "publish").contains("Guard warning: warn"));
+        event["toolCall"] = json!({"name":"edit_file","args":{
+            "Path":"/workspace/.env","Target":"old","Replacement":"new"
+        }});
+        check(&event, "private");
+        let args = json!({"title":"deny fixture"});
+        let eager = json!({"name":"mcp_t3-code_delegate_task","args":args});
+        let lazy = json!({"name":"call_mcp_tool","args":{
+            "ServerName":"t3-code","ToolName":"delegate_task","Arguments":args
+        }});
+        for call in [&eager, &lazy] {
+            event["toolCall"] = call.clone();
+            check(&event, "delegation");
+        }
+        rules["rules"][0]["matchTools"] = json!(["MCP_T3-Code_Delegate_Task"]);
+        fs::write(skill.join("daemon/pretool_rules.json"), rules.to_string()).unwrap();
+        for call in [eager, lazy] {
+            event["toolCall"] = call;
+            check(&event, "delegation");
+        }
+        event["toolCall"]["args"]["ServerName"] = json!("other");
+        let reply = decision(&run_registered(&cmd, &event, &root));
+        assert_eq!(reply["decision"], "allow", "{reply}");
         fs::remove_dir_all(root).unwrap();
     }
 

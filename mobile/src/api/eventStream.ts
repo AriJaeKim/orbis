@@ -1,0 +1,83 @@
+import { V1_ROUTES } from '../generated/v1-client';
+import type { Connection } from './connection';
+import { DaemonError, type DaemonFetch } from './daemonClient';
+import { InvalidDaemonResponse } from './contracts';
+
+export type Frame = { event: string; id: string | null; data: string };
+const MAX_FRAME_CHARS = 256 * 1024;
+const CURSOR = /^[a-zA-Z0-9_-]{1,128}-[0-9]{1,20}$/;
+const IDLE_MS = 90_000;
+
+function parse(frame: string): Frame | null {
+  let id = null;
+  let event = 'message';
+  const data: string[] = [];
+  for (const line of frame.split(/\r?\n/)) {
+    const colon = line.indexOf(':');
+    if (colon < 1) continue;
+    const field = line.slice(0, colon);
+    const value = line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'event') event = value;
+    if (field === 'data') data.push(value);
+    if (field === 'id') {
+      if (!CURSOR.test(value)) throw new InvalidDaemonResponse();
+      id = value;
+    }
+  }
+  return data.length ? { id, event, data: data.join('\n') } : null;
+}
+
+export async function streamOnce(
+  connection: Connection, transport: DaemonFetch, cursor: string | null, signal: AbortSignal,
+  connected: () => Promise<void>, consume: (frame: Frame) => Promise<void>,
+) {
+  const headers: Record<string, string> = {
+    Authorization: 'Bearer ' + connection.token, Accept: 'text/event-stream',
+  };
+  if (cursor && CURSOR.test(cursor)) headers['Last-Event-ID'] = cursor;
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  if (signal.aborted) return;
+  signal.addEventListener('abort', stop);
+  let timer = setTimeout(stop, IDLE_MS);
+  try {
+    const response = await transport(connection.serverUrl + V1_ROUTES.getEventsStream, {
+      method: 'GET', headers, signal: controller.signal, credentials: 'omit', redirect: 'error',
+    });
+    clearTimeout(timer);
+    if (!response.ok) throw new DaemonError('Unable to open the event stream.', response.status);
+    if (!response.body || response.headers?.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
+      throw new InvalidDaemonResponse();
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      // Subscribe before taking the snapshot to avoid losing concurrent changes.
+      await connected();
+      while (!controller.signal.aborted) {
+        timer = setTimeout(stop, IDLE_MS);
+        const { value, done } = await reader.read();
+        clearTimeout(timer);
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary;
+        while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+          if (boundary.index > MAX_FRAME_CHARS) throw new InvalidDaemonResponse();
+          const frame = parse(buffer.slice(0, boundary.index));
+          buffer = buffer.slice(boundary.index + boundary[0].length);
+          if (controller.signal.aborted) return;
+          if (frame) await consume(frame);
+        }
+        if (buffer.length > MAX_FRAME_CHARS) throw new InvalidDaemonResponse();
+      }
+    } finally {
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    }
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+    controller.abort();
+  }
+}

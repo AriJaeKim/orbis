@@ -1,5 +1,4 @@
     try {
-    liveRenderFp.snapshot = snapFp;
     window.liveData = data;
     state.providers = applySavedProviderCustomization(buildLiveProviders(data));
     state.inboxItems = buildLiveInbox(data);
@@ -217,6 +216,7 @@
       renderDefaultFleetHubLive(data);
     }
     updateLiveHeaderStatus();
+    liveRenderFp.snapshot = snapFp;
     } finally {
       restorePollUiState(uiSnap);
     }
@@ -226,12 +226,12 @@
     const epoch = globalThis.fwOssOnboarding?.generation ?? 0;
     if (liveInFlight && liveInFlight.epoch === epoch && !force) return;
     if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()
-        && isSlowNetworkConnection() && Date.now() - liveLastFetchOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
+        && isSlowNetworkConnection() && Date.now() - liveLastOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
     const request = { epoch };
     liveInFlight = request;
     const reqEpoch = window.__fwLivePollEpoch;
     const fetchStartedAt = Date.now();
-    const btn = $("liveRefreshBtn");
+    const btn = force && $("liveRefreshBtn");
     if (btn) btn.classList.add("is-loading");
     try {
       if (force) fwPanelReadsInvalidate(window.fwLivePath);
@@ -242,11 +242,10 @@
         return;
       }
       liveLastDurationMs = Date.now() - fetchStartedAt;
-      liveLastFetchOkMs = Date.now();
+      liveLastOkMs = Date.now();
       liveConsecutiveErrors = 0;
       window.__fwTailscaleOffline = false;
       if (isPollResponseStale(reqEpoch, !!force)) {
-        liveLastOkMs = Date.now();
         liveFetchErr = null;
         liveUsingCachedSnapshot = false;
         liveLiveSyncedOnce = true;
@@ -261,11 +260,11 @@
       liveUsingCachedSnapshot = false;
       liveLiveSyncedOnce = true;
       liveCachedSavedAtMs = 0;
-      liveLastOkMs = Date.now();
       liveFetchErr = null;
       saveLiveSnapshotCache(data);
+      let changed = true;
       try {
-        hydrateFromLive(data, { force: !!force || wasCached });
+        changed = hydrateFromLive(data, { force: !!force || wasCached }) !== false;
       } catch (hydrateErr) {
         if (typeof console !== "undefined" && console.error) {
           console.error("hydrateFromLive error:", hydrateErr);
@@ -273,11 +272,14 @@
         updateLiveHeaderStatus();
       }
       window.__fwTailscaleOffline = false;
-      try {
-        window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
-      } catch (_) {}
-      if (typeof window.__fwRefreshSidebarWorkers === "function") {
-        try { window.__fwRefreshSidebarWorkers(); } catch (_) {}
+      if (changed) {
+        try {
+          window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
+        } catch (_) {}
+        try { window.__fwRefreshSidebarWorkers?.(); } catch (_) {}
+      } else {
+        // Delivery retries must continue even when there is nothing new to paint.
+        try { window.__fwFlushOfflinePrompts?.(); } catch (_) {}
       }
       if (typeof window.__fwPollPendingSecrets === "function") {
         try { window.__fwPollPendingSecrets(); } catch (_) {}

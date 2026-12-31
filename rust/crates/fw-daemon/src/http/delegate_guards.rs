@@ -9,6 +9,23 @@ use crate::{
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
+pub(super) fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
+    let mut requirements = required.to_vec();
+    for cap in &mut requirements {
+        if matches!(cap.as_str(), "provider:gemini" | "provider:antigravity") {
+            *cap = "provider:agy".into();
+        }
+    }
+    let capability = format!("provider:{provider}");
+    if !requirements.contains(&capability) {
+        requirements.push(capability);
+    }
+    if !crate::workload_balancer::valid_capabilities(&requirements) {
+        return Err(error(400, "invalid_delegate_placement"));
+    }
+    Ok(requirements)
+}
+
 // Keep the role check and balancer on the same peer observation.
 struct Eligible(Vec<FleetPeer>);
 impl FleetPeersBackend for Eligible {
@@ -53,6 +70,32 @@ impl LaunchGateDenial {
             Self::HostGuard(reason) => error(503, reason),
         }
     }
+}
+
+/// Explicit workers need the same saved caps as automatic candidates.
+/// Without an injected store, read the session's own persisted settings.
+pub(super) fn placement_settings(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    requires_routing: bool,
+) -> Result<crate::toggles::ToggleState, Response> {
+    let session_store;
+    let store = match store {
+        Some(store) => store,
+        None => {
+            let threads = svc.thread_store();
+            let threads = threads.lock().map_err(|_| error(503, "threads_unavailable"))?;
+            session_store = crate::toggles::ToggleStore::new(threads.state_dir());
+            &session_store
+        }
+    };
+    store.load().map_err(|_| {
+        if requires_routing {
+            error(503, "auto_routing_unavailable")
+        } else {
+            error(503, "engine_settings_unavailable")
+        }
+    })
 }
 
 // Hold through the service's reservation so concurrent placements cannot take the last slot twice.
@@ -277,7 +320,7 @@ pub(super) fn admit_placement(
 }
 
 #[cfg(test)]
-pub(super) fn healthy() -> LiveServices {
+pub(crate) fn healthy() -> LiveServices {
     sample(Some(20.), Some(200.), Some(0))
 }
 #[cfg(test)]

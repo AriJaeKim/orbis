@@ -9,5 +9,5 @@ disallowed-methods = [
     "std::fs::OpenOptions::open",
     "rusqlite::Connection::open",
     "rusqlite::Connection::open_with_flags",
-    "fw_daemon::storage::atomic",
+    "fw_core::daemon_fs::atomic",
 ]

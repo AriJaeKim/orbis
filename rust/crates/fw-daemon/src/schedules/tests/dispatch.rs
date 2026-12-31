@@ -14,6 +14,7 @@ impl ScheduleDispatcher for ScriptedDispatcher {
             .unwrap()
             .push((run.name.clone(), run.run_number));
         match run.name.as_str() {
+            "clock-lost" => Err(CONSOLE_BUSY.into()),
             "fails" => Err("provider\nunreachable".into()),
             "panics" => panic!("scripted dispatcher panic"),
             "quiet" => Ok(String::new()),
@@ -489,20 +490,72 @@ fn schedule_console_busy_deadline_survives_retries_and_ram_deferral() {
     let mut req = interval_req("busy", 3600);
     req.execution_mode = ExecutionMode::Console;
     let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Busy));
+    let clock = service.test_admission_clock();
     let record = service.store().create(req, 1).unwrap();
     service.request_run(&record.id, 2).unwrap();
     assert_eq!(service.tick(3).deferred_busy, 1);
-    // The first refusal is stamped with real elapsed time, so read it back.
-    let since = *service.lock_retries().busy_since.values().next().unwrap();
-    let timeout_ms = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-    assert_eq!(service.tick(since + timeout_ms / 2).deferred_busy, 1);
+    let timeout_ms = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64;
+    // A forward step cannot expire the run. A rollback cannot postpone retries.
+    assert_eq!(service.tick(1_000_000).deferred_busy, 1);
+    clock.advance(timeout_ms / 2);
+    assert_eq!(service.tick(4).deferred_busy, 1);
     let service = service.with_ram_probe(Arc::new(|| Some(99.0)));
-    assert_eq!(service.tick(since + timeout_ms - 1).failed, 0);
-    assert_eq!(service.tick(since + timeout_ms).failed, 1);
+    clock.advance(timeout_ms / 2 - 1);
+    assert_eq!(service.tick(5).deferred_ram, 1);
+    clock.advance(1);
+    assert_eq!(service.tick(5).failed, 1);
     assert_eq!(service.pending_runs(), 0);
     let record = service.store().get(&record.id).unwrap().unwrap();
     assert_eq!(record.run_history[0].status, OccurrenceStatus::Failed);
     assert!(record.last_outcome.unwrap().contains("timed out"));
+}
+
+#[test]
+fn admission_fails_closed_if_the_boot_clock_is_lost() {
+    let dispatcher = Arc::new(ScriptedDispatcher::default());
+    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatcher.clone()));
+    let clock = service.test_admission_clock();
+    let mut request = interval_req("clock-lost", 3600);
+    request.execution_mode = ExecutionMode::Console;
+    let record = service.store().create(request, 1).unwrap();
+    service.request_run(&record.id, 2).unwrap();
+    assert_eq!(service.tick(3).deferred_busy, 1);
+    clock.reboot();
+    assert_eq!(service.tick(4).failed, 1);
+    assert_eq!(dispatcher.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn manual_wait_and_shutdown_remember_a_lost_boot_clock_until_settlement() {
+    use std::sync::atomic::AtomicBool;
+
+    for shutdown in [false, true] {
+        let dispatcher = Arc::new(ScriptedDispatcher::default());
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatcher.clone()));
+        let clock = service.test_admission_clock();
+        let mut request = interval_req("clock-lost", 3600);
+        request.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(request, 1).unwrap();
+        service.request_manual_run(&record.id, 2).unwrap();
+        service.request_manual_run(&record.id, 3).unwrap();
+        assert_eq!(service.drain_manual(4).deferred_busy, 2);
+
+        // Both admissions started at 1,000 ms. Only the wait sees the clock fail.
+        clock.reboot();
+        if shutdown {
+            assert!(service.has_ready_manual_work(5));
+        } else {
+            service.wait_for_manual_work(&AtomicBool::new(false));
+        }
+        clock.advance(1_001);
+        assert_eq!(service.drain_manual(6).failed, 2);
+        assert_eq!(dispatcher.seen.lock().unwrap().len(), 2);
+        assert_eq!(service.pending_runs(), 0);
+        assert_eq!(
+            outcome_of(&service, &record.id).as_deref(),
+            Some("error: timed out waiting for console admission")
+        );
+    }
 }
 
 #[test]
@@ -536,4 +589,77 @@ fn scheduler_worker_recovers_manual_run_drained_before_tick_panic() {
     let row = service.store().get(&record.id).unwrap().unwrap();
     assert_eq!(row.run_count, 1);
     assert!(row.last_outcome.unwrap().contains("interrupted"));
+}
+
+#[test]
+fn schedule_busy_console_retry_keeps_its_failover_reservation() {
+    #[derive(Default)]
+    struct BusyOnce(Mutex<Vec<(String, i64)>>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            let mut tries = self.0.lock().unwrap();
+            tries.push((run.schedule_id.clone(), run.scheduled_for_ms));
+            if tries.len() == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
+        }
+    }
+    // The second case restarts the daemon in between, which must not send the prompt twice.
+    for restarted in [false, true] {
+        let dispatcher = Arc::new(BusyOnce::default());
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Arc::clone(&dispatcher)));
+        let (a, _b) = crate::failover_leases::tests::pair();
+        assert!(service.failover.set(a.clone()).is_ok());
+        let mut req = interval_req("busy", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+        assert_eq!(service.tick(3).deferred_busy, 1);
+        assert_eq!(service.lock_retries().lease_reserved.len(), 1);
+        if restarted {
+            service.lock_retries().lease_reserved.clear();
+        }
+        let report = service.tick(4);
+        assert_eq!((report.succeeded, report.failed), if restarted { (0, 1) } else { (1, 0) });
+        let tries = dispatcher.0.lock().unwrap().clone();
+        assert_eq!(tries.len(), if restarted { 1 } else { 2 });
+        assert!(a.reserve_launch("schedules", &tries[0].0, tries[0].1).is_err(), "the stamp stays used");
+        assert!(service.lock_retries().lease_reserved.is_empty());
+    }
+}
+
+#[test]
+fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between() {
+    struct BusyOnce(Mutex<usize>);
+    impl ScheduleDispatcher for BusyOnce {
+        fn dispatch(&self, _: &DueScheduleRun) -> Result<String, String> {
+            let mut tries = self.0.lock().unwrap();
+            *tries += 1;
+            if *tries == 1 { Err(CONSOLE_BUSY.into()) } else { Ok("done".into()) }
+        }
+    }
+    use crate::failover_leases::tests::{alone, has_claim, join, transfer};
+    for transferred in [false, true] {
+        let dispatch = Arc::new(BusyOnce(Mutex::new(0)));
+        let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatch.clone()));
+        let a = alone();
+        assert!(service.failover.set(a.clone()).is_ok());
+        let mut req = interval_req("busy", 3600);
+        req.execution_mode = ExecutionMode::Console;
+        let record = service.store().create(req, 1).unwrap();
+        service.request_run(&record.id, 2).unwrap();
+        assert_eq!(service.tick(3).deferred_busy, 1);
+        assert!(service.lock_retries().lease_reserved.is_empty());
+        let b = join(&a);
+        let claimed = |b: &_| has_claim(b, "schedules", &record.id);
+        assert!(!claimed(&a) && !claimed(&b), "standalone admission records no claim");
+        if transferred {
+            transfer(&a, &b);
+            let stamp = service.lock_retries().waiting[0].run.scheduled_for_ms;
+            b.reserve_launch("schedules", &record.id, stamp).unwrap();
+            transfer(&b, &a);
+        }
+        let report = service.tick(4);
+        assert_eq!((report.succeeded, report.failed), if transferred { (0, 1) } else { (1, 0) });
+        assert_eq!(*dispatch.0.lock().unwrap(), if transferred { 1 } else { 2 });
+        assert!(claimed(&a) && claimed(&b));
+    }
 }

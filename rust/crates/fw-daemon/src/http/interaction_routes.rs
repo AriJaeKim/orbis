@@ -11,6 +11,7 @@ pub(super) fn respond(
     clarify_backend: Option<&Arc<dyn crate::clarify::ClarifyBackend>>,
     now: DateTime<Utc>,
 ) -> Option<Response> {
+    let web_host = web_host.map(|config| config as &dyn crate::uploads::UploadConfig);
     Some(match res {
         Resource::Attachments | Resource::Transcribe => crate::attachments_routes::respond(
             res == Resource::Transcribe,
@@ -35,7 +36,11 @@ pub(super) fn respond(
         Resource::PreviewHtmlValidate => {
             crate::preview_routes::respond_html_validate(head.query, head.body)
         }
-        Resource::PreviewStatus | Resource::PreviewOpen | Resource::PreviewScreenshot => {
+        Resource::PreviewStatus
+        | Resource::PreviewOpen
+        | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch => {
             let ephemeral;
             let store = match preview_sessions {
                 Some(store) => store,
@@ -57,6 +62,12 @@ pub(super) fn respond(
                     effective_daemon_dir,
                     now,
                 ),
+                Resource::PreviewSnapshot => {
+                    crate::preview_routes::respond_snapshot(head.query, head.body, store)
+                }
+                Resource::PreviewFetch => {
+                    crate::preview_routes::respond_fetch(head.query, head.body)
+                }
                 _ => unreachable!(),
             }
         }

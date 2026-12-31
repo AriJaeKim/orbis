@@ -4,8 +4,9 @@ import inbox from "../web/assets/runtime_approvals.js";
 const { bindInbox, createOpenRequests } = inbox;
 
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; }
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.dataset = {}; }
   set innerHTML(_) { throw Error("Unsafe rendering"); }
+  setAttribute() {}
   addEventListener(event, handler) { this[event] = handler; }
   appendChild(child) { this.children.push(child); }
   replaceChildren(...children) { this.children = children; }
@@ -21,15 +22,25 @@ class Element {
 const item = { id: "apr-1", revision: "r1", kind: "clarification",
   summary: "<img onerror=bad>", state: "waiting_for_input", thread_id: "thread",
   run_id: "run", prompt_id: "prompt", action_sha256: "a".repeat(64) };
+const T3_ID = "t3r-" + "c".repeat(48);
+const t3Card = {
+  id: T3_ID, revision: "rev-1", action_sha256: "d".repeat(64),
+  thread_id: "thr-9", run_id: "run-9", project_id: "proj-1",
+  requested_by: "t3", requested_at: "2026-12-30T00:00:00Z", state: "pending",
+  body: { kind: "approval", title: "Deploy check", action: "exec", target: "cmd", scope: "ws", effect: "run", allowed: ["accept", "decline"] },
+};
 
-function setup(t, respond) {
+function setup(t, respond, approvalsRespond = () => Response.json({ ok: true, pending: [] })) {
   const panel = new Element(), refresh = new Element(), list = new Element(), status = {};
-  globalThis.document = { createElement: tag => new Element(tag) };
+  globalThis.document = { createElement: tag => new Element(tag), getElementById: () => null, querySelector: () => null };
   t.after(() => { delete globalThis.document; });
   const calls = [];
+  let nativeCalls = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "/v1/approvals") return approvalsRespond(init);
     calls.push([url, init]);
-    return respond(calls.length, init);
+    nativeCalls++;
+    return respond(nativeCalls, init);
   });
   const count = { hidden: true };
   const bound = bindInbox(panel, refresh, status, list, count);
@@ -125,6 +136,27 @@ test("failed decision and reordered refresh keep raw drafts bound to their own r
   assert.deepEqual(list.querySelectorAll("textarea").map(f => f.value), ["", "", ""]);
 });
 
+test("a retried decision keeps its attempt ID until the daemon confirms it", async t => {
+  let fail = true;
+  const { refresh, list, calls } = setup(t, (_, init) => {
+    if (init.method === "POST" && fail) throw Error("offline");
+    return Response.json({ ok: true, requests: [item] });
+  });
+  await refresh.click();
+  const decide = async (text) => {
+    list.querySelectorAll("textarea")[0].value = text;
+    await list.querySelectorAll("button").find(b => b.textContent === "Approve").click();
+    return JSON.parse(calls.filter(([, init]) => init.method === "POST").at(-1)[1].body).attemptId;
+  };
+  const first = await decide("go");
+  assert.equal(await decide("go"), first);
+  const changed = await decide("go now");
+  assert.notEqual(changed, first);
+  fail = false;
+  assert.equal(await decide("go"), first);
+  assert.notEqual(await decide("go"), first, "a confirmed attempt is not reused");
+});
+
 test("failed reload keeps drafts editable and blocks stale actions until refresh", async t => {
   let requests = [item];
   const { refresh, list, calls, status } = setup(t, n => {
@@ -165,15 +197,14 @@ test("stream references update the badge, and reload only an open panel that is 
   await bound.sync(refs([item]));
   assert.deepEqual([calls.length, ids(list)], [1, 1]);
   await bound.sync(refs([item]));
-  // A truncated list left requests out, so a panel that shows only the listed ones is behind.
   const more = { ...item, id: "apr-2" };
   requests = [item, more];
   await bound.sync(refs([item], { truncated: true }));
   assert.deepEqual([calls.length, ids(list), count.textContent], [2, 2, "2"]);
   await bound.sync(refs([item], { truncated: true }));
-  assert.deepEqual([calls.length, count.textContent], [2, "1+"], "a panel that shows more than the truncated list is current");
+  assert.deepEqual([calls.length, count.textContent], [2, "1+"]);
   await bound.sync({ status: "unavailable", truncated: false, items: [] });
-  assert.deepEqual([calls.length, ids(list), count.textContent], [2, 2, "1+"], "an unreadable inbox changes nothing");
+  assert.deepEqual([calls.length, ids(list), count.textContent], [2, 2, "1+"]);
   requests = [{ ...item, revision: "r2" }];
   await bound.sync(refs(requests));
   assert.equal(calls.length, 3);
@@ -205,11 +236,11 @@ test("a stream change never interrupts typing or a decision in flight", async t 
   await new Promise(resolve => setImmediate(resolve));
   const third = { ...item, id: "apr-3" };
   await bound.sync(refs([other, third]));
-  assert.equal(calls.length, 3, "the decision is still in flight");
+  assert.equal(calls.length, 3);
   requests = [other];
   release();
   await decision;
-  assert.equal(calls.length, 4, "the reload after a decision covers the change, without a loop");
+  assert.equal(calls.length, 4);
 });
 
 test("open secret prompts are polled while open and once more after they close", () => {
@@ -235,10 +266,8 @@ test("truncated prefix shift reloads an open panel even when shown already conta
   panel.open = true;
   await bound.sync(refs([item, two], { truncated: true }));
   assert.deepEqual([calls.length, ids(list)], [1, 3]);
-  // Identical truncated prefix does not reload.
   await bound.sync(refs([item, two], { truncated: true }));
   assert.equal(calls.length, 1);
-  // apr-1 closed elsewhere, shifting the truncated prefix to [apr-2, apr-3], both already in shown.
   requests = [two, three];
   await bound.sync(refs([two, three], { truncated: true }));
   assert.deepEqual([calls.length, ids(list)], [2, 2]);
@@ -254,16 +283,166 @@ test("reconcile recovers after a failed update when the stream reconnects with t
   await bound.sync(refs([item]));
   assert.equal(calls.length, 1);
   assert.ok(list.querySelectorAll("button").every(button => !button.disabled));
-  // Manual refresh fails while panel stays open: current becomes false and buttons lock.
   fail = true;
   await refresh.click();
   assert.equal(calls.length, 2);
   assert.match(status.textContent, /unavailable/);
   assert.ok(list.querySelectorAll("button").every(button => button.disabled));
-  // SSE reconnects with the same items: reconcile must reload and recover automatically.
   fail = false;
   await bound.sync(refs([item]));
   assert.equal(calls.length, 3);
   assert.equal(status.textContent, "1 pending");
   assert.ok(list.querySelectorAll("button").every(button => !button.disabled));
+});
+
+test("T3 section renders below native rows with distinct N+ and N+? badges and survives 503", async t => {
+  let t3Resp = () => Response.json({ ok: true, pending: [], t3: { status: "ok", truncated: true, items: [t3Card] } });
+  let lastInit = null;
+  const { refresh, list, count, status } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [item] }),
+    (init) => { lastInit = init; return t3Resp(); },
+  );
+  await refresh.click();
+  assert.equal(lastInit.credentials, "same-origin");
+  assert.equal(lastInit.cache, "no-store");
+  assert.equal(lastInit.redirect, "error");
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[1].className, "fw-t3-approvals-section");
+  assert.equal(count.textContent, "2+");
+  assert.equal(count.hidden, false);
+
+  // needs_enrollment -> N+? badge (no fake 0) and enrollment banner
+  t3Resp = () => Response.json({ ok: true, pending: [], t3: { status: "needs_enrollment", truncated: false, items: [] } });
+  await refresh.click();
+  assert.equal(count.textContent, "1+?");
+  assert.equal(count.hidden, false);
+
+  // 503 on /v1/approvals -> native apr-* stays functional with 1+? badge
+  t3Resp = () => Response.json({ ok: false, error: { code: "t3_unavailable" } }, { status: 503 });
+  await refresh.click();
+  assert.equal(count.textContent, "1+?");
+  assert.equal(list.children[0].tag, "article");
+  assert.match(status.textContent, /1 pending/);
+});
+
+test("needs_enrollment with zero native rows shows ? badge instead of fake 0", async t => {
+  const { refresh, count, status } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [] }),
+    () => Response.json({ ok: true, pending: [], t3: { status: "needs_enrollment", truncated: false, items: [] } }),
+  );
+  await refresh.click();
+  assert.equal(count.textContent, "?");
+  assert.equal(count.hidden, false);
+  assert.match(status.textContent, /Confirm ownership/);
+});
+
+test("T3 module import failure does not break native approvals and shows unavailable status", async t => {
+  const panel = new Element(), refresh = new Element(), list = new Element(), status = {};
+  globalThis.document = { createElement: tag => new Element(tag), getElementById: () => null, querySelector: () => null };
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([url, init]);
+    return Response.json({ ok: true, requests: calls.length === 1 ? [item] : [] });
+  });
+  const count = { hidden: true };
+  bindInbox(panel, refresh, status, list, count, { t3Import: () => Promise.reject(new Error("404")) });
+  await refresh.click();
+  assert.equal(count.textContent, "1+?");
+  assert.equal(count.hidden, false);
+  const approveBtn = list.children[0].querySelectorAll("button").find(b => b.textContent === "Approve");
+  await approveBtn.click();
+  assert.equal(calls[1][0], "/v1/approvals/apr-1/decide");
+});
+
+test("T3 fetch network error and 401 show ? unavailable instead of fake 0", async t => {
+  for (const responder of [
+    () => Promise.reject(new Error("network down")),
+    () => Response.json({ ok: false, error: { code: "owner_session_required" } }, { status: 401 }),
+  ]) {
+    const { refresh, count } = setup(t, () => Response.json({ ok: true, requests: [] }), responder);
+    await refresh.click();
+    assert.equal(count.textContent, "?");
+    assert.equal(count.hidden, false);
+  }
+});
+
+test("T3 polling and badge update on boot even while inbox panel is closed", async t => {
+  const { count, bound } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [] }),
+    () => Response.json({ ok: true, pending: [], t3: { status: "ok", truncated: true, items: [t3Card] } }),
+  );
+  await new Promise(resolve => setTimeout(resolve, 25));
+  bound.stopPolling();
+  assert.equal(count.textContent, "1+");
+  assert.equal(count.hidden, false);
+  assert.ok(bound.getT3Controller());
+});
+
+test("pending native secrets render with Enter secret and Cancel buttons calling __fwOpenSecretModal", async t => {
+  const opened = [], cancelled = [];
+  globalThis.__fwGetPendingSecrets = () => [{ request_id: "sec-7", label: "Deploy Key", hint: "Paste PEM", delivery: "file" }];
+  globalThis.__fwOpenSecretModal = (id) => { opened.push(id); return true; };
+  globalThis.__fwCancelSecretPrompt = async (id) => { cancelled.push(id); return { ok: true }; };
+  t.after(() => {
+    delete globalThis.__fwGetPendingSecrets;
+    delete globalThis.__fwOpenSecretModal;
+    delete globalThis.__fwCancelSecretPrompt;
+  });
+  const { refresh, list, count } = setup(t, () => Response.json({ ok: true, requests: [] }));
+  await refresh.click();
+  assert.equal(count.textContent, "1");
+  const btns = list.querySelectorAll("button");
+  btns.find(b => b.textContent === "Enter secret").click();
+  await btns.find(b => b.textContent === "Cancel").click();
+  assert.deepEqual(opened, ["sec-7"]);
+  assert.deepEqual(cancelled, ["sec-7"]);
+});
+
+test("inbox T3 container is attached before setSection so inline edits sync immediately and across unchanged polls", async t => {
+  const t3Payload = { status: "ok", truncated: false, items: [t3Card] };
+  const { refresh, list, bound } = setup(
+    t,
+    () => Response.json({ ok: true, requests: [] }),
+    () => Response.json({ ok: true, pending: [], t3: t3Payload }),
+  );
+  // Simulate real DOM isConnected: newly created nodes start detached until replaceChildren attaches them to a connected list.
+  const origCreate = document.createElement;
+  document.createElement = (tag) => {
+    const node = origCreate(tag);
+    node.isConnected = false;
+    return node;
+  };
+  list.isConnected = true;
+  const origReplace = list.replaceChildren.bind(list);
+  list.replaceChildren = (...children) => {
+    for (const prev of list.children) prev.isConnected = false;
+    for (const next of children) next.isConnected = true;
+    origReplace(...children);
+  };
+
+  await refresh.click();
+  const ctrl = bound.getT3Controller();
+  assert.ok(ctrl);
+  const inboxSection = list.children.find(c => c.className === "fw-t3-approvals-section");
+  assert.equal(inboxSection?.isConnected, true);
+
+  const inlineBox = document.createElement("div");
+  inlineBox.isConnected = true;
+  ctrl.renderInto(inlineBox, { threadId: t3Card.thread_id, targetDoc: document, surface: "inline" });
+
+  const inlineFb = inlineBox.querySelectorAll("textarea")[0];
+  const inboxFb = inboxSection.querySelectorAll("textarea")[0];
+  assert.ok(inlineFb && inboxFb);
+
+  inlineFb.value = "inline draft before poll";
+  inlineFb.input();
+  assert.equal(inboxFb.value, "inline draft before poll");
+
+  // Unchanged poll must preserve the synced inbox value.
+  ctrl.setSection(t3Payload);
+  assert.equal(inboxSection.querySelectorAll("textarea")[0].value, "inline draft before poll");
 });

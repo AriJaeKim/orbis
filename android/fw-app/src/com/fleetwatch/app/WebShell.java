@@ -189,6 +189,7 @@ final class WebShell {
     private final Object lock = new Object();
     private Manifest packed;
     private boolean packedRead;
+    private boolean disposed;
     private long navigation;
     private Snapshot snapshot;
 
@@ -197,6 +198,14 @@ final class WebShell {
         this.cookies = cookies;
         this.transport = transport;
         this.syncTimeoutMs = syncTimeoutMs;
+    }
+
+    /** Retire this view before teardown. A late HEAD must not update the shared cookie jar. */
+    void dispose() {
+        synchronized (lock) {
+            disposed = true;
+            snapshot = null;
+        }
     }
 
     /** Runs on a WebView background thread. Null means WebView must use the network. */
@@ -210,6 +219,7 @@ final class WebShell {
         if (request.mainFrame) {
             long id;
             synchronized (lock) {
+                if (disposed) return null;
                 id = ++navigation;
                 snapshot = null;
             }
@@ -280,7 +290,7 @@ final class WebShell {
             Snapshot fresh = new Snapshot(server, served, replayable(head, served, local));
             synchronized (lock) {
                 // A newer navigation, perhaps to another server, owns the state now.
-                if (id != navigation) return null;
+                if (disposed || id != navigation) return null;
                 // The page and its first /v1 requests need the session cookie.
                 for (String value : head.all("Set-Cookie")) cookies.set(entry, value);
                 snapshot = fresh;

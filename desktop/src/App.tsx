@@ -1,4 +1,6 @@
+import { shareSnapshot } from "./pollSnapshot";
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   api, OFFLINE, importAndReloadLicense, importedLicenseSnapshot, isLiveTauri, isOfflineError, keepSamePanels, loadReleasePanels,
   type LiveReleasePanels, type ReleasePanelsInput, type TokenEconomicsPayload,
@@ -9,8 +11,13 @@ import {
   CACHED_SNAPSHOT_REASON, computeSnapshotAgeLabel, describeCatchingUpStatus, loadCachedSnapshot, saveCachedSnapshot,
 } from "./cachedSnapshot";
 import { CollapsibleCard, GUIDE_CARD_ID, GuideBanner } from "./CollapsibleCard";
-import { AddProviderModal } from "./components/add-provider";
-import { NewProjectModal, type CreatedProjectPayload } from "./components/project-create";
+import { DaemonRecoveryCard } from "./components/DaemonRecoveryCard";
+import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
+import { HomeCockpit, loadHomeCockpitSignals, type HomeCardActionTarget, type HomeCockpitSignals } from "./components/home";
+import type { OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
+import type { FleetSettingsSectionId } from "./settings/FleetSettingsView";
+import { restoreModalFocus } from "./modalFocus";
+import type { CreatedProjectPayload } from "./components/project-create";
 import { firstProjectPayload } from "./components/onboarding/readinessModel";
 import {
   PUBLIC_BRAND_TITLE,
@@ -18,16 +25,16 @@ import {
   formatPriorityLabel,
   isDefaultUiMode,
 } from "./releaseUx";
-import { BURN_MODE_MODELS_CARD_ID, BurnModeModelsCard } from "./components/burn-mode-models";
-import { COLAB_CONTROLS_CARD_ID, ColabControlsCard } from "./components/colab-controls";
+import { BURN_MODE_MODELS_CARD_ID } from "./components/burn-mode-models/burnModeModelsModel";
+import { COLAB_CONTROLS_CARD_ID } from "./components/colab-controls/colabControlsApi";
 import { CommandPalette, useCommandPaletteShortcut, type CommandPaletteAction } from "./components/CommandPalette";
-import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
+import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag/dynamicRagModel";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
 import { KeepAlive } from "./KeepAlive";
 import { persistEnvelopeToDaemon, useOnboardingDaemonSync } from "./onboardingSync";
-import { useIdlePreload } from "./useIdlePreload";
+import { intentProps, isPageHidden, startVisibleInterval, usePageHidden } from "./useIdlePreload";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
 import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
@@ -43,7 +50,7 @@ import {
 } from "./daemonApi";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
 import {
-  AUTH_LABEL, BURN_LABEL, BURN_POLICIES, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
+  AUTH_LABEL, BURN_LABEL, HEALTH_LABEL, LICENSE_LABEL, PACE_LABEL,
   UNAVAILABLE, UNKNOWN, barWidth, countdown, errorCode, errorText, millions, paceOf, pct, reasonText,
 } from "./format";
 import { ModeSwitcher } from "./ModeSwitcher";
@@ -78,7 +85,6 @@ import {
 import { buildSubagentInspectorTree, countWorkingSubagents } from "./components/subagentTreeAdapter";
 import { isChildLinkId } from "./threadChildLinks";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
-import { ProvidersPacing } from "./ProvidersPacingPanel";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
 import { useFullDelegate } from "./useFullDelegate";
 import { changePacing } from "./providersPacing";
@@ -101,30 +107,27 @@ import {
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
   SubagentInspectorDrawer, preloadSubagents, T3ThreadTranscript,
-  PanelWorkbench, IDLE_PRELOADS, preloadView,
+  PanelWorkbench, preloadView,
+  AddProviderModal, NewProjectModal, preloadNewProject, BurnModeModelsCard, ColabControlsCard, ProvidersPacing,
+  FleetSettingsView, SafetySettingsView,
 } from "./lazyPanels";
+import { LinkHost } from "./components/LinkHost";
 import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
-import { FleetSettingsView } from "./settings/FleetSettingsView";
 import { ProvidersSettingsSection } from "./settings/ProvidersSettingsSection";
-import { SafetySettingsView } from "./settings/SafetySettingsView";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
-export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
+import {
+  DESTINATIONS, LEGACY_VIEWS, ROUTE_KEYWORDS, HomeActivity, ProjectScope, ScopedProject, SectionLinks, WorkInbox, destinationOf,
+  rememberRoute, resolveRoute, restoreRoute, sectionOf, type Route, type Section,
+} from "./routeRegistry";
+export type View = Route;
 
 export { refreshLoadedThreadPage, type ThreadPageWindowState, type CompletionPageRefresh } from "./workspaceSnapshots";
-export const VIEWS: { id: View; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "providers", label: "Timeline" },
-  { id: "graph", label: "Orbit" },
-  { id: "flowchart", label: "Flowchart" },
-  { id: "diagnostics", label: "Safety" },
-  { id: "updates", label: "Fleet" },
-  { id: "schedules", label: "Schedules" },
-  { id: "panels", label: "Panels" },
-];
+export const VIEWS = DESTINATIONS;
 export { importedLicenseSnapshot, type ReleasePanelsInput, type TokenEconomicsPayload } from "./api";
 /// How often the countdowns re-render.
 const TICK_MS = 30_000;
+const HOME_COCKPIT_AUX_TTL_MS = 15_000;
 /// The polite live region that carries the data-source reason.
 const SOURCE_REASON_ID = "data-source-reason";
 /// Source badge text when the source was live but the connection runtime says the data is not fresh now.
@@ -133,6 +136,8 @@ export const NOT_LIVE_SOURCE_LABEL = "Not live";
 export const NOT_LIVE_SNAPSHOT_TEXT = "Daemon data";
 /// Window events that wake the connection runtime (it probes a connected link instead of reconnecting blindly).
 const WAKE_EVENTS: readonly ("focus" | "online")[] = ["focus", "online"];
+/// Raised by the Tauri shell after it stores an allowlisted `orbis://view/<name>` link.
+const DEEP_LINK_EVENT = "orbis:deep-link";
 
 /// Live command state: demo fallback is populated ONLY when truly offline (!isTauri()).
 /// Live Tauri errors preserve previously loaded live data without clobbering it with demo metrics.
@@ -150,19 +155,14 @@ export function applyLoadResult<T>(
   offlineEnv: boolean,
 ): LoadState<T> {
   if (result.status === "fulfilled") {
-    // Native and browser reads both return JSON. Preserve identity on reconnect,
-    // but still clear old errors and let the runtime update receipt timestamps.
-    const same = previous && previous.offline === null && previous.data !== null
-      && (previous.data === result.value || JSON.stringify(previous.data) === JSON.stringify(result.value));
-    if (same && previous.error === null && previous.errorCode === null) return previous;
-    return { data: same ? previous.data : result.value, offline: null, error: null, errorCode: null };
+    return shareSnapshot(previous, { data: result.value, offline: null, error: null, errorCode: null })!;
   }
   const err = result.reason;
   if (offlineEnv && isOfflineError(err)) {
     return { data: fallback(), offline: errorText(err), error: null, errorCode: null };
   }
   const preservedLive = previous !== null && previous.offline === null && previous.data !== null ? previous.data : null;
-  return { data: preservedLive, offline: null, error: errorText(err), errorCode: errorCode(err) };
+  return shareSnapshot(previous, { data: preservedLive, offline: null, error: errorText(err), errorCode: errorCode(err) })!;
 }
 
 export async function loadResource<T>(
@@ -175,25 +175,35 @@ export async function loadResource<T>(
   return applyLoadResult(settled, previous, fallback, offlineEnv);
 }
 
-/// Use useLayoutEffect in browser/WebView2 (so `inert` clears before child useEffect restores focus)
+/// Use useLayoutEffect in browser/WebView2 (so the shell captures focus before modal effects run)
 /// while avoiding React SSR warnings in renderToStaticMarkup unit tests.
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function App(
-  { onSendPrompt, promptEntries = [], initialView = "overview", releasePanels = {} }: {
+  { onSendPrompt, promptEntries = [], initialView, releasePanels = {} }: {
     onSendPrompt?: SendPromptHandler;
     promptEntries?: readonly StreamEntry[];
     initialView?: View;
     releasePanels?: ReleasePanelsInput;
   } = {},
 ) {
-  const [view, setView] = useState<View>(initialView);
+  const [start] = useState(() => initialView ?? restoreRoute());
+  const [view, setView] = useState<Section>(() => sectionOf(start));
+  const [projectId, setProjectId] = useState("");
+  const [delegatesReady, setDelegatesReady] = useState(false);
   // Panels the host leaves out come from the daemon. A pasted license shows as unverified until the daemon has
   // persisted it and been re-read; the host's snapshot wins when given.
   const [importedLicense, setImportedLicense] = useState<LicenseSnapshot | null>(null);
   const [livePanels, setLivePanels] = useState<LiveReleasePanels>({});
+  const homeRequest = useRef<Promise<HomeCockpitSignals> | null>(null);
+  const [homeSignals, setHomeSignals] = useState<HomeCockpitSignals | null>(null);
+  const [panelNav, setPanelNav] = useState<{ panelId?: string; seq: number }>({ seq: 0 });
+  const [fleetSectionNav, setFleetSectionNav] = useState<{ section: FleetSettingsSectionId; seq: number }>({ section: "all", seq: 0 });
   const licenseSnapshot = releasePanels.license ?? importedLicense ?? livePanels.license ?? null;
-  const [prompter, setPrompter] = useState(PROMPTER_CLOSED);
+  const [prompter, setPrompter] = useState(() => start === "chats" ? openPrompter() : PROMPTER_CLOSED);
+  const destination = prompter.open ? "chats" : destinationOf(view);
+  // eslint-disable-next-line no-restricted-syntax -- persist navigation from tabs, native links and chat actions.
+  useEffect(() => { rememberRoute(prompter.open ? "chats" : view); }, [prompter.open, view]);
   const [threadsOpen, setThreadsOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
@@ -247,9 +257,8 @@ export function App(
   useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
-  // Keep the modal mounted after its first open so it can restore focus on close.
-  const [onboardingOpen, setOnboardingOpen] = useState<boolean | null>(() =>
-    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null) ? true : null,
+  const [onboardingOpen, setOnboardingOpen] = useState(() =>
+    shouldShowOnboarding(loadOnboardingState(), getBrowserStorage() !== null),
   );
   const [minimized, setMinimized] = useState<Record<string, boolean>>(() => loadMinimizedMap());
   const [guideDismissed, setGuideDismissed] = useState<boolean>(() => loadGuideDismissed());
@@ -279,6 +288,7 @@ export function App(
 
   const modeSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const shellBgRef = useRef<HTMLDivElement | null>(null);
+  const modalOpener = useRef<HTMLElement | null>(null);
 
   const handleSelectMode = useCallback((nextMode: ExperienceMode) => { setMode(nextMode); saveMode(nextMode); }, []);
 
@@ -308,17 +318,41 @@ export function App(
     setOnboardingOpen(false);
   }, []);
 
+  const modalOpen = onboardingOpen || addProviderOpen || newProjectOpen;
+  const shellInert = modalOpen || cmdkOpen;
   useIsomorphicLayoutEffect(() => {
-    const el = shellBgRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-    if (el) {
-      el.inert = Boolean(onboardingOpen) || cmdkOpen || addProviderOpen || newProjectOpen;
+    const shell = shellBgRef.current;
+    if (!shell) return;
+    if (shellInert) {
+      const opener = document.activeElement;
+      // The Mode menu item disappears when selected. Its trigger remains in the shell.
+      modalOpener.current = opener instanceof HTMLElement && shell.contains(opener) ? opener : modeSwitcherBtnRef.current;
     }
-  }, [onboardingOpen, cmdkOpen, addProviderOpen, newProjectOpen]);
+    shell.inert = shellInert;
+    if (!shellInert && modalOpener.current) {
+      restoreModalFocus(modalOpener.current, modeSwitcherBtnRef.current);
+      modalOpener.current = null;
+    }
+  }, [shellInert]);
+
+  // Returning from a palette command also fires onFocus on the original tab or menu item.
+  const onViewIntent = (id: View) => {
+    if (modalOpener.current) return;
+    if (id === "chats") preloadPrompter();
+    else if (id === "work") preloadNewProject();
+    else {
+      preloadView(sectionOf(id));
+      if (id === "fleet") preloadView("graph");
+    }
+  };
+  const onNewProjectIntent = useCallback(() => {
+    if (!modalOpener.current) preloadNewProject();
+  }, []);
 
   const toggleCommandPalette = useCallback(() => {
-    if (addProviderOpen || newProjectOpen) return;
+    if (modalOpen) return;
     setCmdkOpen((open) => !open);
-  }, [addProviderOpen, newProjectOpen]);
+  }, [modalOpen]);
   useCommandPaletteShortcut(toggleCommandPalette);
 
   const describeCreatedProject = useCallback((project: CreatedProjectPayload) =>
@@ -407,7 +441,8 @@ export function App(
       else if (outcome === null) connection.current.cancel();
       else if (outcome.ok) connection.current.deliver(outcome.dataAsOfMs);
       else connection.current.fail(outcome.kind);
-      setConn(connection.current.snapshot());
+      const nextConnection = connection.current.snapshot();
+      setConn(prev => shareSnapshot(prev, nextConnection));
       rearmRetry();
     }
     const completedAtMs = Date.now();
@@ -420,7 +455,7 @@ export function App(
       }
     }
     setSnap((prev) => applyLoadResult(dashRes, prev, () => demoSnapshot(), offlineEnv));
-    setSource((prev) => sourceFromResult(sourcedRes, prev, offlineEnv));
+    setSource((prev) => shareSnapshot(prev, sourceFromResult(sourcedRes, prev, offlineEnv)));
     setProviders((prev) => applyLoadResult(provRes, prev, () => DEMO_PROVIDERS, offlineEnv));
     if (readRevision === pacingRevision.current) {
       setPacing((prev) => offlineEnv && prev?.offline
@@ -436,7 +471,8 @@ export function App(
   /// Keep exactly one retry timer, armed from the runtime's pending retry (if any). Touches refs only.
   function rearmRetry() {
     if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
-    const delay = connection.current.retryDelayMs();
+    // No retry is armed while hidden; showing the window runs a cycle that arms it again.
+    const delay = isPageHidden() ? null : connection.current.retryDelayMs();
     retryTimer.current = delay === null ? null : window.setTimeout(() => void runCycle("retry_timer"), delay);
   }
 
@@ -460,17 +496,23 @@ export function App(
   }, [refresh]);
   useEffect(() => {
     if (!isLiveTauri() && !isBrowserHostedOrigin()) return undefined;
-    const refreshTimer = window.setInterval(
-      () => void runCycle("periodic"), connection.current.config.staleThresholdMs / 2,
+    // The visibility handler below already refreshes on return, so the interval does not tick on resume.
+    const stopRefreshTimer = startVisibleInterval(
+      () => void runCycle("periodic"), connection.current.config.staleThresholdMs / 2, false,
     );
-    const handlers = WAKE_EVENTS.map((name) => [name, () => void runCycle(name)] as const);
+    const handlers = WAKE_EVENTS.map((name) => [name, () => { if (!isPageHidden()) void runCycle(name); }] as const);
     handlers.forEach(([name, h]) => window.addEventListener(name, h));
     const onVisibility = () => {
+      if (isPageHidden()) {
+        if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+        return;
+      }
       if (document.visibilityState === "visible") void runCycle("focus");
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.clearInterval(refreshTimer);
+      stopRefreshTimer();
       document.removeEventListener("visibilitychange", onVisibility);
       handlers.forEach(([name, h]) => window.removeEventListener(name, h));
       if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
@@ -478,12 +520,7 @@ export function App(
     };
   }, [runCycle]);
   const connStatus = conn === null ? null : connectionStatus(conn, now, connection.current.config);
-  useEffect(() => {
-    const tick = () => { if (document.visibilityState !== "hidden") setNow(Date.now()); };
-    const id = window.setInterval(tick, TICK_MS);
-    document.addEventListener("visibilitychange", tick);
-    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", tick); };
-  }, []);
+  useEffect(() => startVisibleInterval(() => setNow(Date.now()), TICK_MS), []);
   useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
     if (!isLiveTauri()) return undefined;
     let current = true;
@@ -491,20 +528,43 @@ export function App(
     return () => { current = false; };
   }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
-  useIdlePreload(IDLE_PRELOADS);
   const live = prompterLive(source, connStatus);
   useOnboardingDaemonSync(live, onboardingOpen, setOnboarding);
+  useEffect(() => { // Refresh read-only Home cockpit signals on the shell's visible clock when Home is active.
+    if (!live || view !== "overview" || prompter.open) {
+      if (!live) {
+        homeRequest.current = null;
+        setHomeSignals(null);
+      }
+      return undefined;
+    }
+    if (homeSignals?.fetchedAtMs != null && now - homeSignals.fetchedAtMs < HOME_COCKPIT_AUX_TTL_MS) return;
+    // A poll can rerun this effect before the previous request settles.
+    if (homeRequest.current) return;
+    const request = loadHomeCockpitSignals({
+      live,
+      isTauri: isLiveTauri(),
+      isBrowserDaemon: isBrowserDaemonActive(),
+    });
+    homeRequest.current = request;
+    void request.then((next) => {
+      if (mounted.current && homeRequest.current === request) setHomeSignals(next);
+    }).finally(() => {
+      if (homeRequest.current === request) homeRequest.current = null;
+    });
+  }, [live, view, prompter.open, now, homeSignals]);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
-  const visited = useRef({ prompter: false, workbench: false });
+  const visited = useRef({ prompter: false, workbench: false, subagents: false });
   const composer = useRef({ live, open: prompter.open, generation: 0 });
   useLayoutEffect(() => {
+    visited.current.subagents ||= subagentsOpen;
     visited.current.prompter ||= prompter.open;
     visited.current.workbench ||= view === "panels";
     const previous = composer.current;
     const stale = previous.live !== live || (previous.open && !prompter.open);
     composer.current = { live, open: prompter.open, generation: previous.generation + Number(stale) };
-  }, [live, prompter.open, view]);
+  }, [live, prompter.open, view, subagentsOpen]);
   const canSetPacing = isLiveTauri() || live || Boolean(pacing?.offline);
   useEffect(() => { if (live) void rehydrateSavedLists(); }, [live, rehydrateSavedLists]);
   const defaultProvider = DEFAULT_THREAD_PROVIDER;
@@ -559,8 +619,14 @@ export function App(
     void requestLatest.current?.();
   }, [live, workspace.selectedThreadId, snapshotRevision]);
 
+  // A hidden page holds no event stream; the stream resumes from the last event id when it is shown. It stays
+  // open while a reply is still arriving: a local send in flight (follow-ups queue only behind one) or the
+  // selected thread streaming.
+  const replying = Boolean(workspace.localPromptCount
+    || (workspace.selectedThreadId && workspace.streamingMessages[workspace.selectedThreadId]));
+  const streamPaused = usePageHidden() && !replying;
   useEffect(() => {
-    if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live) return undefined;
+    if ((!isLiveTauri() && !isBrowserDaemonActive()) || !live || streamPaused) return undefined;
     let disposed = false;
     const active = () => !disposed;
     const refreshThreads = coalesceSnapshots(async () => {
@@ -585,6 +651,7 @@ export function App(
         if (disposed) return;
         setWorkspace(prev => hydrateDaemonDelegatesSnapshot(prev, delegates, seq));
         setDelegateError(null);
+        setDelegatesReady(true);
       } catch (err) {
         if (!disposed) setDelegateError(formatDaemonError(err, "Unable to load delegates."));
       }
@@ -641,7 +708,7 @@ export function App(
       deltas.flush();
       delegateDetails.dispose();
     };
-  }, [live]);
+  }, [live, streamPaused]);
 
   const handleSelectThread = useCallback((threadId: string) => {
     const { threads, delegates } = workspaceRef.current;
@@ -988,68 +1055,54 @@ export function App(
   };
 
   const selectView = (id: View) => {
-    const next = selectViewClosingPrompter(prompter, id);
+    navigationIntentRef.current++;
+    if (id === "chats") { setPrompter(openPrompter()); return; }
+    const next = selectViewClosingPrompter(prompter, sectionOf(id));
     setPrompter(next.prompter);
     setView(next.view);
   };
+  const handleHomeNavigate = (target: HomeCardActionTarget) => {
+    if (target === "subagents") { setSubagentsOpen(true); return; }
+    if (target === "chats") { selectView("chats"); return; }
+    if (target === "fleet") { setFleetSectionNav((prev) => ({ section: "all", seq: prev.seq + 1 })); selectView("updates"); return; }
+    if (target === "peers") { setFleetSectionNav((prev) => ({ section: "fleet", seq: prev.seq + 1 })); selectView("updates"); return; }
+    if (target === "usage") { selectView("providers"); return; }
+    if (target === "backlog") { setPanelNav((prev) => ({ panelId: "queue-bookmarks", seq: prev.seq + 1 })); selectView("panels"); return; }
+    if (target === "approvals") { setPanelNav((prev) => ({ panelId: "approval-inbox", seq: prev.seq + 1 })); selectView("panels"); return; }
+    if (target === "schedules") { selectView("schedules"); return; }
+    if (target === "settings") { selectView("panels"); return; }
+    if (target === "doctor") { selectView("diagnostics"); return; }
+    if (target === "flowchart") { selectView("flowchart"); return; }
+    selectView("work");
+  };
+  const selectViewRef = useRef(selectView);
+  selectViewRef.current = selectView;
+  useEffect(() => {
+    if (!isLiveTauri()) return undefined;
+    const openLinkedView = async () => {
+      try {
+        // Rust only hands out names from its allowlist; an unknown one is still ignored here.
+        const name = await invoke<string | null>("take_deep_link");
+        const target = resolveRoute(name);
+        if (!target) return;
+        onViewIntent(target);
+        selectViewRef.current(target);
+      } catch {
+        // An older shell has no deep-link command; the current view stays.
+      }
+    };
+    const onLink = () => void openLinkedView();
+    onLink();
+    window.addEventListener(DEEP_LINK_EVENT, onLink);
+    return () => window.removeEventListener(DEEP_LINK_EVENT, onLink);
+  }, []);
 
   const commandPaletteActions: CommandPaletteAction[] = [
-    {
-      id: "view-overview",
-      category: "View",
-      label: "Switch to Overview",
-      keywords: ["overview", "home", "dashboard", "telemetry"],
-      shortcut: "1",
-      onSelect: () => selectView("overview"),
-    },
-    {
-      id: "view-providers",
-      category: "View",
-      label: "Switch to Projects & Timeline",
-      keywords: ["projects", "timeline", "providers", "pacing"],
-      shortcut: "2",
-      onSelect: () => selectView("providers"),
-    },
-    {
-      id: "view-graph",
-      category: "View",
-      label: "Switch to Fleet Graph (Orbit)",
-      keywords: ["fleet", "orbit", "graph", "topology"],
-      shortcut: "3",
-      onSelect: () => selectView("graph"),
-    },
-    {
-      id: "view-flowchart",
-      category: "View",
-      label: "Switch to Flowchart",
-      keywords: ["flowchart", "orbis", "dependencies"],
-      shortcut: "4",
-      onSelect: () => selectView("flowchart"),
-    },
-    {
-      id: "view-diagnostics",
-      category: "View",
-      label: "Switch to Safety & Diagnostics",
-      keywords: ["safety", "diagnostics", "license", "hooks"],
-      shortcut: "5",
-      onSelect: () => selectView("diagnostics"),
-    },
-    {
-      id: "view-updates",
-      category: "View",
-      label: "Switch to Fleet & Mesh",
-      keywords: ["fleet", "updates", "mesh", "tailscale"],
-      shortcut: "6",
-      onSelect: () => selectView("updates"),
-    },
-    {
-      id: "view-schedules",
-      category: "View",
-      label: "Switch to Schedules",
-      keywords: ["schedules", "cron", "tasks", "autopilot"],
-      shortcut: "7",
-      onSelect: () => selectView("schedules"),
-    },
+    ...[...DESTINATIONS, ...LEGACY_VIEWS].map(({ id, label }) => ({
+      id: "view-" + id, category: "View" as const, label: "Switch to " + label,
+      keywords: [id, ...(ROUTE_KEYWORDS[id] ?? [])],
+      onSelect: () => selectView(id),
+    })).filter(action => action.id !== "view-overview"),
     {
       id: "action-new-project",
       category: "Action",
@@ -1149,10 +1202,10 @@ export function App(
 
   return (
     <div className="shell" data-mode={mode} style={themeCssVars}>
-      <div className="shell-main" ref={shellBgRef} aria-hidden={(onboardingOpen || cmdkOpen || addProviderOpen || newProjectOpen) || undefined}>
+      <div className="shell-main" ref={shellBgRef} aria-hidden={shellInert || undefined}>
         <nav className="nav" aria-label={PUBLIC_BRAND_TITLE}>
           <div className="brand"><span className="mark" aria-hidden />{PUBLIC_BRAND_TITLE}</div>
-          <NavTabs tabs={VIEWS} active={view} onSelect={selectView} onIntent={preloadView} label="Sections" orientation="horizontal" />
+          <NavTabs tabs={VIEWS} active={destination} onSelect={selectView} onIntent={onViewIntent} label="Sections" orientation="horizontal" />
           <div className="nav-actions">
             <button
               type="button"
@@ -1192,21 +1245,11 @@ export function App(
                 </span>
               )}
             </button>
-            <button
-              type="button"
-              className="nav-item prompter-open"
-              aria-pressed={prompter.open}
-              onMouseEnter={preloadPrompter}
-              onFocus={preloadPrompter}
-              onClick={() => setPrompter(togglePrompter)}
-            >
-              {PROMPTER_LABEL}
-            </button>
             <ModeSwitcher
               mode={mode}
               onSelectMode={handleSelectMode}
               onOpenOnboarding={() => setOnboardingOpen(true)}
-              onOnboardingIntent={preloadOnboarding}
+              onOnboardingIntent={() => { if (!modalOpener.current) preloadOnboarding(); }}
               triggerRef={modeSwitcherBtnRef}
             />
           </div>
@@ -1218,22 +1261,26 @@ export function App(
         )}
         {threadsOpen && !prompter.open && (
           <div className="content threads-host" role="region" aria-label="Threads drawer">
-            <Suspense fallback={null}>
-              <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
-            </Suspense>
+            <PanelErrorBoundary name="Threads">
+              <Suspense fallback={null}>
+                <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
+              </Suspense>
+            </PanelErrorBoundary>
           </div>
         )}
         {(prompter.open || visited.current.prompter) && (
-          <div className="content prompter-host" role="region" aria-label={PROMPTER_LABEL}
+          <div className="content prompter-host" role="tabpanel" id={panelId("chats")} aria-labelledby={tabId("chats")}
             hidden={!prompter.open} style={prompter.open ? undefined : { display: "none" }}>
             <div style={{ display: "flex", gap: "12px", height: "100%", minHeight: 0 }}>
               {prompter.open && threadsOpen && (
-                <Suspense fallback={null}>
-                  <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
-                </Suspense>
+                <PanelErrorBoundary name="Threads">
+                  <Suspense fallback={null}>
+                    <ThreadsWorkspaceDrawer {...threadsDrawerProps} />
+                  </Suspense>
+                </PanelErrorBoundary>
               )}
               <div style={{ flex: 1, minWidth: 0 }}>
-                <SkipWhileHidden active={prompter.open}><Suspense fallback={null}>
+                <PanelErrorBoundary name={PROMPTER_LABEL}><SkipWhileHidden active={prompter.open}><Suspense fallback={null}>
                   <OrchestratorPage
                     syncDelegation={live}
                     routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
@@ -1244,7 +1291,7 @@ export function App(
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
                     executionStage={activeExecutionStage}
-                    disableEscape={!prompter.open || Boolean(onboardingOpen) || subagentsOpen || cmdkOpen || addProviderOpen || newProjectOpen}
+                    disableEscape={!prompter.open || shellInert || subagentsOpen}
                     onBack={() => setPrompter(closePrompter())}
                     sideChats={threadsOpen ? undefined : sideChatItems}
                     activeSideChatId={selectedThreadId}
@@ -1268,14 +1315,21 @@ export function App(
                       {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
                     </button>
                   )}
-                </Suspense></SkipWhileHidden>
+                </Suspense></SkipWhileHidden></PanelErrorBoundary>
               </div>
             </div>
           </div>
         )}
-        <main className="content" id={panelId(view)} hidden={prompter.open} role="tabpanel" aria-labelledby={tabId(view)} tabIndex={0}>
+        <main className="content" id={panelId(destinationOf(view))} hidden={prompter.open} role="tabpanel" aria-labelledby={tabId(destinationOf(view))} tabIndex={0}>
+          {isLiveTauri() && connStatus !== null && connStatus.transport !== "connected" && (
+            <DaemonRecoveryCard onStarted={() => void refresh()} />
+          )}
+          <SectionLinks section={view} select={selectView} />
           {view === "overview" && (
-            <Overview
+            <PanelErrorBoundary name="Home"><Overview
+              activity={<HomeActivity live={live && !prompter.open && !streamPaused} now={now}
+                running={delegatesReady && !delegateError ? workingSubagentsCount : null}
+                onProject={id => { setProjectId(id); selectView("work"); }} />}
               snap={snap}
               providers={providers?.data ?? null}
               now={now}
@@ -1291,15 +1345,20 @@ export function App(
               onRestoreGuide={handleRestoreGuide}
               tokenEconomics={releasePanels.tokenEconomics ?? livePanels.tokenEconomics ?? null}
               cachedSnapshotAtMs={cachedSnapshotAtMs}
-              onNewProject={() => setNewProjectOpen(true)}
               projectNotice={projectNotice}
               onDismissProjectNotice={() => setProjectNotice(null)}
-              createdProjects={createdProjects}
-              onOpenProject={handleSelectThread}
-            />
+              live={live}
+              homeSignals={live ? homeSignals : null}
+              runningWorkers={delegatesReady && !delegateError ? workingSubagentsCount : null}
+              totalDelegates={delegatesReady && !delegateError ? delegateList.length : null}
+              orbisSnapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
+              onHomeNavigate={handleHomeNavigate}
+            /></PanelErrorBoundary>
           )}
-          <KeepAlive active={view === "providers" && !prompter.open}>
-            <div className="stack">
+          {view === "work" && (
+            <PanelErrorBoundary name="Work"><div className="stack">
+              <h1>Work</h1>
+              <ProjectScope projects={createdProjects} value={projectId} onChange={setProjectId} />
               <div className="np-cta-row">
                 <button
                   type="button"
@@ -1307,22 +1366,46 @@ export function App(
                   data-testid="new-project-btn"
                   data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
                   onClick={() => setNewProjectOpen(true)}
+                  {...intentProps(onNewProjectIntent)}
                 >
                   + New Project
                 </button>
               </div>
-              <ProjectThreads projects={createdProjects} mode={mode} onOpen={handleSelectThread} />
-              <Suspense fallback={null}><TimelinePanel snapshot={snap?.data} nowMs={now} swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }} /></Suspense>
+              {projectNotice && <div role="status">{projectNotice}</div>}
+              <ProjectThreads projects={createdProjects.filter(p => !projectId || p.id === projectId)}
+                mode={mode} onOpen={handleSelectThread} showGoal />
+              {projectId && createdProjects.some(p => p.id === projectId) && (
+                <ScopedProject key={projectId} id={projectId} live={live && !prompter.open && !streamPaused}
+                  threads={Object.values(workspace.threads)} onOpen={handleSelectThread} />
+              )}
+              {projectId && !createdProjects.some(p => p.id === projectId) && <p role="status">Project unavailable</p>}
+              <Suspense fallback={<p role="status">Loading work…</p>}><WorkInbox /></Suspense>
+            </div></PanelErrorBoundary>
+          )}
+          <KeepAlive active={view === "providers" && !prompter.open}>
+            <PanelErrorBoundary name="Usage"><div className="stack">
+              <Suspense fallback={null}>
+                <TimelinePanel
+                  snapshot={snap?.data}
+                  maximizeUsage={{ connected: connStatus?.live === true }}
+                  nowMs={now}
+                  swimlanes={{ lanes: buildDelegateSwimlanes(delegateList, now) }}
+                />
+              </Suspense>
               <ProvidersSettingsSection
                 pacingCard={
-                  <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
-                                   actionError={pacingError} onSetMode={canSetPacing ? setPacingMode : undefined} onRefresh={refresh} />
+                  <Suspense fallback={null}>
+                    <ProvidersPacing loaded={pacing} meters={snap?.data?.meters ?? null} busy={busy} pendingId={pendingId}
+                                     actionError={pacingError} onSetMode={canSetPacing ? setPacingMode : undefined} onRefresh={refresh} />
+                  </Suspense>
                 }
                 burnModeCard={
-                  <BurnModeModelsCard
-                    minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
-                    onToggleMinimize={handleToggleMinimize}
-                  />
+                  <Suspense fallback={null}>
+                    <BurnModeModelsCard
+                      minimized={Boolean(minimized[BURN_MODE_MODELS_CARD_ID])}
+                      onToggleMinimize={handleToggleMinimize}
+                    />
+                  </Suspense>
                 }
                 detectedProvidersCard={<StableProviders loaded={providers} />}
                 savedProvidersCount={savedProviders.length}
@@ -1330,83 +1413,103 @@ export function App(
                 onAddProvider={() => setAddProviderOpen(true)}
                 onDismissProviderNotice={() => setSavedProviderNotice(null)}
                 colabCard={
-                  <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
+                  <Suspense fallback={null}>
+                    <ColabControlsCard minimized={Boolean(minimized[COLAB_CONTROLS_CARD_ID])} onToggleMinimize={handleToggleMinimize} />
+                  </Suspense>
                 }
               />
-            </div>
+            </div></PanelErrorBoundary>
           </KeepAlive>
           {view === "graph" && (
-            <Suspense fallback={null}>
-              <FleetGraphPanel snap={snap} source={source} />
-            </Suspense>
+            <PanelErrorBoundary name="Orbit">
+              <Suspense fallback={null}>
+                <StableFleetGraph snap={snap} source={source} />
+              </Suspense>
+            </PanelErrorBoundary>
           )}
           <KeepAlive active={view === "schedules" && !prompter.open} deps={[]}>
-            <Suspense fallback={null}>
-              <ScheduledTasksPanel client={scheduleClient} />
-              <ImprovementLoops />
-            </Suspense>
+            <PanelErrorBoundary name="Schedules">
+              <Suspense fallback={null}>
+                <ScheduledTasksPanel client={scheduleClient} />
+                <ImprovementLoops />
+              </Suspense>
+            </PanelErrorBoundary>
           </KeepAlive>
           {(view === "panels" || visited.current.workbench) && (
-            <Suspense fallback={null}>
-              <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
-                <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
-                  visible={view === "panels" && !prompter.open} />
-              </WorkbenchChatContext.Provider>
-            </Suspense>
+            <PanelErrorBoundary name="Panels">
+              <Suspense fallback={null}>
+                <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
+                  <PanelWorkbench sourceKind={source?.kind ?? null} live={connStatus?.live === true}
+                    visible={view === "panels" && !prompter.open}
+                    requestedPanel={{ id: panelNav.panelId, seq: panelNav.seq }} />
+                </WorkbenchChatContext.Provider>
+              </Suspense>
+            </PanelErrorBoundary>
           )}
           {view === "flowchart" && (
-            <Suspense fallback={null}>
-              <OrbisFlowchartView
-                snapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
-                isDemo={Boolean(releasePanels.orbisSnapshot) && source?.kind === "demo"}
-                dependencyNodes={releasePanels.orbisDependencies}
-              />
-            </Suspense>
+            <PanelErrorBoundary name="Flowchart">
+              <Suspense fallback={null}>
+                <OrbisFlowchartView
+                  snapshot={releasePanels.orbisSnapshot ?? livePanels.orbisSnapshot ?? null}
+                  isDemo={Boolean(releasePanels.orbisSnapshot) && source?.kind === "demo"}
+                  dependencyNodes={releasePanels.orbisDependencies}
+                />
+              </Suspense>
+            </PanelErrorBoundary>
           )}
           <KeepAlive active={view === "diagnostics" && !prompter.open}
             deps={[licenseSnapshot, Math.floor(now / 60_000), onboarding.proEnvelope, minimized]}>
-            <SafetySettingsView
-              licenseSnapshot={licenseSnapshot}
-              nowUnixSecs={Math.floor(now / 1000)}
-              onImportLicense={(fields, raw) => {
-                setImportedLicense(importedLicenseSnapshot(fields));
-                // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
-                return importAndReloadLicense(raw)
-                  .then((license) => setLivePanels((prev) => ({ ...prev, license })))
-                  .finally(() => setImportedLicense(null));
-              }}
-              safetyEnvelopeCard={
-                <SafetyEnvelopeCard
-                  envelope={onboarding.proEnvelope}
-                  minimized={Boolean(minimized["safety-envelope"])}
-                  onToggleMinimize={handleToggleMinimize}
+            <PanelErrorBoundary name="Safety">
+              <Suspense fallback={null}>
+                <SafetySettingsView
+                  licenseSnapshot={licenseSnapshot}
+                  nowUnixSecs={Math.floor(now / 1000)}
+                  onImportLicense={(fields, raw) => {
+                    setImportedLicense(importedLicenseSnapshot(fields));
+                    // Settled either way: the pending preview goes, and the card shows a refusal or disconnection.
+                    return importAndReloadLicense(raw)
+                      .then((license) => setLivePanels((prev) => ({ ...prev, license })))
+                      .finally(() => setImportedLicense(null));
+                  }}
+                  safetyEnvelopeCard={
+                    <SafetyEnvelopeCard
+                      envelope={onboarding.proEnvelope}
+                      minimized={Boolean(minimized["safety-envelope"])}
+                      onToggleMinimize={handleToggleMinimize}
+                    />
+                  }
+                  onOpenOnboarding={() => setOnboardingOpen(true)}
                 />
-              }
-              onOpenOnboarding={() => setOnboardingOpen(true)}
-            />
+              </Suspense>
+            </PanelErrorBoundary>
           </KeepAlive>
-          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode]}>
-            <FleetSettingsView
-              envelope={onboarding.proEnvelope}
-              minimized={minimized}
-              onToggleMinimize={handleToggleMinimize}
-              themeState={themeState}
-              onThemeChange={setThemeState}
-              modeLabel={MODE_LABELS[mode]}
-              onOpenOnboarding={() => setOnboardingOpen(true)}
-              fleetEnvelopeCard={
-                <FleetEnvelopeCard
+          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode, fleetSectionNav.seq]}>
+            <PanelErrorBoundary name="Fleet">
+              <Suspense fallback={null}>
+                <FleetSettingsView
+                  requestedSection={{ section: fleetSectionNav.section, seq: fleetSectionNav.seq }}
                   envelope={onboarding.proEnvelope}
-                  minimized={Boolean(minimized["fleet-envelope"])}
+                  minimized={minimized}
                   onToggleMinimize={handleToggleMinimize}
+                  themeState={themeState}
+                  onThemeChange={setThemeState}
+                  modeLabel={MODE_LABELS[mode]}
+                  onOpenOnboarding={() => setOnboardingOpen(true)}
+                  fleetEnvelopeCard={
+                    <FleetEnvelopeCard
+                      envelope={onboarding.proEnvelope}
+                      minimized={Boolean(minimized["fleet-envelope"])}
+                      onToggleMinimize={handleToggleMinimize}
+                    />
+                  }
                 />
-              }
-            />
+              </Suspense>
+            </PanelErrorBoundary>
           </KeepAlive>
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
           {VIEWS.map((t) => {
-            const selected = t.id === view;
+            const selected = t.id === destination;
             return (
               <button
                 key={t.id}
@@ -1414,68 +1517,88 @@ export function App(
                 className={`bottom-tab${selected ? " active" : ""}`}
                 aria-current={selected ? "page" : undefined}
                 onClick={() => selectView(t.id)}
-                onMouseEnter={() => preloadView(t.id)}
-                onFocus={() => preloadView(t.id)}
+                {...intentProps(() => onViewIntent(t.id))}
               >
                 {t.label}
               </button>
             );
           })}
         </nav>
-        {subagentsOpen && (
-          <div className="subagent-drawer-host" data-testid="subagent-drawer-host">
-            <Suspense fallback={null}>
-              <SubagentInspectorDrawer
-                open={subagentsOpen}
-                root={subagentTreeRoot}
-                selectedId={selectedSubagentId}
-                onSelectNode={(nodeId) => setSelectedSubagentId(nodeId)}
-                onBack={() => setSelectedSubagentId(null)}
-                onStop={live ? (nodeId) => handleCancelDelegate(nodeId, true) : undefined}
-                renderDetail={(id) => live && id.startsWith("t3:") ? <T3ThreadTranscript threadId={id} /> : null}
-                disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
-                onClose={closeAgents}
-              />
-            </Suspense>
+        {/* Keep the Stop controller mounted after first use, even while the drawer returns null. */}
+        {(subagentsOpen || visited.current.subagents) && (
+          <div hidden={!subagentsOpen} className={subagentsOpen ? "subagent-drawer-host" : undefined}
+            data-testid={subagentsOpen ? "subagent-drawer-host" : undefined}>
+            <PanelErrorBoundary name="Subagents" onDismiss={closeAgents}>
+              <Suspense fallback={null}>
+                <SubagentInspectorDrawer
+                  open={subagentsOpen}
+                  root={subagentTreeRoot}
+                  selectedId={selectedSubagentId}
+                  onSelectNode={(nodeId) => setSelectedSubagentId(nodeId)}
+                  onBack={() => setSelectedSubagentId(null)}
+                  onStop={live ? (nodeId) => handleCancelDelegate(nodeId, true) : undefined}
+                  renderDetail={(id) => live && id.startsWith("t3:")
+                    ? <PanelErrorBoundary key={id} name="Transcript"><T3ThreadTranscript threadId={id} /></PanelErrorBoundary>
+                    : null}
+                  disableEscape={shellInert}
+                  onClose={closeAgents}
+                />
+              </Suspense>
+            </PanelErrorBoundary>
           </div>
         )}
       </div>
-      {onboardingOpen !== null && (
-        <Suspense fallback={null}>
-          <OnboardingModal
-            open={onboardingOpen}
-            isReopen={onboarding.completed}
-            initialMode={mode}
-            initialEnvelope={onboarding.proEnvelope}
-            returnFocusRef={modeSwitcherBtnRef}
-            onComplete={handleCompleteOnboarding}
-            onSkip={handleSkipOnboarding}
-            onCancel={handleCancelOnboarding}
-            onStartProject={handleStartFirstProject}
-          />
-        </Suspense>
+      {onboardingOpen && (
+        <PanelErrorBoundary modal name="Settings" onDismiss={handleCancelOnboarding}>
+          <Suspense fallback={null}>
+            <OnboardingModal
+              open={onboardingOpen}
+              isReopen={onboarding.completed}
+              initialMode={mode}
+              initialEnvelope={onboarding.proEnvelope}
+              onComplete={handleCompleteOnboarding}
+              onSkip={handleSkipOnboarding}
+              onCancel={handleCancelOnboarding}
+              onStartProject={handleStartFirstProject}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
       )}
+      <LinkHost />
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         actions={commandPaletteActions}
       />
-      <AddProviderModal
-        open={addProviderOpen}
-        onClose={() => setAddProviderOpen(false)}
-        onSave={handleSaveProvider}
-      />
-      <NewProjectModal
-        open={newProjectOpen}
-        mode={mode}
-        onClose={() => setNewProjectOpen(false)}
-        onCreate={handleCreateProject}
-      />
+      {addProviderOpen && (
+        <PanelErrorBoundary modal name="Add provider" onDismiss={() => setAddProviderOpen(false)}>
+          <Suspense fallback={null}>
+            <AddProviderModal
+              open={addProviderOpen}
+              onClose={() => setAddProviderOpen(false)}
+              onSave={handleSaveProvider}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
+      {newProjectOpen && (
+        <PanelErrorBoundary modal name="New project" onDismiss={() => setNewProjectOpen(false)}>
+          <Suspense fallback={null}>
+            <NewProjectModal
+              open={newProjectOpen}
+              mode={mode}
+              onClose={() => setNewProjectOpen(false)}
+              onCreate={handleCreateProject}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
     </div>
   );
 }
 
 export function Overview(props: {
+  activity?: React.ReactNode;
   snap: LoadState<DashboardSnapshot> | null;
   providers: ProviderConfig | null;
   now: number;
@@ -1495,10 +1618,17 @@ export function Overview(props: {
   /// Epoch ms when a localStorage-cached live snapshot was saved (null when live or uncached).
   cachedSnapshotAtMs?: number | null;
   onNewProject?: () => void;
+  onNewProjectIntent?: () => void;
   projectNotice?: string | null;
   onDismissProjectNotice?: () => void;
   createdProjects?: readonly CreatedProjectPayload[];
   onOpenProject?: (id: string) => void;
+  live?: boolean;
+  homeSignals?: HomeCockpitSignals | null;
+  runningWorkers?: number | null;
+  totalDelegates?: number | null;
+  orbisSnapshot?: OrbisFlowSnapshot | null;
+  onHomeNavigate?: (target: HomeCardActionTarget) => void;
 }) {
   const {
     snap,
@@ -1517,10 +1647,17 @@ export function Overview(props: {
     tokenEconomics = null,
     cachedSnapshotAtMs = null,
     onNewProject,
+    onNewProjectIntent = preloadNewProject,
     projectNotice = null,
     onDismissProjectNotice,
     createdProjects = [],
     onOpenProject,
+    live = false,
+    homeSignals = null,
+    runningWorkers = null,
+    totalDelegates = null,
+    orbisSnapshot = null,
+    onHomeNavigate,
   } = props;
   const s = snap?.data ?? null;
   const hasLiveData = s !== null && snap?.offline === null;
@@ -1548,7 +1685,7 @@ export function Overview(props: {
     <section className="stack">
       <header className="head">
         <div>
-          <h1>Overview</h1>
+          <h1>Home</h1>
           <p className="muted">{subtitle}</p>
         </div>
         <div className="head-actions">
@@ -1562,6 +1699,7 @@ export function Overview(props: {
               data-testid="new-project-btn"
               data-prominent={isDefaultUiMode(mode) ? "true" : "false"}
               onClick={onNewProject}
+              {...intentProps(onNewProjectIntent)}
             >
               + New Project
             </button>
@@ -1597,6 +1735,18 @@ export function Overview(props: {
           )}
         </div>
       )}
+      <HomeCockpit
+        snapshot={s}
+        providers={providers}
+        nowMs={now}
+        live={live}
+        signals={homeSignals}
+        runningWorkers={runningWorkers}
+        totalDelegates={totalDelegates}
+        orbisSnapshot={orbisSnapshot}
+        onNavigate={onHomeNavigate}
+      />
+      {props.activity}
       <ProjectThreads projects={createdProjects} mode={mode} onOpen={onOpenProject} />
       <StableGuideBanner
         snap={s}
@@ -1639,12 +1789,12 @@ export function Overview(props: {
           {s.error && <div className="banner warn">{s.error}</div>}
           <div className="grid">
             {s.meters.map((m) => (
-              <MeterCard
+              <StableMeterCard
                 key={m.source}
                 row={m}
                 even={s.weekly_elapsed_pct}
                 burn={burnFor(m)}
-                now={now}
+                resetIn={countdown(m.resets_at, now)}
                 mode={mode}
                 minimized={Boolean(minimized[`meter-${m.source}`])}
                 onToggleMinimize={onToggleMinimize}
@@ -1776,7 +1926,7 @@ function MeterCard({
   row,
   even,
   burn,
-  now,
+  resetIn,
   mode,
   minimized,
   onToggleMinimize,
@@ -1784,7 +1934,7 @@ function MeterCard({
   row: MeterRow;
   even: number | null;
   burn: BurnPolicy | null;
-  now: number;
+  resetIn: string;
   mode: ExperienceMode;
   minimized: boolean;
   onToggleMinimize: (id: string) => void;
@@ -1809,7 +1959,7 @@ function MeterCard({
       <Bar label="Weekly" value={row.week} />
       <Bar label="5 hours" value={row.five_hour} />
       <div className="card-foot">
-        <span>5h reset in {countdown(row.resets_at, now)}</span>
+        <span>5h reset in {resetIn}</span>
         <span>{row.live ? (row.note ?? "Live") : (row.note ?? "Not live")}</span>
       </div>
     </CollapsibleCard>
@@ -1906,7 +2056,6 @@ export function Providers({
   busy?: boolean;
   onRefresh?: () => void;
 }) {
-  const [draft, setDraft] = useState<Record<string, BurnPolicy>>({});
   const data = loaded?.data ?? null;
   const offline = loaded?.offline ?? null;
   const error = loaded?.error ?? null;
@@ -1932,7 +2081,6 @@ export function Providers({
         <div className="table">
           <div className="tr th"><span>Provider</span><span>Auth</span><span>Meter</span><span>Burn policy</span></div>
           {data.providers.map((p) => {
-            const value = draft[p.id] ?? p.burn_policy;
             return (
               <div className="tr" key={p.id}>
                 <span className="strong">{p.name}</span>
@@ -1942,11 +2090,7 @@ export function Providers({
                 </span>
                 <span>{p.metered ? "Live meter" : "—"}</span>
                 <span>
-                  <select value={value} aria-label={`Burn policy for ${p.name}`}
-                          onChange={(e) => setDraft({ ...draft, [p.id]: e.target.value as BurnPolicy })}>
-                    {BURN_POLICIES.map((b) => <option key={b} value={b}>{BURN_LABEL[b]}</option>)}
-                  </select>
-                  {value !== p.burn_policy && <span className="muted small"> Preview only; not saved</span>}
+                  {BURN_LABEL[p.burn_policy]}
                 </span>
               </div>
             );
@@ -1992,7 +2136,8 @@ export function LicenseCard({
   );
 }
 
-export function ProjectThreads({ projects, mode, onOpen }: {
+export function ProjectThreads({ projects, mode, onOpen, showGoal }: {
+  showGoal?: boolean;
   projects: readonly CreatedProjectPayload[];
   mode: ExperienceMode;
   onOpen?: (id: string) => void;
@@ -2000,9 +2145,10 @@ export function ProjectThreads({ projects, mode, onOpen }: {
   if (!projects.length) return null;
   return (
     <div className="chips start" aria-label="Created projects" data-testid="created-projects-strip">
-      {projects.map(({ id, name, priority, orchestrator, orchestratorThreadId }) => (
+      {projects.map(({ id, name, goal, priority, orchestrator, orchestratorThreadId }) => (
         <span key={id} className="chip" data-project-priority={priority}>
           {name} · {formatPriorityLabel(priority, mode)} · {formatOrchestratorLabel(orchestrator)}
+          {showGoal && goal && <span>{goal}</span>}
           {orchestratorThreadId && onOpen && (
             <button type="button" className="btn" aria-label={`Open Orchestrator for ${name}`}
               onClick={() => onOpen(orchestratorThreadId)}>Open Orchestrator</button>
@@ -2013,5 +2159,7 @@ export function ProjectThreads({ projects, mode, onOpen }: {
   );
 }
 
+const StableFleetGraph = memo(FleetGraphPanel);
+const StableMeterCard = memo(MeterCard);
 const StableProviders = memo(Providers);
 const StableGuideBanner = memo(GuideBanner);

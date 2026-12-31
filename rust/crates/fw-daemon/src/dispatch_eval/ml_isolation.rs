@@ -28,7 +28,7 @@ pub(crate) fn packet_has_ml(text: &str, clean_snapshot: Option<&str>) -> bool {
     }
 }
 
-fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
     use fw_hooks::handoff_snapshot::MARKER;
     let header = text.strip_prefix(MARKER)?.strip_prefix(concat!(
         "\n# Handoff snapshot\n\n",
@@ -72,6 +72,11 @@ impl DispatchEvalRequest {
         self.touches_ml == Some(true)
             || self.paths().iter().any(|path| marker(path))
             || self.prompt_context.as_deref().is_some_and(marker)
+    }
+
+    pub(crate) fn excludes_claude_target(&self, provider: &str, model: Option<&str>) -> bool {
+        self.excludes_claude_endpoint(provider)
+            && !crate::runner::targets::ml_target(provider, model.unwrap_or_default())
     }
 
     pub(crate) fn excludes_claude_endpoint(&self, provider: &str) -> bool {

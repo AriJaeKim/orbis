@@ -18,14 +18,36 @@ use std::{
     collections::HashMap,
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 // Bound both the number of retained runs and their serialized payload.
 const MAX_CACHED_RUNS: usize = 16_384;
 const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) type DelegateCache = Arc<Mutex<Arc<Listing>>>;
+/// Polls share one immutable listing. A finished scan swaps in the next one.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DelegateCache(Arc<RwLock<Arc<Listing>>>);
+
+impl DelegateCache {
+    fn snapshot(&self) -> Arc<Listing> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn swap(&self, next: Listing) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Arc<Listing>>> {
+        self.0.read()
+    }
+}
 #[derive(Default)]
 pub(super) struct Listing {
     entries: HashMap<String, (blake3::Hash, Arc<DelegateRun>)>,
@@ -62,16 +84,62 @@ impl ThreadStore {
         pending_delivery: bool,
     ) -> Result<(), StoreError> {
         let path = self.delegate_path(&delegate.id)?;
-        // Every rewrite keeps a recorded cancel intent. Callers serialize on `thread_lock`.
-        let cancel_intent = match self.read_delegate_file(&delegate.id, &path) {
-            Ok(stored) => stored.cancel_intent,
-            Err(StoreError::NotFound(_)) => None,
+        // Keep the launch disposition and cancel intent across delivery acknowledgements.
+        let (cancel_intent, failed_to_start, awaiting_launch) = match self.read_delegate_file(&delegate.id, &path) {
+            Ok(stored) => (stored.cancel_intent, stored.failed_to_start, stored.awaiting_launch),
+            Err(StoreError::NotFound(_)) => (None, false, false),
             Err(error) => return Err(error),
         };
-        self.write_stored(
-            &path,
-            &StoredDelegate::from_run(delegate, pending_delivery, cancel_intent),
-        )
+        let mut stored = StoredDelegate::from_run(delegate, pending_delivery, cancel_intent);
+        stored.failed_to_start = failed_to_start;
+        stored.awaiting_launch = awaiting_launch && delegate.state == DelegateState::Starting;
+        self.write_stored(&path, &stored)
+    }
+
+    /// Consume the pre-execution marker atomically before handing the prompt to
+    /// any runner. A crash after this write can never prove rejection.
+    pub(crate) fn record_launch_intent(&self, id: &str) -> Result<(), StoreError> {
+        let _guard = self.thread_lock()?;
+        let path = self.delegate_path(id)?;
+        let stored = self.read_delegate_file(id, &path)?;
+        if !stored.awaiting_launch || stored.delegate.state != DelegateState::Starting
+            || stored.cancel_intent.is_some()
+        {
+            return Err(StoreError::HistoryChanged);
+        }
+        self.write_stored(&path, &StoredDelegate::from_run(&stored.delegate, false, None))
+    }
+
+    /// Read both values from the same atomic record, including after recovery.
+    pub(crate) fn delegate_launch_status(&self, id: &str) -> Result<(DelegateRun, bool), StoreError> {
+        let stored = self.read_delegate_file(id, &self.delegate_path(id)?)?;
+        Ok((stored.delegate, stored.failed_to_start))
+    }
+
+    pub(crate) fn fail_delegate_start(
+        &self, id: &str, reason: &str, now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let _guard = self.thread_lock()?;
+        let mut run = self.get_delegate(id)?;
+        if run.state != DelegateState::Starting || self.cancel_if_requested(&mut run, now)? {
+            return Ok(());
+        }
+        self.fail_start_locked(&mut run, reason, now)
+    }
+
+    /// Only explicit launch rejection and ownerless startup recovery use this path.
+    /// A runner can report a terminal result before its start call returns.
+    pub(super) fn fail_start_locked(
+        &self, run: &mut DelegateRun, reason: &str, now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        run.state = DelegateState::Failed;
+        run.summary = Some(reason.to_owned());
+        run.updated_at = now.to_rfc3339();
+        let mut stored = StoredDelegate::from_run(run, true, None);
+        stored.failed_to_start = true;
+        self.write_stored(&self.delegate_path(&run.id)?, &stored)?;
+        self.archive_task(&run.id);
+        Ok(())
     }
 
     pub(super) fn read_delegate_file(
@@ -97,6 +165,9 @@ impl ThreadStore {
         }
         let loaded = stored.into_loaded()?;
         let delegate = &loaded.delegate;
+        if loaded.failed_to_start && delegate.state != DelegateState::Failed {
+            return Err(StoreError::Corrupt("invalid startup failure state".into()));
+        }
         if loaded.pending_delivery && !delegate.state.is_terminal() {
             return Err(StoreError::Corrupt(
                 "invalid delegate delivery state".into(),
@@ -238,7 +309,9 @@ impl ThreadStore {
         if let Some(lineage) = lineage {
             super::delegate_lineage::apply_lineage(&mut record, lineage)?;
         }
-        self.write_delegate(&record, false)?;
+        let mut stored = StoredDelegate::from_run(&record, false, None);
+        stored.awaiting_launch = true;
+        self.write_stored(&path, &stored)?;
         Ok(record)
     }
 
@@ -274,7 +347,7 @@ impl ThreadStore {
         // Keep full recovery scans independent of the polling cache. Always open
         // safely, including on hits, so permission and redirect errors propagate.
         // Snapshot before I/O so concurrent polls never queue behind a cold scan.
-        let cache = self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cache = self.delegate_cache.snapshot();
         let mut next = Listing::default();
         let mut bytes = 0;
         self.visit_delegate_files(
@@ -314,7 +387,7 @@ impl ThreadStore {
             },
         )?;
         if limit != usize::MAX {
-            *self.delegate_cache.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+            self.delegate_cache.swap(next);
         }
         Ok(runs.into_values().map(Arc::unwrap_or_clone).collect())
     }
@@ -453,9 +526,15 @@ impl ThreadStore {
         }
         run.updated_at = now.to_rfc3339();
         self.write_delegate(&run, next.is_terminal())?;
-        if next.is_terminal() && crate::project_memory::Store::new(self.state_dir()).archive_task(id).is_err() {
-            eprintln!("task archive unavailable");
+        if next.is_terminal() {
+            self.archive_task(id);
         }
         Ok(run)
+    }
+
+    fn archive_task(&self, id: &str) {
+        if crate::project_memory::Store::new(self.state_dir()).archive_task(id).is_err() {
+            eprintln!("task archive unavailable");
+        }
     }
 }

@@ -250,6 +250,7 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
             "gpt-5.3-codex",
             "--sandbox",
             "read-only",
+            "--skip-git-repo-check",
             "-"
         ]
     );
@@ -287,7 +288,7 @@ fn oversized_unicode_start_error_returns_structured_failure_and_persists_termina
 
     let error = service.create_delegate(request(), now).unwrap_err();
     assert!(
-        matches!(&error, ServiceError::Runner(RunnerError::ExecutionFailed(actual)) if actual == &message)
+        matches!(&error, ServiceError::Runner(RunnerError::StartRejected(actual)) if actual == &message)
     );
     assert!(!error.to_string().contains(SECRET));
     assert!(stub.recorded_runs().is_empty());

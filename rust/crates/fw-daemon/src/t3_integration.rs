@@ -49,7 +49,8 @@ pub(crate) fn check_idle(
 
     let conn =
         Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| UNKNOWN)?;
-    conn.busy_timeout(Duration::from_millis(100))
+    conn.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)
+        .and_then(|()| conn.pragma_update(None, "trusted_schema", false))
         .map_err(|_| UNKNOWN)?;
     // Legacy projection_threads doesn't contain v2 threads. Keep archived runs, and
     // use LEFT JOIN so orphaned active records cannot silently grant permission.

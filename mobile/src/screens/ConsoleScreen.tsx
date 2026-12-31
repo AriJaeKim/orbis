@@ -1,13 +1,27 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AppState, Image, View } from 'react-native';
-import type { ThreadSummary } from '../api/contracts';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Image, Linking, Pressable, Share, Text, View } from 'react-native';
+import { boundCards, type ApprovalController } from '../api/approvalController';
+import { InteractionCard } from './InteractionCard';
+import { messages as approvalMessages } from '../api/humanApprovals';
+import type { ThreadPage, ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
-import { formatListTruncation, UNKNOWN } from '../api/formatters';
-import { imageGroups } from '../api/threadImages';
+import { scoped, type DestinationReads } from '../routeRegistry';
+import { formatListTruncation, formatPercent, formatReset, UNKNOWN } from '../api/formatters';
+import { imageGroups, mediaBasename } from '../api/threadImages';
+import {
+  extractMessageRichMedia, type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
+  type MediaProbeResult, resolveThreadLinkId, type ThreadLinkRef,
+} from '../api/threadMedia';
+import { ArtifactCard } from '../components/ArtifactCard';
+import { DeliveryList, UnlistedDeliveries } from '../components/DeliveryList';
+import { HtmlPreviewCard } from '../components/HtmlPreviewCard';
+import { ImageLightboxModal } from '../components/ImageLightboxModal';
+import { MediaAttachmentCard } from '../components/MediaAttachmentCard';
+import type { HostController, HostView } from '../components/hostController';
 import { ThreadHistory } from './threadHistory';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
-import { Button, Card, Copy, Field, Metric, Page, errorText, styles, useReading } from '../ui';
-import { ThreadOutbox } from './threadOutbox';
+import { Button, Card, Copy, Field, Metric, Page, errorText, styles, usePalette, useReading } from '../ui';
+import type { ThreadOutbox } from './threadOutbox';
 
 const SCHEDULER_LABELS: Record<string, string> = {
   executing: 'Executing',
@@ -20,67 +34,65 @@ function formatCount(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : UNKNOWN;
 }
 
-export function ConsoleScreen({ client, active: selectedTab = true }: { client: DaemonClient; active?: boolean }) {
-  const [foreground, setForeground] = useState(AppState.currentState === 'active');
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', state => setForeground(state === 'active'));
-    setForeground(AppState.currentState === 'active');
-    return () => subscription.remove();
-  }, []);
-  const active = selectedTab && foreground;
+export function ConsoleScreen({ view, controller, active, refreshing, approvals }: {
+  approvals?: ApprovalController;
+  view: HostView; controller: HostController; active: boolean; refreshing: boolean;
+}) {
+  const { client, snapshot, connection, threadId, boxes } = view;
+  const live = connection === 'live';
   const [partialThreads, setPartialThreads] = useState<ThreadSummary[]>();
   const readThreads = useMemo(() => (signal: AbortSignal) => {
     setPartialThreads(undefined);
     return client.fetchThreads(signal, setPartialThreads);
   }, [client]);
-  const listing = useReading(readThreads, undefined, active);
-  // Keep the previous selection usable during refresh, even if it lives on a later page.
-  const threads = { ...listing, data: listing.data ?? partialThreads };
-  const readBacklog = useMemo(() => (signal: AbortSignal) => client.fetchBacklog(undefined, signal), [client]);
-  const backlog = useReading(readBacklog, undefined, active);
-  const schedules = useReading(client.fetchSchedules, undefined, active);
-  const [selected, setSelected] = useState<string>();
-  const outboxes = useMemo(() => new Map<string, ThreadOutbox>(), [client]);
-  useLayoutEffect(() => {
-    outboxes.forEach(box => box.setEnabled(true));
-    return () => outboxes.forEach(box => box.setEnabled(false));
-  }, [outboxes]);
-  const activeThread = threads.data?.find(thread => thread.id === selected) ?? threads.data?.[0];
-  const threadId = activeThread?.id;
-  const outbox = useMemo(() => threadId ? outboxes.get(threadId) ?? new ThreadOutbox(client, threadId) : undefined,
-    [client, outboxes, threadId]);
-  useLayoutEffect(() => {
-    if (threadId && outbox) outboxes.set(threadId, outbox);
-  }, [outboxes, threadId, outbox]);
+  // The synced copy is the list. A daemon without complete paging cannot sync, so
+  // ask it directly once the stream has failed.
+  const listing = useReading(readThreads, undefined, active && connection === 'offline');
+  const threads: readonly ThreadSummary[] = (connection === 'offline' ? listing.data ?? partialThreads : undefined)
+    ?? snapshot.threads;
+  const activeThread = threads.find(thread => thread.id === threadId);
+  const outbox = boxes.find(box => box.threadId === threadId);
+  const fallback = activeThread ? undefined : threads[0]?.id;
+  useEffect(() => {
+    if (fallback) void controller.select(fallback);
+  }, [controller, fallback]);
   const previews = useMemo(() => new ThreadPreviews(client.fetchThreadImage), [client, activeThread?.id]);
+  const resolveThread = useCallback((link: ThreadLinkRef) => resolveThreadLinkId(link, threads), [threads]);
+  const selectResolvedThread = useCallback((link: ThreadLinkRef) => {
+    const resolved = resolveThreadLinkId(link, threads);
+    if (resolved) void controller.select(resolved);
+  }, [controller, threads]);
   const refreshThread = useRef<() => void>(undefined);
   const shiftScroll = useRef<((delta: number) => void) | null>(null);
 
   const refreshAll = () => {
-    void threads.refresh();
-    void backlog.refresh();
-    void schedules.refresh();
+    void controller.refresh();
+    void approvals?.refresh();
+    if (connection === 'offline') void listing.refresh();
     refreshThread.current?.();
   };
 
-  return <Page title="Console" busy={threads.busy || backlog.busy || schedules.busy} refresh={refreshAll}
+  return <Page title="Chats" busy={refreshing || listing.busy} refresh={refreshAll}
     onViewport={previews.viewport} shiftScroll={shiftScroll}>
-    {!!threads.error && <Copy tone="error">{threads.error}</Copy>}
-    {threads.data?.length === 0 && <Copy tone="muted">No active threads.</Copy>}
-    {!!threads.data?.length && <Card title="Threads">
-      {threads.data.map(thread => <Button key={thread.id} label={thread.title}
+    {!threads.length && <Copy tone="muted">{live || listing.data ? 'No active threads.'
+      : connection === 'connecting' || listing.busy ? 'Loading threads…' : 'No threads saved on this device.'}</Copy>}
+    {!!threads.length && <Card title="Threads">
+      {threads.map(thread => <Button key={thread.id} label={thread.title}
         selected={thread.id === activeThread?.id}
-        onPress={() => setSelected(thread.id)} />)}
+        onPress={() => void controller.select(thread.id)} />)}
     </Card>}
     {activeThread && outbox && <Conversation key={activeThread.id} client={client} thread={activeThread} active={active}
-      shiftScroll={delta => shiftScroll.current?.(delta)}
-      previews={previews} refreshThread={refreshThread} outbox={outbox} />}
-    <BacklogCard client={client} backlog={backlog} />
-    <SchedulesCard client={client} schedules={schedules} />
+      approvals={approvals} live={live} tail={view.tail} shiftScroll={delta => shiftScroll.current?.(delta)}
+      previews={previews} refreshThread={refreshThread} outbox={outbox}
+      resolveThread={resolveThread} onSelectThread={selectResolvedThread} />}
+    {boxes.filter(box => !threads.some(thread => thread.id === box.threadId))
+      .map(box => <UnlistedDeliveries key={box.threadId} outbox={box} live={live} />)}
   </Page>;
 }
 
-function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: string; count: number }) {
+function ImageGroup({ previews, id, count, onOpen }: {
+  previews: ThreadPreviews; id: string; count: number; onOpen: (index: number) => void;
+}) {
   const rows = useSyncExternalStore(previews.subscribe, () => previews.snapshot(id));
   return <View style={{ height: count * PREVIEW_HEIGHT }}
     onLayout={event => previews.layout(id, 'images', event.nativeEvent.layout.y)}>
@@ -89,23 +101,124 @@ function ImageGroup({ previews, id, count }: { previews: ThreadPreviews; id: str
         width: '100%', height: PREVIEW_HEIGHT, justifyContent: 'center' }}>
         {!result ? <Copy tone="muted">Loading image…</Copy>
           : 'failed' in result ? <Button label="Image unavailable. Retry" onPress={() => previews.retry(reference)} />
-          : <Image source={{ uri: result.uri }} resizeMode="contain" resizeMethod="resize" style={styles.fill}
-            accessible accessibilityLabel={reference} onError={() => previews.decodeFailed(reference, result)} />}
+          : <Pressable accessibilityRole="button" accessibilityLabel={'Open image ' + mediaBasename(reference)}
+              style={styles.fill} onPress={() => onOpen(index)}>
+              <Image source={{ uri: result.uri }} resizeMode="contain" resizeMethod="resize" style={styles.fill}
+                accessible accessibilityLabel={mediaBasename(reference)}
+                onError={() => previews.decodeFailed(reference, result)} />
+            </Pressable>}
       </View>)}
   </View>;
 }
 
-function Conversation({ client, thread, active, previews, refreshThread, shiftScroll, outbox }: {
+function LightboxHost({ client, previews, images, index, onIndexChange, onClose }: {
+  client: DaemonClient; previews: ThreadPreviews; images: readonly string[];
+  index: number; onIndexChange: (next: number) => void; onClose: () => void;
+}) {
+  const activeRef = images[index] ?? images[0] ?? '';
+  const activeResult = useSyncExternalStore(
+    previews.subscribe,
+    () => (activeRef ? previews.cachedResult(activeRef) : undefined),
+  );
+  const [probe, setProbe] = useState<MediaProbeResult | null>(null);
+  useEffect(() => {
+    previews.focus(activeRef || undefined);
+    return () => previews.focus(undefined);
+  }, [previews, activeRef]);
+  useEffect(() => {
+    if (!activeRef) return;
+    setProbe(null);
+    const controller = new AbortController();
+    void client.probeMedia(activeRef, controller.signal).then(
+      result => { if (!controller.signal.aborted) setProbe(result); },
+      () => { /* Optional metadata never blocks viewing. */ },
+    );
+    return () => controller.abort();
+  }, [client, activeRef]);
+  const items = useMemo(() => images.map((reference, idx) => {
+    const res = idx === index ? activeResult : previews.cachedResult(reference);
+    return {
+      reference,
+      label: reference,
+      uri: res && 'uri' in res ? res.uri : undefined,
+      failed: Boolean(res && 'failed' in res),
+    };
+  }), [images, index, activeResult, previews]);
+  return <ImageLightboxModal visible items={items} index={index} onIndexChange={onIndexChange}
+    onClose={onClose} onRetry={ref => previews.retry(ref)} probe={probe} />;
+}
+
+function MessageLinks({ externalLinks, threadLinks, resolveThread, onSelectThread }: {
+  externalLinks: readonly ExternalLinkRef[]; threadLinks: readonly ThreadLinkRef[];
+  resolveThread: (link: ThreadLinkRef) => string | null;
+  onSelectThread: (link: ThreadLinkRef) => void;
+}) {
+  const colors = usePalette();
+  const [linkError, setLinkError] = useState('');
+  if (!externalLinks.length && !threadLinks.length) return null;
+  return <View style={{ gap: 6 }}>
+    <View style={styles.row}>
+      {threadLinks.map(link => {
+        const resolved = resolveThread(link);
+        return <Button key={'t:' + (link.scheme ?? 'orbis') + ':' + link.threadId} label={link.label}
+          disabled={!resolved}
+          onPress={() => {
+            if (resolved) { setLinkError(''); onSelectThread(link); }
+            else setLinkError('Thread not found on this host.');
+          }} />;
+      })}
+      {externalLinks.map(link => (
+        <Pressable key={'u:' + link.url} accessibilityRole="link" hitSlop={6}
+          onPress={() => {
+            setLinkError('');
+            const safe = isSafeExternalUrl(link.url);
+            if (!safe) { setLinkError('Blocked unsafe link.'); return; }
+            void Linking.openURL(safe).catch(() => setLinkError('Could not open link on this device.'));
+          }}
+          onLongPress={() => {
+            setLinkError('');
+            void Share.share({ message: link.url }).catch(() => setLinkError('Could not open share sheet.'));
+          }}
+          style={[styles.button, { backgroundColor: colors.bg, borderColor: colors.line }]}>
+          <Text numberOfLines={1} style={{ color: colors.accent, fontWeight: '600', maxWidth: 220 }}>
+            {formatExternalLinkLabel(link.url, link.label)}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
+    {!!linkError && <Copy tone="error">{linkError}</Copy>}
+  </View>;
+}
+
+function ThreadApprovals({ controller, thread }: { controller: ApprovalController; thread: string }) {
+  const state = useSyncExternalStore(controller.subscribe, controller.snapshot);
+  const cards = boundCards(state.cards, thread);
+  if (!cards.length && !['stale_request', 'approval_not_found', 't3_refused', 'owner_session_required']
+    .includes(state.issue ?? '')) return null;
+  return <>
+    {state.stopped && <Copy tone="error">{approvalMessages.replies_stopped}</Copy>}
+    {state.issue && state.issue !== 'replies_stopped' && <Copy tone="error">{approvalMessages[state.issue]}</Copy>}
+    {cards.map(card => <InteractionCard key={controller.key(card)} {...{ controller, card }} />)}
+  </>;
+}
+
+function Conversation({ client, thread, active, live, tail, previews, refreshThread, shiftScroll, outbox, approvals, resolveThread, onSelectThread }: {
+  approvals?: ApprovalController;
   shiftScroll: (delta: number) => void;
-  active: boolean;
+  active: boolean; live: boolean; tail: ThreadPage | null;
   previews: ThreadPreviews;
   client: DaemonClient; thread: ThreadSummary; refreshThread: React.RefObject<(() => void) | undefined>;
-  outbox: ThreadOutbox;
+  outbox: ThreadOutbox; resolveThread: (link: ThreadLinkRef) => string | null;
+  onSelectThread: (link: ThreadLinkRef) => void;
 }) {
-  const history = useMemo(() => new ThreadHistory(client.fetchThreadPage, thread.id), [client, thread.id]);
+  const [lightbox, setLightbox] = useState<{ images: readonly string[]; index: number } | null>(null);
+  useEffect(() => { if (!active) setLightbox(null); }, [active, thread.id]);
+  // The saved tail is the first frame. Later tails merge in as the host syncs.
+  const [history] = useState(() => new ThreadHistory(client.fetchThreadPage, thread.id, tail));
+  useEffect(() => history.receive(tail), [history, tail]);
   const messages = useSyncExternalStore(history.subscribe, history.snapshot);
   const data = messages.page?.messages;
-  const { draft, revision, prompt, steering, queue, notices, reply, held } =
+  const { draft, revision, prompt, steering, queue, notices, reply, sent } =
     useSyncExternalStore(outbox.subscribe, outbox.snapshot);
   useLayoutEffect(() => {
     if (!active) return;
@@ -119,6 +232,9 @@ function Conversation({ client, thread, active, previews, refreshThread, shiftSc
   useEffect(() => {
     if (reply) void history.refresh();
   }, [history, reply]);
+  useEffect(() => {
+    if (data && sent.length) outbox.settle(data);
+  }, [data, sent, outbox]);
 
   const latest = latestReply(reply, data?.at(-1));
   useEffect(() => {
@@ -128,6 +244,10 @@ function Conversation({ client, thread, active, previews, refreshThread, shiftSc
     ...group, id: data?.[index] ? 'message:' + data[index].id : 'latest',
     content: data?.[index]?.content ?? latest,
   })), [data, latest]);
+  const richGroups = useMemo(() => [
+    ...(data ?? []).map(message => extractMessageRichMedia(message.content, message.metadata?.upload_ids)),
+    ...(latest !== undefined ? [extractMessageRichMedia(latest)] : []),
+  ], [data, latest]);
   useLayoutEffect(() => () => previews.pause(), [previews]);
   useLayoutEffect(() => {
     if (active) previews.show(groups);
@@ -135,6 +255,7 @@ function Conversation({ client, thread, active, previews, refreshThread, shiftSc
   }, [active, groups, previews]);
   function messageCard(index: number, title: string, content: string) {
     const { id, images } = groups[index];
+    const rich = richGroups[index];
     return <Card key={id} title={title} onLayout={event => {
       const y = event.nativeEvent.layout.y;
       if (images.length) previews.layout(id, 'card', y);
@@ -142,10 +263,21 @@ function Conversation({ client, thread, active, previews, refreshThread, shiftSc
       if (delta) shiftScroll(delta);
     }}>
       <Copy>{content}</Copy>
-      {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length} />}
+      {rich && <MessageLinks externalLinks={rich.externalLinks} threadLinks={rich.threadLinks}
+        resolveThread={resolveThread} onSelectThread={onSelectThread} />}
+      {images.length > 0 && <ImageGroup id={id} previews={previews} count={images.length}
+        onOpen={imgIndex => setLightbox({ images, index: imgIndex })} />}
+      {rich?.attachments.map(item => <MediaAttachmentCard key={item.path} item={item} client={client}
+        threadId={thread.id} />)}
+      {rich?.htmlPreviews.map(item => <HtmlPreviewCard key={item.id} item={item} client={client}
+        threadId={thread.id} />)}
+      {rich?.artifacts.map(item => <ArtifactCard key={item.id} item={item} client={client} />)}
     </Card>;
   }
   return <Card title="Conversation" onLayout={event => previews.conversation(event.nativeEvent.layout.y)}>
+    {lightbox && <LightboxHost client={client} previews={previews} images={lightbox.images}
+      index={lightbox.index} onIndexChange={next => setLightbox(prev => prev ? { ...prev, index: next } : null)}
+      onClose={() => setLightbox(null)} />}
     {!!messages.error && <Copy tone="error">{messages.error}</Copy>}
     {messages.busy && !data && <Copy tone="muted">Loading messages…</Copy>}
     {messages.page?.olderCursor && <Button label={messages.busy ? 'Loading…' : 'Load older messages'}
@@ -154,30 +286,100 @@ function Conversation({ client, thread, active, previews, refreshThread, shiftSc
     {data?.map((message, index) => messageCard(index,
       message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : message.role, message.content))}
     {latest !== undefined && messageCard(groups.length - 1, 'Latest reply', latest)}
-    {prompt && <Copy tone="muted">Waiting for reply · {prompt.text}</Copy>}
+    <DeliveryList outbox={outbox} live={live} />
     {notices.map(item => <View key={item.id}>
       <Copy tone={item.error ? 'error' : 'muted'}>
-        {item.error ?? 'Queued by daemon. Read status unknown.'} · {item.text}
+        {item.error ?? (item.deliveredMode === 'steered' ? 'Accepted by running agent.' : 'Queued by daemon. Read status unknown.')} · {item.text}
       </Copy>
       {item.error && <Button label="Copy text to draft" disabled={!!draft} onPress={() => outbox.copyToDraft(item.id)} />}
       <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />
     </View>)}
-    {steering && <Copy tone="muted">Sending follow-up · {steering.text}</Copy>}
-    {queue.map(item => <Copy key={item.id} tone="muted">Queued on this device · {item.text}</Copy>)}
-    {held && <View>
-      <Copy tone="muted">{held === 'busy' ? 'Thread busy. Continue when the turn ends.'
-        : 'Queue paused. Check history before continuing.'}</Copy>
-      <Button label="Continue queued turns" disabled={!!prompt || !!steering} onPress={outbox.resume} />
-    </View>}
+    {active && approvals && thread.id.startsWith('t3:') && <ThreadApprovals controller={approvals} thread={thread.id} />}
     <Field label="Prompt" multiline value={draft} onChangeText={outbox.edit} />
-    <Button label={prompt || steering || queue.length ? 'Send follow-up' : 'Send prompt'} selected
+    <Button label={!live ? 'Queue prompt' : prompt || steering || queue.length ? 'Send follow-up' : 'Send prompt'} selected
       disabled={!draft.trim()} onPress={() => outbox.submit(revision, data?.at(-1)?.id)} />
   </Card>;
 }
 
-function BacklogCard({ client, backlog }: {
+const HOME_REFRESH_MS = 30_000;
+
+export function HomeScreen({ view, reads, active, onProject }: {
+  view: HostView; reads: DestinationReads; active: boolean; onProject: (id: string) => void;
+}) {
+  const projects = useReading(reads.projects, HOME_REFRESH_MS, active);
+  const decisions = useReading(reads.decisions, HOME_REFRESH_MS, active);
+  const jobs = useReading(reads.jobs, HOME_REFRESH_MS, active);
+  const quotas = useReading(view.client.fetchStatus, HOME_REFRESH_MS, active);
+  const pins = projects.data?.filter(project => project.pinned);
+  const live = view.connection === 'live';
+  return <Page title="Home" busy={projects.busy || decisions.busy || jobs.busy || quotas.busy}
+    refresh={() => { for (const item of [projects, decisions, jobs, quotas]) void item.refresh(); }}>
+    <Card title={view.profile.name}>
+      <Metric label="Health" value={view.connection} />
+      <Metric label="Pending decisions" value={live ? formatCount(decisions.data) : UNKNOWN} />
+      <Metric label="Running jobs" value={live ? formatCount(jobs.data) : UNKNOWN} />
+    </Card>
+    <Card title="Usage">
+      {!live || !quotas.data?.length ? <Copy>{UNKNOWN}</Copy> : quotas.data.map(provider =>
+        <Metric key={provider.provider} label={provider.provider} value={provider.windows.map(w =>
+          w.label + ' ' + formatPercent(formatReset(w.resetsAt, Date.now()) === 'Reset time passed' ? null : w.percent)
+        ).join(' · ') || UNKNOWN} />)}
+    </Card>
+    <Card title="Pinned projects">
+      {pins?.map(p => <Button key={p.id} label={p.name} onPress={() => onProject(p.id)} />)}
+      {!pins?.length && <Copy>{pins ? 'No pinned projects' : UNKNOWN}</Copy>}
+    </Card>
+  </Page>;
+}
+
+function ProjectMemory({ id, reads, active }: { id: string; reads: DestinationReads; active: boolean }) {
+  const read = useMemo(() => (signal: AbortSignal) => reads.memory(id, signal), [reads, id]);
+  const memory = useReading(read, undefined, active);
+  return <Card title="Memory"><Copy>{memory.data?.join('\n') || (memory.data ? 'No memories' : UNKNOWN)}</Copy></Card>;
+}
+
+export function WorkScreen({ view, reads, active, scope, setScope, openChat }: {
+  view: HostView; reads: DestinationReads; active: boolean; scope: string;
+  setScope: (id: string) => void; openChat: (thread: string) => void;
+}) {
+  const projects = useReading(reads.projects, undefined, active);
+  const backlog = useReading(reads.backlog, undefined, active);
+  const schedules = useReading(view.client.fetchSchedules, undefined, active);
+  const selected = projects.data?.find(p => p.id === scope);
+  return <Page title="Work" busy={projects.busy || backlog.busy || schedules.busy}
+    refresh={() => { void projects.refresh(); void backlog.refresh(); void schedules.refresh(); }}>
+    <Card title="Project">
+      <Button label="All projects" selected={!scope} onPress={() => setScope('')} />
+      {projects.data?.map(p => <Button key={p.id} label={p.name} selected={scope === p.id} onPress={() => setScope(p.id)} />)}
+      {!!projects.error && <Copy tone="error">{projects.error}</Copy>}
+      {!!scope && !selected && !projects.busy && <Copy>Project unavailable</Copy>}
+    </Card>
+    {selected && <>
+      <Card title={selected.name}>
+        <Metric label="Goal" value={selected.goal || UNKNOWN} />
+        <Metric label="Milestones" value={selected.milestones.join('\n') || UNKNOWN} />
+        <Metric label="Docs" value={selected.docs.join('\n') || UNKNOWN} />
+        <Metric label="Rules" value={selected.rules.join('\n') || UNKNOWN} />
+        {!!selected.thread && <Button label="Open project chat" disabled={!view.snapshot.threads.some(t => t.id === selected.thread)}
+          onPress={() => openChat(selected.thread)} />}
+      </Card>
+      <Card title="Project lanes">
+        {selected.lanes.map(lane => <Button key={lane.id} label={lane.title}
+          disabled={!view.snapshot.threads.some(t => t.id === lane.id)} onPress={() => openChat(lane.id)} />)}
+        {!selected.lanes.length && <Copy>No linked lanes</Copy>}
+      </Card>
+      <ProjectMemory key={selected.id} id={selected.id} reads={reads} active={active} />
+    </>}
+    <BacklogCard client={view.client} backlog={backlog} scope={scope} repoKeys={selected?.repoKeys} />
+    <SchedulesCard client={view.client} schedules={schedules} />
+  </Page>;
+}
+
+function BacklogCard({ client, backlog, scope, repoKeys }: {
+  repoKeys?: string[];
+  scope: string;
   client: DaemonClient;
-  backlog: ReturnType<typeof useReading<Awaited<ReturnType<DaemonClient['fetchBacklog']>>>>;
+  backlog: ReturnType<typeof useReading<Awaited<ReturnType<DestinationReads['backlog']>>>>;
 }) {
   const [busyId, setBusyId] = useState<string>();
   const [notice, setNotice] = useState<{ text: string; failed: boolean }>();
@@ -198,15 +400,16 @@ function BacklogCard({ client, backlog }: {
     }
   }
 
+  const items = backlog.data && scoped(backlog.data.items, scope, repoKeys);
   const truncation = backlog.data ? formatListTruncation(backlog.data.items.length, backlog.data.total) : null;
 
   return <Card title="Backlog">
-    <Metric label="Total items" value={formatCount(backlog.data?.total)} />
+    <Metric label={scope ? "Matching items loaded" : "Total items"} value={formatCount(scope ? items?.length : backlog.data?.total)} />
     {truncation && <Copy tone="muted">{truncation}</Copy>}
     {!!backlog.error && <Copy tone="error">{backlog.error}</Copy>}
     {notice && <Copy tone={notice.failed ? 'error' : 'muted'}>{notice.text}</Copy>}
-    {backlog.data?.items.length === 0 && <Copy tone="muted">No backlog items.</Copy>}
-    {backlog.data?.items.map(item => {
+    {items?.length === 0 && <Copy tone="muted">No matching items in this page.</Copy>}
+    {items?.map(item => {
       const canAct = item.status === 'todo' && !busyId;
       return <Card key={item.id} title={[item.priority ?? UNKNOWN, item.id, item.repo].join(' · ')}>
         <Copy>{item.title}</Copy>
@@ -250,7 +453,7 @@ function SchedulesCard({ client, schedules }: {
     }
   }
 
-  return <Card title="Schedules">
+  return <Card title="Schedules · All projects">
     <Metric label="Scheduler" value={modeLabel} />
     <Metric label="Active" value={formatCount(schedules.data?.active)} />
     {scheduler?.degraded === true && <Copy tone="error">

@@ -1,7 +1,4 @@
-use crate::{
-    storage::{invalid, read, verify_dir_no_reparse},
-    worktrees::WorktreeConfig,
-};
+use crate::{storage::invalid, worktrees::WorktreeConfig};
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -17,19 +14,7 @@ pub const WORKTREES_CONFIG_KEY: &str = "daemon_worktrees";
 
 const TOKEN_ECONOMICS_CONFIG_KEY: &str = "token_economics";
 pub(super) const TOKEN_ECONOMICS_SUMMARY_ENV: &str = "FW_TOKEN_ECONOMICS_SUMMARY";
-/// Name of the consolidated settings file in the skill folder (the daemon dir's parent).
-pub(super) const CONFIG_FILE: &str = "config.json";
-
-/// Parsed `<skill_dir>/config.json`, or `Value::Null` when it is missing, redirected,
-/// oversized or not strict JSON, so every key falls back to its default (off).
-pub(super) fn load_skill_config(skill_dir: &Path) -> Value {
-    let limits = fw_core::json::Limits::default();
-    verify_dir_no_reparse(skill_dir)
-        .and_then(|()| read(&skill_dir.join(CONFIG_FILE), limits.max_bytes))
-        .ok()
-        .and_then(|bytes| fw_core::json::parse_strict(&bytes, limits).ok())
-        .unwrap_or_default()
-}
+pub(super) use crate::storage::load_skill_config;
 
 /// Load the `daemon_worktrees` section; disabled when absent. An enabled section with bad
 /// types fails closed instead of guessing.
@@ -133,5 +118,54 @@ impl HttpConfig {
     /// off, matching how every other config.json key falls back to its default.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
         Self::from_config(&load_skill_config(skill_dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{read_skill_config, tests::TempDir};
+    use fw_core::json::Limits;
+    use std::fs;
+
+    #[test]
+    fn skill_config_distinguishes_absence_from_read_and_parse_failures() {
+        let dir = TempDir::new("skill-config");
+        let file = dir.path().join("config.json");
+        let read_config = || read_skill_config(dir.path(), Limits::default());
+        assert_eq!(read_config(), Ok(None));
+        assert_eq!(load_skill_config(dir.path()), Value::Null);
+
+        for invalid in ["{\"sensitive-key\":", "[]", "{\"x\":1,\"x\":2}"] {
+            fs::write(&file, invalid).unwrap();
+            let reason = read_config().unwrap_err();
+            assert!(reason.starts_with("parse kind="));
+            assert!(!reason.contains("sensitive-key"));
+            assert_eq!(HttpConfig::load(dir.path()).unwrap(), HttpConfig::default());
+        }
+        fs::write(&file, "{}").unwrap();
+        let tiny = Limits {
+            max_bytes: 1,
+            ..Limits::default()
+        };
+        assert!(
+            read_skill_config(dir.path(), tiny)
+                .unwrap_err()
+                .starts_with("read kind=")
+        );
+        assert_eq!(read_config(), Ok(Some(serde_json::json!({}))));
+    }
+
+    #[test]
+    fn http_uses_the_bom_prefixed_settings() {
+        let dir = TempDir::new("http-config-bom");
+        fs::write(
+            dir.path().join("config.json"),
+            "\u{feff}{\"daemon_http\":{\"enabled\":true,\"port\":8417}}",
+        )
+        .unwrap();
+        let config = HttpConfig::load(dir.path()).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.port, 8417);
     }
 }

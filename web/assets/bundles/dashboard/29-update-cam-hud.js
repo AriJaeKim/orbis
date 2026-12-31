@@ -267,7 +267,7 @@
           controls.autoRotate = oState.autoOrbit && !oState.userInteracting && !oState.tween && !isAnimationPaused();
           controls.autoRotateSpeed = isFlashy ? 0.85 : 0.48;
           controls.enableRotate = true;
-          controls.update();
+          updateOrbitControls();
         }
       }
 
@@ -283,7 +283,7 @@
     }
 
     function isAnimationPaused() {
-      return !isOrbisTabActive() || oState.manualPaused || oState.docHidden;
+      return !isOrbisTabActive() || oState.manualPaused || oState.docHidden || oState.reducedMotion;
     }
 
     function startLoop() {
@@ -383,14 +383,15 @@
 
     function renderFlowchartView(data) {
       const mount = dom.flowchartMount;
-      if (!mount || typeof window.renderOrbisFlowchart !== "function") return;
+      const render = window.renderPmAnimatedFlowchart ?? window.renderOrbisFlowchart;
+      if (!mount || typeof render !== "function") return;
       let snap = data || lastLiveData;
       if (!snap) {
         try { snap = liveData; } catch (_) { snap = null; }
       }
       if (!snap) return;
       try {
-        window.renderOrbisFlowchart(mount, snap, FLOWCHART_IS_DEMO);
+        render(mount, snap, FLOWCHART_IS_DEMO);
       } catch (err) {
         console.warn("Orbis flowchart render failed", err);
       }

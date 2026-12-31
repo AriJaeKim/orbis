@@ -484,3 +484,28 @@ test("a superseded cursor read cannot retry when its legacy error body arrives l
   assert.equal(calls.length, 2);
   assert.deepEqual(rendered.map(item => item.tid), ["b"]);
 });
+
+test("failed and superseded navigation restores the last loaded transcript and composer", async () => {
+  const slow = Promise.withResolvers();
+  const { ctx, stream } = createHarness(async url => {
+    if (url.includes("good")) return { ok: true, json: async () => ({ messages: [{ content: "Keep me" }] }) };
+    if (url.includes("slow")) return slow.promise;
+    return { ok: false, status: 503 };
+  }, { allThreads: [{ id: "good" }, { id: "broken" }] });
+  const selected = [], targets = [];
+  ctx.window.chatContext = { select: t => selected.push(t?.id), refresh() {} };
+  ctx.window.__fwSyncComposerButtons = () => targets.push(ctx.window.__fwActiveChatThreadId);
+  await ctx.loadThread("good");
+  ctx.titleEl.textContent = "Previous chat";
+  const message = stream.children[0];
+  const pending = ctx.loadThread("slow");
+  assert.equal(await ctx.loadThread("broken"), false);
+  slow.resolve({ ok: false, status: 500 });
+  await pending;
+  assert.equal(ctx.activeThreadId, "good");
+  assert.equal(ctx.titleEl.textContent, "Previous chat");
+  assert.equal(targets.at(-1), "good");
+  assert.equal(selected.at(-1), "good");
+  assert.equal(stream.children.at(-1), message);
+  assert.ok(stream.querySelector(".fw-thread-retry-btn"));
+});

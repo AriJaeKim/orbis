@@ -292,10 +292,22 @@ pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
     recent_thread_context(thread).0
 }
 
+const MAX_HISTORY_BYTES: usize = 12 * 1024;
+
+/// Admission needs the complete recent window for confirmation. Only narrow it
+/// for dispatch, replaying the same serialized costs from the last clear.
+pub(super) fn apply_thread_epoch(thread: &ThreadRecord, history: &mut Vec<ChatMessage>) {
+    let sizes = thread.post_clear_messages().0.iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant" | "system"))
+        .map(|m| json!({"role":m.role,"content":m.content}).to_string().len() + 1);
+    // Preserve the existing bounded preview of an oversized last message.
+    let keep = routine::epoch_len(sizes, MAX_HISTORY_BYTES, MAX_PROMPT_HISTORY_ITEMS).max(1);
+    history.drain(..history.len().saturating_sub(keep));
+}
+
 /// Preserve provenance separately from JSON. Never accept a snapshot flag from the wire.
 /// The worker confirmation guard still needs the complete recent history.
 pub(super) fn recent_thread_context(thread: &ThreadRecord) -> (Vec<Value>, bool) {
-    const MAX_HISTORY_BYTES: usize = 12 * 1024;
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
@@ -425,18 +437,22 @@ pub(crate) fn respond_with_delegation(
 /// execution remain atomic under the thread's `.prompt.lock`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn respond_api_prompt_with_lock(
-    query: Option<&str>,
     body: &[u8],
     snap: &Snapshot<'_>,
     config: Option<&WebHostConfig>,
     auto_policy: Option<&AutoPolicyStore>,
     provider_eval: Option<&ProviderEvalStore>,
     now: DateTime<Utc>,
-    prompt_lock: Option<crate::storage::FileLock>,
+    prompt_lock: crate::storage::FileLock,
+    batch: &[crate::wake_inbox::InboxEvent],
+    delegation: Option<crate::http::PromptDelegation<'_>>,
 ) -> Response {
-    let mut turn = PromptTurn { account_watch: true, ..Default::default() };
+    if let Some(response) = prompt_dispatch::watch::resume(config, batch, auto_policy, now) {
+        return response;
+    }
+    let mut turn = PromptTurn { account_watch: Some(batch), delegation, ..Default::default() };
     let response = respond_api_prompt_inner(
-        query,
+        None,
         body,
         snap,
         config,
@@ -446,9 +462,34 @@ pub(crate) fn respond_api_prompt_with_lock(
         None,
         now,
         None,
-        prompt_lock,
+        Some(prompt_lock),
         &mut turn,
     );
     turn.finish(&response);
     response
+}
+
+#[test]
+fn sliding_thread_windows_keep_the_dispatch_prefix() {
+    let mut thread: ThreadRecord = serde_json::from_value(json!({
+        "id":"chat", "title":"test", "provider":"local", "model":"test",
+        "created_at":"", "updated_at":"", "messages":[]
+    })).unwrap();
+    let mut previous = Vec::new();
+    for i in 0..102 {
+        thread.messages.push(serde_json::from_value(json!({
+            "id":i.to_string(), "role":"user", "content":format!("{i:03}"), "created_at":""
+        })).unwrap());
+        if i < 100 {
+            continue;
+        }
+        let recent = recent_thread_history(&thread);
+        assert_eq!(recent[0]["content"], format!("{:03}", i - 99));
+        let mut history = validate_and_extract_prompt_history(Some(recent)).unwrap();
+        apply_thread_epoch(&thread, &mut history);
+        assert_eq!(history[0].content, "026");
+        assert_eq!(history.last().unwrap().content, format!("{i:03}"));
+        assert!(history.starts_with(&previous));
+        previous = history;
+    }
 }

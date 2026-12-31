@@ -1,7 +1,8 @@
+use crate::runner::PermissionModeExt;
 use super::super::command::build_command_plan_with_effort;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::{
-    CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
+    CommandPlan, CompletionEvent, MAX_PROMPT_BYTES, PermissionMode,
     ProvisionedWorktree, RunRequest, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_delegate_fields,
 };
@@ -23,8 +24,13 @@ type RefillAdmission<'a> = &'a mut dyn FnMut(usize, &crate::toggles::ToggleState
 type PromptApproval<'a> = &'a mut dyn FnMut(&str, &crate::toggles::ToggleState) -> bool;
 type PrePersistCheck<'a> = &'a mut dyn FnMut(&crate::threads::ThreadStore) -> Result<(), ServiceError>;
 
-/// The callbacks run under the creation lock before the write. The flag is set only after the write succeeds.
-type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, &'a mut bool);
+/// Takes the permanent, replicated launch reservation. It calls other computers, so it runs
+/// without the creation lock, after every local check and before the worker starts.
+pub(crate) type LaunchReservation<'a> = &'a mut dyn FnMut() -> Result<(), ServiceError>;
+
+/// The first two callbacks run under the creation lock before the write. The flag is set only
+/// after the write succeeds.
+type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, LaunchReservation<'a>, &'a mut bool);
 
 #[derive(Debug)]
 pub(crate) struct RefillFailure {
@@ -220,7 +226,7 @@ impl SessionService {
             None
         } else {
             let (executor, model) = pinned.or_else(|| {
-                self.loopback_executor.as_ref()?.delegate_endpoint(&input.provider)
+                self.loopback_executor.as_ref()?.delegate_endpoint(&input.provider, (input.model != "auto").then_some(input.model.as_str()), |_| true)
             }).ok_or(ServiceError::Unavailable(unavailable))?;
             if input.model == "auto" {
                 input.model = model;
@@ -277,13 +283,17 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
             survivors: None,
         };
-        let spawn_failure = event.clone();
-        let guard = sink.guard_launch(
-            &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
-        );
+        let parent = fw_core::trace_context::current();
+        let guard = self.read_store()
+            .and_then(|store| store.record_launch_intent(&run.id).map_err(ServiceError::from))
+            .and_then(|()| sink.guard_launch(
+                &run.id, &run.parent_thread_id, &run.provider, PermissionMode::ReadOnly,
+            ));
         let worker = guard.map_err(std::io::Error::other).and_then(|guard| std::thread::Builder::new()
             .name("loopback-delegate".into())
             .spawn(move || {
+                use fw_core::trace_context::{Hop, Span};
+                let mut trace = Span::start(Hop::Delegate, parent);
                 let _live = guard.live;
                 let _permit = permit;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -298,6 +308,7 @@ impl SessionService {
                         Err(PromptError::Unavailable("delegate_cancelled".into()))
                     }
                 }));
+                trace.set_success(matches!(&result, Ok(Ok(output)) if !output.reply.trim().is_empty()));
                 signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&event.run_id);
                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -336,7 +347,7 @@ impl SessionService {
             self.loopback_cancels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&run.id);
             if !self.cancellation_pending(&run.id) {
-                sink.emit(spawn_failure);
+                self.emit_launch_failure(&run, unavailable, now);
             }
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
@@ -369,10 +380,11 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         mut approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
         admit: RefillAdmission<'_>,
+        reserve: LaunchReservation<'_>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan), RefillFailure> {
         let mut persisted = false;
-        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, &mut persisted)), now)
+        self.start_delegate(input, None, effort, None, Some((admit, &mut approve_prompt, reserve, &mut persisted)), now)
             .map(|(run, plan, _)| (run, plan))
             .map_err(|error| RefillFailure { error, persisted })
     }
@@ -449,279 +461,6 @@ impl SessionService {
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         self.create_prepared_delegate_checked(input, lineage, isolation, effort, batch, refill, None, ml_isolation, now)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn create_prepared_delegate_checked(
-        &self,
-        mut input: StartDelegateRequest,
-        lineage: Option<DelegateLineage>,
-        isolation: Option<WorktreeIsolation>,
-        effort: Option<crate::dispatch_eval::EffortLevel>,
-        batch: Option<DelegateBatch>,
-        refill: Option<RefillDispatch<'_>>,
-        pre_persist: Option<PrePersistCheck<'_>>,
-        ml_isolation: Option<bool>,
-        now: DateTime<Utc>,
-    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.check_estop()?;
-        let Some(runner) = self.runner.as_ref() else {
-            return Err(ServiceError::RunnerUnconfigured);
-        };
-        if let Some(ref id) = input.id {
-            validate_id(id)?;
-        }
-        validate_id(&input.parent_thread_id)?;
-        let schema = requested_schema(input.output_schema.as_ref())?;
-        input.prompt = with_contract(input.prompt, schema.as_ref());
-        let ml_isolation = ml_isolation.unwrap_or_else(|| self.ml_isolation_enabled());
-        let provider = validate_delegate_fields(
-            &input.provider,
-            &input.model,
-            &input.prompt,
-            ml_isolation,
-        )?;
-        self.check_delegate_transport(provider.as_str())?;
-        if let Some(ref worktree) = input.worktree {
-            let trimmed = worktree.trim();
-            if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(ServiceError::InvalidInput(
-                    "worktree must be non-empty and free of control characters".into(),
-                ));
-            }
-        }
-        let provisioner = match isolation {
-            Some(_) if input.worktree.is_some() => {
-                return Err(ServiceError::InvalidInput(
-                    "worktree and isolation=worktree are mutually exclusive".into(),
-                ));
-            }
-            Some(_) => Some(
-                self.worktrees
-                    .as_ref()
-                    .ok_or(ServiceError::Unavailable("worktree_isolation_unavailable"))?,
-            ),
-            None => None,
-        };
-        let permission_mode =
-            self.authorized_delegate_mode(&input.parent_thread_id, input.permission_mode, Some(provider.as_str()))?;
-
-        // Reserve runner capacity BEFORE persisting the delegate record so a 503
-        // AtCapacity rejection never consumes the delegate ID or emits a failure wake.
-        let permit = runner.reserve_capacity().map_err(ServiceError::Runner)?;
-
-        let mut provisioned = None;
-        if let (Some(provisioner), Some(isolation)) = (provisioner, isolation.as_ref()) {
-            let id = match input.id.take() {
-                Some(id) => id,
-                None => crate::threads::generate_id("del")?,
-            };
-            {
-                let store = self
-                    .store
-                    .lock()
-                    .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-                if store.get_delegate(&id).is_ok() {
-                    return Err(ServiceError::Conflict(format!(
-                        "delegate {id} already exists"
-                    )));
-                }
-            }
-            let branch = format!("fw-delegate/{id}");
-            let worktree = provisioner.provision(
-                &id,
-                &branch,
-                isolation.base_branch.as_deref(),
-                isolation.repo_path.as_deref(),
-            )?;
-            input.worktree = Some(worktree.path.clone());
-            input.id = Some(id);
-            provisioned = Some(worktree);
-        }
-        let release_provisioned = |provisioned: &Option<ProvisionedWorktree>| {
-            if let (Some(provisioner), Some(worktree)) = (self.worktrees.as_ref(), provisioned) {
-                let _ = provisioner.release(&worktree.id);
-            }
-        };
-
-        let refilled = refill.is_some();
-        let (admission, approve_prompt, persisted) = match refill {
-            Some((a, p, b)) => (Some(a), Some(p), Some(b)),
-            None => (None, None, None),
-        };
-        let created = self.persist_delegate(
-            NewDelegate {
-                id: input.id,
-                parent_thread_id: input.parent_thread_id,
-                provider: provider.as_str().into(),
-                model: input.model,
-                worktree: input.worktree,
-            },
-            lineage,
-            batch.as_ref(),
-            admission,
-            approve_prompt.map(|f| (input.prompt.as_str(), f)),
-            pre_persist,
-            now,
-        );
-        let created = match created {
-            Ok(created) => created,
-            Err(err) => {
-                release_provisioned(&provisioned);
-                return Err(err);
-            }
-        };
-
-        if let Some(persisted) = persisted {
-            *persisted = true;
-        }
-
-        let request = RunRequest {
-            run_id: created.id.clone(),
-            parent_thread_id: created.parent_thread_id.clone(),
-            provider,
-            model: created.model.clone(),
-            prompt: input.prompt,
-            worktree: created.worktree.as_ref().map(PathBuf::from),
-            permission_mode,
-        };
-        let mut plan = match build_command_plan_with_effort(&request, effort) {
-            Ok(plan) => plan,
-            Err(e) => {
-                if let Some(batch) = &batch {
-                    self.inbox.unregister_batch_member(&created.parent_thread_id, batch, &created.id);
-                }
-                release_provisioned(&provisioned);
-                self.emit_launch_failure(&created, &e.to_string(), now);
-                return Err(ServiceError::InvalidInput(e.to_string()));
-            }
-        };
-
-        if !refilled {
-            self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
-        }
-
-        self.launch_prepared(
-            Prepared { runner: runner.clone(), created, request, plan, effort, schema, permit, provisioned, refilled },
-            now,
-        )
-    }
 }
 
-fn requested_schema(schema: Option<&serde_json::Value>) -> Result<Option<OutputSchema>, ServiceError> {
-    schema.map(parse_output_schema).transpose()
-        .map_err(|e| ServiceError::InvalidInput(format!("{}: {}", e.code, e.path)))
-}
-
-/// A relaunched child inherits a prompt that may already carry the contract.
-fn with_contract(prompt: String, schema: Option<&OutputSchema>) -> String {
-    match schema {
-        Some(schema) if !prompt.contains(append_output_contract("", schema).trim()) => {
-            append_output_contract(&prompt, schema)
-        }
-        _ => prompt,
-    }
-}
-
-pub(super) fn authorized_mode(
-    path: &std::path::Path,
-    parent_thread_id: &str,
-    requested_mode: Option<PermissionMode>,
-    provider: Option<&str>,
-    ceiling: String,
-) -> Result<PermissionMode, ServiceError> {
-    let parent_ceiling = PermissionMode::parse(&ceiling).map_err(|e| {
-        ServiceError::InvalidInput(format!("invalid stored parent permission ceiling: {e}"))
-    })?;
-    // `parent_permission_ceiling` remains for request compatibility, but authority comes
-    // from the server-owned parent record so callers cannot raise the ceiling.
-    let permission_mode = PermissionMode::enforce_ceiling(requested_mode, Some(parent_ceiling))
-        .map_err(|e| ServiceError::InvalidInput(e.to_string()))?;
-
-    if let Some(policy) = delegate_policy(path, provider)?
-        && let Some(ceiling) = policy.limits.max_runtime_mode
-    {
-        let thread_id = parent_thread_id.to_owned();
-        let events = [DomainEvent::RunCreated {
-            thread_id: thread_id.clone(),
-        }];
-        let modes = HashMap::from([(
-            thread_id.clone(),
-            permission_mode.dispatch_modes().runtime_mode,
-        )]);
-        if runtime_mode_ceiling_refusal(ceiling, &events, &modes).is_some() {
-            return Err(ServiceError::RuntimeModeCeiling);
-        }
-    }
-
-    Ok(permission_mode)
-}
-
-fn delegate_policy(
-    path: &std::path::Path,
-    provider: Option<&str>,
-) -> Result<Option<ManagedPolicy>, ServiceError> {
-    let policy = read_managed_policy_file(path)
-        .map_err(|_| ServiceError::Unavailable(crate::managed::UNAVAILABLE))?;
-    if provider.is_some_and(|id| !crate::managed::allows(policy.as_ref(), id)) {
-        return Err(ServiceError::ManagedProviderDenied);
-    }
-    Ok(policy)
-}
-
-
-impl super::CoordinatedSink {
-    pub(super) fn guard_launch(
-        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
-    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
-        self.guard_spawn(id, parent, provider, mode, true)
-    }
-
-    /// For a second process of a delegate whose first run still holds its live lock.
-    pub(super) fn guard_relaunch(
-        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
-    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
-        self.guard_spawn(id, parent, provider, mode, false)
-    }
-
-    fn guard_spawn(
-        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode, first: bool,
-    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
-        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
-        if crate::estop::active(store.state_dir()) {
-            return Err(ServiceError::Unavailable(crate::estop::BLOCKED));
-        }
-        // Keep recovery and terminal writes excluded until the OS accepts the spawn.
-        let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
-        let run = store.get_delegate(id)?;
-        let cancel_reasons = self.cancel_reasons.lock().map_err(|_| ServiceError::Internal("cancel lock poisoned".into()))?;
-        let pred_cancelled = if let Some(pred) = run.checkpoint.as_ref().and_then(|c| c.continued_from.as_deref()) {
-            store.get_delegate(pred)?.state != DelegateState::Continued
-                || cancel_reasons.contains_key(pred)
-                || store.delegate_cancel_intent(pred)?.is_some()
-        } else {
-            false
-        };
-        let launchable = run.state == DelegateState::Starting
-            || (!first && run.state == DelegateState::Working);
-        if !launchable || run.parent_thread_id != parent
-            || run.provider != provider
-            || cancel_reasons.contains_key(id)
-            || store.delegate_cancel_intent(id)?.is_some()
-            || pred_cancelled
-        {
-            return Err(ServiceError::Conflict("delegate no longer launchable".into()));
-        }
-        drop(cancel_reasons);
-        if authorized_mode(&self.managed_policy_path, parent, Some(mode), Some(provider), ceiling)? != mode {
-            return Err(ServiceError::RuntimeModeCeiling);
-        }
-        let live = if first {
-            Some(crate::storage::lock(&store.delegate_live_path(id)?)
-                .map_err(crate::threads::StoreError::Io)?
-                .ok_or_else(|| ServiceError::Conflict("delegate already launching".into()))?)
-        } else {
-            None
-        };
-        Ok(crate::runner::LaunchGuard { _store: guard, live })
-    }
-}
+include!("dispatch/preparation.rs");

@@ -4,14 +4,16 @@ This runbook covers how to package and sign the Orbis desktop app (`desktop/`) f
 
 ## 0. Gate: static bundle-config check (no build needed)
 
-Run this first, on the exact commit you will tag:
+Run both checks from the repository root before tagging the release commit.
 
 ```text
-python -I -B -X utf8 tools/check_tauri_bundle_config.py          # text report, exit 0 = pass, 1 = fail
-python -I -B -X utf8 tools/check_tauri_bundle_config.py --json   # same report as JSON
+python -I -B -X utf8 tools/check_tauri_bundle_config.py
+python tools/tauri_release_package.py --check
 ```
 
-The check reads `desktop/src-tauri/tauri.conf.json` (including inline `app.security.capabilities`), `desktop/package.json`, `desktop/src-tauri/Cargo.toml` and `desktop/src-tauri/capabilities/*.json` and `*.toml` (a `*.json5` capability fails closed, because the check cannot parse it). A section of the wrong type, such as `"bundle": []`, fails its check with a message instead of crashing. It runs no cargo, npm or tauri command and opens no network connection. It fails when any of the following is true:
+Both commands accept `--json` and must exit with code 0. The release check adds Windows packaging requirements, including both NSIS and MSI targets, and rejects a development CSP (`devCsp`). It validates the configuration without building or staging installers.
+
+The bundle check reads `desktop/src-tauri/tauri.conf.json` (including inline `app.security.capabilities`), `desktop/package.json`, `desktop/src-tauri/Cargo.toml` and `desktop/src-tauri/capabilities/*.json` and `*.toml` (a `*.json5` capability fails closed, because the check cannot parse it). A section of the wrong type, such as `"bundle": []`, fails its check with a message instead of crashing. It runs no cargo, npm or tauri command and opens no network connection. It fails when any of the following is true:
 
 | Check | Fails when |
 |---|---|
@@ -29,8 +31,8 @@ Orbis ships with no built-in auto-updater. Users receive updates through the cha
 ## 1. Version bump (one source of truth per release)
 
 1. Set the same semver in `desktop/package.json`, `desktop/src-tauri/Cargo.toml` (`[package] version`) and `desktop/src-tauri/tauri.conf.json` (`version`). The gate fails on any drift.
-2. Refresh the lockfiles: `npm install` in `desktop/` updates `package-lock.json`, and `cargo update -p fleet-watch-desktop` updates `Cargo.lock`. Commit both lockfiles.
-3. Tag the commit only after the gate and the desktop tests pass on that exact SHA.
+2. Run `npm install` in `desktop/` to refresh `package-lock.json`. From the repository root, run `cargo update --manifest-path desktop/src-tauri/Cargo.toml -p fleet-watch-desktop` to refresh `desktop/src-tauri/Cargo.lock`. Commit both lockfiles.
+3. Tag the commit only after both checks in section 0 and the desktop tests pass on that exact SHA.
 
 ## 2. Build per platform
 

@@ -5,22 +5,34 @@ import {
 } from 'react-native';
 
 const palettes = {
-  dark: { bg: '#0d0f14', card: '#171b25', text: '#f1f3fa', muted: '#aeb8ce', line: '#343c4f',
-    accent: '#b9c7ff', onAccent: '#111a36', error: '#ffb6ba' },
-  light: { bg: '#f6f3ed', card: '#fffcf7', text: '#222539', muted: '#4d566b', line: '#c9cbd2',
-    accent: '#334b9b', onAccent: '#ffffff', error: '#94232d' },
+  dark: {
+    bg: '#080A0E', card: '#12151A', text: '#EDF0F6', muted: '#C9D0D9', line: '#1E2228',
+    accent: '#7DC9FC', onAccent: '#080A0E', error: '#F9A19E',
+  },
+  light: {
+    bg: '#F2F0EA', card: '#FDFCF9', text: '#10151D', muted: '#3F4550', line: '#EBEAE2',
+    accent: '#1159B8', onAccent: '#FDFCF9', error: '#B02429',
+  },
+  'high-contrast': {
+    bg: '#000000', card: '#07090C', text: '#FFFFFF', muted: '#E2E7ED', line: '#171B20',
+    accent: '#94DFFD', onAccent: '#000000', error: '#FBAFAE',
+  },
+  'xreal-hud': {
+    bg: '#000000', card: '#040406', text: '#F6FBFC', muted: '#DAE5E7', line: '#57F4EF',
+    accent: '#57F4EF', onAccent: '#000000', error: '#FCB8B3',
+  },
 };
 export type ThemeName = keyof typeof palettes;
 export const Theme = createContext(palettes.dark);
 export const usePalette = () => useContext(Theme);
 export const paletteFor = (theme: ThemeName) => palettes[theme];
 export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
-export const NOT_CONNECTED = 'Set up a daemon connection in Settings.';
+export const NOT_CONNECTED = 'Add a host in Settings.';
 
 export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, intervalMs?: number, enabled = true) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(enabled);
   const active = useRef(false);
   const lifetime = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
@@ -55,6 +67,8 @@ export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, interva
       lifetime.current?.abort();
       lifetime.current = null;
       active.current = false;
+      // The aborted read never reports back, so end its spinner here.
+      setBusy(false);
       clearInterval(timer);
     };
   }, [refresh, intervalMs, enabled]);
@@ -105,9 +119,9 @@ export function Card({ title, children, onLayout }: {
   </View>;
 }
 
-export function Copy({ children, tone }: { children: ReactNode; tone?: 'error' | 'muted' }) {
+export function Copy({ children, tone, lines }: { children: ReactNode; tone?: 'error' | 'muted'; lines?: number }) {
   const colors = usePalette();
-  return <Text accessibilityRole={tone === 'error' ? 'alert' : undefined}
+  return <Text accessibilityRole={tone === 'error' ? 'alert' : undefined} numberOfLines={lines}
     style={[styles.copy, { color: tone ? colors[tone] : colors.text }]}>{children}</Text>;
 }
 
@@ -157,6 +171,8 @@ export const styles = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
   field: { gap: 6 },
+  bar: { paddingHorizontal: 18, paddingTop: 8, gap: 8 },
+  hosts: { gap: 8 },
   input: { borderWidth: 1, borderRadius: 9, minHeight: 46, padding: 10, fontSize: 16 },
   editor: { minHeight: 120, textAlignVertical: 'top' },
   tabs: { flexDirection: 'row', justifyContent: 'space-evenly', paddingVertical: 8,

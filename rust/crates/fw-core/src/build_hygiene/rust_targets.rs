@@ -1,0 +1,197 @@
+use super::*;
+
+pub(super) fn claim(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.read(true).write(true).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !config::plain(&meta) {
+        return Err(reject("invalid Cargo lock"));
+    }
+    file.try_lock().map_err(|_| reject("active Cargo lock"))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(super) fn probe_image(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_DATA,
+    };
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"))
+    {
+        // DELETE alone can succeed for a mapped image. Opening for write
+        // also checks the image section, without modifying the file.
+        fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_WRITE_DATA)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| reject("in-use or inaccessible executable"))?;
+    }
+    Ok(())
+}
+
+fn retired(name: &str) -> bool {
+    name.strip_prefix(".orbis-retiring-")
+        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn clean(
+    path: &Path,
+    target: &Path,
+    age: u64,
+    stopped: &impl Fn() -> bool,
+    report: &mut BuildHygieneReport,
+) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| reject("missing target parent"))?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| reject("invalid target"))?;
+    checked(target)?;
+    if !checked(&parent.join("Cargo.toml"))?.is_file() {
+        return Err(reject("missing Cargo manifest"));
+    }
+    let dir = crate::storage::open_verified_dir(parent)?;
+    let original = dir.open_subdir(name)?;
+    let id = original.dir_id()?;
+    let _pin = dir.pin_subdir(name, &original)?;
+    let inventory = inspect(target, age, true)?;
+    // A retirement name alone cannot establish ownership after an interruption.
+    if !inventory.cargo {
+        return Err(reject("unrecognized Cargo output"));
+    }
+    worktrees::untracked_target(path, target)?;
+    if report.dry_run {
+        report.record(target, inventory.bytes, true);
+        return Ok(());
+    }
+    let retry = retired(name);
+    let destination = if retry {
+        target.to_owned()
+    } else {
+        sibling(target, "retiring")?
+    };
+    let leaf = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| reject("invalid retirement name"))?;
+    let rename = |from: &str, to: &str| {
+        #[cfg(unix)]
+        return dir.rename_exclusive(from, to);
+        #[cfg(windows)]
+        fs::rename(parent.join(from), parent.join(to))
+    };
+    dir.verify_subdir(name, &original)?;
+    if stopped() {
+        return Err(reject("stopped"));
+    }
+    // Keep the share-delete pin across rename. On Windows the ordinary
+    // directory handle and open children can veto the rename.
+    drop(original);
+    #[cfg(windows)]
+    drop(inventory.locks);
+    if !retry {
+        rename(name, leaf)?;
+    }
+    #[cfg(not(windows))]
+    drop(inventory.locks);
+    let recheck = || -> io::Result<Inventory> {
+        let current = dir.open_subdir(leaf)?;
+        if current.dir_id()? != id {
+            return Err(reject("retired directory replaced"));
+        }
+        // Reacquire all Cargo locks, including any created during retirement.
+        let second = inspect(&destination, age, true)?;
+        if second.bytes != inventory.bytes || second.cargo != inventory.cargo {
+            return Err(reject("target changed during retirement"));
+        }
+        worktrees::untracked_target(path, &destination)?;
+        dir.verify_subdir(leaf, &current)?;
+        drop(current);
+        if stopped() || crate::storage::open_verified_dir(&destination)?.dir_id()? != id {
+            return Err(reject("changed or stopped"));
+        }
+        Ok(second)
+    };
+    let _locked = match recheck() {
+        Ok(locked) => locked,
+        Err(e) if retry => return Err(e),
+        Err(e) => {
+            // Never overwrite a new target or move an unverified replacement.
+            if crate::storage::open_verified_dir(&destination)
+                .and_then(|d| d.dir_id())
+                .ok()
+                == Some(id)
+                && rename(leaf, name).is_ok()
+            {
+                return Err(e);
+            }
+            report.partial(&destination, e);
+            return Ok(());
+        }
+    };
+    match fs::remove_dir_all(&destination) {
+        Ok(()) => report.record(target, inventory.bytes, true),
+        Err(e) => report.partial(&destination, e),
+    }
+    Ok(())
+}
+
+pub(super) fn clean_old_rust_targets(
+    path: &Path,
+    age: u64,
+    stopped: &impl Fn() -> bool,
+    report: &mut BuildHygieneReport,
+) {
+    for relative in ["rust", "desktop/src-tauri"] {
+        let parent = path.join(relative);
+        let entries = match checked(&parent).and_then(|_| fs::read_dir(&parent)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                report.skip(&parent, e);
+                continue;
+            }
+            Ok(entries) => entries,
+        };
+        // Snapshot before renaming so a failed retirement is retried only on
+        // the next sweep. Refuse to operate on an incomplete enumeration.
+        let candidates = entries
+            .filter_map(|entry| match entry {
+                Ok(entry)
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| s == "target" || retired(s)) =>
+                {
+                    Some(Ok(entry.path()))
+                }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<io::Result<Vec<_>>>();
+        match candidates {
+            Ok(items) => {
+                for target in items {
+                    if let Err(e) = clean(path, &target, age, stopped, report) {
+                        report.skip(&target, e);
+                    }
+                }
+            }
+            Err(e) => report.skip(&parent, e),
+        }
+    }
+}

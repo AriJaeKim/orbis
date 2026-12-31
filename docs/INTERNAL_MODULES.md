@@ -19,16 +19,16 @@ When you wire a module, remove it from that file and from this page.
 | `connectors` | Connector configuration rules and outbound notification boundaries | A sink or work tracker implementation and consent to send data out |
 | `curated_memory` | Per-session memory snapshots and staged updates | A decision on how it relates to the daemon's project memory store |
 | `diagnostics` | Redacted support bundle export | Nothing new. `fleet-watch diagnostics` ships its own exporter, so one of the two should be retired |
-| `diff_helpers` | Diff excerpts and Git patch path parsing | A review surface that renders excerpts |
 | `jira_adf` | Jira rich text to and from Markdown | A Jira client |
 | `pulse_spectrum` | A telemetry snapshot for visual display | A route and a view |
 | `rag_directory` | A display-safe tree of indexed folders | A route and a view |
 | `rag_mrl_funnel` | Two-stage vector retrieval | Recall measurements on real embeddings. Only a benchmark calls it now |
 | `remote_refill` | Refill planning across hosts | Capacity reports from remote hosts |
-| `repo_integrity` | A scanner for poisoned agent hooks and editor tasks | A decision on which repositories to scan and whether a finding blocks work |
 | `scheduler` | Basic schedule due checks | Nothing new. The daemon runs `schedules`, so this is a candidate for removal |
 | `thread_connectors` | Contracts for reading conversations from other tools | A per-source opt-in and a reader for each source |
 
-## Unused helper
+## Unused helpers
 
 `reviews::receipt_supports_full_review_claim` in `fw-daemon` is called only by tests. It checks that a review receipt covers an exact repository, base and head. No current route makes that claim.
+
+The scanner in `repo_integrity` in `fw-core` looks for poisoned agent hooks and editor tasks. Only its hidden-character check has a production caller, the T3 request reader. Wiring the scanner needs a decision on which repositories to scan and whether a finding blocks work.

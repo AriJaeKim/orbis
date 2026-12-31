@@ -134,7 +134,7 @@
     if (!hookModeButtons) return;
     const modes = [
       "auto_refill", "child_checkpoint", "dispatch_gate_hook", "guard_commands", "guard_paths",
-      "guard_protected_branches", "handoff_snapshot", "lesson_prompt_inject",
+      "guard_protected_branches", "handoff_snapshot", "lesson_prompt_inject", "post_build_hygiene",
       "prompt_cache_guard", "rag_inject", "surgical_read_guard",
       "usage_hook", "usage_statusline", "write_security_scan"
     ];

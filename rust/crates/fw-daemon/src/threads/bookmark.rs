@@ -9,7 +9,7 @@ mod mirror;
 mod transaction;
 use mirror::PreparedCustomMirror;
 pub(crate) use render::escape_markers;
-use transaction::BookmarkTransaction;
+pub(crate) use transaction::BookmarkTransaction;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -86,6 +86,10 @@ impl VerifiedBookmark {
             && self.bookmark.next_step.is_none()
     }
 
+    pub(crate) fn is_context_reset(&self) -> bool {
+        self.is_summary_only() && super::auto_clear::is_reset(&self.bookmark.summary)
+    }
+
     pub fn paths(&self) -> BookmarkPaths {
         BookmarkPaths {
             json_path: self.json_path.to_string_lossy().into_owned(),
@@ -156,6 +160,7 @@ pub fn bookmark_restore_state(
     let runtime = &profile.runtime;
     let needs_restore = latest.is_some_and(|verified| {
         verified.bookmark.source != BookmarkSource::AutoCompact
+            && !verified.is_context_reset()
             && runtime.last_restore_sha.as_deref()
                 != Some(verified.bookmark.content_sha256.as_str())
     });
@@ -254,13 +259,19 @@ impl ThreadStore {
         input: BookmarkInput,
         now: DateTime<Utc>,
         optional_mirror: bool,
-        mut writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
+        writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
     ) -> Result<BookmarkTransaction, StoreError> {
+        let (bookmark, previous) = self.build_bookmark(key, input, now)?;
+        self.publish_bookmark(key, bookmark, previous, optional_mirror, writer)
+    }
+
+    fn build_bookmark(
+        &self, key: &ThreadKey, input: BookmarkInput, now: DateTime<Utc>,
+    ) -> Result<(ThreadBookmark, bool), StoreError> {
         if let Some(mid) = &input.message_id {
             validate_id(mid)?;
         }
         let profile = self.thread_profile(key)?;
-        let resolved = effective_policy(&self.context_policy()?, Some(&profile));
         let previous = self.load_bookmark_locked(key)?;
         let prev_revision = previous.as_ref().map_or(0, |v| v.bookmark.revision);
         let prev_generation = previous.as_ref().map_or(0, |v| v.bookmark.generation);
@@ -306,6 +317,14 @@ impl ThreadStore {
         };
         bookmark.content_sha256 = render::compute_content_sha256(&bookmark)?;
 
+        Ok((bookmark, previous.is_some()))
+    }
+
+    fn publish_bookmark(
+        &self, key: &ThreadKey, bookmark: ThreadBookmark, previous: bool, optional_mirror: bool,
+        mut writer: impl FnMut(BookmarkWriteTarget, &Path, &[u8]) -> io::Result<()>,
+    ) -> Result<BookmarkTransaction, StoreError> {
+        let resolved = effective_policy(&self.context_policy()?, Some(&self.thread_profile(key)?));
         let json_bytes = serde_json::to_vec_pretty(&bookmark).map_err(io::Error::other)?;
         if json_bytes.len() > MAX_JSON_BYTES {
             return Err(StoreError::InvalidInput(
@@ -341,7 +360,7 @@ impl ThreadStore {
             markdown_content,
             markdown_sha256,
         };
-        let mut tx = BookmarkTransaction::new(verified, previous.is_some(), warning)?;
+        let mut tx = BookmarkTransaction::new(verified, previous, warning)?;
         #[cfg(test)]
         if self.fail_bookmark_write {
             return Err(io::Error::other("injected bookmark write failure").into());

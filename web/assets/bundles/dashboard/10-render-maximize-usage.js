@@ -2,6 +2,34 @@
     const mu = state.maximizeUsage;
     const proj = computeMaxUsageProjection();
     const liveCopy = getMaximizeUsageLiveCopy(proj);
+    const hold = proj.telemetryUnknown || proj.partialUnknown;
+    const enabled = proj.enabled && proj.activeCount > 0;
+    const tone = hold ? "amber" : enabled ? "accent" : "";
+    const mode = proj.telemetryUnknown ? "HOLD" : enabled ? "ON" : "OFF";
+    const scope = maxUsageScope();
+    const disabled = !maxUsageEditable();
+    document.querySelectorAll("#maxuMasterToggle, #settingsMaxUsageToggle, #ovMaxTokenToggle, [data-maxu-mod]")
+      .forEach(button => { button.disabled = disabled; });
+    for (const id of ["maxuReadoutSummary", "settingsMaxUsageNote"]) {
+      const label = $(id);
+      if (!label) continue;
+      label.setAttribute("role", "status");
+      let retry = $(id + "Retry");
+      if (!retry) {
+        retry = document.createElement("button");
+        retry.id = id + "Retry";
+        retry.type = "button";
+        retry.className = "mini-btn";
+        retry.textContent = "Reload daemon settings";
+        retry.addEventListener("click", hydrateLiveMaximizeUsage);
+        label.after(retry);
+      }
+      retry.hidden = !disabled || !["failed", "conflict"].includes(maxUsagePhase);
+    }
+    const selected = proj.activeCount + " / " + proj.total + " levers selected";
+    const measured = proj.providers.map(provider => provider.shortSummary).filter(Boolean).join(" · ");
+    const detail = proj.telemetryUnknown ? "All cloud readings unknown (≠ 0%)" :
+      proj.partialUnknown ? proj.unknownProviders.map(p => p.name).join("/") + " HOLD" : selected;
 
     const masterToggle = $("maxuMasterToggle");
     const settingsToggle = $("settingsMaxUsageToggle");
@@ -27,17 +55,16 @@
       if (ovSub) ovSub.textContent = "All cloud telemetry unknown (≠ 0%) — automated escalation paused fail-closed.";
     } else if (!proj.enabled || proj.activeCount === 0) {
       if (ovLed) ovLed.className = "led";
-      if (ovTag) { ovTag.textContent = "OFF · ~40%"; ovTag.className = "tag mono"; }
+      if (ovTag) { ovTag.textContent = "OFF"; ovTag.className = "tag mono"; }
       if (ovSub) {
         ovSub.textContent = "Paused (standard pacing) · Toggle ON to maximize known live providers" +
           (proj.partialUnknown ? (" while keeping " + proj.unknownProviders.map((p) => p.name).join(", ") + " on HOLD.") : ".");
       }
     } else {
-      const isPeak = proj.projected >= 90;
-      if (ovLed) ovLed.className = "led " + (isPeak ? "ok" : "accent");
+      if (ovLed) ovLed.className = "led " + tone;
       if (ovTag) {
-        ovTag.textContent = "ON · ~" + proj.projected + "%";
-        ovTag.className = "tag " + (isPeak ? "ok" : "accent") + " mono";
+        ovTag.textContent = mode;
+        ovTag.className = "tag mono " + tone;
       }
       if (ovSub) {
         const activeNames = proj.eligibleProviders.map((p) => p.name).join(" & ");
@@ -58,125 +85,59 @@
     }
 
     const led = $("maxuMasterLed");
-    const masterTag = $("maxuMasterTag");
-    const readout = $("maxuReadout");
+    if (led) led.className = "led " + tone;
+    const card = $("maximizeUsageCard");
+    const description = card?.querySelector?.(".maxu-desc");
+    if (description) description.textContent = "Adjust pacing for providers with current quota readings. " + scope + ".";
+    const kicker = card?.querySelector?.(".maxu-readout-kicker");
+    if (kicker) kicker.textContent = "Provider pacing";
+    const track = card?.querySelector?.(".maxu-track");
+    if (track) track.hidden = true;
+    const setTag = (id, value) => {
+      const tag = $(id);
+      if (tag) { tag.textContent = value; tag.className = "tag mono " + tone; }
+    };
+    setTag("maxuMasterTag", mode);
+    setTag("maxuStatusBadge", hold ? detail : enabled ? "Enabled" : "Standard pacing");
     const bigVal = $("maxuProjectedVal");
-    const deltaBadge = $("maxuDeltaBadge");
-    const statusBadge = $("maxuStatusBadge");
-    const fill = $("maxuProgressFill");
-    const summary = $("maxuReadoutSummary");
-    const modList = $("maxuModulesList");
-
-    if (modList) modList.classList.toggle("is-muted", !mu.enabled);
-
-    if (readout) readout.classList.toggle("is-unknown", proj.telemetryUnknown);
-
-    if (proj.telemetryUnknown) {
-      if (led) led.className = "led amber";
-      if (masterTag) { masterTag.textContent = "ALL UNKNOWN ≠ 0%"; masterTag.className = "tag amber"; }
-      if (bigVal) { bigVal.textContent = "HOLD (≠ 0%)"; bigVal.className = "maxu-big-val is-unknown"; }
-      if (deltaBadge) { deltaBadge.textContent = "All probes stale · not 0%"; deltaBadge.className = "tag amber mono"; }
-      if (statusBadge) { statusBadge.textContent = "Global Escalation Held"; statusBadge.className = "tag amber"; }
-      if (fill) { fill.className = "maxu-fill is-unknown"; fill.style.width = "100%"; }
-      if (summary) {
-        summary.textContent = "All cloud readings unknown — never coerced to 0%. " + proj.activeCount + " / " + proj.total + " levers armed once verified.";
-      }
-    } else if (!proj.enabled || proj.activeCount === 0) {
-      if (led) led.className = "led";
-      if (masterTag) { masterTag.textContent = "OFF · ~40% avg"; masterTag.className = "tag"; }
-      if (bigVal) { bigVal.textContent = "~40%"; bigVal.className = "maxu-big-val is-baseline"; }
-      if (deltaBadge) { deltaBadge.textContent = "+0% vs ~40% avg"; deltaBadge.className = "tag mono"; }
-      if (statusBadge) {
-        statusBadge.textContent = proj.partialUnknown
-          ? ("Paused · " + proj.unknownProviders.length + " Provider HOLD")
-          : "Baseline · Unoptimized";
-        statusBadge.className = "tag" + (proj.partialUnknown ? " amber" : "");
-      }
-      if (fill) { fill.className = "maxu-fill is-baseline"; fill.style.width = "40%"; }
-      if (summary) {
-        summary.textContent = (proj.enabled ? "0" : "Paused · " + proj.activeCount) + " / " + proj.total + " levers active · Toggle ON for known live providers";
-      }
-    } else {
-      const isPeak = proj.projected >= 90;
-      const wallRisk = mu.modules.spillover ? "0 Mid-Day Walls" : "Watch 85% Cap";
-      if (led) led.className = "led " + (isPeak ? "ok" : "accent");
-      if (masterTag) {
-        masterTag.textContent = "~40% → ~" + proj.projected + "%";
-        masterTag.className = "tag " + (isPeak ? "ok" : "accent");
-      }
-      if (bigVal) {
-        bigVal.textContent = "~" + proj.projected + "%";
-        bigVal.className = "maxu-big-val" + (isPeak ? "" : " is-partial");
-      }
-      if (deltaBadge) {
-        deltaBadge.textContent = "+" + proj.gain + "% vs ~40% avg";
-        deltaBadge.className = "tag mono " + (isPeak ? "ok" : "accent");
-      }
-      if (statusBadge) {
-        statusBadge.textContent = proj.partialUnknown
-          ? ("Known Live · " + proj.unknownProviders.map((p) => p.name).join("/") + " HOLD")
-          : (isPeak ? ("Peak Value · " + wallRisk) : ("Optimized · " + proj.activeCount + "/5 levers"));
-        statusBadge.className = "tag " + (isPeak ? "ok" : "accent");
-      }
-      if (fill) {
-        fill.className = "maxu-fill";
-        fill.style.width = proj.projected + "%";
-      }
-      if (summary) {
-        summary.textContent = proj.activeCount + " / " + proj.total + " levers ON · " +
-          (proj.partialUnknown ? (proj.unknownProviders.map((p) => p.name).join("/") + " held fail-closed (Unknown ≠ 0%)") : "Unknown ≠ 0% enforced per provider");
-      }
+    if (bigVal) {
+      bigVal.textContent = proj.telemetryUnknown ? "HOLD (≠ 0%)" : selected;
+      bigVal.className = "maxu-big-val " + (hold ? "is-unknown" : "is-partial");
     }
+    if ($("maxuDeltaBadge")) {
+      $("maxuDeltaBadge").textContent = "";
+      $("maxuDeltaBadge").hidden = true;
+    }
+    if ($("maxuReadoutSummary")) $("maxuReadoutSummary").textContent = scope;
+    $("maxuReadout")?.classList.toggle("is-unknown", hold);
+    $("maxuModulesList")?.classList.toggle("is-muted", !mu.enabled);
 
     // Update 5 modular switches in Timeline + quick chips in Settings
     MAX_USAGE_LEVERS.forEach((lv) => {
       const isOn = !!mu.modules[lv.key];
       const sw = $("maxuSwitch-" + lv.key);
-      const gainEl = $("maxuGain-" + lv.key);
       if (sw) sw.setAttribute("aria-checked", String(isOn));
-      if (gainEl) {
-        gainEl.classList.toggle("is-off", !isOn || !mu.enabled);
-        gainEl.textContent = (isOn && mu.enabled) ? ("+" + lv.gain + "%") : ("+" + lv.gain + "% off");
-      }
     });
 
     document.querySelectorAll("#settingsMaxUsageChips [data-maxu-mod]").forEach((chip) => {
       const k = chip.getAttribute("data-maxu-mod");
       const active = !!mu.modules[k] && mu.enabled;
-      chip.classList.toggle("is-on", active);
+      chip.classList.toggle("is-on", active && !hold);
       chip.setAttribute("aria-pressed", String(!!mu.modules[k]));
       const chipLed = chip.querySelector(".led");
-      if (chipLed) chipLed.className = "led " + (active ? "ok" : "");
+      if (chipLed) chipLed.className = "led " + (active ? tone : "");
     });
 
     if (typeof window.syncUsageEffLevers === "function") {
       window.syncUsageEffLevers(liveData, mu);
     }
 
-    // Settings summary copy
-    if ($("settingsMaxUsageDesc")) {
-      if (proj.telemetryUnknown) {
-        $("settingsMaxUsageDesc").textContent = "ALL UNKNOWN (≠ 0%) — holding automated escalation until a cloud meter recovers";
-      } else if (!proj.enabled) {
-        $("settingsMaxUsageDesc").textContent = "Off · ~40% baseline (" + proj.activeCount + "/5 levers armed)";
-      } else {
-        $("settingsMaxUsageDesc").textContent = "Projected ~" + proj.projected + "% on known live providers · " + proj.activeCount + "/5 levers" +
-          (proj.partialUnknown ? (" · " + proj.unknownProviders.map((p) => p.name).join("/") + " HOLD") : "");
-      }
-    }
-    if ($("settingsMaxUsageNote")) {
-      $("settingsMaxUsageNote").textContent = proj.telemetryUnknown
-        ? "All cloud readings stale · Unknown ≠ 0% enforced"
-        : ("~40% → ~" + proj.projected + "% · Unknown ≠ 0% per provider");
-    }
-
-    // Live status pill inside Maximize Token Mode card + Timeline summary header + New-mode hint
+    if ($("settingsMaxUsageDesc")) $("settingsMaxUsageDesc").textContent = mode + " · " + detail;
+    if ($("settingsMaxUsageNote")) $("settingsMaxUsageNote").textContent = scope;
     const livePill = $("maxuLiveStatusPill");
-    if (livePill) livePill.className = liveCopy.pillClass;
-    const livePillLed = $("maxuLivePillLed");
-    if (livePillLed) livePillLed.className = liveCopy.ledClass;
-    const livePillText = $("maxuLivePillText");
-    if (livePillText) livePillText.textContent = liveCopy.liveText;
+    if (livePill) livePill.className = "maxu-live-pill " + (hold ? "is-unknown" : enabled ? "is-partial" : "is-off");
+    if ($("maxuLivePillLed")) $("maxuLivePillLed").className = "led " + tone;
+    if ($("maxuLivePillText")) $("maxuLivePillText").textContent = liveCopy.badgeText + " · " + detail;
     const maxuCard = $("maximizeUsageCard");
     if (maxuCard) maxuCard.classList.toggle("is-paused", !proj.enabled || proj.activeCount === 0);
     const newAdvHint = $("newAdvancedQuotasHint");
@@ -184,6 +145,10 @@
       newAdvHint.textContent = liveCopy.badgeText + " · per-provider levers";
     }
     syncTimelineQuotaSummary();
+    setTag("timelineMaxUsageBadge", liveCopy.badgeText);
+    if ($("timelineQuotaSummarySub")) $("timelineQuotaSummarySub").textContent =
+      proj.telemetryUnknown ? detail : "Maximize Token Mode: " + mode + " · " + (measured || detail);
+    if (hold) $("timelineQuotaSummaryPill")?.classList.remove("ok");
   }
 
   function mountOverviewProviders() {
@@ -445,4 +410,3 @@
   function syncPrioritizationAgentsFromDelegation() {
     state.prioritization.parallelAgents = getEffectiveAgentCount(state.delegation.agentCount);
   }
-

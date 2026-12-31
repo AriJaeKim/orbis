@@ -1,0 +1,97 @@
+name: OSV-Scanner
+
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      - '**/Cargo.lock'
+      - '**/package-lock.json'
+      - '.github/workflows/osv-scanner.yml'
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '**/Cargo.lock'
+      - '**/package-lock.json'
+      - '.github/workflows/osv-scanner.yml'
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osv-scanner-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    env:
+      OSV_IMAGE: ghcr.io/google/osv-scanner-action@sha256:126ac5c936e5bb0180f012faec3e6916e57fcf505dc333c6b5024fa9f7c19de9  # v2.8.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Pull requests fail only on advisories they add. Pushes record alerts without
+      # failing. Weekly and manual runs fail while any advisory remains.
+      - name: Scan committed lockfiles
+        id: scan
+        shell: bash
+        env:
+          FAIL_ON_VULN: ${{ github.event_name != 'push' }}
+        run: |
+          set -euo pipefail
+          # Results stay outside the checkout so that no committed file can replace them.
+          out="$RUNNER_TEMP/osv"
+          mkdir -p "$out"
+          osv() {
+            local entrypoint=$1 status=0
+            shift
+            docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -v "$out:/out" -w /src \
+              --entrypoint "/root/$entrypoint" "$OSV_IMAGE" "$@" || status=$?
+            # 0 is clean and 1 is advisories found. Anything else means the tool failed.
+            if (( status > 1 )); then
+              echo "::error::$entrypoint failed with exit code $status."
+              exit 1
+            fi
+            return "$status"
+          }
+          scan() {
+            local path args=()
+            while IFS= read -r -d '' path; do
+              args+=("--lockfile=$path")
+            done < <(git ls-files -z -- Cargo.lock '*/Cargo.lock' package-lock.json '*/package-lock.json')
+            if (( ${#args[@]} == 0 )); then
+              echo '{"results":[]}' > "$out/$1"
+              return
+            fi
+            osv osv-scanner scan source --format=json --output-file="/out/$1" "${args[@]}" || true
+          }
+          report=(--new=/out/new.json)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git checkout --quiet --force HEAD^1
+            scan old.json
+            git checkout --quiet --force "$GITHUB_SHA"
+            report+=(--old=/out/old.json --output-files='gh-annotations:#stderr')
+          fi
+          scan new.json
+          found=0
+          osv osv-reporter "${report[@]}" --output-files=sarif:/out/results.sarif \
+            --output-files='table:#stdout' --fail-on-vuln="$FAIL_ON_VULN" || found=$?
+          echo "completed=true" >> "$GITHUB_OUTPUT"
+          exit "$found"
+      # Fork pull requests get a read-only token. Annotations still show there.
+      - name: Upload to code scanning
+        if: ${{ !cancelled() && steps.scan.outputs.completed == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/osv/results.sarif
+          category: osv-scanner

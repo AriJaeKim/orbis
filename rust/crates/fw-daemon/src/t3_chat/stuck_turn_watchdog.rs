@@ -220,6 +220,7 @@ pub(crate) struct PassReport {
 /// Non-overlapping background ticker for the stuck-turn watchdog.
 pub(crate) struct StuckTurnWatchdog {
     config: WatchdogConfig,
+    cursor: Arc<Mutex<scan::Cursor>>,
     running: Arc<AtomicBool>,
     next_due: Arc<Mutex<Option<Instant>>>,
 }
@@ -250,6 +251,7 @@ impl StuckTurnWatchdog {
     pub(crate) fn with_config(config: WatchdogConfig) -> Self {
         Self {
             config,
+            cursor: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             next_due: Arc::new(Mutex::new(None)),
         }
@@ -268,8 +270,17 @@ impl StuckTurnWatchdog {
         }
         let live = live.clone();
         let config = self.config;
+        let cursor = Arc::clone(&self.cursor);
         self.spawn_worker_if_due(permit, move || {
-            let _ = run_pass(&live, &threads, config, chrono::Utc::now().timestamp_millis());
+            let _ = run_page_with(
+                &live, &threads, config, || chrono::Utc::now().timestamp_millis(), &cursor,
+                |userdata, port, plan, recheck| {
+                    mcp::send_watchdog(
+                        userdata, port, &plan.thread_id, &plan.message,
+                        plan.action.as_watchdog_mode(), &plan.request_id, Some(recheck),
+                    )
+                },
+            );
         })
     }
 
@@ -413,41 +424,32 @@ pub(crate) fn decide_escalation(
     }
 }
 
-pub(crate) fn run_pass(
+#[cfg(test)]
+fn run_pass_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
     now_ms: i64,
-) -> PassReport {
-    run_pass_with(
-        live,
-        threads,
-        config,
-        now_ms,
-        |userdata, port, plan, recheck| {
-            mcp::send_watchdog(
-                userdata,
-                port,
-                &plan.thread_id,
-                &plan.message,
-                plan.action.as_watchdog_mode(),
-                &plan.request_id,
-                Some(recheck),
-            )
-        },
-    )
+    send: F,
+) -> PassReport
+where
+    F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
+{
+    run_page_with(live, threads, config, || now_ms, &Mutex::default(), send)
 }
 
-pub(super) fn run_pass_with<F>(
+fn run_page_with<F>(
     live: &LiveServices,
     threads: &Mutex<ThreadStore>,
     config: WatchdogConfig,
-    now_ms: i64,
+    clock: impl Fn() -> i64,
+    cursor: &Mutex<scan::Cursor>,
     mut send: F,
 ) -> PassReport
 where
     F: FnMut(&Path, u16, &EscalationPlan, &dyn Fn(bool) -> bool) -> Result<Value, DeliveryError>,
 {
+    let now_ms = clock();
     let mut report = PassReport::default();
     let (Some(daemon_dir), Some(userdata)) = (
         live.daemon_dir.as_deref(),
@@ -469,7 +471,8 @@ where
         let Ok(db) = open(userdata) else {
             return report;
         };
-        collect_candidates(&db, daemon_dir)
+        let mut cursor = cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        collect_candidates(&db, daemon_dir, &mut cursor)
     };
     report.scanned = candidates.len();
     let ml_isolation = crate::toggles::ml_isolation_enabled(daemon_dir);
@@ -481,7 +484,7 @@ where
             threads,
             &candidate.thread_id,
             candidate.active_started_at_ms,
-            now_ms,
+            &clock,
             config,
         );
         let profile_ml_excluded = crate::wake_inbox::delivery_adapter::profile_excluded(
@@ -535,7 +538,7 @@ where
         let queued_run_id = plan.queued_run_id.clone();
         let ml_tainted_restart =
             plan.action == EscalationAction::RestartFresh && plan.ml_tainted;
-        let recheck = |persist: bool| {
+        let still_stuck = || {
             if crate::estop::active(daemon_dir)
                 || !local_runtime(userdata, service.port)
                 || !sendable(daemon_dir, &thread_id)
@@ -545,17 +548,20 @@ where
             let Ok(db) = open(userdata) else {
                 return false;
             };
-            if !scan::verify_candidate_still_stuck(
+            scan::verify_candidate_still_stuck(
                 &db,
                 &thread_id,
                 &active_run_id,
                 &queued_run_id,
                 config,
-                now_ms,
-            ) {
+                clock(),
+            )
+        };
+        let recheck = |persist: bool| {
+            // Check first so a settled turn never triggers takeover side effects.
+            if !still_stuck() {
                 return false;
             }
-            drop(db);
             let restricted = ml_tainted_restart
                 || crate::wake_inbox::delivery_adapter::profile_excluded(
                     threads,
@@ -575,7 +581,23 @@ where
             {
                 return false;
             }
-            true
+            // Profile checks and takeover reconciliation can wait on session
+            // and file locks. Re-read the exact bookmark after those waits.
+            if let Some(expected) = &plan.bookmark_sha256 {
+                let current = load_bookmark_status(
+                    threads, &thread_id, candidate.active_started_at_ms, &clock, config,
+                );
+                if !matches!(
+                    current,
+                    BookmarkStatus::Fresh { ref sha256, ml_tainted, .. }
+                        if sha256 == expected && (!ml_tainted || restricted)
+                ) {
+                    return false;
+                }
+            }
+            // The bookmark read waits on the same locks. Confirm last that the
+            // queued run is still pending and the active run has not finished.
+            still_stuck()
         };
         match send(userdata, service.port, &plan, &recheck) {
             Ok(_) => {
@@ -624,7 +646,7 @@ fn load_bookmark_status(
     threads: &Mutex<ThreadStore>,
     thread_id: &str,
     active_started_at_ms: i64,
-    now_ms: i64,
+    clock: &impl Fn() -> i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
     let Ok(key) = ThreadKey::parse(&format!("t3:{thread_id}")) else {
@@ -636,7 +658,9 @@ fn load_bookmark_status(
     let Ok((profile, Some(verified))) = store.load_bookmark_with_profile(&key) else {
         return BookmarkStatus::Missing;
     };
-    classify_bookmark(&verified, &profile, active_started_at_ms, now_ms, config)
+    // Waiting on either the session mutex or the file lock can exhaust the
+    // freshness budget. Sample only after the verified read is complete.
+    classify_bookmark(&verified, &profile, active_started_at_ms, clock(), config)
 }
 
 pub(super) fn classify_bookmark(
@@ -646,6 +670,11 @@ pub(super) fn classify_bookmark(
     now_ms: i64,
     config: WatchdogConfig,
 ) -> BookmarkStatus {
+    if verified.is_context_reset()
+        || profile.may_have_reset(Some(&verified.bookmark.content_sha256))
+    {
+        return BookmarkStatus::Missing;
+    }
     let Ok(saved) = DateTime::parse_from_rfc3339(&verified.bookmark.saved_at) else {
         return BookmarkStatus::Missing;
     };
@@ -655,9 +684,13 @@ pub(super) fn classify_bookmark(
         return BookmarkStatus::Missing;
     }
     let age_secs = elapsed_secs(now_ms, saved_ms);
+    let runtime = &profile.runtime;
+    let sha = verified.bookmark.content_sha256.as_str();
     if age_secs > config.bookmark_freshness_secs
-        || profile.runtime.last_restore_sha.as_deref()
-            == Some(verified.bookmark.content_sha256.as_str())
+        || runtime.last_restore_sha.as_deref() == Some(sha)
+        || runtime.restored_bookmark_sha.as_deref() == Some(sha)
+        || runtime.last_bookmark_sha.as_deref().is_some_and(|latest| latest != sha)
+        || runtime.generation > verified.bookmark.generation
         || verified.bookmark.source == BookmarkSource::AutoCompact
         || saved_ms < active_started_at_ms
     {

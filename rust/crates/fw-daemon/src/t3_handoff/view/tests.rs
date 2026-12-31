@@ -6,7 +6,7 @@ use crate::{
 use std::sync::{Arc, mpsc};
 
 const LIMIT: Duration = Duration::from_secs(10);
-const SELF: &str = r#"{"Self":{"HostName":"source","DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#;
+const SELF: &str = r#"{"Self":{"HostName":"source","Online":true,"DNSName":"source.tailnet.example.","TailscaleIPs":["100.64.0.2"]}}"#;
 
 /// Blocks inside the refresh until the test drops its sender.
 struct Gate(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
@@ -76,4 +76,31 @@ fn an_expensive_scan_is_repeated_less_often() {
     assert!(cache.due(POLL_REFRESH));
     lock(&cache.state).scanned = Some((ago(Duration::from_secs(6)), Duration::from_secs(1)));
     assert!(!cache.due(POLL_REFRESH));
+}
+
+#[test]
+fn an_older_scan_cannot_overwrite_a_newer_one() {
+    let cache = ViewCache::default();
+    let older = cache.begin_scan();
+    let newer = cache.begin_scan();
+    cache.publish_scan(newer, Some(json!(["resumed"])), Duration::ZERO);
+    let scanned = lock(&cache.state).scanned;
+    cache.publish_scan(older, Some(json!(["stale"])), Duration::from_secs(1));
+    assert_eq!(lock(&cache.state).threads, Some(json!(["resumed"])));
+    assert_eq!(lock(&cache.state).scanned, scanned);
+    cache.publish_scan(cache.begin_scan(), None, Duration::ZERO);
+    assert_eq!(lock(&cache.state).threads, None);
+}
+
+#[test]
+fn a_scheduled_refresh_takes_its_ticket_before_it_runs() {
+    let dir = TempDir::new("t3-view-ticket");
+    let live = LiveServices::new().with_daemon_dir(dir.path());
+    // Scheduled while there were no links, then delayed.
+    let delayed = scheduled_refresh(&live, false);
+    let newer = live.t3_view.begin_scan();
+    live.t3_view
+        .publish_scan(newer, Some(json!(["linked"])), Duration::ZERO);
+    delayed();
+    assert_eq!(lock(&live.t3_view.state).threads, Some(json!(["linked"])));
 }

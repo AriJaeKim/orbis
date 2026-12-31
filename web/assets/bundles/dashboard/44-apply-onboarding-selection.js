@@ -61,7 +61,7 @@
     setDelegationStreams(onboardingDraft.proStreams, true);
     setDelegationAgentCount(onboardingDraft.proAgents, true);
     setHooksEnabled(onboardingDraft.proHooks, true);
-    setEncryptionMode(onboardingDraft.proEnc, true);
+    setEncryptionMode(onboardingDraft.proEnc);
     state.providers.forEach((p) => {
       if (Object.prototype.hasOwnProperty.call(onboardingDraft.proProviders, p.id)) {
         p.enabledOnOverview = !!onboardingDraft.proProviders[p.id];

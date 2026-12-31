@@ -28,7 +28,9 @@ pub(super) fn record_prompt<'a>(
     explicit: Option<&mut AutoRoutePolicy>,
     mut deferred: Option<&mut Option<(String, u64)>>,
 ) -> Result<Option<ThreadMessage>, Response> {
-    let frozen_bytes = core.len();
+    let frozen_bytes = config
+        .and_then(|cfg| cfg.frozen_context.as_ref())
+        .map(|_| core.len());
     // An Auto primary with eligible fallback peers or a classified primary names only
     // the first attempt. Dispatch checks each candidate's window on a private copy.
     let classified = config.is_some_and(|cfg| cfg.scheduled_compute.is_some());
@@ -100,7 +102,7 @@ pub(super) fn record_prompt<'a>(
                 .expect("recording requires an active thread prompt");
             let mut restore_reservation = None;
             let (message, cleared) =
-                active.record_run(turn.account_watch, raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
+                active.record_run(turn.account_watch.is_some(), raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -127,11 +129,16 @@ pub(super) fn record_prompt<'a>(
                             resolved.history = history;
                             Some(window)
                         }
-                        Ok(None) => None,
+                        Ok(None) => {
+                            if frozen_bytes.is_some() {
+                                apply_thread_epoch(&thread, &mut resolved.history);
+                            }
+                            None
+                        }
                         Err(response) => return Err(response),
                     };
                     // A changed batch or restart continuation needs its own message and run ID.
-                    let retry = if turn.account_watch && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
+                    let retry = if turn.account_watch.is_some() && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
                         wake_retry(&thread, raw_prompt)
                     } else {
                         None
@@ -186,6 +193,7 @@ pub(super) fn record_prompt<'a>(
                         // `.restore.lock` is held, before prepare/journal/log side effects.
                         plan.commit_with_user(store, None)?;
                     }
+                    turn.recorded_window = Some(loopback_text::RecordedWindow::new(&thread.id, &generation));
                     prepare(resolved, generation, history_window, restore_window)?;
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the

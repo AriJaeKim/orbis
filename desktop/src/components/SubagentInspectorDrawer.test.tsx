@@ -121,6 +121,23 @@ describe("Agents sheet", () => {
     ]);
   });
 
+  it("retains failures by agent across selection and independent retries", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const worker = (id: string) => ({ ...SAMPLE_TREE, id, name: id, canStop: true, children: undefined });
+    const onStop = vi.fn().mockRejectedValueOnce(Error()).mockRejectedValueOnce(Error()).mockResolvedValue(undefined);
+    render(<SubagentInspectorDrawer open root={{ ...worker("first"), children: [worker("second")] }}
+      onStop={onStop} onClose={vi.fn()} />);
+    for (const name of ["first", "second"]) {
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Stop " + name })); });
+    }
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect first" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Stop first" })); });
+    expect(screen.getByRole("alert").textContent).toContain("second (second)");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("submits a stop once before rerender and allows retry after rejection", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     let rejectStop!: (error: Error) => void;
@@ -137,7 +154,7 @@ describe("Agents sheet", () => {
     expect(stop.disabled).toBe(true);
 
     await act(async () => { rejectStop(new Error("Stop failed")); });
-    expect(screen.getByRole("alert").textContent).toBe("Could not stop the agent. Try again.");
+    expect(screen.getByRole("alert").textContent).toContain("Could not stop Neon Orchestrator");
     expect(stop.disabled).toBe(false);
 
     await act(async () => { fireEvent.click(stop); });

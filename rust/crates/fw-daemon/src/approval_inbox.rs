@@ -45,10 +45,12 @@ const LIST_METHODS: &str = "GET, HEAD";
 const DECIDE_METHODS: &str = "POST";
 
 mod routes;
+pub(crate) use routes::respond_owner_list;
 pub use routes::{respond_approval_decide, respond_approval_list};
 mod runtime;
 pub use runtime::{CancelRecord, ConsumeInput, RequestBinding, RuntimeFilter, RuntimeRequestKind};
 mod runtime_routes;
+pub(crate) use runtime_routes::T3_CARD_ID_PREFIX;
 pub use runtime_routes::{
     MAX_RUNTIME_REQUEST_BODY_BYTES, RuntimeRequestAction,
     respond_runtime_request_action, respond_runtime_requests,
@@ -277,6 +279,12 @@ pub struct ApprovalInboxStore {
     state_dir: PathBuf,
 }
 
+enum Reuse {
+    Never,
+    Pending,
+    NotificationRetry,
+}
+
 impl ApprovalInboxStore {
     #[must_use]
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
@@ -389,20 +397,32 @@ impl ApprovalInboxStore {
         new: NewApproval,
         now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
-        self.enqueue(new, now_ms, false)
+        self.enqueue(new, now_ms, Reuse::Never)
+    }
+
+    pub(crate) fn review_digest(prompt: &str) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(prompt.as_bytes()))
     }
 
     /// Repeated guard denials for the same turn share one pending request. A
     /// recorded decision never grants permission to execute a subsequent turn.
-    pub(crate) fn request_delegate_review(
-        &self,
-        session: &str,
-        prompt: &str,
-        now_ms: i64,
+    pub(crate) fn request_delegate_review_digest(
+        &self, session: &str, fingerprint: &str, now_ms: i64,
     ) -> Result<ApprovalRecord, ApprovalError> {
-        use sha2::{Digest, Sha256};
-        let fingerprint = hex::encode(Sha256::digest(prompt.as_bytes()));
-        let request = NewApproval {
+        self.enqueue(Self::delegate_review(session, fingerprint), now_ms, Reuse::Pending)
+    }
+
+    /// A decision proves the notification arrived before the final hold write
+    /// failed or was retried. Recovery still leaves the turn on hold.
+    pub(crate) fn retry_delegate_review_digest(
+        &self, session: &str, fingerprint: &str, now_ms: i64,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        self.enqueue(Self::delegate_review(session, fingerprint), now_ms, Reuse::NotificationRetry)
+    }
+
+    fn delegate_review(session: &str, fingerprint: &str) -> NewApproval {
+        NewApproval {
             category: ApprovalCategory::PolicyChange,
             risk: ApprovalRisk::High,
             title: "Review automatic delegation policy exception".into(),
@@ -410,25 +430,24 @@ impl ApprovalInboxStore {
                 "Blocked in thread {session}. Review the original request before retrying. Prompt SHA-256 {fingerprint}"
             ),
             requested_by: "auto_delegate".into(),
-        };
-        self.enqueue(request, now_ms, true)
+        }
     }
 
     fn enqueue(
         &self,
         new: NewApproval,
         now_ms: i64,
-        deduplicate: bool,
+        reuse: Reuse,
     ) -> Result<ApprovalRecord, ApprovalError> {
         let _guard = self.write_lock()?;
         let mut items = self.load()?;
         runtime::sweep_expired(&mut items, now_ms);
-        if deduplicate
-            && let Some(existing) = items.iter().find(|r| {
-                r.decided.is_none()
-                    && r.is_open()
-                    && r.requested_by == new.requested_by
+        if !matches!(reuse, Reuse::Never)
+            && let Some(existing) = items.iter().rev().find(|r| {
+                r.requested_by == new.requested_by
                     && r.summary == new.summary
+                    && (r.is_open() && r.decided.is_none()
+                        || matches!(reuse, Reuse::NotificationRetry) && r.decided.is_some())
             })
         {
             return Ok(existing.clone());

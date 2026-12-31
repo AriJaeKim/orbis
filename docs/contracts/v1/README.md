@@ -80,29 +80,25 @@ or UTC designator. A missing or unknown reading is represented by omission or
 
 Run `python -m pytest tests/test_rust_parity.py` or
 `python -m unittest discover -s tests -p test_rust_parity.py` at the repository root.
-The Python contract checks exercise the dashboard CLI, statusline meter
-reader, team gate, pace advisory and three Usage Ledger hook entry points.
-Fixture file names are relative to a disposable skill directory. Files from
-the installed application and live provider calls are outside the test inputs.
-The harness checks every schema document and validates the inputs, Python
-outputs, and native outputs against the applicable schema or fragment.
+The Python harness checks the schemas and fixtures even when no binaries are
+available. By default it looks in `rust/target/debug` and skips only the native
+cases whose executable is missing. Windows executable names end in `.exe`.
 
-Set `FLEET_WATCH_RUST_BIN_DIR` to the directory containing both native
-executables. If set, a missing executable fails the native parity tests.
-Without an override, discovery checks `rust/target/release`; when no native
-executables are present, only native parity tests are skipped. Names end in
-`.exe` on Windows. Each present binary must execute successfully and match
-the Python reference and v1 fixtures.
+For release validation, set `FLEET_WATCH_RUST_BIN_DIR` to the directory holding
+both release executables. With this override, a missing executable fails the
+affected tests. For example, run this from the repository root in a POSIX shell.
+
+```sh
+FLEET_WATCH_RUST_BIN_DIR="$PWD/rust/target/release" \
+  python -m unittest discover -s tests -p test_rust_parity.py
+```
 
 | Executable | Commands exercised |
 | --- | --- |
 | `fleet-watch` | `status --json --skill-dir DIR --now ISO`. |
 | `fw-hook-shim` | `usage_hook`, `usage_statusline`, `dispatch_gate_hook` modules. |
 
-The binaries consume the same stdin bytes and act on the same fixture files as
-their Python counterparts. The harness injects the deterministic hook clock
-and normalizes the temporary config path in the repair diagnostic. It compares
-exit status, JSON values, array order, silence, rendered statusline bytes and
-sidecar content. Neutral goldens summarize legacy default gate pools and omit
-legacy pace line prefixes. Differential comparisons include complete supported
-documents and lines. Meter, team gate and pace status remain Python-only cases.
+Each native case runs in a disposable skill directory with fixture inputs and
+a fixed clock. The harness requires a successful exit and empty stderr, then
+compares stdout and any saved sidecar with the v1 fixtures. Meter, team gate
+and pace status have fixture checks only.

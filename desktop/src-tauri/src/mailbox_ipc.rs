@@ -298,7 +298,7 @@ fn valid_t3_id(id: &str, max_bytes: usize) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b":_.-%".contains(&b))
 }
 
-fn encode_t3_id(id: &str) -> String {
+pub(crate) fn encode_t3_id(id: &str) -> String {
     id.replace('%', "%25").replace(':', "%3A")
 }
 

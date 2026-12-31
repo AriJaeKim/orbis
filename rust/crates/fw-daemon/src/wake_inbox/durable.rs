@@ -13,12 +13,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Disk {
     path: PathBuf,
+    pr_log: LogThrottle,
+    account_log: LogThrottle,
+    mailbox_log: LogThrottle,
 }
 
 impl Disk {
+    fn new(dir: &Path) -> Self {
+        Self {
+            path: dir.join("completion-outbox.json"),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn dir(&self) -> Option<&Path> {
         self.path.parent()
     }
@@ -88,12 +98,13 @@ impl Disk {
         if let Some(bytes) = mailbox_bytes {
             storage::atomic_private(&self.mailbox_path(), &bytes)?;
         }
-        if previous.account != current.account || previous.last_batch != current.last_batch {
+        let dispatch_changed = previous.account_dispatch != current.account_dispatch;
+        if dispatch_changed || previous.account != current.account || previous.last_batch != current.last_batch {
             // Never gate a completion on compacting already-acknowledged account
             // history. New batches and acknowledgements still require a receipt.
             let pending = |rows: &[(u64, bool)]| rows.iter()
                 .filter_map(|&(seq, applied)| (!applied).then_some(seq)).collect::<Vec<_>>();
-            let required = previous.last_batch != current.last_batch
+            let required = dispatch_changed || previous.last_batch != current.last_batch
                 || pending(&previous.account) != pending(&current.account);
             let save = || {
                 if !previous.account_available {
@@ -131,6 +142,7 @@ impl Disk {
 struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
+    account_dispatch: Vec<(u64, super::AccountDispatch)>,
     last_batch: Option<String>,
     mailbox_discarded_through: u64,
     /// Sequence, state and whether delivery stopped: all that changes after insertion.
@@ -156,6 +168,9 @@ impl Sidecars {
         Self {
             pr: keys(durable_pr),
             account: keys(account::is_account),
+            account_dispatch: state.events.iter().filter_map(|row| {
+                row.account_dispatch.clone().map(|dispatch| (row.event.sequence, dispatch))
+            }).collect(),
             last_batch: state.last_account_batch.clone(),
             mailbox_discarded_through: state.mailbox_discarded_through,
             mailbox: state.messages.iter().map(|m| (m.seq, m.state, m.delivery_stopped)).collect(),
@@ -285,28 +300,20 @@ impl Disk {
                 self.read_pr(&mut state, &path, keep)
             }
         };
-        let pr_available = match read_pr(2, self.pr_path(), terminal_pr)
-            .and_then(|()| read_pr(3, self.pr_events_path(), nonterminal_pr))
-        {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("warning: PR wake outbox unavailable: {err}");
-                false
-            }
-        };
+        // A degraded snapshot remains usable. Each unavailable sidecar retries
+        // independently, even while the overall refresh is successful.
+        let pr = read_pr(2, self.pr_path(), terminal_pr)
+            .and_then(|()| read_pr(3, self.pr_events_path(), nonterminal_pr));
+        self.pr_log.report("warning: PR wake outbox", pr.as_ref().err());
+        let pr_available = pr.is_ok();
         let account_result = if let Some(rows) = reuse(1, account::is_account) {
             state.last_account_batch = cache.and_then(|(old, _)| old.last_account_batch.clone());
             Self::join_rows(&mut state, rows, account::valid_row)
         } else {
             self.read_accounts(&mut state)
         };
-        let accounts = match account_result {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("warning: account wake outbox unavailable: {err}");
-                false
-            }
-        };
+        self.account_log.report("warning: account wake outbox", account_result.as_ref().err());
+        let accounts = account_result.is_ok();
         let mailbox_available = if let Some((old, same)) = cache.filter(|(_, same)| same[4]) {
             let _ = same;
             state.mailbox_discarded_through = old.mailbox_discarded_through;
@@ -315,13 +322,9 @@ impl Disk {
             state.loop_chain = old.loop_chain.clone();
             true
         } else {
-            match self.read_mailbox(&mut state) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("warning: mailbox outbox unavailable: {err}");
-                    false
-                }
-            }
+            let mailbox = self.read_mailbox(&mut state);
+            self.mailbox_log.report("warning: mailbox outbox", mailbox.as_ref().err());
+            mailbox.is_ok()
         };
         state.mailbox_unavailable = !mailbox_available;
         state.account_unavailable = !accounts;
@@ -496,7 +499,7 @@ impl InboxState {
 impl WakeInbox {
     pub(crate) fn pending_ml_for_thread(dir: &Path, id: &str) -> io::Result<bool> {
         use crate::dispatch_eval::ml_isolation::marker;
-        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let disk = Disk::new(dir);
         let _lock = disk.lock()?;
         let (state, sources) = disk.read()?;
         Ok(!sources.account_available || !sources.mailbox_available || !sources.pr_available
@@ -516,7 +519,7 @@ impl WakeInbox {
     // Delivery can only settle after confirmation. A stale queued snapshot
     // merely retains a receipt until the next prune.
     pub(crate) fn queued_t3_ids(dir: &Path) -> io::Result<Vec<String>> {
-        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let disk = Disk::new(dir);
         let mut state = disk.read_completion()?;
         disk.read_mailbox(&mut state)?;
         Ok(state.messages.into_iter()
@@ -530,9 +533,7 @@ impl WakeInbox {
     }
 
     pub(crate) fn open_for_role(dir: &Path, shared_state: bool) -> io::Result<Self> {
-        let disk = Disk {
-            path: dir.join("completion-outbox.json"),
-        };
+        let disk = Disk::new(dir);
         let _lock = disk.lock()?;
         let (mut state, previous) = disk.read()?;
         let all_available =
@@ -546,9 +547,8 @@ impl WakeInbox {
         state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
             state: Mutex::new(state),
-            adapter: Default::default(),
             disk: Some(disk),
-            unavailable: false,
+            ..Self::default()
         })
     }
 
@@ -650,17 +650,26 @@ pub(super) fn is_durable(row: &RetainedEvent) -> bool {
     !row.completed_batch_runs.is_empty() || durable_pr(row) || account::is_account(row)
 }
 
-/// Count backwards so the newest pending events in each sidecar survive.
+/// Reservations count against the cap regardless of their age.
+pub(super) fn account_slots(events: &VecDeque<RetainedEvent>) -> usize {
+    let reserved = events.iter().filter(|row| {
+        !row.applied_to_prompt && account::is_account(row) && row.account_dispatch.is_some()
+    }).count();
+    MAX_PENDING_ACCOUNT_EVENTS.saturating_sub(reserved)
+}
+
+/// Keep the newest unreserved posts in the remaining slots.
 pub(super) fn pending_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
     let mut pr = 0;
+    let slots = account_slots(events);
     let mut accounts = 0;
     events.iter().rev().filter(|row| !row.applied_to_prompt).filter_map(|row| {
         let excess = if nonterminal_pr(row) {
             pr += 1;
             pr > MAX_PENDING_PR_EVENTS
-        } else if account::is_account(row) {
+        } else if account::is_account(row) && row.account_dispatch.is_none() {
             accounts += 1;
-            accounts > MAX_PENDING_ACCOUNT_EVENTS
+            accounts > slots
         } else {
             false
         };

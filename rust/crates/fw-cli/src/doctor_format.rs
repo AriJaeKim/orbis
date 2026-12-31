@@ -45,6 +45,11 @@ fn plain_summary(component: &str, reason: &str) -> &'static str {
         ("binary", r) if r.ends_with("_found") => "Native binary is installed and executable.",
         ("binary", r) if r.ends_with("_missing_optional") => "Optional native binary is not installed.",
         ("binary", r) if r.ends_with("_missing") => "Required native binary is missing.",
+        ("onboarding", "onboarding_not_configured") => "This computer hasn't been set up with `fleet-watch onboard` (optional).",
+        ("onboarding", "onboarding_receiving") => "Selected linked computers may run read-only work here.",
+        ("onboarding", "onboarding_not_receiving") => "Linked computers can't run work here.",
+        ("onboarding", "onboarding_incomplete") => "The last setup change didn't finish. Linked computers can't run work here.",
+        ("onboarding", "onboarding_policy_unavailable") => "The saved setup can't be read. Linked computers can't run work here.",
         ("context_precedence", "context_precedence_ok") => {
             "Clear-before-compact precedence and >= 40K headroom are satisfied."
         }

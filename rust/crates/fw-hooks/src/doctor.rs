@@ -47,6 +47,48 @@ const T3_HOOK_FILES: [&str; 3] = [
 
 pub use fw_contract::hook_health::{ClientHealth, CommandLoc, Finding, Health, HealthReport, Issue, Scope};
 
+/// Explicit doctor report verbosity. Repair always uses the full health report.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReportMode {
+    #[default]
+    Full,
+    Compact,
+    Summary,
+}
+
+impl ReportMode {
+    pub fn hook_report(self, report: &HealthReport) -> serde_json::Result<Value> {
+        if self == Self::Full {
+            return serde_json::to_value(report);
+        }
+        let mut value = serde_json::json!({
+            "schema_version": report.schema_version, "ok": report.ok, "status": report.status,
+            "commands_checked": report.commands_checked, "finding_count": report.findings.len(),
+            "advisory_count": report.advisories.len(),
+        });
+        if self == Self::Compact {
+            value["clients"] = Value::Array(report.clients.iter().map(|client| {
+                serde_json::json!({"client": client.client, "scope": client.scope,
+                    "status": client.status, "findings": client.findings})
+            }).collect());
+        }
+        Ok(value)
+    }
+}
+
+#[test]
+fn hook_report_modes_preserve_default_and_reduce_bytes() {
+    let report = inspect(&[], Path::new("skill"), None);
+    let full = ReportMode::default().hook_report(&report).unwrap();
+    assert_eq!(full, serde_json::to_value(&report).unwrap());
+    for mode in [ReportMode::Compact, ReportMode::Summary] {
+        let reduced = mode.hook_report(&report).unwrap();
+        assert!(reduced.to_string().len() < full.to_string().len());
+        assert_eq!(reduced["ok"], report.ok);
+        assert_eq!(reduced["finding_count"], 0);
+    }
+}
+
 /// One client hook file to inspect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookFile {

@@ -169,14 +169,9 @@ fn refusal(tool: &Value) -> Failure {
     }
 }
 
-pub(super) fn cli_receipt(bytes: &[u8], thread: &str, waiting: bool) -> Option<Value> {
-    let data = wire::parse(bytes)?;
-    if waiting && data["delivery"] == "answered" && data["threadId"] == thread
-        && id_field(data["requestId"].as_str()?) {
-        return Some(json!({"accepted":true,"source":"t3","delivery":"answered",
-            "thread_id":thread,"request_id":data["requestId"]}));
-    }
-    receipt(&json!({"structuredContent":data}), thread, DeliveryMode::Queue)
+/// An `answered` receipt is not a delivery: the message became the reply to a T3 question.
+pub(super) fn cli_receipt(bytes: &[u8], thread: &str) -> Option<Value> {
+    receipt(&json!({"structuredContent":wire::parse(bytes)?}), thread, DeliveryMode::Queue)
 }
 
 fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
@@ -218,6 +213,14 @@ fn parse_send_receipt(
         text = wire::parse(only["text"].as_str()?.as_bytes())?;
         &text
     };
+    checked_receipt(data, thread, delivery_allowed)
+}
+
+pub(super) fn checked_receipt(
+    data: &Value,
+    thread: &str,
+    delivery_allowed: impl FnOnce(&str) -> bool,
+) -> Option<Value> {
     if data["threadId"].as_str()? != thread {
         return None;
     }

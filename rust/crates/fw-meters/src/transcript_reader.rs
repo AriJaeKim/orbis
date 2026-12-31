@@ -8,12 +8,12 @@
 //! state at that offset, and guards over the bytes already consumed:
 //!
 //! * the file identity (device and inode on Unix, creation time on Windows),
-//! * a SHA-256 of the first [`GUARD_BYTES`] bytes (or fewer, for a short file),
-//! * a SHA-256 of the [`GUARD_BYTES`] bytes that end at the resume offset.
+//! * SHA-256 hashes of the first and last [`GUARD_BYTES`] consumed bytes,
+//! * a SHA-256 of all consumed bytes through the resume offset.
 //!
-//! The next scan resumes at that offset only when the identity and both guards
-//! still match and the file is at least that long. A truncated, rewritten,
-//! rotated or replaced file fails a guard and is scanned again from byte 0.
+//! Identity, length and the two edge hashes reject common replacements quickly.
+//! A truncate and regrow can preserve both edges, so a resume also streams the
+//! interior to verify the entire consumed range without parsing it again.
 //!
 //! A final line without `\n` may still be mid-write, so it is never projected and
 //! the offset never moves past it until its newline arrives.
@@ -47,10 +47,10 @@ use guards::{TAIL_BUFFER_MAX_BYTES, TAIL_HASH_WINDOW_BYTES};
 
 /// On-disk format version. Bump it, and the file name, whenever the layout or
 /// the meaning of cached projection state changes.
-pub const SCAN_CACHE_VERSION: u32 = 1;
+pub const SCAN_CACHE_VERSION: u32 = 2;
 
 /// Versioned cache file name, so an older build never reads a newer layout.
-pub const SCAN_CACHE_FILE_NAME: &str = "usage-scan-cache-v1.json";
+pub const SCAN_CACHE_FILE_NAME: &str = "usage-scan-cache-v2.json";
 
 /// A cache file larger than this is ignored on load and trimmed on save.
 pub const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -67,7 +67,7 @@ pub struct IncrementalScan {
     pub ledger: Ledger,
     /// Byte offset the scan started reading at; 0 for a full scan.
     pub resumed_from: u64,
-    /// Bytes read past `resumed_from`, including any held-back tail.
+    /// Bytes read past `resumed_from`, including any held-back tail but excluding guard checks.
     pub bytes_read: u64,
     /// Bytes of an unterminated final line that were not projected.
     pub pending_tail_bytes: u64,
@@ -133,6 +133,7 @@ struct CachedFile {
     offset: u64,
     prefix_sha256: String,
     tail_sha256: String,
+    consumed_sha256: String,
     seq: u64,
     state: ReaderSnapshot,
 }
@@ -142,7 +143,10 @@ impl CachedFile {
         let hex = |s: &str| {
             s.len() == SHA256_HEX_LEN && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         };
-        !self.path.is_empty() && hex(&self.prefix_sha256) && hex(&self.tail_sha256)
+        !self.path.is_empty()
+            && hex(&self.prefix_sha256)
+            && hex(&self.tail_sha256)
+            && hex(&self.consumed_sha256)
     }
 }
 
@@ -281,7 +285,7 @@ impl ScanCache {
             .get(key)
             .and_then(|cached| resume_point(&mut file, &metadata, &identity, cached));
         // No resume point means a full scan from byte 0 with empty state.
-        let (mut reader, mut windows, start) = resumed.unwrap_or_default();
+        let (mut reader, mut windows, mut consumed, start) = resumed.unwrap_or_default();
 
         file.seek(SeekFrom::Start(start))
             .map_err(|_| LedgerError::Unavailable)?;
@@ -301,6 +305,7 @@ impl ScanCache {
             let record = if offset == 0 { strip_bom(&line) } else { &line };
             reader.feed(record, format)?;
             windows.push(&line);
+            consumed.update(&line);
             offset += n as u64;
         }
 
@@ -318,6 +323,7 @@ impl ScanCache {
             offset,
             prefix_sha256: sha256_hex(&windows.prefix),
             tail_sha256: sha256_hex(windows.tail_window()),
+            consumed_sha256: format!("{:x}", consumed.finalize()),
             seq: self.bump_seq(),
             state: reader.snapshot(),
         });
@@ -390,27 +396,39 @@ struct CacheDocumentRef<'a> {
     files: &'a [&'a CachedFile],
 }
 
-/// Returns the restored reader, guard windows, and offset when `cached` can be
+/// Returns the restored reader, guards, digest and offset when `cached` can be
 /// resumed; `None` means scan from byte 0.
 fn resume_point(
     file: &mut File,
     metadata: &Metadata,
     identity: &FileIdentity,
     cached: &CachedFile,
-) -> Option<(LedgerReader, GuardWindows, u64)> {
+) -> Option<(LedgerReader, GuardWindows, Sha256, u64)> {
     let offset = cached.offset;
     if cached.identity != *identity || metadata.len() < offset {
         return None;
     }
-    let prefix_len = offset.min(GUARD_BYTES);
-    let tail_len = offset.min(GUARD_BYTES);
-    let prefix = read_exact_at(file, 0, prefix_len).ok()?;
-    let tail = read_exact_at(file, offset - tail_len, tail_len).ok()?;
+    let len = offset.min(GUARD_BYTES);
+    let tail_start = offset - len;
+    let tail = read_exact_at(file, tail_start, len).ok()?;
+    let prefix = read_exact_at(file, 0, len).ok()?;
     if sha256_hex(&prefix) != cached.prefix_sha256 || sha256_hex(&tail) != cached.tail_sha256 {
         return None;
     }
+    // The file is positioned just past the prefix. Hash each consumed byte
+    // once, even when the two windows overlap, then extend this digest on append.
+    let mut consumed = Sha256::new_with_prefix(&prefix);
+    let gap = tail_start.saturating_sub(len);
+    if gap > 0 && io::copy(&mut file.take(gap), &mut consumed).ok()? != gap {
+        return None;
+    }
+    let overlap = len.saturating_sub(tail_start) as usize;
+    consumed.update(&tail[overlap..]);
+    if format!("{:x}", consumed.clone().finalize()) != cached.consumed_sha256 {
+        return None;
+    }
     let reader = LedgerReader::restore(cached.state.clone())?;
-    Some((reader, GuardWindows { prefix, tail }, offset))
+    Some((reader, GuardWindows { prefix, tail }, consumed, offset))
 }
 
 fn read_exact_at(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {

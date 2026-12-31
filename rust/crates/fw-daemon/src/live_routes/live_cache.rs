@@ -175,6 +175,7 @@ fn summarize(payload: &Map<String, Value>) -> Value {
         "view": "summary",
         "mode": get("mode"),
         "status": get("status"),
+        "active_prompts": get("active_prompts"),
         "pre_reset_burn": get("pre_reset_burn"),
         "services": services,
         "gate_queue": pick("gate_queue", &["available", "counts"]),

@@ -56,6 +56,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/dashboard/04-normalize-pref-orbit.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/05-default-providers-catalog.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/06-render-providers-models-settings.js"),
+        include_str!("../../../../../../web/assets/bundles/dashboard/61-custom-provider-sync.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/07-bind-delegate-launch.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/08-render-pro-env-settings.js"),
         include_str!("../../../../../../web/assets/bundles/dashboard/09-save-maximize-usage.js"),
@@ -200,7 +201,9 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
     ("bundles/steer-queue.js", JS, concat!(
         include_str!("../../../../../../web/assets/bundles/steer-queue/01-mode-key.js"),
         include_str!("../../../../../../web/assets/bundles/steer-queue/02-collect.js"),
+        include_str!("../../../../../../web/assets/bundles/steer-queue/03-t3-steer-fallback.js"),
     ).as_bytes()),
+    ("bundles/fleet-threads.js", JS, include_str!("../../../../../../web/assets/bundles/fleet-threads.js").as_bytes()),
     ("bundles/fleet-mesh.js", JS, concat!(
         include_str!("../../../../../../web/assets/bundles/fleet-mesh/01-mount-id.js"),
         include_str!("../../../../../../web/assets/bundles/fleet-mesh/02-render.js"),

@@ -15,6 +15,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         return None;
     }
     Some(match res {
+        Resource::HygieneRun => WorkKind::Job,
+        Resource::HygieneStatus | Resource::HygieneConfig => return None,
         Resource::WebPrompt | Resource::AdHocThreads => WorkKind::Prompt,
         Resource::HarnessPrompt => WorkKind::Harness,
         Resource::Delegates => WorkKind::Delegate,
@@ -23,7 +25,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
             WorkKind::Delegate
         }
         // Starts a T3 thread, like `Resource::T3Threads`.
-        Resource::Peers if query == Some("scope=t3_resume") => WorkKind::Job,
+        Resource::Peers if matches!(query, Some("scope=t3_resume" | "scope=thread_send" | "scope=thread_proxy")) => WorkKind::Job,
         Resource::DispatchT3 => WorkKind::Dispatch,
         Resource::CustomScriptRun(_) => WorkKind::Script,
         Resource::ScheduleRun(_) => WorkKind::Schedule,
@@ -33,27 +35,34 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         Resource::CoachLessonsVerify | Resource::ColabStart | Resource::CoreVerify
         | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_) | Resource::ImportService
         | Resource::LocalLlmStart | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot | Resource::PreviewFetch
         | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
-        | Resource::T3Send(_) | Resource::T3Threads | Resource::Transcribe
+        | Resource::T3Send(_) | Resource::ApprovalRespond(_) | Resource::T3Threads
+        | Resource::ThreadContext(_) | Resource::Transcribe
         | Resource::UpdaterCheck | Resource::Verify | Resource::WorktreePrune => WorkKind::Job,
         // These wait for a person or another agent, and the client repeats them.
         // The emergency stop must stay usable while a restart drains.
-        Resource::Estop | Resource::SecretsRequest | Resource::WakePoll | Resource::UpdaterRestart(_) => {
+        Resource::Estop | Resource::PeerEstop | Resource::SecretsRequest | Resource::WakePoll | Resource::UpdaterRestart(_) => {
             return None;
         }
         // Reads, settings, and requests that end or feed running work.
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::ApprovalCheck(_) | Resource::RuntimeRequests
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks
-        | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster
+        | Resource::Skills | Resource::UiTheme | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
+        | Resource::RagTelemetry | Resource::TeamRoster
         | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud | Resource::Health
         | Resource::Capabilities | Resource::WakeStatus | Resource::WakeDelivery | Resource::Status
         | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot | Resource::Ready
         | Resource::T3Quota | Resource::IntegrationStatus | Resource::T3Read(_) | Resource::ColabPacing
         | Resource::ColabStatus | Resource::ColabStop | Resource::ColabClearLock | Resource::ColabSettings
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::RegressionSummary | Resource::TokenEconomics | Resource::TelemetryResources
-        | Resource::Peers | Resource::DelegationBalance | Resource::DelegationBalancePolicy
+        | Resource::Peers | Resource::PeerIdentity | Resource::PeerIdentityHost
+        | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
+        | Resource::DelegationBalance | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus | Resource::Doctor | Resource::StandaloneCutover
         | Resource::CoachLessons | Resource::CoachLessonsPropose | Resource::License
         | Resource::LicenseImport | Resource::Toggles | Resource::McpConfigs | Resource::McpServers
@@ -90,20 +99,20 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) | Resource::ProjectRules(_)
         | Resource::ProjectDesignDoc(_) | Resource::MemoryFiles | Resource::MemoryFile(_)
         | Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::WorkspaceTree
-        | Resource::LocalMedia | Resource::T3Attachment(_) | Resource::WorkspaceFile
-        | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::RagContents
+        | Resource::LocalMedia | Resource::MediaProbe | Resource::T3Attachment(_) | Resource::WorkspaceFile
+        | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::FleetThreads | Resource::RagContents
         | Resource::RagProbe | Resource::RagQuery | Resource::RagDocument | Resource::RagThreadsSearch
         | Resource::RagEngine | Resource::RagCollections | Resource::RagSyncConfig | Resource::RagPolicy
         | Resource::Cores | Resource::Grants | Resource::AgentRules | Resource::XWatch
         | Resource::LoopsCatalog | Resource::LoopsToggle | Resource::AutoPolicy | Resource::AutoClassify
         | Resource::AdHocThread(_) | Resource::CustomScripts
         | Resource::CustomScriptsConfig | Resource::CustomScript(_) | Resource::ProviderCapabilities
-        | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::ExportConfigsMd
+        | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::Onboarding(_) | Resource::ExportConfigsMd
         | Resource::ExportInfo | Resource::DiagnosticsExport | Resource::UpdaterStatus
         | Resource::UpdaterRemove | Resource::UpdaterRestore | Resource::DispatchLedger
         | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_)
         | Resource::SecretsConsume(_) | Resource::Devices
-        | Resource::PreviewStatus | Resource::PreviewHtmlValidate
+        | Resource::PreviewStatus | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare
         | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
         | Resource::Deliveries(_) | Resource::SlotRefillPools
         | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)
@@ -168,7 +177,8 @@ impl LoopbackServer {
             Some(self.harness.as_ref().map_or(0, |harness| harness.in_flight())),
             Some(
                 self.active_script_runs.load(Ordering::Acquire)
-                    + self.active_peer_dispatches.load(Ordering::Acquire),
+                    + self.active_peer_dispatches.load(Ordering::Acquire)
+                    + self.active_backlog_claims.load(Ordering::Acquire),
             ),
         )
     }
@@ -196,11 +206,17 @@ mod tests {
             (Resource::RagRebuild, WorkKind::Job),
             (Resource::RagSync, WorkKind::Job),
             (Resource::T3Send("t"), WorkKind::Job),
+            (Resource::ApprovalRespond("t"), WorkKind::Job),
+            (Resource::ApprovalCheck("t"), WorkKind::Callback),
+            (Resource::ThreadContext("t3%3At"), WorkKind::Job),
             (Resource::T3Threads, WorkKind::Job),
             (Resource::PrCiRerun("p"), WorkKind::Job),
+            (Resource::MergeTrainBuild, WorkKind::Job),
             (Resource::DeviceAction("d"), WorkKind::Job),
             (Resource::DeviceScreenshot("d"), WorkKind::Job),
             (Resource::PreviewScreenshot, WorkKind::Job),
+            (Resource::PreviewSnapshot, WorkKind::Job),
+            (Resource::PreviewFetch, WorkKind::Job),
             (Resource::AdHocThreads, WorkKind::Prompt),
             (Resource::AdHocThread("a"), WorkKind::Callback),
             (Resource::LocalLlmStop, WorkKind::Callback),
@@ -228,6 +244,9 @@ mod tests {
             (Some("scope=schedule"), WorkKind::Delegate),
             (Some("scope=handoff"), WorkKind::Delegate),
             (Some("scope=t3_resume"), WorkKind::Job),
+            (Some("scope=thread_proxy"), WorkKind::Job),
+            (Some("scope=thread_send"), WorkKind::Job),
+            (Some("scope=thread_inspect"), WorkKind::Callback),
             (Some("scope=lease_handoff"), WorkKind::Callback),
             (Some("scope=t3_checkpoints"), WorkKind::Callback),
             (Some("scope=backlog_claim"), WorkKind::Callback),

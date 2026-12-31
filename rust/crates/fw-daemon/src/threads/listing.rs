@@ -10,8 +10,28 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::Path,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::SystemTime,
 };
+
+type Flight = OnceLock<Option<Vec<ThreadMetadata>>>;
+
+/// Only readers already waiting on this scan may reuse its result. Never let
+/// a display-only stamp hit satisfy a reader that needs validated bytes.
+#[derive(Debug, Default)]
+pub(super) struct Snapshots {
+    flights: [Mutex<Weak<Flight>>; 2],
+    #[cfg(test)]
+    enumerations: std::sync::atomic::AtomicUsize,
+}
+
+impl ThreadStore {
+    fn thread_entries(&self) -> std::io::Result<fs::ReadDir> {
+        #[cfg(test)]
+        self.snapshots.enumerations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fs::read_dir(&self.threads_dir)
+    }
+}
 
 /// Stamps of every file that feeds one metadata row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,14 +52,16 @@ struct Stamps {
 impl Stamps {
     /// `None` when any entry cannot be stamped. The caller then hashes every file.
     fn take(store: &ThreadStore) -> Option<Self> {
-        let scan = |dir: &Path| {
+        let scan = |entries: fs::ReadDir| {
             let mut stamps = HashMap::new();
-            for entry in fs::read_dir(dir).ok()? {
+            for entry in entries {
                 let entry = entry.ok()?;
                 // Directories hold no row data. A redirected file must reach the
                 // guarded open, which reports it.
                 let meta = entry.metadata().ok()?;
-                if meta.is_dir() && !crate::storage::is_reparse_or_symlink(&meta) {
+                if meta.is_dir() && !crate::storage::is_reparse_or_symlink(&meta)
+                    && !entry.file_name().to_str()?.ends_with(".json")
+                {
                     continue;
                 }
                 stamps.insert(
@@ -51,8 +73,8 @@ impl Stamps {
         };
         Some(Self {
             taken: SystemTime::now(),
-            threads: scan(&store.threads_dir)?,
-            ceilings: scan(&store.permission_ceilings_dir)?,
+            threads: scan(store.thread_entries().ok()?)?,
+            ceilings: scan(fs::read_dir(&store.permission_ceilings_dir).ok()?)?,
         })
     }
 
@@ -281,7 +303,40 @@ impl ThreadStore {
     }
 
     fn metadata_snapshot(&self, trust_stamps: bool) -> Result<Vec<ThreadMetadata>, StoreError> {
-        let lock = self.thread_lock()?;
+        let slot = &self.snapshots.flights[usize::from(trust_stamps)];
+        loop {
+            let flight = {
+                let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+                current.upgrade().unwrap_or_else(|| {
+                    let flight = Arc::new(Flight::new());
+                    *current = Arc::downgrade(&flight);
+                    flight
+                })
+            };
+            let mut error = None;
+            flight.get_or_init(|| {
+                let lock = self.thread_lock();
+                let result = match lock {
+                    Ok(ref _file) => self.scan_metadata(trust_stamps),
+                    Err(e) => Err(e),
+                };
+                // Detach before releasing the file lock. A reader arriving
+                // after a subsequent write must take a fresh snapshot.
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Weak::new();
+                result.map_err(|e| error = Some(e)).ok()
+            });
+            if let Some(e) = error {
+                return Err(e);
+            }
+            // Move the rows out for a solitary poll. On failure waiters retry
+            // under the lock so each caller gets its original StoreError.
+            if let Some(rows) = Arc::unwrap_or_clone(flight).into_inner().flatten() {
+                return Ok(rows);
+            }
+        }
+    }
+
+    fn scan_metadata(&self, trust_stamps: bool) -> Result<Vec<ThreadMetadata>, StoreError> {
         let stamps = trust_stamps.then(|| Stamps::take(self)).flatten();
         let stamps = stamps.as_ref();
         let mut cache = ListingCache::take(self);
@@ -294,11 +349,15 @@ impl ThreadStore {
         };
         out.push(self.metadata_row(console, stamps));
         let mut leads = super::project_assignment::NativeLeads::default();
-        for entry in fs::read_dir(&self.threads_dir)? {
-            let path = entry?.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return Err(StoreError::Corrupt("non-UTF-8 thread filename".into()));
-            };
+        let names: Box<dyn Iterator<Item = Result<_, StoreError>> + '_> = match stamps {
+            Some(s) => Box::new(s.threads.keys().map(|name| Ok(std::borrow::Cow::Borrowed(name.as_str())))),
+            None => Box::new(self.thread_entries()?.map(|entry| {
+                entry?.file_name().into_string().map(std::borrow::Cow::Owned)
+                    .map_err(|_| StoreError::Corrupt("non-UTF-8 thread filename".into()))
+            })),
+        };
+        for name in names {
+            let name = name?;
             let Some(id) = name.strip_suffix(".json") else {
                 continue;
             };
@@ -309,13 +368,12 @@ impl ThreadStore {
             let stamp = stamps.and_then(|s| s.row(id));
             let (mut row, committed) = match stamp.and_then(|s| cache.unchanged(id, s)) {
                 Some(hit) => hit,
-                None => cache.read(self, id, &path, stamp)?,
+                None => cache.read(self, id, &self.threads_dir.join(name.as_ref()), stamp)?,
             };
             leads.apply(self, &mut row)?;
             out.push(self.metadata_row((row, committed), stamps));
         }
         cache.publish(self);
-        drop(lock);
         Ok(out)
     }
 
@@ -432,6 +490,39 @@ mod tests {
         storage::tests::temp_root,
         threads::{NewThread, ThreadPatch},
     };
+
+    #[test]
+    fn overlapping_polls_share_one_warm_directory_scan() {
+        let root = crate::storage::tests::TempDir::new("listing-flight");
+        let store = ThreadStore::open(root.path()).unwrap();
+        let expected = store.list_summaries(None, None).unwrap();
+        let count = || store.snapshots.enumerations.load(std::sync::atomic::Ordering::Relaxed);
+        let before = count();
+        let lock = store.thread_lock().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(store.list_summaries(None, None).unwrap(), expected));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while store.snapshots.flights[1].lock().unwrap().strong_count() != 8 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(lock);
+        });
+        assert_eq!(count() - before, 1);
+        store.list_summaries(None, None).unwrap();
+        assert_eq!(count() - before, 2);
+    }
+
+    #[test]
+    fn unstamped_json_directory_still_fails_guarded_read() {
+        let root = crate::storage::tests::TempDir::new("listing-fallback");
+        let store = ThreadStore::open(root.path()).unwrap();
+        fs::create_dir(store.threads_dir.join("redirect.json")).unwrap();
+        assert!(store.list_summaries(None, None).is_err());
+        assert_eq!(store.snapshots.enumerations.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn poll_reuses_metadata_and_observes_external_changes() {

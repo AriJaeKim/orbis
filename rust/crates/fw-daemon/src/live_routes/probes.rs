@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 pub const MAX_PROVIDER_TEST_BODY_BYTES: usize = 4 * KIB_BYTES;
 
 /// Allowlisted provider identifiers for `/v1/providers/test`.
-pub const ALLOWED_PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
+pub const ALLOWED_PROVIDERS: &[&str] =
+    &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -19,7 +20,7 @@ const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 /// Default loopback port for the local Bonsai inference server.
 pub const DEFAULT_BONSAI_PORT: u16 = 8089;
 /// Default loopback port for the local llama-server / Qwen inference server.
-pub const DEFAULT_LOCAL_LLM_PORT: u16 = 8096;
+pub use crate::ports::models::DEFAULT_LOCAL_LLM_PORT;
 /// Default loopback port for the local T3 Code server.
 pub const DEFAULT_T3_CODE_PORT: u16 = 3773;
 /// Default loopback port for Ollama.
@@ -253,9 +254,12 @@ impl ProviderTestBackend for LocalProviderTester {
             "claude" => self.probe_cli("claude", &["claude"], "ANTHROPIC_API_KEY", started),
             "codex" => self.probe_cli("codex", &["codex"], "OPENAI_API_KEY", started),
             id if fw_core::providers::codex_api_id(id).is_some() => {
-                let view = self.skill_dir.as_deref()
+                let view = self
+                    .skill_dir
+                    .as_deref()
                     .and_then(|dir| crate::codex_api::views(dir).ok())
-                    .and_then(|mut views| views.remove(id)).unwrap_or_default();
+                    .and_then(|mut views| views.remove(id))
+                    .unwrap_or_default();
                 let status = view["status"].as_str().unwrap_or("unknown");
                 ProviderTestResult {
                     ok: status == "connected",
@@ -263,12 +267,15 @@ impl ProviderTestBackend for LocalProviderTester {
                     status: status.into(),
                     latency_ms: elapsed_ms(started),
                     message: match status {
-                        "connected" => "Codex CLI and API key found locally. No API request was sent.",
+                        "connected" => {
+                            "Codex CLI and API key found locally. No API request was sent."
+                        }
                         "not_installed" => "Install the Codex CLI.",
                         "offline" => "Enable this API profile first.",
                         "auth_required" => "Configure an API key for this endpoint.",
                         _ => "API profile unavailable.",
-                    }.into(),
+                    }
+                    .into(),
                 }
             }
             "gemini" => self.probe_cli("gemini", &["gemini", "agy"], "GEMINI_API_KEY", started),
@@ -293,7 +300,12 @@ fn probe_loopback_port(provider: &str, port: u16, started: Instant) -> ProviderT
     ProviderTestResult {
         ok: connected,
         provider: provider.to_owned(),
-        status: if connected { "connected" } else { "unavailable" }.to_owned(),
+        status: if connected {
+            "connected"
+        } else {
+            "unavailable"
+        }
+        .to_owned(),
         latency_ms: elapsed_ms(started),
         message: if connected {
             "Local service responded."

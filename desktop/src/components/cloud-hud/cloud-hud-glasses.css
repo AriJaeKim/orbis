@@ -14,16 +14,16 @@
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--panel-2, #182032);
-  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #181B21);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
 }
 
 .xreal-toggle-btn {
   border: 2px solid transparent;
   border-radius: 999px;
   padding: 6px 14px;
-  background: var(--panel, #121826);
-  color: var(--muted, #8b97ad);
+  background: var(--panel, #12151A);
+  color: var(--muted, #C9D0D9);
   cursor: pointer;
   font: inherit;
   font-size: 12px;
@@ -32,8 +32,8 @@
 
 .xreal-toggle-btn[aria-pressed="true"] {
   background: #000000;
-  color: #ffffff;
-  border-color: var(--accent, #38d39f);
+  color: #F6FBFC;
+  border-color: var(--accent, #57F4EF);
 }
 
 .xreal-range-row {
@@ -42,8 +42,8 @@
   gap: 6px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--panel-2, #182032);
-  border: 1px solid var(--line, #243049);
+  background: var(--panel-2, #181B21);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
   min-width: 0;
 }
 
@@ -60,23 +60,23 @@
   min-width: 0;
 }
 
-/* XREAL micro-OLED preview viewport */
+/* XREAL micro-OLED preview viewport (canonical xreal-hud OKLCH + APCA Lc_OST >= 60) */
 .xreal-hud-viewport {
   display: flex;
   flex-direction: column;
   min-width: 0;
   border-radius: 12px;
-  border: 1px solid var(--line, #243049);
-  background: #0b0f17;
-  color: #f8fafc;
+  border: 2px solid var(--line, rgba(246, 251, 252, 0.42));
+  background: #040406;
+  color: #F6FBFC;
   overflow: hidden;
   padding: var(--xreal-safe-inset, 6%);
 }
 
 .xreal-hud-viewport.transparent-lens {
   background: #000000;
-  color: #ffffff;
-  border-color: #2f3b52;
+  color: #F6FBFC;
+  border-color: #57F4EF;
 }
 
 .xreal-hud-viewport.preset-16-10 {
@@ -117,30 +117,33 @@
   gap: 6px;
   padding: 3px 8px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  font-size: 12px;
+  border: 2px solid #57F4EF;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.02em;
+  color: #F6FBFC;
+  text-shadow: 0 0 2px #000000, 0 1px 0 #000000;
 }
 
 .xreal-hud-pill.ok {
-  border-color: #38d39f;
-  color: #6ee7b7;
+  border-color: #7AF7AB;
+  color: #7AF7AB;
 }
 
 .xreal-hud-pill.unknown {
-  border-color: rgba(255, 255, 255, 0.28);
-  color: #cbd5e1;
+  border-color: #C6D2D4;
+  color: #DAE5E7;
 }
 
 .xreal-hud-alert {
   font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  color: #fcd34d;
-  border-left: 3px solid #f5b84b;
+  color: #FEDB6D;
+  border-left: 3px solid #FEDB6D;
   padding-left: 8px;
   overflow-wrap: anywhere;
+  text-shadow: 0 0 2px #000000, 0 1px 0 #000000;
 }
 
 /* Wider desktop breakpoint upgrades (mobile-first base stays stacked) */
@@ -167,7 +170,7 @@
 
 /* Focus accessibility */
 .cloud-hud-panel :focus-visible {
-  outline: 2px solid var(--info, #5aa9ff);
+  outline: 2px solid var(--info, #7DC9FC);
   outline-offset: 2px;
 }
 

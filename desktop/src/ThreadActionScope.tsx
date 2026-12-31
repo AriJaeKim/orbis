@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { ThreadChange } from "./daemonApi";
 import type { ThreadSummaryView } from "./threadsWorkspaceModel";
 import "./threadActions.css";
@@ -39,6 +39,11 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
   const thread = threads.find((item) => item.id === target);
   const hasThread = Boolean(thread);
 
+  // Focus on entering Rename and when a rejected save re-enables the input.
+  const focusTitle = useCallback((input: HTMLInputElement | null) => {
+    if (!busy) input?.focus();
+  }, [busy]);
+
   function cancelPress(pointer?: number) {
     if (pending.current && (pointer === undefined || pointer === pending.current.pointer)) {
       window.clearTimeout(pending.current.timer);
@@ -75,7 +80,18 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
     const sheet = dialog.current;
     if (!hasThread || !sheet) return;
     sheet.showModal();
+    // A disabled or removed control can send keys to the body. Keep native Escape cancellation.
+    const guardShortcuts = (event: KeyboardEvent) => {
+      if (!sheet.open) return;
+      if (event.key === "Escape") event.stopPropagation();
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", guardShortcuts, true);
     return () => {
+      window.removeEventListener("keydown", guardShortcuts, true);
       sheet.close();
       if (restoreFocus.current?.isConnected) restoreFocus.current.focus();
     };
@@ -178,6 +194,9 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
           ref={dialog}
           className="thread-actions-dialog"
           aria-label="Thread actions"
+          onClose={(event) => {
+            if (!event.currentTarget.open) setTarget(null);
+          }}
           onCancel={(event) => {
             event.preventDefault();
             if (!busy) setTarget(null);
@@ -191,7 +210,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
             {step === "actions" && (
               <div className="thread-action-buttons">
                 {thread.persisted && <>
-                  <button disabled={busy} onClick={() => { setTitle(thread.title); setStep("rename"); }}>Rename</button>
+                  <button autoFocus disabled={busy} onClick={() => { setTitle(thread.title); setStep("rename"); }}>Rename</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { pinned: !thread.pinned } })}>{thread.pinned ? "Unpin" : "Pin"}</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { starred: !thread.starred } })}>{thread.starred ? "Unstar" : "Star"}</button>
                   <button disabled={busy} onClick={() => void run({ type: "update", patch: { archived: !thread.archived } })}>{thread.archived ? "Unarchive" : "Archive"}</button>
@@ -211,7 +230,7 @@ export function ThreadActionScope({ children, threads, onChangeThread }: ThreadA
                 }
                 void run({ type: "update", patch: { title: trimmed } });
               }}>
-                <label>Thread title<input autoFocus value={title} disabled={busy} onChange={(event) => setTitle(event.target.value)} /></label>
+                <label>Thread title<input ref={focusTitle} value={title} disabled={busy} onChange={(event) => setTitle(event.target.value)} /></label>
                 <button type="submit" disabled={busy}>Save</button>
                 <button type="button" disabled={busy} onClick={() => { setError(""); setStep("actions"); }}>Cancel</button>
               </form>

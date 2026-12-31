@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod approvals;
+pub use approvals::*;
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct HealthResponse {
     pub schema_version: u8,
@@ -99,6 +102,10 @@ pub struct AuthStatus {
     pub enabled: bool,
     pub authenticated: bool,
     pub lockout_remaining_s: u64,
+    /// Whether this build can ask a person on the host computer to confirm the owner.
+    /// When false, turn on login from a terminal.
+    #[serde(default)]
+    pub owner_confirmation_available: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -106,6 +113,9 @@ pub struct AuthStatus {
 pub struct AuthInitRequest {
     pub username: String,
     pub password: String,
+    /// 32 hex digits shown by the setup dialog on the host computer. Works once, for 120 seconds.
+    #[schemars(extend("writeOnly" = true))]
+    pub confirmation_code: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -258,14 +268,6 @@ pub struct RuntimeRequestsResponse {
     pub ok: bool,
     pub count: usize,
     pub requests: Vec<PendingApproval>,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-pub struct ApprovalsResponse {
-    pub schema_version: u8,
-    pub ok: bool,
-    pub count: usize,
-    pub pending: Vec<PendingApproval>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

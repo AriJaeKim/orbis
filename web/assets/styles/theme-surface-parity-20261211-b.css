@@ -77,20 +77,20 @@
 
 @layer menu-surfaces {
   :root {
-    --menu-paper: #20232b;
-    --menu-text: #f5f7fb;
-    --menu-ring: #93c5fd;
-    --menu-selected: #28476d;
+    --menu-paper: var(--bg-raised, #20232b);
+    --menu-text: var(--ink, #f5f7fb);
+    --menu-ring: var(--accent, #93c5fd);
+    --menu-selected: color-mix(in srgb, var(--accent, #93c5fd) 24%, var(--bg-raised, #20232b));
     --menu-fill: var(--menu-paper);
     --menu-field: var(--menu-paper);
     --menu-blur: none;
     --menu-shadow: 0 12px 32px rgb(0 0 0 / 32%);
   }
   :root[data-theme="light"] {
-    --menu-paper: #ffffff;
-    --menu-text: #172033;
-    --menu-ring: #185abc;
-    --menu-selected: #daeaff;
+    --menu-paper: var(--bg-card, #ffffff);
+    --menu-text: var(--ink, #172033);
+    --menu-ring: var(--accent, #185abc);
+    --menu-selected: color-mix(in srgb, var(--accent, #185abc) 18%, var(--bg-card, #ffffff));
     --menu-shadow: 0 12px 32px rgb(15 23 42 / 16%);
   }
   :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) {

@@ -442,6 +442,7 @@
     if (e.target === sheet) closeModelSheet();
   });
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape" && sheet.classList.contains("is-open") && !e.defaultPrevented && !window.__fwLayerOccluded?.(sheet)) {
       e.preventDefault();
       closeModelSheet();

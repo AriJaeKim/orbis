@@ -41,7 +41,7 @@
   const panel = element("section", "", "panel rag-panel");
   panel.id = "backlogActions";
   const filter = choices("Filter by status", [
-    "all", "todo", "in_progress", "in_review", "blocked", "done", "dropped"
+    "all", "proposed", "todo", "in_progress", "in_review", "blocked", "done", "dropped"
   ]);
   const message = element("p");
   message.setAttribute("role", "status");
@@ -53,7 +53,7 @@
   const form = element("form");
   const title = field("Title"), repo = field("Repository"), notes = field("Notes", false);
   const priority = choices("Priority", ["P2", "P0", "P1", "P3"]);
-  const status = choices("Initial status", ["todo", "blocked", "in_progress", "in_review"]);
+  const status = choices("Initial status", ["todo", "proposed", "blocked", "in_progress", "in_review"]);
   form.append(title, repo, priority, status, notes, element("button", "Save item", "chip-btn"));
   add.append(element("summary", "+ Add Backlog Item"), form);
   const previous = button("Previous", () => load(offset - limit));
@@ -117,9 +117,10 @@
   async function save(path, body, success) {
     panel.inert = true;
     try {
-      await request(path, body);
-      success?.();
-      await Promise.all([load(0, "Saved. "), loadSummary()]);
+      const result = await request(path, body);
+      success?.(result);
+      const feedback = result.deduped ? "Already exists: " + result.existing_id + " (" + result.existing_status + "). " : "Saved. ";
+      await Promise.all([load(0, feedback), loadSummary()]);
     } catch (error) {
       message.textContent = error.message;
     } finally {
@@ -129,14 +130,16 @@
 
   form.onsubmit = event => {
     event.preventDefault();
-    return save(root, {
-      title: title.value.trim(), repo: repo.value.trim(), priority: priority.value,
-      status: status.value, notes: notes.value.trim() || null, source: "web_backlog"
-    }, () => {
+    const proposing = status.value === "proposed";
+    const common = {title: title.value.trim(), priority: priority.value};
+    const project = repo.value.trim(), description = notes.value.trim() || null;
+    function saved(result) {
       form.reset();
       add.open = false;
-      filter.value = "all";
-    });
+      filter.value = proposing && !result.deduped ? "proposed" : "all";
+    }
+    if (proposing) return save(root + "/propose", {...common, project, description, source: "manual"}, saved);
+    return save(root, {...common, repo: project, notes: description, status: status.value, source: "web_backlog"}, saved);
   };
 
   function closeForm(item, done) {
@@ -181,6 +184,20 @@
     return box;
   }
 
+  function review(card, item) {
+    const path = root + "/" + encodeURIComponent(item.id);
+    const dismiss = element("form");
+    const reason = field("Dismissal reason");
+    dismiss.append(reason, element("button", "Dismiss", "chip-btn"));
+    dismiss.onsubmit = event => {
+      event.preventDefault();
+      if (reason.value.trim()) return save(path + "/dismiss", {reason: reason.value.trim()});
+      message.textContent = "Enter a dismissal reason.";
+    };
+    card.append(button("Promote to todo", () => save(path + "/promote", {})), dismiss);
+    return card;
+  }
+
   function row(item) {
     const card = element("article");
     card.append(element("span", item.priority, "backlog-pill is-ahead"),
@@ -188,6 +205,7 @@
       element("div", item.repo + " · " + item.status),
       element("span", item.source || "Source unknown", "backlog-pill is-tag"));
     if (item.notes) card.append(element("p", item.notes.slice(0, 240)));
+    if (item.status === "proposed") return review(card, item);
     if (item.claim_owner_host) card.append(lease(item));
     else if (item.status === "blocked" || item.status === "todo") {
       const blocked = item.status === "blocked";

@@ -120,7 +120,7 @@ fn macos_install_registers_one_valid_agent_without_starting_it() {
     let plist: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plist["Label"], label);
     assert_eq!(plist["ProgramArguments"], json!([
-        binary().canonicalize().unwrap(), "--run", "--state-dir", dir, "--staging"
+        binary().canonicalize().unwrap(), "--supervise", "--state-dir", dir, "--staging"
     ]));
     assert_eq!(plist["RunAtLoad"], true);
     assert_eq!(plist["KeepAlive"]["SuccessfulExit"], false);

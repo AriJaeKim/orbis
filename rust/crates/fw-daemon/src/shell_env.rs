@@ -545,8 +545,8 @@ fn apply_env_patch_single_threaded(patch: &BTreeMap<String, String>) {
 /// Call once at daemon startup before spawning background threads. Errors and
 /// timeouts are swallowed cleanly so daemon boot is never blocked.
 pub fn hydrate_login_shell_env() {
-    if env::var(SHELL_ENV_PREPARED_VAR).ok().as_deref() == Some("1")
-        || env::var(SKIP_SHELL_ENV_PROBE_VAR).ok().as_deref() == Some("1")
+    if fw_core::env_bool::enabled(SHELL_ENV_PREPARED_VAR)
+        || fw_core::env_bool::enabled(SKIP_SHELL_ENV_PROBE_VAR)
     {
         return;
     }

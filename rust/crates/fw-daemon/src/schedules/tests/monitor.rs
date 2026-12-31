@@ -449,7 +449,7 @@ fn a_lease_lost_during_the_monitor_launches_nothing_and_leaves_no_unknown_receip
         assert_eq!(tick.join().unwrap().failed, 1);
     });
     let run = record(&service, &id).run_history[0].clone();
-    assert!(run.summary.unwrap().contains("lease_fenced"));
+    assert_eq!(run.status, OccurrenceStatus::Pending, "the former owner cannot commit");
     assert_eq!(dispatcher.launches(), 0);
     assert_eq!(unknown_receipts(&dir), Vec::<String>::new());
 }
@@ -559,18 +559,15 @@ fn a_kept_monitor_result_goes_when_its_busy_run_expires_or_is_deleted() {
             request.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
         });
         f.dispatcher.then(Err(CONSOLE_BUSY), Some(0));
+        let clock = f.service.test_admission_clock();
         assert_eq!(f.fire().deferred_busy, 1);
-        let since = {
-            let retries = f.service.lock_retries();
-            assert_eq!(retries.monitor_seen.len(), 1);
-            *retries.busy_since.values().next().unwrap()
-        };
+        assert_eq!(f.service.lock_retries().monitor_seen.len(), 1);
         if delete {
             f.service.store().delete(&f.id).unwrap();
             f.service.tick(f.now_ms + 1);
         } else {
-            let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-            assert_eq!(f.service.tick(since + timeout).failed, 1);
+            clock.advance(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+            assert_eq!(f.service.tick(f.now_ms + 1).failed, 1);
         }
         let retries = f.service.lock_retries();
         assert!(retries.busy_since.is_empty(), "delete: {delete}");

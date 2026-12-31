@@ -37,7 +37,7 @@ fn indexed_reads_match_scan_and_reduce_vm_steps() {
         .replace("?4", "0")
         .replace("?5", "60")
         .replace("?6", "0");
-    let live = "SELECT id,title,status,priority,repo,source FROM backlog_items WHERE terminal_receipt_json IS NULL ORDER BY priority,seq LIMIT 200";
+    let live = "SELECT id,title,status,priority,repo,source FROM backlog_items WHERE terminal_receipt_json IS NULL AND status != 'proposed' ORDER BY priority,seq LIMIT 200";
     let generic = format!(
         "SELECT status,priority,COUNT(*) FROM backlog_items {FILTER} GROUP BY status,priority"
     )

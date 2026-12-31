@@ -343,6 +343,8 @@ fn paired_scope_denies_every_sensitive_resource() {
         Resource::WebPrompt,
         Resource::Approvals,
         Resource::ApprovalDecide("a1"),
+        Resource::ApprovalRespond("a1"),
+        Resource::ApprovalCheck("a1"),
         Resource::RuntimeRequests,
         Resource::RuntimeRequestCancel("a1"),
         Resource::RuntimeRequestConsume("a1"),
@@ -365,7 +367,7 @@ fn paired_scope_denies_every_sensitive_resource() {
             assert!(check_paired_route(None, res, method).is_ok());
         }
     }
-    for res in [Resource::Health, Resource::Ready, Resource::Status, Resource::Doctor, Resource::Projects, Resource::LocalMedia, Resource::T3Attachment("image")] {
+    for res in [Resource::Health, Resource::Ready, Resource::Status, Resource::Doctor, Resource::Projects, Resource::LocalMedia, Resource::MediaProbe, Resource::T3Attachment("image")] {
         assert!(paired_allowed(res, "GET") && paired_allowed(res, "HEAD"));
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
             assert!(!paired_allowed(res, method), "{method}");
@@ -394,6 +396,9 @@ fn paired_token_reaches_only_allowlisted_routes_through_the_full_pipeline() {
     };
     let paired_headers = format!("{}{}", bearer(token), origin(SITE));
 
+    for method in ["GET", "HEAD"] {
+        assert_eq!(send(method, "/v1/media/probe", &paired_headers).status, 400);
+    }
     let allowed = send("GET", "/v1/doctor", &paired_headers);
     assert_eq!(allowed.status, 200, "{:?}", String::from_utf8_lossy(&allowed.body));
     assert_eq!(value(&allowed)["daemon"]["status"], "connected");

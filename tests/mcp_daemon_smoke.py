@@ -23,7 +23,7 @@ def smoke(root):
     subprocess.run(["rustc", "-", "-o", helper], input=b'fn main(){println!("fixture reply");}', check=True)
     gh = root / ("gh.exe" if os.name == "nt" else "gh")
     gh_source = (b'fn main(){println!("{}",r#"'
-                 b'{"number":1,"state":"OPEN","title":"fixture","headRefOid":"abc","statusCheckRollup":[]}"#);}')
+                 b'{"number":1,"state":"OPEN","title":"fixture","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","statusCheckRollup":[]}"#);}')
     subprocess.run(["rustc", "-", "-o", gh], input=gh_source, check=True)
     env["FW_DAEMON_DIR"] = str(root / "daemon")
     env["GH_CONFIG_DIR"] = str(root / "gh-config")

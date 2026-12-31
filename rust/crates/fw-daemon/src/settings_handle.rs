@@ -1,5 +1,5 @@
-//! Typed snapshots of the canonical toggle store. No second settings cache.
-use crate::toggles::{ToggleError, TogglePatch, ToggleState, ToggleStore};
+//! Typed snapshots of the canonical toggle store. Reads come from the shared [`ConfigHub`].
+use crate::toggles::{ConfigHub, ToggleError, TogglePatch, ToggleState, ToggleStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -48,7 +48,10 @@ impl SettingsHandle {
     }
 
     pub fn reload(&self) -> Result<OrbisSettings, ToggleError> {
-        self.store.load().map(OrbisSettings)
+        // Fails while the store is unreadable, so dispatch never starts on settings
+        // nobody can confirm.
+        let snapshot = ConfigHub::for_store(&self.store)?.confirmed()?;
+        Ok(OrbisSettings(snapshot.toggles.clone()))
     }
 
     pub fn apply_patch(

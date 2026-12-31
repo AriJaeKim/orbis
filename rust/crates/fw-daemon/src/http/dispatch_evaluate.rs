@@ -45,6 +45,9 @@ struct DispatchPlan {
     worker_role: &'static str,
     model_family: Option<ModelFamily>,
     model_id: Option<String>,
+    /// Configured model overrides, including resolved legacy IDs. These are
+    /// preferences only. The provider burn plan still controls admissions.
+    model_burn_modes: Value,
     isolation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
@@ -111,6 +114,7 @@ impl DispatchPlan {
             };
         Self {
             schema_version: SCHEMA_VERSION,
+            model_burn_modes: Value::Null,
             action,
             worker_role,
             oss_reuse_check: None,
@@ -126,6 +130,32 @@ impl DispatchPlan {
             decision,
         }
     }
+}
+
+pub(super) fn explicit_loopback(
+    svc: &SessionService,
+    snap: &Snapshot<'_>,
+    provider: &str,
+    requested: Option<&str>,
+    scheduled: Option<crate::web_host_routes::HarnessPromptExecutor>,
+) -> Result<(crate::web_host_routes::HarnessPromptExecutor, String), Response> {
+    let (kind, unavailable) = match provider {
+        "qwen4" => (Some(ProviderKind::Qwen4), "qwen4_unavailable"),
+        "bonsai" => (Some(ProviderKind::Bonsai), "bonsai_unavailable"),
+        _ => (None, "colab_unavailable"),
+    };
+    let requested = requested.filter(|id| !id.eq_ignore_ascii_case("auto"));
+    let allowed = |model: &str| kind.is_none_or(|kind| {
+        crate::dispatch_eval::catalog_allows(snap.providers, kind, model, None)
+    });
+    if scheduled.is_some() && requested.is_none() {
+        return Err(error(400, "invalid_request"));
+    }
+    // Bind the checked endpoint so execution cannot select a different default.
+    let (exec, model) = scheduled.as_ref().or(svc.loopback_executor.as_deref())
+        .and_then(|exec| exec.delegate_endpoint(provider, requested, allowed))
+        .ok_or_else(|| error(503, unavailable))?;
+    Ok((exec, model))
 }
 
 /// A meter alone is insufficient. Both paths must be able to pin a healthy endpoint.
@@ -151,13 +181,29 @@ pub(super) fn preferred_loopback(
     {
         return None;
     }
-    svc.loopback_executor
-        .as_ref()?
-        .preferred_text_delegate(policy, |name| {
+    let pin = rule.pinned_provider(snap.providers);
+    let executor = svc.loopback_executor.as_ref()?;
+    let offload = rule.offload_target().and_then(|id| executor.text_offload_target(id));
+    executor
+        .preferred_text_delegate(policy, |name, model| {
+            if let Some(target) = offload
+                && (orchestrator || policy.is_high_risk
+                    || !(target.eq_ignore_ascii_case(name) || target.eq_ignore_ascii_case(model))
+                    || crate::model_catalog_routes::is_denied_model(model)
+                    || !policy.is_candidate_capable(name, model))
+            {
+                return false;
+            }
+            if rule.is_pinned()
+                && (pin.is_none_or(|p| p.as_str() != name) || !rule.model.eq_ignore_ascii_case(model))
+            {
+                return false;
+            }
             if matches!(name, "qwen4" | "bonsai") {
                 let local = if name == "bonsai" { ProviderKind::Bonsai } else { ProviderKind::Qwen4 };
                 let ceiling = f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT);
                 if crate::dispatch_eval::provider_is_disabled(snap.providers, local)
+                    || !crate::dispatch_eval::catalog_allows(snap.providers, local, model, None)
                     || ram.is_none_or(|pct| pct >= ceiling)
                     || ((snap.status["meters"][name].is_object() || snap.status[name].is_object())
                         && crate::dispatch_eval::check_local_online(
@@ -278,15 +324,15 @@ pub(super) fn respond_dispatch_evaluate(
         let settings = toggles.map(ToggleStore::load).transpose()
             .map_err(|_| error(503, "auto_routing_unavailable"))?.unwrap_or_default();
         if toggles.is_some() {
-            crate::runtime::overlay_persisted_pacing_modes(&mut status, &Value::Null, Some(&settings));
+            crate::dispatch_eval::usage::overlay_saved_pacing(&mut status, &Value::Null, &settings);
         }
         let snap = &Snapshot { status: &status, providers: snap.providers };
         let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
         policy.claude_ml_context_isolation = settings.safety_guardrails.claude_ml_context_isolation;
         let guard = delegate_guards::host_guard(&settings, live, telemetry);
-        let rules = settings.auto_routing_rules;
+        let rules = &settings.auto_routing_rules;
         let prefer = settings.prefer_local_colab_mesh_delegates;
-        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
+        let rule = crate::auto_task_routing::resolve_task(rules, &input.prompt, &policy);
         let mut decision = crate::web_host_routes::evaluate_worker(
             snap,
             host_memory,
@@ -298,6 +344,9 @@ pub(super) fn respond_dispatch_evaluate(
                 is_orchestrator: false,
             },
             false,
+        );
+        crate::slot_refill_publisher::live::step_down::apply(
+            &mut decision, &settings, snap, &rule, &policy, now,
         );
         let admission = store
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
@@ -338,6 +387,7 @@ pub(super) fn respond_dispatch_evaluate(
             }
         }
         let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
+        plan.model_burn_modes = snap.status["model_burn_modes"].clone();
         plan.oss_reuse_check = reuse;
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {
@@ -412,6 +462,13 @@ pub(super) fn respond_dispatch_evaluate(
                 }
             }
             let mut response = json!(plan);
+            let plan_for_provider = plan.loopback_endpoint
+                .or_else(|| plan.decision.provider.map(|kind| kind.as_str()))
+                .filter(|_| matches!(plan.action, Action::Delegate))
+                .and_then(|name| snap.status["burn_plan"].get(name));
+            response["burn_plan"] = plan_for_provider.cloned().unwrap_or_else(||
+                json!(fw_core::pacing::burn_plan::BurnPlan::hold("dispatch_unavailable")));
+
             if let Some(endpoint) = plan.loopback_endpoint {
                 // Colab shares a Qwen family but has its own launch id and budget.
                 response["provider"] = json!(endpoint);
@@ -421,6 +478,43 @@ pub(super) fn respond_dispatch_evaluate(
             json_response(200, &response)
         }
         Err(response) => response,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offload_text_delegate_obeys_target_and_provider_gates() {
+    let root = crate::storage::tests::temp_root("dispatch-offload");
+    let store = crate::threads::ThreadStore::open(&root).unwrap();
+    let mut svc = SessionService::new(store, std::sync::Arc::new(crate::runner::StubAgentRunner::new()));
+    svc.loopback_executor = Some(crate::web_host_routes::tests::text_executor(true, true, true));
+    let policy = AutoRoutePolicy {
+        task: Some(DispatchEvalRequest::inferred("", &[])),
+        ..Default::default()
+    };
+    let select = |target: &str, providers: &Value| {
+        let row = serde_json::from_value(json!({
+            "name":"Docs","id":"docs","enabled":true,"priority":10,
+            "task_match":"docs","primary":"claude-opus-5-6","fallbacks":[],
+            "offload":target
+        })).unwrap();
+        let rule = crate::auto_task_routing::resolve_rule(&[row], "docs", &[], false);
+        preferred_loopback(
+            &svc, &Snapshot { status: &json!({}), providers }, &policy, &rule,
+            Some(40.), Utc::now(), false, |_| true,
+        ).map(|(name, _, _)| name)
+    };
+    let bonsai = crate::native_harness::DEFAULT_BONSAI_MODEL;
+    assert_eq!(select(bonsai, &json!({})), Some("bonsai"));
+    assert_eq!(select(bonsai, &json!({"bonsai":{"enabled":false}})), None);
+    assert_eq!(select("bonsai", &json!({})), Some("bonsai"));
+    assert_eq!(select("bonsai", &json!({"bonsai":{"enabled":false}})), None);
+    for alias in ["local", "Colibri", "qwen4_local"] {
+        assert_eq!(select(alias, &json!({})), Some("qwen4"));
+        assert_eq!(select(alias, &json!({"qwen4":{"enabled":false}})), None);
+    }
+    for alias in ["qwen4_colab", "colab_t4"] {
+        assert_eq!(select(alias, &json!({})), Some("colab"));
     }
 }
 
@@ -449,6 +543,16 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         assert_eq!(resp.status, 200);
         serde_json::from_slice::<Value>(&resp.body).unwrap()
     };
+    let result = evaluate(r#""stall_count":0"#);
+    let plan = serde_json::from_value::<fw_core::pacing::burn_plan::BurnPlan>(
+        result["burn_plan"].clone(),
+    ).unwrap();
+    assert_eq!(json!(plan), result["burn_plan"]);
+    assert_eq!(plan.new_admissions, 0);
+    let patch = serde_json::from_value(json!({"burn_mode_models":{"claude-opus-5-5":true}})).unwrap();
+    store.apply_patch(&patch, now.timestamp_millis()).unwrap();
+    let report = evaluate(r#""stall_count":0"#);
+    assert_eq!(report["model_burn_modes"]["claude-opus-5-6"], true);
     let codex_reason = || {
         evaluate(r#""stall_count":0"#)["considered_providers"].as_array().unwrap()
             .iter().find(|p| p["provider"] == "codex").unwrap()["reason"].clone()
@@ -475,7 +579,7 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
         r#""prompt_context":"LLM""#,
         r#""prompt":"fix RAG","touches_ml":false,"prompt_context":"unrelated""#,
     ] {
-        assert_eq!(evaluate(extra), "claude_ml_context_excluded");
+        assert_eq!(evaluate(extra), "eligible");
     }
     store
         .apply_patch(
@@ -486,6 +590,6 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // Disabling safety_guardrails.claude_ml_context_isolation restores Claude eligibility.
+    // Current Claude models are also eligible without the ML allowlist.
     assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

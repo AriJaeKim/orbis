@@ -54,6 +54,12 @@
   window.addEventListener("fw:orch-working-state", (ev) => {
     const d = (ev && ev.detail) || {};
     if (d.active && d.wrap) {
+      // A background turn's first paint can arrive after we switched back to a live chat.
+      const viewed = window.__fwWorkingTurn;
+      if (viewed?.adoptStore && viewed.wrap !== d.wrap) {
+        window.__fwAdoptWorkingTurn(viewed, activeStageCtl?.bubble);
+        return;
+      }
       if (offlineStageCtl) {
         offlineStageCtl.destroy();
         offlineStageCtl = null;

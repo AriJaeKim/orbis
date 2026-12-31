@@ -4,64 +4,8 @@ use serde_json::Value;
 use std::{path::Path, sync::Mutex, time::Duration};
 
 pub(super) const LIMIT: usize = 512 * 1024;
-pub(crate) const STORE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) use crate::ports::projects::{STORE_LIMIT, valid, valid_store};
 static WRITE: Mutex<()> = Mutex::new(());
-
-pub(crate) fn valid_store(rows: &[Value]) -> bool {
-    let mut seen = std::collections::HashSet::with_capacity(rows.len());
-    rows.iter()
-        .all(|p| valid(p) && p["id"].as_str().is_some_and(|id| seen.insert(id)))
-}
-
-pub(crate) fn valid(p: &Value) -> bool {
-    let id = p["id"].as_str().unwrap_or_default();
-    crate::design_docs::validate_project_id(id).is_ok()
-        && crate::threads::validate_project_id(id).is_ok()
-        && p["name"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 320)
-        && p.get("priority")
-            .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 100))
-        && [
-            "docs",
-            "timeline",
-            "queue",
-            "rules",
-            "prompts",
-            "threads",
-            "milestones",
-            "designDoc",
-        ]
-        .iter()
-        .all(|k| {
-            p.get(k)
-                .is_none_or(|a| a.as_array().is_some_and(|v| v.iter().all(Value::is_object)))
-        })
-        && [
-            "designText",
-            "workspace",
-            "goal",
-            "orchestrator",
-            "mode",
-            "status",
-            "repoTag",
-        ]
-        .iter()
-        .all(|k| p.get(k).is_none_or(Value::is_string))
-        && p.get("matchTerms")
-            .is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
-        && ["archived", "pinnedProject", "pinnedOverview"]
-            .iter()
-            .all(|k| p.get(k).is_none_or(Value::is_boolean))
-        && p.get("target").is_none_or(|t| {
-            t.is_null()
-                || ["provider", "model", "effort"].iter().all(|k| {
-                    t[*k].as_str().is_some_and(|s| {
-                        !s.trim().is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)
-                    })
-                })
-        })
-}
 
 pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
     let writer = fw_core::storage::lock_sidecar(
@@ -129,7 +73,11 @@ pub(super) fn commit_delete(
 }
 
 // Reuse the canonical project feed so upgrading never forks an existing transcript.
-fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result<Vec<Value>, Response> {
+fn backfill(
+    dir: &Path,
+    sessions: &SessionService,
+    now: DateTime<Utc>,
+) -> Result<Vec<Value>, Response> {
     let _writer = lock_writer(dir)?;
     let path = dir.join("projects.json");
     let mut rows = read_projects(&path)?;
@@ -148,8 +96,10 @@ fn backfill(dir: &Path, sessions: &SessionService, now: DateTime<Utc>) -> Result
             continue;
         }
         let id = row["id"].as_str().unwrap();
-        let tid = crate::threads::canonical_project_thread_id(id).map_err(|e| map_service_error(e.into()))?;
-        store.ensure_project_thread_at(id, row["name"].as_str(), now)
+        let tid = crate::threads::canonical_project_thread_id(id)
+            .map_err(|e| map_service_error(e.into()))?;
+        store
+            .ensure_project_thread_at(id, row["name"].as_str(), now)
             .map_err(|e| map_service_error(e.into()))?;
         row["orchestrator_thread_id"] = json!(tid);
         row["mainThreadId"] = json!(tid);
@@ -249,9 +199,12 @@ pub(super) fn respond(
         Ok(rows) => rows,
         Err(response) => return response,
     };
-    if head.method == "GET" && !matches!(res, Resource::ProjectRules(_))
+    if head.method == "GET"
+        && !matches!(res, Resource::ProjectRules(_))
         && let Some(svc) = sessions
-        && rows.iter().any(|row| row.get("orchestrator_thread_id").is_none())
+        && rows
+            .iter()
+            .any(|row| row.get("orchestrator_thread_id").is_none())
     {
         rows = match backfill(dir, svc, now) {
             Ok(updated) => updated,
@@ -282,13 +235,21 @@ pub(super) fn respond(
             Some(super::project_counts::compute(dir, &rows, sessions))
         };
         return match index {
-            Some(i) if matches!(res, Resource::ProjectRules(_)) => {
-                json_response(200, &json!({"active_rules":crate::project_rules::section(&rows[i])}))
-            }
+            Some(i) if matches!(res, Resource::ProjectRules(_)) => json_response(
+                200,
+                &json!({"active_rules":crate::project_rules::section(&rows[i])}),
+            ),
             Some(i) => {
                 let id = rows[i]["id"].as_str().unwrap_or_default();
-                let project_counts = counts.as_ref().and_then(|map| map.get(id)).cloned().unwrap_or_default();
-                json_response(200, &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i]), "counts":project_counts}))
+                let project_counts = counts
+                    .as_ref()
+                    .and_then(|map| map.get(id))
+                    .cloned()
+                    .unwrap_or_default();
+                json_response(
+                    200,
+                    &json!({"project":rows[i], "active_rules":crate::project_rules::section(&rows[i]), "counts":project_counts}),
+                )
             }
             None => json_response(
                 200,
@@ -337,7 +298,12 @@ pub(super) fn respond(
                 old["mainThreadId"] = value.clone();
             }
             let old_fields = old.as_object_mut().unwrap();
-            let keys = ["target", "providers", "assigned_providers", "default_provider"];
+            let keys = [
+                "target",
+                "providers",
+                "assigned_providers",
+                "default_provider",
+            ];
             if keys.iter().any(|key| fields.contains_key(*key)) {
                 for key in keys {
                     old_fields.remove(key);
@@ -420,8 +386,12 @@ pub(super) fn respond(
         p["ragProjectId"] = json!(id);
         if let Some(i) = index {
             if let Some(value) = appointment {
-                let Some(svc) = sessions else { return error(503, "threads_unavailable") };
-                if p.to_string().len() > LIMIT { return error(413, "project_too_large") }
+                let Some(svc) = sessions else {
+                    return error(503, "threads_unavailable");
+                };
+                if p.to_string().len() > LIMIT {
+                    return error(413, "project_too_large");
+                }
                 change = match thread_ownership::appoint(dir, live, svc, &rows, i, &value) {
                     Ok(plan) => plan,
                     Err(response) => return response,
@@ -495,173 +465,4 @@ pub(super) fn respond(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runner::StubAgentRunner;
-    use crate::threads::ThreadStore;
-
-    #[test]
-    fn patch_accepts_unchanged_legacy_full_path_workspace_and_canonical_roots() {
-        let temp = crate::storage::tests::TempDir::new("projects-patch-ws");
-        let root = temp.path();
-        let allowed_dir = root.join("claude-usage-watch");
-        let other_allowed = root.join("orbis");
-        let forbidden_dir = root.join("outside");
-        for dir in [&allowed_dir, &other_allowed, &forbidden_dir] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let legacy_path = allowed_dir.to_string_lossy().replace('\\', "/");
-        let other_full_path = other_allowed.to_string_lossy().replace('\\', "/");
-        let forbidden_path = forbidden_dir.to_string_lossy().replace('\\', "/");
-
-        let mut roots = WorkspaceRoots::new();
-        roots.insert("claude-usage-watch", allowed_dir.clone());
-        roots.insert("orbis", other_allowed.clone());
-
-        let docs = DesignDocStore::new(root);
-        let svc = SessionService::new(
-            ThreadStore::open(root).unwrap(),
-            std::sync::Arc::new(StubAgentRunner::default()),
-        );
-        std::fs::write(
-            root.join("projects.json"),
-            json!([{
-                "id": "cuw",
-                "name": "Claude Usage Watch",
-                "workspace": legacy_path,
-                "priority": 2,
-                "revision": 1,
-                "docs": [], "timeline": [], "queue": [], "rules": [], "threads": [], "prompts": []
-            }])
-            .to_string(),
-        )
-        .unwrap();
-
-        let call = |method: &'static str, res: Resource<'_>, payload: Value| {
-            let body = serde_json::to_string(&payload).unwrap();
-            let raw = format!(
-                "{method} /v1/projects HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let head = parse_head(raw.as_bytes()).unwrap();
-            respond(
-                res,
-                &head,
-                Some(&docs),
-                Some(&svc),
-                Some(&roots),
-                Some(root),
-                Utc::now(),
-                None,
-            )
-        };
-
-        // 1. Unrelated metadata/provider PATCH without `workspace` succeeds with legacy full path.
-        let r1 = call(
-            "PATCH",
-            Resource::Project("cuw"),
-            json!({"providers": ["claude", "codex"]}),
-        );
-        assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
-        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
-        assert_eq!(j1["project"]["providers"], json!(["claude", "codex"]));
-        assert_eq!(j1["project"]["workspace"], json!(legacy_path));
-
-        // 2. Echoing the unchanged legacy workspace alongside priority update succeeds.
-        let r2 = call(
-            "PATCH",
-            Resource::Project("cuw"),
-            json!({"workspace": legacy_path, "priority": 5}),
-        );
-        assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.body));
-
-        // 3. Changing workspace to a full path that canonicalizes to another allowed root succeeds.
-        let r3 = call(
-            "PATCH",
-            Resource::Project("cuw"),
-            json!({"workspace": other_full_path}),
-        );
-        assert_eq!(r3.status, 200, "{}", String::from_utf8_lossy(&r3.body));
-
-        // 4. Changing workspace to an unallowed full path is still rejected with 403 workspace_denied.
-        let r4 = call(
-            "PATCH",
-            Resource::Project("cuw"),
-            json!({"workspace": forbidden_path}),
-        );
-        assert_eq!(r4.status, 403, "{}", String::from_utf8_lossy(&r4.body));
-        let j4: Value = serde_json::from_slice(&r4.body).unwrap();
-        assert_eq!(j4["error"]["code"], "workspace_denied");
-
-        // 5. POST with an unallowed full path is still rejected with 403 workspace_denied.
-        let r5 = call(
-            "POST",
-            Resource::Projects,
-            json!({"id": "bad", "name": "Bad", "workspace": forbidden_path}),
-        );
-        assert_eq!(r5.status, 403, "{}", String::from_utf8_lossy(&r5.body));
-
-        // 6. Unrelated PATCH still succeeds even when the existing legacy workspace is not in roots.
-        let mut rows = read_projects(&root.join("projects.json")).unwrap();
-        rows[0]["workspace"] = json!("C:/nonexistent/legacy-path");
-        std::fs::write(root.join("projects.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
-        let r6 = call("PATCH", Resource::Project("cuw"), json!({"priority": 9}));
-        assert_eq!(r6.status, 200, "{}", String::from_utf8_lossy(&r6.body));
-
-        // 7. File-policy blocked allowed root is rejected when explicitly changing workspace to it.
-        std::fs::write(
-            root.join("file-policy.json"),
-            json!({"allowed_roots": [], "blocked_paths": [other_allowed], "blocked_globs": []})
-                .to_string(),
-        )
-        .unwrap();
-        let r7 = call(
-            "PATCH",
-            Resource::Project("cuw"),
-            json!({"workspace": other_full_path}),
-        );
-        assert_eq!(r7.status, 403, "{}", String::from_utf8_lossy(&r7.body));
-    }
-
-    #[test]
-    fn workspace_allowed_rejects_traversal_unc_redirect_and_untrimmed_paths() {
-        let temp = crate::storage::tests::TempDir::new("projects-ws-hardening");
-        let root = temp.path();
-        let allowed_dir = root.join("orbis");
-        let forbidden_dir = root.join("forbidden_dir");
-        std::fs::create_dir_all(&allowed_dir).unwrap();
-        std::fs::create_dir_all(&forbidden_dir).unwrap();
-
-        let redirect_path = root.join("orbis-link");
-        let _redirect = crate::storage::tests::RedirectGuard::new(redirect_path.clone(), &allowed_dir);
-
-        let mut roots = WorkspaceRoots::new();
-        roots.insert("orbis", allowed_dir.clone());
-        let policy = fw_core::file_policy::FilePolicy::default();
-
-        let allowed_str = allowed_dir.to_string_lossy().replace('\\', "/");
-        let root_str = root.to_string_lossy().replace('\\', "/");
-        assert!(workspace_allowed(Some(&roots), &policy, "orbis"));
-        assert!(workspace_allowed(Some(&roots), &policy, &allowed_str));
-
-        // Traversal (`forbidden_dir/../orbis` and `./` segments) rejected before filesystem probe.
-        let traversal = format!("{root_str}/forbidden_dir/../orbis");
-        assert!(!workspace_allowed(Some(&roots), &policy, &traversal));
-        let curdir = format!("{root_str}/./orbis");
-        assert!(!workspace_allowed(Some(&roots), &policy, &curdir));
-
-        // UNC paths rejected without touching the network/filesystem.
-        assert!(!workspace_allowed(Some(&roots), &policy, r"\\host\share\dir"));
-        assert!(!workspace_allowed(Some(&roots), &policy, "//host/share/dir"));
-
-        // Symlink/junction pointing to an allowed root is rejected.
-        let redirect_str = redirect_path.to_string_lossy().replace('\\', "/");
-        assert!(!workspace_allowed(Some(&roots), &policy, &redirect_str));
-
-        // Untrimmed whitespace and control characters are rejected.
-        assert!(!workspace_allowed(Some(&roots), &policy, &format!(" {allowed_str}")));
-        assert!(!workspace_allowed(Some(&roots), &policy, &format!("{allowed_str} ")));
-        assert!(!workspace_allowed(Some(&roots), &policy, " orbis "));
-        assert!(!workspace_allowed(Some(&roots), &policy, &format!("{allowed_str}\0")));
-    }
-}
+mod tests;

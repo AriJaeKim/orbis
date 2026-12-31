@@ -88,7 +88,7 @@ impl WorkspaceCoordinator {
         let repo = workspace_key(repo);
         let target = workspace_key(target);
         let distinct = repo != target;
-        let wait = !crate::worktrees::cleanup::running();
+        let wait = !crate::ports::cleanup::running();
         let first = self.acquire_key(repo, wait)?;
         let second = if distinct {
             Some(self.acquire_key(target, wait)?)
@@ -176,7 +176,7 @@ impl WorkspaceCoordinator {
                     if reject_delegate
                         && (kind == ReservationKind::Delegate
                             || held.kind == ReservationKind::Delegate
-                            || crate::worktrees::cleanup::running())
+                            || crate::ports::cleanup::running())
                     {
                         return None;
                     }

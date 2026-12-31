@@ -19,6 +19,7 @@
 use std::time::Instant;
 
 pub(crate) mod cancel;
+pub mod intent;
 mod local;
 mod policy;
 mod receipt;
@@ -26,9 +27,16 @@ mod retrieval;
 mod routing;
 mod stage;
 mod store;
+pub mod symbols_rank;
 mod tail;
+pub mod tokenize;
 
-pub use local::{CompositeLocalRagRetriever, extract_query_terms};
+pub use intent::{
+    FusionProfile, FusionStrategy, QueryIntent, classify_query_intent, fuse_convex,
+    fuse_for_query, fuse_hybrid, fuse_rrf_weighted,
+};
+pub use local::CompositeLocalRagRetriever;
+pub use tokenize::extract_query_terms;
 pub use policy::{
     CustomRagSource, DeviceTier, ModeRagDefaults, ProjectRagOverride, RagEngineKind,
     RagPolicyConfig, RagPolicyError, RagPolicyUpdate, RagUiMode, default_mode_defaults,

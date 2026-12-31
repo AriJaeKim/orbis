@@ -7,6 +7,12 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, Default)]
+pub(super) struct ClaimLogs {
+    scan: crate::logging::LogThrottle,
+    cleanup: crate::logging::LogThrottle,
+}
+
 const MAX_CLAIM_METADATA_BYTES: usize = 512;
 
 #[derive(Serialize, Deserialize)]
@@ -123,7 +129,7 @@ impl ScheduleStore {
         let mut candidates = Vec::new();
         let (unowned, mut recovered) = {
             let known = self.snapshot(true)?;
-            visit_markers(
+            let scan_error = visit_markers(
                 dir,
                 |id| !known.records.contains_key(id),
                 |id, _, marker| {
@@ -143,13 +149,17 @@ impl ScheduleStore {
                 thread_ids: ids.clone(),
                 deleted_marker: None,
             }).collect::<Vec<_>>();
+            drop(known);
+            self.claim_logs.scan.report("warning: schedule claim scan", scan_error);
             (unowned, retries)
         };
         if candidates.is_empty() {
             return Ok((unowned, recovered));
         }
         // A new schedule can have appeared since the initial snapshot.
-        self.mutate_and_persist(|records| {
+        let mut attempted_cleanup = false;
+        let mut cleanup_error = None;
+        let result = self.mutate_and_persist(|records| {
             for (id, marker) in candidates {
                 if records.contains_key(&id)
                     || !matches!(crate::storage::is_locked(&marker), Ok(false))
@@ -163,8 +173,9 @@ impl ScheduleStore {
                         deleted_marker: Some(marker),
                     }),
                     Ok(None) => {
+                        attempted_cleanup = true;
                         if let Err(err) = crate::storage::remove_if_present(&marker) {
-                            eprintln!("warning: schedule claim recovery failed cleaning {id}: {err}");
+                            cleanup_error.get_or_insert_with(|| format!("{id}: {err}"));
                             continue;
                         }
                         if let Some(dir) = marker.parent() {
@@ -175,7 +186,11 @@ impl ScheduleStore {
                 }
             }
             Ok((false, (unowned, recovered)))
-        })
+        })?;
+        if attempted_cleanup {
+            self.claim_logs.cleanup.report("warning: claimless marker cleanup", cleanup_error);
+        }
+        Ok(result)
     }
 
     /// Retire completed roots and narrow partially successful retries. Never recreate
@@ -307,18 +322,24 @@ fn read_claim(path: &Path) -> io::Result<Option<ClaimMetadata>> {
 /// disk (surviving schedule deletion) plus `schedules.json` fallback for legacy
 /// markers. Never aborts caller recovery on corrupt/unreadable schedule storage;
 /// logs a warning and fails closed for `sched-*` delegates only.
-pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
+pub(crate) fn live_schedule_claims(
+    state_dir: &Path,
+    log: &crate::logging::LogThrottle,
+) -> LiveScheduleClaims {
     let mut claims = LiveScheduleClaims::default();
-    let mut pending_roots: BTreeMap<(String, u64), String> = BTreeMap::new();
+    let mut warning = None;
+    let mut pending_roots: BTreeMap<(String, String), String> = BTreeMap::new();
     let schedules_path = state_dir.join(SCHEDULES_FILE_NAME);
     match ScheduleStore::read_records(&schedules_path) {
         Ok(snapshot) => {
             claims.outstanding = Some(snapshot.orphan_retries);
             for record in snapshot.records.values() {
                 for entry in &record.run_history {
-                    if entry.status == OccurrenceStatus::Pending {
+                    if entry.status == OccurrenceStatus::Pending
+                        && let Some((_, stem)) = parse_occurrence_id(&entry.occurrence_id)
+                    {
                         pending_roots.insert(
-                            (record.id.clone(), entry.run_number),
+                            (record.id.clone(), stem.to_owned()),
                             crate::execution_journal::schedule_root(&entry.occurrence_id),
                         );
                     }
@@ -326,23 +347,21 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
             }
         }
         Err(err) => {
-            eprintln!(
-                "warning: schedule claim recovery failed reading {SCHEDULES_FILE_NAME}: {err}"
-            );
+            warning = Some(format!("reading {SCHEDULES_FILE_NAME}: {err}"));
             claims.protect_all_schedule_delegates = true;
         }
     }
 
-    if !visit_markers(
+    let scan_error = visit_markers(
         state_dir,
         |_| true,
-        |sched_id, run_number, marker| {
+        |sched_id, stem, marker| {
             let is_live = match crate::storage::is_locked(marker) {
                 Ok(live) => live,
                 Err(err) => {
-                    eprintln!(
-                        "warning: schedule claim lock probe failed for {sched_id}/{run_number}: {err}"
-                    );
+                    warning.get_or_insert_with(|| {
+                        format!("lock probe for {sched_id}/{stem}: {err}")
+                    });
                     true
                 }
             };
@@ -351,61 +370,53 @@ pub(crate) fn live_schedule_claims(state_dir: &Path) -> LiveScheduleClaims {
             }
             if let Ok(Some(meta)) = read_claim(&marker.with_extension("claim")) {
                 claims.delegate_roots.insert(meta.delegate_root);
-            } else if let Some(root) = pending_roots.get(&(sched_id.to_owned(), run_number)) {
+            } else if let Some(root) = pending_roots.get(&(sched_id.to_owned(), stem.to_owned())) {
                 claims.delegate_roots.insert(root.clone());
             } else {
-                eprintln!(
-                    "warning: live schedule claim {sched_id}/{run_number} missing metadata; protecting schedule delegates"
-                );
+                warning.get_or_insert_with(|| {
+                    format!("missing metadata for {sched_id}/{stem}; protecting schedule delegates")
+                });
                 claims.protect_all_schedule_delegates = true;
             }
         },
-    ) {
+    );
+    if scan_error.is_some() {
         claims.protect_all_schedule_delegates = true;
     }
+    log.report("warning: live schedule claims", warning.or(scan_error));
     claims
 }
 
-/// Return false on incomplete traversal so live-claim protection fails closed.
+/// Return the first diagnostic from an incomplete scan. Continue visiting usable
+/// siblings, but never treat a partial scan as proof a delegate is unclaimed.
 fn visit_markers(
     state_dir: &Path,
     include: impl Fn(&str) -> bool,
-    mut visit: impl FnMut(&str, u64, &Path),
-) -> bool {
-    let mut complete = true;
+    mut visit: impl FnMut(&str, &str, &Path),
+) -> Option<String> {
+    let mut warning = None;
     let outputs_dir = state_dir.join("schedule-outputs");
     match fs::symlink_metadata(&outputs_dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
-        Err(err) => {
-            eprintln!("warning: schedule claim recovery failed probing schedule-outputs: {err}");
-            return false;
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => return Some(format!("probing schedule-outputs: {err}")),
         Ok(meta) => {
             if crate::storage::is_reparse_or_symlink(&meta) || !meta.is_dir() {
-                eprintln!("warning: schedule claim recovery skipped invalid schedule-outputs dir");
-                return false;
+                return Some("invalid schedule-outputs directory".into());
             }
         }
     }
     if let Err(err) = crate::storage::verify_dir_no_reparse(&outputs_dir) {
-        eprintln!("warning: schedule claim recovery failed verifying schedule-outputs: {err}");
-        return false;
+        return Some(format!("verifying schedule-outputs: {err}"));
     }
     let entries = match fs::read_dir(&outputs_dir) {
         Ok(entries) => entries,
-        Err(err) => {
-            eprintln!("warning: schedule claim recovery failed reading schedule-outputs: {err}");
-            return false;
-        }
+        Err(err) => return Some(format!("reading schedule-outputs: {err}")),
     };
     for sched_entry in entries {
         let sched_entry = match sched_entry {
             Ok(entry) => entry,
             Err(err) => {
-                eprintln!(
-                    "warning: schedule claim recovery failed iterating schedule-outputs: {err}"
-                );
-                complete = false;
+                warning.get_or_insert_with(|| format!("iterating schedule-outputs: {err}"));
                 continue;
             }
         };
@@ -414,21 +425,19 @@ fn visit_markers(
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
-                eprintln!("warning: schedule claim recovery failed reading schedule dir: {err}");
-                complete = false;
+                warning.get_or_insert_with(|| format!("reading schedule directory: {err}"));
                 continue;
             }
         };
         if crate::storage::is_reparse_or_symlink(&sched_meta) {
-            eprintln!("warning: schedule claim recovery skipped redirected schedule-outputs entry");
-            complete = false;
+            warning.get_or_insert_with(|| "redirected schedule-outputs entry".into());
             continue;
         }
         if !sched_meta.is_dir() {
             continue;
         }
         let Some(sched_id) = sched_path.file_name().and_then(|name| name.to_str()) else {
-            complete = false;
+            warning.get_or_insert_with(|| "invalid schedule directory name".into());
             continue;
         };
         if !include(sched_id) {
@@ -438,8 +447,7 @@ fn visit_markers(
             Ok(files) => files,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
-                eprintln!("warning: schedule claim recovery failed reading {sched_id}: {err}");
-                complete = false;
+                warning.get_or_insert_with(|| format!("reading {sched_id}: {err}"));
                 continue;
             }
         };
@@ -447,10 +455,7 @@ fn visit_markers(
             let file_entry = match file_entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    eprintln!(
-                        "warning: schedule claim recovery failed iterating {sched_id}: {err}"
-                    );
-                    complete = false;
+                    warning.get_or_insert_with(|| format!("iterating {sched_id}: {err}"));
                     continue;
                 }
             };
@@ -458,21 +463,46 @@ fn visit_markers(
             let Some(file_name) = marker.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let Some(num_str) = file_name.strip_suffix(".started") else {
+            let Some(stem) = file_name.strip_suffix(".started") else {
                 continue;
             };
-            let Ok(run_number) = num_str.parse::<u64>() else {
-                continue;
-            };
-            visit(sched_id, run_number, &marker);
+            if crate::schedules::occurrence::valid_artifact_stem(stem) {
+                visit(sched_id, stem, &marker);
+            }
         }
     }
-    complete
+    warning
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_output_root_is_throttled_but_still_protects_live_delegates() {
+        let dir = crate::storage::tests::TempDir::new("claim-scan-log");
+        let outputs = dir.path().join("schedule-outputs");
+        let store = ScheduleStore::open(dir.path().join(SCHEDULES_FILE_NAME)).unwrap();
+        let live_log = crate::logging::LogThrottle::default();
+        let scan = || {
+            store.recovery_candidates(&BTreeSet::new()).unwrap();
+            let claims = live_schedule_claims(dir.path(), &live_log);
+            assert!(!claims.is_live_delegate("unrelated"));
+            claims.is_live_delegate("sched-protected")
+        };
+        fs::write(&outputs, b"not a directory").unwrap();
+        for _ in 0..3 {
+            assert!(scan());
+        }
+        assert_eq!(store.claim_logs.scan.suppressed(), 2);
+        assert_eq!(live_log.suppressed(), 2);
+        fs::remove_file(&outputs).unwrap();
+        assert!(!scan());
+        fs::write(&outputs, b"unavailable again").unwrap();
+        assert!(scan());
+        assert_eq!(store.claim_logs.scan.suppressed(), 0);
+        assert_eq!(live_log.suppressed(), 0);
+    }
 
     #[test]
     fn schedule_claim_main_console_target_maps_to_work_thread() {

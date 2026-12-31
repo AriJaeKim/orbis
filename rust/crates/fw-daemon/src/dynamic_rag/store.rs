@@ -5,7 +5,6 @@ use super::{
     THIN_WEARABLE_TOKEN_BUDGET,
 };
 use crate::{
-    http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
     personal_rag,
     storage::{
         atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
@@ -13,6 +12,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},

@@ -17,6 +17,7 @@ import { api } from "./api";
 import { loadCachedSnapshot } from "./cachedSnapshot";
 import { ROUTE_CUSTOM_PROVIDERS, ROUTE_PROJECTS } from "./daemonPersistence";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING } from "./demo";
+import { ROUTE_PACING_MODE, ROUTE_STATUS } from "./pacingPersistence";
 import { applyPacingLocal } from "./providersPacing";
 import {
   resetBrowserDaemonProbeCache,
@@ -161,7 +162,7 @@ describe("App browser hosted daemon mode", () => {
     expect(screen.getByText("Reconnecting · Cached data")).toBeTruthy();
     expect(screen.queryByText(/Demo data\./i)).toBeNull();
     expect(screen.getByTestId("cached-snapshot-pill")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await act(async () => { await vi.dynamicImportSettled(); });
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).readOnly).toBe(true);
     host.reachable = true;
@@ -206,7 +207,7 @@ describe("App browser hosted daemon mode", () => {
       ? screen.getByTestId("create-project-submit")
       : screen.getByRole("button", { name: "Save Provider" }));
 
-    render(<App initialView="providers" />);
+    render(<App initialView={project ? "work" : "providers"} />);
     await advance();
     fireEvent.click(screen.getByRole("button", { name: project ? "+ New Project" : "+ Add Provider" }));
     fireEvent.change(screen.getByLabelText(field), { target: { value: "Keep me" } });
@@ -278,6 +279,61 @@ describe("App browser hosted daemon mode", () => {
     expect(host.probes).toBe(2);
   });
 
+  it.each([
+    "write", "registry read", "status read", "lost reply", "malformed reply", "missing modes",
+    "stale status", "missing provider", "missing status mode",
+  ])("reports a pacing %s failure and refreshes without replaying the write", async (failure) => {
+    vi.useFakeTimers();
+    serveDaemon();
+    const serve = fetchMock.getMockImplementation()!;
+    let saved = false;
+    let failRead = false;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (input === ROUTE_PACING_MODE && init?.method === "POST") {
+        if (failure === "write") return jsonResponse({ error: { code: "config_write_failed" } }, 500);
+        saved = true;
+        failRead = true;
+        if (failure === "lost reply") throw new TypeError("Network unavailable");
+        if (failure === "malformed reply") return new Response("invalid JSON");
+        if (failure === "missing modes") return jsonResponse({});
+        return jsonResponse({ provider_pacing_modes: { anthropic: "hold" } });
+      }
+      if (failRead && input === ROUTE_PROVIDERS) {
+        if (failure === "registry read") return jsonResponse({ error: { code: "unavailable" } }, 503);
+        if (failure === "missing provider") return jsonResponse({ schema_version: 1, providers: {} });
+      }
+      if (input === ROUTE_STATUS) {
+        if (failRead && failure === "status read") return jsonResponse({ error: { code: "unavailable" } }, 503);
+        if (failRead && failure === "stale status") {
+          return jsonResponse({ schema_version: 1, status: { provider_pacing_modes: { anthropic: "normal" } } });
+        }
+        if (failRead && failure === "missing status mode") return jsonResponse({ schema_version: 1, status: {} });
+        return jsonResponse({ schema_version: 1, status: { provider_pacing_modes: saved ? { anthropic: "hold" } : {} } });
+      }
+      return serve(input, init);
+    });
+    render(<App initialView="providers" />);
+    await advance();
+    const group = screen.getByRole("radiogroup", { name: "Pacing for Anthropic Live" });
+    const hold = within(group).getByRole("radio", { name: "Hold" });
+    fireEvent.click(hold);
+    await advance();
+    expect(hold.getAttribute("aria-checked")).toBe("false");
+    if (failure === "write") {
+      expect(screen.getByText(/config_write_failed/).closest('[role="alert"]')?.textContent).toContain("Pacing not changed.");
+    } else {
+      expect(screen.queryByText(/Pacing not changed/)).toBeNull();
+      expect(screen.getByText(/The pacing change is unconfirmed/i).closest('[role="alert"]')?.textContent)
+        .toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+    }
+    failRead = false;
+    fireEvent.click(within(group.closest("section")!).getByRole("button", { name: "Refresh" }));
+    await advance();
+    expect(hold.getAttribute("aria-checked")).toBe(String(saved));
+    expect(screen.queryByText(/The pacing change is unconfirmed|Pacing not changed/i)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([input]) => input === ROUTE_PACING_MODE)).toHaveLength(1);
+  });
+
   it("keeps the confirmed mode when a refresh started during the save finishes last", async () => {
     vi.useFakeTimers();
     serveDaemon();
@@ -332,7 +388,7 @@ describe("App browser hosted daemon mode", () => {
     });
     expect(screen.queryByText("Daemon offline (read-only)")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(false);
@@ -356,7 +412,7 @@ describe("App browser hosted daemon mode", () => {
       expect(screen.getByText("Daemon offline (read-only)")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(true);

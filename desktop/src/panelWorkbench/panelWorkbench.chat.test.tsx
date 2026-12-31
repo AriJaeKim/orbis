@@ -43,10 +43,28 @@ const thread = {
   id: "alpha", title: "Test", archived: false, provider: "auto", model: "auto", messages: [],
   created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z",
 };
-function workbench({ live = true, initialPanelId = "context-window", contextLive = true, visible = true } = {}) {
+function workbench({
+  live = true,
+  initialPanelId = "context-window",
+  requestedPanel,
+  contextLive = true,
+  visible = true,
+}: {
+  live?: boolean;
+  initialPanelId?: string;
+  requestedPanel?: { id?: string; seq: number };
+  contextLive?: boolean;
+  visible?: boolean;
+} = {}) {
   return (
     <WorkbenchChatContext.Provider value={{ thread, live: contextLive }}>
-      <PanelWorkbench sourceKind="live" live={live} visible={visible} initialPanelId={initialPanelId} />
+      <PanelWorkbench
+        sourceKind="live"
+        live={live}
+        visible={visible}
+        initialPanelId={initialPanelId}
+        requestedPanel={requestedPanel}
+      />
     </WorkbenchChatContext.Provider>
   );
 }
@@ -143,4 +161,31 @@ it("retries a failed composer on reselect", async () => {
   probe.fail = false;
   select("Chat composer");
   expect(await screen.findByLabelText("Prompt")).toBeTruthy();
+});
+
+it("switches active panel on requestedPanel seq change without remounting or losing chat state", async () => {
+  const view = render(workbench({ requestedPanel: { id: "live-chat", seq: 1 } }));
+  const prompt = await screen.findByLabelText("Prompt");
+  type("Survives requestedPanel jump");
+  const workbenchEl = screen.getByTestId("panel-workbench");
+  const searchInput = screen.getByLabelText("Search settings");
+  fireEvent.change(searchInput, { target: { value: "" } });
+  expect(probe.mounted).toHaveBeenCalledOnce();
+  expect(probe.disposed).not.toHaveBeenCalled();
+
+  view.rerender(workbench({ requestedPanel: { id: "approval-inbox", seq: 2 } }));
+  expect(screen.getByTestId("workbench-stage").getAttribute("data-panel-id")).toBe("approval-inbox");
+  expect(screen.getByTestId("panel-workbench")).toBe(workbenchEl);
+  expect(probe.disposed).not.toHaveBeenCalled();
+
+  view.rerender(workbench({ requestedPanel: { id: "queue-bookmarks", seq: 3 } }));
+  expect(screen.getByTestId("workbench-stage").getAttribute("data-panel-id")).toBe("queue-bookmarks");
+  expect(screen.getByTestId("panel-workbench")).toBe(workbenchEl);
+  expect(probe.disposed).not.toHaveBeenCalled();
+
+  view.rerender(workbench({ requestedPanel: { id: "live-chat", seq: 4 } }));
+  expect(screen.getByTestId("workbench-stage").getAttribute("data-panel-id")).toBe("live-chat");
+  expect(screen.getByDisplayValue("Survives requestedPanel jump")).toBe(prompt);
+  expect(probe.mounted).toHaveBeenCalledOnce();
+  expect(probe.disposed).not.toHaveBeenCalled();
 });

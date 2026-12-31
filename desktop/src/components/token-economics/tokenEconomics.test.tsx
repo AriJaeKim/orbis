@@ -45,12 +45,19 @@ function make(over: Partial<TokenEconomicsInput> = {}): TokenEconomicsInput {
 }
 
 describe("computeTokenEconomics", () => {
+  it("reports the same hit rate as the daemon for the same turn", () => {
+    // 20 uncached, 60 read, 20 written: the daemon reports 60% for this turn.
+    const turn: TokenCounts = { input: 20, cacheRead: 60, cacheWrite: 20, output: 40, reasoning: 10 };
+    const e = computeTokenEconomics(make({ tokens: turn }));
+    expect(e.cacheHitPct).toBe(60);
+  });
+
   it("computes KPIs for fresh telemetry", () => {
     const e = computeTokenEconomics(make());
     expect(e.known).toBe(true);
     expect(e.processedTokens).toBe(10_700_000);
     expect(e.cachedInputTokens).toBe(9_000_000);
-    expect(e.cacheHitPct).toBeCloseTo((9 / 10) * 100, 5);
+    expect(e.cacheHitPct).toBeCloseTo((9 / 10.5) * 100, 5);
     expect(e.uncachedAndOutputTokens).toBe(1_200_000);
     expect(e.cacheSavingsUsd).toBeCloseTo(9 * 2.7, 5);
     // cost = 3 + 2.7 + 1.875 + 3 = 10.575

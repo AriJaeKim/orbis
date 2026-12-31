@@ -246,7 +246,7 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
     next.checkpoint.source_thread_id = "continued".into();
     next.checkpoint.tombstone_target_node = Some(C.into());
     next.standby = C.into();
-    prefer_bookmark(first.path(), &mut next.checkpoint).unwrap();
+    prefer_bookmark(first.path(), first.path(), &mut next.checkpoint).unwrap();
     assert_eq!(next.checkpoint.handoff_summary, "Check test coverage");
     assert!(next.checkpoint.bookmark_sha256.is_none());
     assert!(next.checkpoint.ml_tainted);
@@ -272,6 +272,137 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
 }
 
 #[test]
+fn context_actions_transfer_defers_staged_snapshot_until_dispatch_rolls_back() {
+    let dir = TempDir::new("transfer-staged-snapshot");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    let now = chrono::Utc::now();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(serde_json::json!({"summary":"original notes"})).unwrap();
+    let original = store.save_bookmark(&key, input.into(), now).unwrap();
+    let prompt = store.try_lock_thread_prompt(key.as_str()).unwrap().unwrap();
+    let (tx, _) = store.stage_t3_snapshot(&key, "unconfirmed handoff", now, |_, _| Some(()))
+        .unwrap().unwrap();
+    let (profile, staged) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    assert_eq!(staged.unwrap(), tx.verified);
+
+    let mut checkpoint = release().checkpoint;
+    let before = checkpoint.clone();
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    assert!(checkpoint == before);
+    store.rollback_t3_snapshot(&key, tx).unwrap();
+    drop(prompt);
+
+    prefer_bookmark(root, root, &mut checkpoint).unwrap();
+    assert_eq!(checkpoint.handoff_summary, "original notes");
+    assert_eq!(checkpoint.bookmark_sha256, Some(original.bookmark.content_sha256));
+    assert!(store.try_lock_thread_prompt(key.as_str()).unwrap().is_some());
+}
+
+#[test]
+fn context_actions_transfer_reconciles_a_queued_reset_before_using_cached_text() {
+    let dir = TempDir::new("transfer-queued-reset");
+    let root = dir.path();
+    let db = rusqlite::Connection::open(root.join("statev2.sqlite")).unwrap();
+    db.execute_batch(r#"CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,status,ordinal,payload_json,completed_at);
+        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json,run_id);
+        INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','before','completed',1,'{}',NULL);
+        INSERT INTO orchestration_v2_projection_messages VALUES
+            ('m1','mcp:launch:example','assistant',1,'{"text":"old reply"}','before'),
+            ('m2','mcp:launch:example','assistant',2,'{"text":"unattributed reply"}',NULL);"#).unwrap();
+    let store = ThreadStore::open(root).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    let now = chrono::Utc::now();
+    let input: ThreadBookmarkSaveRequest =
+        serde_json::from_value(serde_json::json!({"summary":"old notes"})).unwrap();
+    let old = store.save_bookmark(&key, input.into(), now).unwrap();
+    store.begin_t3_reset(&key, Some(&old.bookmark.content_sha256), "m2", now).unwrap();
+    store.retain_t3_submission(&key, None, Some("queued"), "m2", now).unwrap();
+    let mut checkpoint = release().checkpoint;
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES
+        ('mcp:launch:example','queued','completed',2,'{}',NULL)").unwrap();
+    let prompt = store.try_lock_thread_prompt(key.as_str()).unwrap().unwrap();
+    assert!(prefer_bookmark(root, root, &mut checkpoint).is_none());
+    assert!(store.thread_profile(&key).unwrap().pending_t3_context.is_some());
+    drop(prompt);
+    prefer_bookmark(root, root, &mut checkpoint).unwrap();
+    checkpoint.sanitize().unwrap();
+    let (profile, verified) = store.load_bookmark_with_profile(&key).unwrap();
+    assert!(profile.pending_t3_context.is_none());
+    let reset = verified.unwrap();
+    assert!(reset.is_context_reset());
+    assert_eq!(checkpoint.bookmark_sha256, Some(reset.bookmark.content_sha256));
+    assert_eq!(checkpoint.generation, Some(reset.bookmark.generation));
+    assert_eq!(checkpoint.handoff_summary, "Context cleared.");
+    let args = launch_args("project", &checkpoint, "key", true);
+    let message = args["message"].as_str().unwrap();
+    assert!(!message.contains("old notes") && !message.contains("Check test coverage"));
+
+    // Later completed work replaces the placeholder. An unfinished turn does not.
+    for (rows, expected) in [
+        (r#"('m3','mcp:launch:example','assistant',3,'{"text":"partial","streaming":true}','queued')"#, "Context cleared."),
+        (r#"('m4','mcp:launch:example','assistant',4,'{"text":"Tests now pass"}','after')"#, "Tests now pass"),
+        (r#"('m5','mcp:launch:example','assistant',5,'{"text":"checking","finishReason":"tool_calls"}','after')"#, "Tests now pass"),
+    ] {
+        db.execute_batch(&format!("INSERT INTO orchestration_v2_projection_messages VALUES {rows};
+            DELETE FROM orchestration_v2_projection_runs WHERE run_id='after';
+            INSERT INTO orchestration_v2_projection_runs VALUES('mcp:launch:example','after','completed',3,'{{}}',NULL)")).unwrap();
+        let mut later = release().checkpoint;
+        prefer_bookmark(root, root, &mut later).unwrap();
+        assert_eq!(later.handoff_summary, expected);
+        assert_eq!(later.bookmark_sha256, checkpoint.bookmark_sha256);
+        assert!(!later.ml_tainted);
+    }
+    // A marker past the exported excerpt still taints the checkpoint.
+    let long = serde_json::json!({"text": format!("{} review embeddings", "a ".repeat(SUMMARY_BYTES))});
+    db.execute("INSERT INTO orchestration_v2_projection_messages VALUES
+        ('m6','mcp:launch:example','assistant',6,?1,'after')", [long.to_string()]).unwrap();
+    let mut later = release().checkpoint;
+    prefer_bookmark(root, root, &mut later).unwrap();
+    later.sanitize().unwrap();
+    assert!(later.ml_tainted && later.handoff_summary.starts_with("a a"));
+}
+
+#[test]
+fn context_actions_transfer_uses_the_newest_completed_reply_during_a_tool_turn() {
+    let git = crate::worktrees::tests::TempGitFixture::new("unfinished-source");
+    let root = git.base.as_path();
+    let (live, db) = mirror_fixture(&git);
+    db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages VALUES
+        (2,'mcp:launch:example','assistant',2,'{"text":"checking","finishReason":"tool_calls"}')"#).unwrap();
+    let mut initial = record();
+    initial.originated_here = true;
+    persist(root, initial.clone());
+    let refreshed = runtime::refresh(&live, &initial).unwrap();
+    assert_eq!(refreshed.checkpoint.handoff_summary, "Review embeddings");
+    assert!(refreshed.checkpoint.ml_tainted);
+    db.execute_batch("DELETE FROM orchestration_v2_projection_messages WHERE message_id=1").unwrap();
+    let untitled = runtime::refresh(&live, &refreshed).unwrap();
+    assert_eq!(untitled.checkpoint.handoff_summary, "Tests");
+}
+
+#[test]
+fn context_actions_checkpoint_checks_generated_excerpt_and_omits_snapshot_boilerplate() {
+    let dir = TempDir::new("t3-checkpoint");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("t3:mcp:launch:example").unwrap();
+    for (text, marked) in [("Check the release notes", false), ("Review embeddings", true)] {
+        let now = chrono::Utc::now();
+        let summary = crate::threads::ThreadRecord::handoff_text("mcp:launch:example", "t3", text, now).unwrap();
+        let (tx, _) = store.stage_t3_snapshot(&key, &summary, now, |_, _| Some(())).unwrap().unwrap();
+        store.confirm_t3_clear(&key, Some(&tx.verified.bookmark.content_sha256), None, "r:1", now).unwrap();
+        let mut c = release().checkpoint;
+        prefer_bookmark(dir.path(), dir.path(), &mut c).unwrap();
+        c.sanitize().unwrap();
+        assert!(c.handoff_summary.contains(text));
+        assert_eq!(crate::t3_chat::transfer::excluded(&c), marked);
+    }
+}
+
+#[test]
 fn long_bookmark_keeps_full_digest_generation_and_taint_across_utf8_boundary() {
     let dir = TempDir::new("long-checkpoint");
     let root = dir.path();
@@ -286,7 +417,7 @@ fn long_bookmark_keeps_full_digest_generation_and_taint_across_utf8_boundary() {
         .unwrap();
     assert!(saved.bookmark.summary.len() > 16 * 1024);
     let c = &mut grant.checkpoint;
-    prefer_bookmark(root, c).unwrap();
+    prefer_bookmark(root, root, c).unwrap();
     c.sanitize().unwrap();
     assert_eq!(c.handoff_summary, "\u{754c}".repeat(SUMMARY_BYTES / 3));
     assert_eq!(c.bookmark_sha256, Some(saved.bookmark.content_sha256));

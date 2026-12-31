@@ -3,7 +3,7 @@
   "use strict";
   const {mount, el, button, request} = host.FWOperatorPanel;
 
-  /** Hash the pasted line in the browser, so the code itself is never sent. */
+  /** Hash the pasted code in the browser, so the code itself is never sent. */
   async function lineDigest(text) {
     const digest = await host.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -22,14 +22,16 @@
     const summary = el("p"), rows = el("ul"), form = el("form");
     content.append(
       el("p", "The write_security_scan hook checks code an agent is about to write. Install it with `fleet-watch hooks " +
-        "install --module write_security_scan`, then enable it under Hooks. It warns by default. A waiver covers one rule on one exact line of one file."),
+        "install --module write_security_scan`, then enable it under Hooks. It warns by default. " +
+        "For unsafe_install_command, paste the entire command including continuation lines. Other rules use one exact line."),
       summary, rows, form);
     const rule = field(form, "Rule", "rule_id", "select");
     const path = field(form, "Full file path", "path");
     const line = field(form, "Written line number from the warning", "line");
     line.type = "number";
     line.min = "1";
-    const code = field(form, "Exact line of code (hashed in this browser, never sent)", "code");
+    const code = field(form, "Exact line or command (hashed in this browser, never sent)", "code", "textarea");
+    code.rows = 3;
     const reason = field(form, "Reason", "reason");
     const advice = el("p", null, "setting-desc");
     form.append(advice, el("button", "Add waiver", "tool-btn"));

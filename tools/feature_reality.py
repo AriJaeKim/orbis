@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from tools import catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
+from tools import atlas_inventory, catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
 from tools import internal_module_callers, probe_callers
 from tools.feature_reality_manifest import apply_advisories, apply_gaps
 from tools.daemon_routes import ROUTE, code, resource_aliases, rust, uncalled_resource_aliases
@@ -61,7 +61,7 @@ def requests(source):
     paths.update(path for key, path in re.findall(r"(\w+):\s*" + LITERAL, source)
                  if "IE.api." + key in arguments or "CFG.api." + key in arguments)
     # Rust clients also pass route fields and method/path tuples to their transport.
-    if re.search(r"\b(?:loopback_request|loopback_exchange|client\.request|daemon_request|exchange)\(", source):
+    if re.search(r"\b(?:loopback_request|loopback_exchange|exchange_json|client\.request|daemon_request|exchange)\(", source):
         paths.update(re.findall(r'\broute:\s*(?:format!\()?' + LITERAL, source))
         paths.update(re.findall(r'\("(?:GET|POST|PATCH|DELETE|PUT)",\s*' + LITERAL, source))
         arguments.update(re.findall(r'"(?:GET|POST|PATCH|DELETE|PUT)",\s*(\w+)', source))
@@ -141,13 +141,21 @@ def family_status(routes, registered, called):
     return LIVE if len(wired) == len(routes) else PARTIAL
 
 
+def jsx_uses(name, source):
+    """Follow a memo wrapper only when the wrapper itself appears in JSX."""
+    if re.search(rf"<{re.escape(name)}(?=[\s/>])", source):
+        return True
+    wrapper = rf"\bconst\s+(\w+)\s*=\s*memo\(\s*{re.escape(name)}\s*\)"
+    return "memo(" in source and any(re.search(rf"<{alias}(?=[\s/>])", source) for alias in re.findall(wrapper, source))
+
+
 def mounted(entry):
     """Follow relative runtime imports, checking component use at each JSX edge."""
     entry, pending, seen, deferred = entry.resolve(), [entry.resolve()], {}, []
     while pending or deferred:
         if not pending:
             ready = [t for t, ns in deferred if t not in seen and any(
-                re.search(rf"<{re.escape(n)}(?=[\s/>])", s) for n in ns for s in seen.values())]
+                jsx_uses(n, s) for n in ns for s in seen.values())]
             if not ready:
                 break
             pending.extend(ready)
@@ -185,7 +193,7 @@ def mounted(entry):
                         pending.append(target)
                         continue
                     local, haystacks = [lazy[2] if lazy else target.stem], (seen.values() if (lazy and lazy[1]) else (source,))
-                if not any(re.search(r"<" + re.escape(n) + r"(?=[\s/>])", t) for n in local for t in haystacks):
+                if not any(jsx_uses(n, t) for n in local for t in haystacks):
                     if not names and lazy and lazy[1]:
                         deferred.append((target, local))
                     continue
@@ -211,7 +219,7 @@ def tauri_commands(directory, graph):
 
 def desktop(views, panels, graph):
     app = graph.get((ROOT / "desktop/src/App.tsx").resolve(), "")
-    ids = dict(re.findall(r'id:\s*"(\w+)",\s*label:\s*"([\w -]+)"', app))
+    ids = atlas_inventory.desktop_view_ids(graph.get((ROOT / "desktop/src/routeRegistry.tsx").resolve(), ""))
     active = {ids[key] for key in re.findall(r'view === "(\w+)" &&', app) if key in ids}
     mounted_names = {p.stem for p in graph if p.suffix == ".tsx"}
     return {
@@ -224,9 +232,7 @@ def web_tabs(tabs, script, page):
     switch = script.partition("function switchTab(")[2].partition("\n  }")[0]
     targets = set(re.findall(r'id="tab-([\w-]+)"', page))
     bound = 'switchTab(btn.getAttribute("data-tab"))' in script and '"tab-" + targetTab' in switch
-    aliases = {}
-    for checks, target in re.findall(r'if \(([^)]+)\) \{\s*targetTab = "(\w+)"', switch):
-        aliases.update(dict.fromkeys(re.findall(r'targetTab === "(\w+)"', checks), target))
+    aliases = atlas_inventory.tab_aliases(switch)
     return {tab: LIVE if bound and aliases.get(tab, tab) in targets else BUILT for tab in tabs}
 
 
@@ -338,7 +344,8 @@ def _proof(surface, page, scripts, rows, read):
             return read(path) if path.is_file() else ""
 
         installer = read(CRATES / "fw-cli/src/hooks.rs")
-        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE)
+        flags = read(CRATES / "fw-core/src/context_precedence/hook_command.rs")
+        gaps, drift = catalog_wiring.hooks(hook, installer, daemon, page, scripts, cli(["hooks"])["hooks"] == LIVE, flags)
     else:
         gaps, drift = catalog_wiring.loops(daemon, page, scripts)
     grouped = {}
@@ -400,6 +407,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     for source in native_callers():
         called.update(requests(source))
     called.update(tool_probe_callers())
+    called.update(feature_reality_callers.peer_callers(
+        rust(DAEMON / "http/peers.rs"), rust(DAEMON / "tailnet_dispatch.rs")))
     client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
     alias_pairs = uncalled_resource_aliases(

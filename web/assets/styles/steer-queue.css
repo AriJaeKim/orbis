@@ -4,6 +4,20 @@
   gap: 6px;
   margin-bottom: 6px;
 }
+.fw-sq-t3-fallback:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--accent, #ec4899);
+  font-size: 12px;
+}
+.fw-sq-t3-fallback span { flex: 1 1 220px; }
+.fw-sq-t3-fallback .fw-sq-primary {
+  border-color: var(--accent, #ec4899);
+  color: var(--ink, #f8fafc);
+}
 .fw-sq-row {
   display: flex;
   align-items: center;

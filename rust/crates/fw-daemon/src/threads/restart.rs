@@ -20,6 +20,11 @@ const RESUME_NOTE: &str =
 const FAILED_NOTE: &str =
     "The daemon stopped during this turn too many times. The interrupted run was marked failed.";
 
+impl DelegateRun {
+    pub(crate) const UNCERTAIN_LAUNCH_SUMMARY: &str =
+        "Daemon stopped during launch. Worker execution is uncertain.";
+}
+
 fn fail_reason(reason: FailReason) -> String {
     serde_json::to_value(reason)
         .ok()
@@ -106,7 +111,8 @@ impl ThreadStore {
         let _guard = self.thread_lock()?;
         // Probe live `.started` locks after acquiring `thread_lock` so a concurrent
         // shared-state daemon cannot create a delegate between the claim snapshot and scan.
-        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
+        let live_schedules =
+            crate::schedules::live_schedule_claims(self.state_dir(), &Default::default());
         let legacy: HashSet<_> = self.legacy_restart_threads()?.into_iter().collect();
         for thread_id in self.unsettled_restart_threads(&lineage, &legacy)? {
             self.reconcile_or_defer_recorded_run(&thread_id, now, legacy.contains(&thread_id));
@@ -151,6 +157,7 @@ impl ThreadStore {
         state_dir: &Path,
         orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
+        claim_log: &crate::logging::LogThrottle,
     ) -> Result<BTreeSet<String>, StoreError> {
         let sessions_dir = state_dir.join(super::model::SESSIONS_DIR);
         match fs::symlink_metadata(&sessions_dir) {
@@ -160,18 +167,19 @@ impl ThreadStore {
             Err(err) => return Err(err.into()),
         }
         let store = Self::open(state_dir)?;
-        store.reconcile_orphaned_schedule_runs(orphans, now)
+        store.reconcile_orphaned_schedule_runs(orphans, now, claim_log)
     }
 
     fn reconcile_orphaned_schedule_runs(
         &self,
         orphans: &mut BTreeMap<String, crate::schedules::RecoveredOrphan>,
         now: DateTime<Utc>,
+        claim_log: &crate::logging::LogThrottle,
     ) -> Result<BTreeSet<String>, StoreError> {
         // Connect before `thread_lock`; each reconcile below reuses the handle.
         self.lineage()?;
         let _guard = self.thread_lock()?;
-        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
+        let live_schedules = crate::schedules::live_schedule_claims(self.state_dir(), claim_log);
         let mut retry = BTreeSet::new();
         let mut deferred = BTreeMap::new();
         orphans.retain(|_, orphan| live_schedules.retain_outstanding(orphan));
@@ -464,6 +472,20 @@ impl ThreadStore {
         }
         // A cancel requested before the owner died is honored, never resumed.
         if self.cancel_if_requested(run, now)? {
+            return Ok(());
+        }
+        // A staggered launch has no checkpoint to resume. Parent snooze and
+        // settlement preferences must not leave an ownerless reservation alive.
+        if run.state == DelegateState::Starting {
+            if self.read_delegate_file(&run.id, &self.delegate_path(&run.id)?)?.awaiting_launch {
+                return self.fail_start_locked(run, "Daemon stopped before worker startup.", now);
+            }
+            // The child may have consumed its prompt before Working was written.
+            *run = self.transition_locked(
+                &run.id, DelegateState::Failed,
+                Some(DelegateRun::UNCERTAIN_LAUNCH_SUMMARY.into()),
+                None, now,
+            )?;
             return Ok(());
         }
         let parent_path = self.thread_path(&run.parent_thread_id)?;

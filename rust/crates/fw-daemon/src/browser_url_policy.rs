@@ -1,43 +1,47 @@
-//! URL safety floor for headless browser previews.
+//! URL safety floor for headless browser previews and public URL fetching.
 //!
 //! Portions derived from `NousResearch/hermes-agent` (MIT), `tools/browser_url_policy.py`
 //! and `utils/url_safety.py`. Copyright (c) 2025 Nous Research. See NOTICE.
 //!
-//! Loopback, LAN, Tailscale and public addresses stay allowed so local previews work. Cloud
-//! metadata, link-local addresses, URLs carrying credentials, schemes other than `http`/`https`
-//! and unparseable URLs are refused.
+//! Two explicit policies share one WHATWG parser (`url::Url`) so there is no
+//! manual-vs-WHATWG parser differential:
 //!
-//! The check is pure and does no DNS lookup. It covers only the URL it is given: it does not see
-//! page redirects, page subresources or what a hostname resolves to.
+//! - [`parse_preview_url`] / [`check_preview_url`]: allows loopback, LAN, Tailscale
+//!   and public addresses so local UI previews work, while refusing cloud metadata,
+//!   link-local addresses, credentials/secrets in URLs, non-`http`/`https` schemes,
+//!   port `0`, and malformed/unsafe URLs.
+//! - [`parse_public_url`] / [`check_public_ip`] / [`resolve_public_addrs`]: strict
+//!   public-only SSRF policy for `fetch_url` and `preview_snapshot`, additionally
+//!   refusing loopback, RFC1918 private, CGNAT/Tailscale (`100.64.0.0/10`), IPv6
+//!   ULA (`fc00::/7`), unspecified/multicast/reserved ranges, and private/single-label
+//!   hostnames on initial URLs, redirects, and post-DNS resolution.
+//!
+//! Host and address rules live in [`egress`](EgressPolicy), shared with the RAG, provider,
+//! connector and MCP endpoint checks.
 
 #![forbid(unsafe_code)]
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-use url::{Host, Url};
+mod egress;
 
-/// Hostnames that serve cloud instance credentials.
-const METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
+pub use egress::{DEFAULT_DNS_TIMEOUT, EgressPolicy, always_refused_host_patterns, is_localhost_name};
 
-/// IPv4 metadata endpoints: AWS/GCP/Azure instance metadata, AWS ECS task credentials,
-/// the `169.254.169.253` floor entry from Hermes, and Alibaba Cloud metadata.
-const METADATA_V4: [Ipv4Addr; 4] = [
-    Ipv4Addr::new(169, 254, 169, 254),
-    Ipv4Addr::new(169, 254, 170, 2),
-    Ipv4Addr::new(169, 254, 169, 253),
-    Ipv4Addr::new(100, 100, 100, 200),
-];
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+use url::Url;
 
-/// AWS instance metadata over IPv6 (`fd00:ec2::254`).
-const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+/// Maximum accepted URL length in bytes.
+pub const MAX_URL_LEN: usize = 2048;
 
-/// Why a preview URL was refused. Carries no part of the URL, so it is safe to log or return.
+/// Why a URL or resolved IP was refused. Carries no part of the URL, so it is safe to log or return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlBlock {
     /// Cloud metadata address or hostname.
     Metadata,
     /// `169.254.0.0/16` or `fe80::/10`.
     LinkLocal,
-    /// Userinfo, or a key-shaped value anywhere in the URL.
+    /// Loopback, RFC1918 private, CGNAT/Tailscale, IPv6 ULA, reserved, or private hostname.
+    PrivateAddress,
+    /// Userinfo, or a key-shaped value or one of our own credentials anywhere in the URL.
     SecretInUrl,
     /// Not an `http`/`https` URL that a browser would parse.
     Unparseable,
@@ -49,86 +53,109 @@ impl UrlBlock {
         match self {
             Self::Metadata => "preview_url_metadata_blocked",
             Self::LinkLocal => "preview_url_link_local_blocked",
+            Self::PrivateAddress => "preview_url_private_blocked",
             Self::SecretInUrl => "preview_url_contains_secret",
             Self::Unparseable => "invalid_preview_url",
         }
     }
 }
 
-/// Check a URL before a browser opens it.
-///
-/// Classifies the host after WHATWG parsing, so decimal, hex and octal IPv4 spellings are read
-/// the way Chromium reads them. A parameter name such as `?token=` is not enough to refuse a URL.
-pub fn check_preview_url(raw: &str) -> Result<(), UrlBlock> {
-    if fw_core::redact::url_carries_secret(raw, &[]) {
+/// Failure when resolving and checking a public target's DNS records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlResolveError {
+    /// One or more resolved addresses violated [`UrlBlock`].
+    Blocked(UrlBlock),
+    /// DNS lookup failed or returned no addresses.
+    DnsFailed,
+    /// DNS lookup exceeded the caller's deadline.
+    Timeout,
+}
+
+/// Parse and validate common syntax/secret invariants via WHATWG `url::Url`.
+fn parse_base_url(raw: &str) -> Result<Url, UrlBlock> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
+        return Err(UrlBlock::Unparseable);
+    }
+    if egress::carries_secret(trimmed, &fw_core::child_env::held_secrets()) {
         return Err(UrlBlock::SecretInUrl);
     }
-    let url = Url::parse(raw).map_err(|_| UrlBlock::Unparseable)?;
+    if trimmed
+        .bytes()
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'<' | b'>' | b'`'))
+    {
+        return Err(UrlBlock::Unparseable);
+    }
+    let url = Url::parse(trimmed).map_err(|_| UrlBlock::Unparseable)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(UrlBlock::Unparseable);
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(UrlBlock::SecretInUrl);
     }
-    match url.host().ok_or(UrlBlock::Unparseable)? {
-        Host::Domain(name) => check_domain(name),
-        Host::Ipv4(ip) => check_v4(ip),
-        Host::Ipv6(ip) => check_v6(ip),
+    if url.port() == Some(0) {
+        return Err(UrlBlock::Unparseable);
     }
+    Ok(url)
 }
 
-fn check_domain(name: &str) -> Result<(), UrlBlock> {
-    let name = name.trim_end_matches('.');
-    if METADATA_HOSTS.iter().any(|host| name.eq_ignore_ascii_case(host)) {
-        return Err(UrlBlock::Metadata);
-    }
-    Ok(())
+/// Parse and validate a URL for local-dev-friendly preview routes (`preview_open`, `preview_screenshot`).
+///
+/// Classifies the host after WHATWG parsing so decimal, hex, octal, and IPv6-embedded IPv4
+/// spellings are read identically to Chromium. Loopback, LAN, Tailscale, and public hosts
+/// stay allowed; cloud metadata, link-local, secret-bearing, and malformed URLs are refused.
+pub fn parse_preview_url(raw: &str) -> Result<Url, UrlBlock> {
+    let url = parse_base_url(raw)?;
+    EgressPolicy::Preview.check_host(&url.host().ok_or(UrlBlock::Unparseable)?)?;
+    Ok(url)
 }
 
-fn check_v4(ip: Ipv4Addr) -> Result<(), UrlBlock> {
-    if METADATA_V4.contains(&ip) {
-        Err(UrlBlock::Metadata)
-    } else if ip.is_link_local() {
-        Err(UrlBlock::LinkLocal)
-    } else {
-        Ok(())
-    }
+/// Check a URL before a local preview browser opens it.
+pub fn check_preview_url(raw: &str) -> Result<(), UrlBlock> {
+    parse_preview_url(raw).map(|_| ())
 }
 
-fn check_v6(ip: Ipv6Addr) -> Result<(), UrlBlock> {
-    if ip == METADATA_V6 {
-        return Err(UrlBlock::Metadata);
-    }
-    if ip.is_unicast_link_local() {
-        return Err(UrlBlock::LinkLocal);
-    }
-    embedded_v4(ip).into_iter().try_for_each(check_v4)
+/// Parse and validate a strictly public HTTP/HTTPS URL (`fetch_url`, `preview_snapshot`, redirects).
+///
+/// Refuses cloud metadata, link-local, loopback, RFC1918 private, CGNAT/Tailscale,
+/// IPv6 ULA/reserved, private/single-label hostnames, secret-bearing, and malformed URLs.
+pub fn parse_public_url(raw: &str) -> Result<Url, UrlBlock> {
+    let url = parse_base_url(raw)?;
+    EgressPolicy::Public.check_host(&url.host().ok_or(UrlBlock::Unparseable)?)?;
+    Ok(url)
 }
 
-/// Every IPv4 address an IPv6 address can stand for under a standard transition format.
-fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
-    let o = ip.octets();
-    let v4 = |a: usize, b: usize, c: usize, d: usize| Ipv4Addr::new(o[a], o[b], o[c], o[d]);
-    let last = v4(12, 13, 14, 15);
-    match ip.segments() {
-        // IPv4-compatible `::/96`, mapped `::ffff:0:0/96`, translated `::ffff:0:0:0/96`,
-        // NAT64 `64:ff9b::/96`.
-        [0, 0, 0, 0, 0, 0 | 0xffff, ..]
-        | [0, 0, 0, 0, 0xffff, 0, ..]
-        | [0x64, 0xff9b, 0, 0, 0, 0, ..] => vec![last],
-        // Local-use NAT64 `64:ff9b:1::/48`. RFC 6052 places the address by prefix length
-        // (/48, /56, /64, /96) and skips octet 8.
-        [0x64, 0xff9b, 1, ..] => {
-            vec![v4(6, 7, 9, 10), v4(7, 9, 10, 11), v4(9, 10, 11, 12), last]
-        }
-        // 6to4 `2002::/16`.
-        [0x2002, ..] => vec![v4(2, 3, 4, 5)],
-        // Teredo `2001::/32`: server address, then the client address stored inverted.
-        [0x2001, 0, ..] => {
-            vec![v4(4, 5, 6, 7), Ipv4Addr::from(!u32::from(last))]
-        }
-        _ => Vec::new(),
-    }
+/// Check a resolved IP address under the strict public-only SSRF policy.
+pub fn check_public_ip(ip: IpAddr) -> Result<(), UrlBlock> {
+    EgressPolicy::Public.check_ip(ip)
+}
+
+/// Resolve a validated public URL and verify every returned IP passes [`check_public_ip`].
+///
+/// Returning the verified [`SocketAddr`] list allows callers to connect directly to a
+/// pinned IP, preventing DNS rebinding between policy check and TCP connect.
+pub fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    resolve_public_addrs_with_deadline(url, Instant::now() + DEFAULT_DNS_TIMEOUT)
+}
+
+/// Resolve a validated public URL bounded by `deadline`, verifying every returned IP passes
+/// [`check_public_ip`].
+pub fn resolve_public_addrs_with_deadline(
+    url: &Url,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    resolve_url(EgressPolicy::Public, url, deadline)
+}
+
+/// Resolve the host of `url` before `deadline`, checking every address against `policy`.
+pub fn resolve_url(
+    policy: EgressPolicy,
+    url: &Url,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    let unparseable = UrlResolveError::Blocked(UrlBlock::Unparseable);
+    let port = url.port_or_known_default().ok_or(unparseable)?;
+    policy.resolve(&url.host().ok_or(unparseable)?, port, deadline)
 }
 
 #[cfg(test)]

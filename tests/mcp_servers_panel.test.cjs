@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { describe, it } = require("node:test");
@@ -242,8 +243,26 @@ describe("MCP Servers panel", () => {
     assert.match(HTML, /id="mcpServersPanel"/);
     assert.match(HTML, /assets\/mcp_servers_panel\.js/);
     const panelSrc = fs.readFileSync(path.join(ROOT, "web", "assets", "mcp_servers_panel.js"), "utf8");
-    for (const forbidden of ["collab_mcp", "colab-mcp", "artemis", "rockw", "playmusic", "styngr"]) {
-      assert.equal(panelSrc.toLowerCase().includes(forbidden.toLowerCase()), false, `unexpected personal term: ${forbidden}`);
+    for (const forbidden of ["collab_mcp", "colab-mcp"]) {
+      assert.equal(panelSrc.toLowerCase().includes(forbidden), false, `unexpected hardcoded MCP: ${forbidden}`);
+    }
+    assert.doesNotMatch(panelSrc, /(?:[a-z]:[\\/]+users[\\/]|\/(?:users|home)\/)/i);
+    // SHA-256 digests of private operator/org identifiers so personal strings never appear verbatim in the repo.
+    const forbiddenTokenDigests = new Set([
+      "8c704e3a6730d5654e02588991b8d4e98e7281ae405615df9f99398019d3d7b9",
+      "2d95ebc6c75311e478f05eaeb0d513d5e958c92cf80aadc78db324785766913c",
+      "576c3d82adb5469734c9c976b7b4b5a3005751cc536ad33d8a42091df11a0439",
+      "a08a90ec1125d76612840182ea5cdc1bbd2652caa514775a2d09174c7dbb3f36",
+    ]);
+    const rawWords = panelSrc.toLowerCase().match(/[a-z0-9]+/g) || [];
+    const camelWords = panelSrc.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z0-9]+/g) || [];
+    const candidates = new Set([...rawWords, ...camelWords]);
+    for (let i = 0; i + 1 < camelWords.length; i += 1) {
+      candidates.add(camelWords[i] + camelWords[i + 1]);
+    }
+    for (const token of candidates) {
+      const digest = crypto.createHash("sha256").update(token).digest("hex");
+      assert.equal(forbiddenTokenDigests.has(digest), false, `unexpected private identifier digest: ${digest}`);
     }
   });
 });

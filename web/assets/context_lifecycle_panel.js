@@ -19,27 +19,27 @@
   ];
   const TRI_OPTS = [["", "Inherit"], ["true", "Enabled"], ["false", "Disabled"]];
 
-  async function request(path, method = "GET", payload) {
+  async function request(path, method = "GET", payload, signal) {
     const headers = payload === undefined ? {} : {"Content-Type": "application/json"};
     const body = payload === undefined ? undefined : JSON.stringify(payload);
     const res = await host.fetch(path, {
-      method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body,
+      method, credentials: "same-origin", cache: "no-store", redirect: "error", headers, body, signal,
     });
     const data = await res.json().catch(() => null);
+    signal?.throwIfAborted();
     if (!res.ok || !isObj(data) || data.error) {
       const msg = data?.error?.message || data?.error?.code || data?.error || "Invalid daemon response";
       throw Object.assign(new Error("HTTP " + res.status + " · " + msg), {status: res.status, data});
     }
     return data;
   }
-
   function parseThreadKey(raw) {
     const value = String(raw || "").trim();
     if (!value) throw new Error("Thread key is required (orbis:<id> or t3:<id>)");
     if (value.startsWith("t3:")) {
       const inner = value.slice(3);
-      if (!inner || inner.length > 256 || inner.includes("..") || value.includes("%")
-          || !/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(inner)) {
+      if (!inner || inner.length > 256 || inner.includes("..") || (inner.includes("%") && !inner.startsWith("thread:delegated-task:"))
+          || !/^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/.test(inner)) {
         throw new Error("Invalid t3 thread key");
       }
       return {key: value, kind: "t3", nativeId: null};
@@ -48,14 +48,14 @@
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(bare)) throw new Error("Invalid orbis thread key");
     return {key: "orbis:" + bare, kind: "orbis", nativeId: bare};
   }
-
+  const actions = host.document?.getElementById("threadContextActions");
+  if (actions) import("./thread_context_actions.js").then(m => m.mountContextActions(host, actions, parseThreadKey, request)).catch(() => {});
   function initialThreadSelection() {
     const active = typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     if (!active) return {raw: "orbis:main-console", parsed: parseThreadKey("orbis:main-console"), error: ""};
     try { const parsed = parseThreadKey(active); return {raw: parsed.key, parsed, error: ""}; }
     catch (err) { return {raw: active, parsed: null, error: err.message}; }
   }
-
   function makeInput(opts = {}) {
     const ctrl = el(opts.tag || "input", null, opts.type === "checkbox" ? undefined : "tool-select");
     for (const [k, v] of Object.entries(opts)) if (k !== "tag" && v !== undefined) ctrl[k] = v;

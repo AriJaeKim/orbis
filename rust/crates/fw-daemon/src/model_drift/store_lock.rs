@@ -16,7 +16,7 @@ const LOCK_SUFFIX: &str = ".lock";
 
 /// Held for one load-modify-save transaction. The sidecar drops first.
 #[must_use = "keep the guard for the whole transaction"]
-pub(super) struct StoreGuard<'a> {
+pub(in crate::model_drift) struct StoreGuard<'a> {
     _sidecar: Option<SidecarLock>,
     _mutex: MutexGuard<'a, ()>,
 }
@@ -31,7 +31,7 @@ impl ModelDriftStore {
     }
 
     /// Mutex plus exclusive sidecar lock, for every read-modify-write.
-    pub(super) fn guard(&self) -> Result<StoreGuard<'_>, DriftError> {
+    pub(in crate::model_drift) fn guard(&self) -> Result<StoreGuard<'_>, DriftError> {
         let mutex = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.write_guard(mutex, LOCK_WAIT)
     }

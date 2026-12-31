@@ -48,6 +48,22 @@ fn default_priority_weight() -> u32 {
     100
 }
 
+/// Controls when automatic slot refill admits new work for a project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefillMode {
+    #[default]
+    Always,
+    BurnUntilOnPace,
+}
+
+impl RefillMode {
+    /// The default is left out so that 0.6.0, which does not know this field, can read it.
+    fn is_always(&self) -> bool {
+        *self == Self::Always
+    }
+}
+
 /// One project's share of the refill ceiling.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +90,10 @@ pub struct ProjectPoolSettings {
     /// Hosts that may run this project. Empty allows any healthy host. `local` is this computer.
     #[serde(default)]
     pub preferred_hosts: Vec<String>,
+    /// Controls whether automatic refill runs normally or only while burning/catching up.
+    #[serde(default, skip_serializing_if = "RefillMode::is_always")]
+    #[schemars(extend("default" = "always"))]
+    pub refill_mode: RefillMode,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -241,6 +261,9 @@ pub struct TogglePatch {
     pub burn_mode_models: Option<BTreeMap<String, Option<bool>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximize_usage: Option<Value>,
+    /// Compare the last observed record before replacing it. Null requires an absent setting.
+    #[serde(default, deserialize_with = "crate::present", skip_serializing_if = "Option::is_none")]
+    pub expected_maximize_usage: Option<Option<Value>>,
     #[serde(
         default,
         deserialize_with = "crate::present",
@@ -250,6 +273,8 @@ pub struct TogglePatch {
     pub auto_routing_rules: Option<Vec<BTreeMap<String, Value>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_local_colab_mesh_delegates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_verify_mode: Option<crate::peer_identity::PeerVerifyMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_schedule_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,8 +333,10 @@ pub struct SafetyGuardrailsPatch {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ToggleSettings {
     pub schema_version: u8,
-    pub auto_clear: bool,
-    pub auto_restore: bool,
+    /// Null when the saved context policy cannot be read.
+    pub auto_clear: Option<bool>,
+    /// Null when the saved context policy cannot be read.
+    pub auto_restore: Option<bool>,
     pub ad_hoc_mode: bool,
     pub air_gap_mode: bool,
     pub gate_queue_enabled: bool,

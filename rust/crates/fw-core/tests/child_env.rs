@@ -12,12 +12,14 @@ const MARK: &str = "child-env:";
 
 fn rerun(mut cmd: Command, test: &str, role: &str) -> String {
     let out = cmd
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("child_env::{test}"), "--nocapture", "--test-threads=1"])
         .env(ROLE, role)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("test result: ok. 1 passed"), "missing child test: {stdout}");
+    stdout
 }
 
 /// Seeded parent -> scrubbed child -> the child's environment by upper-case name.
@@ -33,6 +35,9 @@ fn inherited_by(child: &str) -> BTreeMap<String, String> {
         ("GH_TOKEN", "github"),
         ("DATABASE_URL", "postgres://user:hunter2@db.example/app"),
         ("FW_DAEMON_DIR", "state"),
+        ("NOTIFY_SOCKET", "/run/systemd/notify"),
+        ("WATCHDOG_USEC", "30000000"),
+        ("WATCHDOG_PID", "1234"),
     ]);
     rerun(parent, "scrubbed_children_lose_credentials_and_keep_the_runtime", child)
         .lines()
@@ -81,6 +86,9 @@ fn scrubbed_children_lose_credentials_and_keep_the_runtime() {
             "GEMINI_API_KEY",
             "GH_TOKEN",
             "DATABASE_URL",
+            "NOTIFY_SOCKET",
+            "WATCHDOG_USEC",
+            "WATCHDOG_PID",
         ] {
             assert_eq!(env.contains_key(name), own == Some(name), "{program}: {name}");
         }
@@ -141,6 +149,7 @@ fn production_spawners_use_the_shared_policy() {
         ("fw-daemon/src/workspace_routes.rs", "env_clear", 1),
         ("fw-daemon/src/worktrees.rs", "env_clear", 1),
         ("fw-daemon/src/service.rs", "starts the daemon itself", 1),
+        ("fw-daemon/src/service/supervisor.rs", "daemon inherits systemd notifications", 1),
     ];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();

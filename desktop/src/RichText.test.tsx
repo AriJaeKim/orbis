@@ -2,7 +2,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { isSafeHttpUrl, RichText } from "./RichText";
+import { isSafeHttpUrl, LinkedText, RichText } from "./RichText";
+import { LINK_EVENT } from "./linkTargets";
 import { OrchestratorPageView } from "./components/orchestrator-page/OrchestratorPage";
 import { formatEntryTimestamp, type StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 
@@ -17,6 +18,79 @@ describe("isSafeHttpUrl", () => {
     expect(isSafeHttpUrl("vbscript:msgbox(1)")).toBe(false);
     expect(isSafeHttpUrl("file:///etc/passwd")).toBe(false);
     expect(isSafeHttpUrl("")).toBe(false);
+  });
+});
+
+it("keeps literal trailing stars and removes only matching emphasis from links", () => {
+  const text = "https://a.test/*. **https://b.test/***, *src/app.rs:42* src/a.rs:3* **/app.rs:42";
+  const { container } = render(<LinkedText text={text} />);
+  expect(container.textContent).toBe(text);
+  expect([...container.querySelectorAll("a")].map(a => a.getAttribute("href")))
+    .toEqual(["https://a.test/*", "https://b.test/*"]);
+  expect([...container.querySelectorAll("button")].map(b => b.textContent))
+    .toEqual(["src/app.rs:42", "**/app.rs:42"]);
+});
+
+describe.each([
+  { name: "LinkedText", Renderer: LinkedText, preservesMarkdown: true },
+  { name: "RichText", Renderer: RichText, preservesMarkdown: false },
+])("$name emphasis and prose links", ({ Renderer, preservesMarkdown }) => {
+  it.each([
+    { text: "**see https://a.test/x**", label: "https://a.test/x", kind: "external" },
+    { text: "*see https://a.test/x*", label: "https://a.test/x", kind: "external" },
+    { text: "**Review https://github.com/o/r/pull/12**", label: "https://github.com/o/r/pull/12", kind: "pull_request" },
+    { text: "**Fix BL-0018**", label: "BL-0018", kind: "backlog" },
+    { text: "*check src/app.rs:42*", label: "src/app.rs:42", kind: "file" },
+    { text: "**(src/app.rs:42)**", label: "src/app.rs:42", kind: "file" },
+    { text: "**(https://a.test/bar)**", label: "https://a.test/bar", kind: "external" },
+    { text: "**[\"https://a.test/bar\"]**", label: "https://a.test/bar", kind: "external" },
+    { text: "*'src/app.rs:42'*", label: "src/app.rs:42", kind: "file" },
+  ])("links $text as $kind", ({ text, label, kind }) => {
+    const { container } = render(<Renderer text={text} />);
+    const links = container.querySelectorAll("a, button");
+    expect(links).toHaveLength(1);
+    const link = links[0];
+    expect(link.textContent).toBe(label);
+    expect(container.textContent).toBe(preservesMarkdown ? text : text.replace(/\*/g, ""));
+    if (kind === "external" || kind === "pull_request") {
+      expect(link.getAttribute("href")).toBe(label);
+    }
+    if (kind !== "external") {
+      const open = vi.fn((event: Event) => event.preventDefault());
+      window.addEventListener(LINK_EVENT, open, { once: true });
+      try {
+        fireEvent.click(link);
+        expect(open).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ kind }) }));
+      } finally {
+        window.removeEventListener(LINK_EVENT, open);
+      }
+    }
+  });
+
+  it("preserves literal trailing stars after emphasis and in a glob", () => {
+    const text = "*see https://a.test/x* https://a.test/foo* src/glob*";
+    const { container } = render(<Renderer text={text} />);
+    expect(container.textContent).toBe(preservesMarkdown ? text : "see https://a.test/x https://a.test/foo* src/glob*");
+    expect([...container.querySelectorAll("a, button")].map(link => link.getAttribute("href")))
+      .toEqual(["https://a.test/x", "https://a.test/foo*"]);
+  });
+
+  it.each([
+    { text: "*see this*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "*this*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "*see https://a.test/x*—then https://a.test/foo*", hrefs: ["https://a.test/x", "https://a.test/foo*"] },
+    { text: "*see `src/a.rs:1`*—then https://a.test/foo*", hrefs: ["https://a.test/foo*"] },
+    { text: "**see `src/a.rs:1` and https://a.test/x**", hrefs: ["https://a.test/x"] },
+    { text: "**see [docs](https://a.test/d) and https://a.test/x**", hrefs: ["https://a.test/d", "https://a.test/x"] },
+    { text: "**see [docs](https://a.test/d)** https://a.test/foo**", hrefs: ["https://a.test/d", "https://a.test/foo**"] },
+    { text: "**see\nhttps://a.test/foo**", hrefs: ["https://a.test/foo"] },
+    { text: "**see\r\nhttps://a.test/foo**", hrefs: ["https://a.test/foo"] },
+    { text: "**see\n\nhttps://a.test/foo**", hrefs: ["https://a.test/foo**"] },
+    { text: "- **see\n- https://a.test/foo**", hrefs: ["https://a.test/foo**"] },
+  ])("carries open emphasis through $text", ({ text, hrefs }) => {
+    const { container } = render(<Renderer text={text} />);
+    expect([...container.querySelectorAll("a")].map(link => link.getAttribute("href"))).toEqual(hrefs);
+    if (preservesMarkdown) expect(container.textContent).toBe(text);
   });
 });
 

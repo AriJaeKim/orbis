@@ -21,7 +21,9 @@ use std::{
 };
 
 mod diff;
+mod fast_delete;
 mod git;
+mod git_read;
 mod review;
 
 #[test]

@@ -6,7 +6,7 @@
     shell.innerHTML =
       '<div id="fwxProviderUnlock" role="alert" hidden>Provider access requires authorization. ' +
       '<button type="button" class="mini-btn" id="fwxUnlockBtn">Sign in / Unlock</button>' +
-      '<p>On the host computer, open <a href="http://127.0.0.1:39180/#login" rel="noreferrer">http://127.0.0.1:39180/#login</a> and choose Enable Login. ' +
+      '<p>On the host computer, open <a href="http://127.0.0.1:39180/#login" rel="noreferrer">http://127.0.0.1:39180/#login</a> and follow the steps to Enable Login. ' +
       'Save the recovery codes privately, then return here and sign in.</p></div>' +
       '<div class="segmented fwx-subtabs" role="tablist" aria-label="Providers view">' +
       '<button class="seg-btn" type="button" role="tab" id="fwxTabQuick" aria-controls="fwxPaneQuick" data-fwx-subtab="quick">Quick Connect</button>' +

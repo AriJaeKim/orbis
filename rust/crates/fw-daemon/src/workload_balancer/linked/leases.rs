@@ -9,6 +9,11 @@ impl WorkloadBalancer {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulated_endpoint(&self, endpoint: PeerEndpoint) {
+        self.cache().links.insert(endpoint.name.clone(), endpoint);
+    }
+
+    #[cfg(test)]
     pub(crate) fn simulated_named_link(&self, name: &str, ip: &str) {
         let mut cache = self.cache();
         cache.link_refresh.running = true;
@@ -52,15 +57,26 @@ impl WorkloadBalancer {
     }
 
     pub(crate) fn lease_links(&self) -> Option<BTreeMap<String, PeerEndpoint>> {
-        let cache = self.cache();
-        if cache.links_unavailable {
-            return None;
+        self.lease_group(self.sync_links()?)
+    }
+
+    /// The peer is waiting for headers. Link persistence may hold the cache
+    /// while waiting for a file lock, so a busy cache cannot authorize a write.
+    pub(crate) fn try_lease_links(&self) -> Option<BTreeMap<String, PeerEndpoint>> {
+        let links = {
+            let cache = self.peers.try_lock().ok()?;
+            if cache.links_unavailable {
+                return None;
+            }
+            cache.links.clone()
+        };
+        self.lease_group(links)
+    }
+
+    fn lease_group(&self, links: BTreeMap<String, PeerEndpoint>) -> Option<BTreeMap<String, PeerEndpoint>> {
+        if links.is_empty() {
+            return Some(links);
         }
-        if cache.links.is_empty() {
-            return Some(BTreeMap::new());
-        }
-        let links = cache.links.clone();
-        drop(cache);
         let sharing = crate::toggles::ToggleStore::new(&self.state_dir)
             .load()
             .ok()?

@@ -1,12 +1,44 @@
 use super::*;
-use crate::harness_api::redact_text;
+use crate::ports::redaction::redact_text;
 use crate::storage::invalid;
 use std::io;
+
+pub(super) fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+pub(super) fn strip_invisible(raw: &str) -> String {
+    raw.chars().filter(|c| !is_invisible_format(*c)).collect()
+}
 
 pub(super) fn validate_id(raw: &str) -> io::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_ID_CHARS
+        || matches!(trimmed, "." | "..")
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -38,7 +70,8 @@ pub(super) fn non_empty_note(raw: &str) -> Option<String> {
 }
 
 pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_text(raw);
+    let stripped = strip_invisible(raw);
+    let redacted = redact_text(&stripped);
     let collapsed = redacted
         .chars()
         .map(|c| {
@@ -54,7 +87,8 @@ pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
 }
 
 pub(super) fn sanitize_multiline(raw: &str, max_chars: usize) -> String {
-    let redacted = redact_text(raw);
+    let stripped = strip_invisible(raw);
+    let redacted = redact_text(&stripped);
     let cleaned: String = redacted
         .chars()
         .map(|c| {

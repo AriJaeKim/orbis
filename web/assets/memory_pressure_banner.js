@@ -75,8 +75,9 @@
     busy = true;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
-      const response = await (host.fwPrivateFetch || host.fetch).call(host, V1_ROUTES.getDoctor,
-        { credentials: "same-origin", cache: "no-store" });
+      const response = await host.fetch(V1_ROUTES.getDoctor, {
+        credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(10_000)
+      });
       render(sample(response.ok ? await response.json() : null));
     } catch (_) {
       render(sample(null));

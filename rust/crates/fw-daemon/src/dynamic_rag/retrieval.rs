@@ -1,20 +1,15 @@
-use super::{RagEngineKind, RetrievalReceipt, ZERO_SCORE};
-use serde::{Deserialize, Serialize};
+use super::RagEngineKind;
 use std::path::Path;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-/// One retrieved context item returned by a [`RagRetriever`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RagHitItem {
-    pub source: String,
-    pub path_or_id: String,
-    pub kind: String,
-    pub score: f64,
-    pub snippet: String,
-}
+pub use crate::ports::retrieval::{
+    RagHitItem, RagRetrievalOutcome, RagStageTimings, VectorFallbackReason, VectorMode,
+};
 
-const RRF_K: f64 = 60.0;
+pub(super) const RRF_K: f64 = 60.0;
+#[cfg(test)]
 const BM25_WEIGHT: f64 = 1.0;
+#[cfg(test)]
 const VECTOR_WEIGHT: f64 = 1.0;
 
 pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
@@ -30,56 +25,9 @@ pub(super) fn rank_hits(hits: &mut [RagHitItem]) {
 // chunks may improve the preview, but neither vote again nor consume another
 // rank. Scoping by source prevents identical relative paths across distinct
 // repositories from combining scores or misattributing snippets.
+#[cfg(test)]
 pub(super) fn fuse(lexical: Vec<RagHitItem>, vectors: Vec<RagHitItem>) -> Vec<RagHitItem> {
-    if vectors.is_empty() {
-        return lexical;
-    }
-    // Move each (source, path) into the map and restore it when collecting the winners.
-    // Lists are processed consecutively, so only the last voting list matters.
-    use std::collections::btree_map::Entry;
-    let mut merged: BTreeMap<(String, String), (RagHitItem, Option<usize>)> = BTreeMap::new();
-    for (list_id, (list, weight)) in [(lexical, BM25_WEIGHT), (vectors, VECTOR_WEIGHT)]
-        .into_iter()
-        .enumerate()
-    {
-        let mut rank = 0usize;
-        for mut hit in list {
-            let source = std::mem::take(&mut hit.source);
-            let path = std::mem::take(&mut hit.path_or_id);
-            let (old, last_vote) = match merged.entry((source, path)) {
-                Entry::Vacant(entry) => {
-                    hit.score = ZERO_SCORE;
-                    entry.insert((hit, None))
-                }
-                Entry::Occupied(entry) => {
-                    let pair = entry.into_mut();
-                    let old = &mut pair.0;
-                    if hit.snippet.trim().len() > old.snippet.trim().len() {
-                        old.snippet = hit.snippet;
-                    }
-                    if old.kind.is_empty() {
-                        old.kind = hit.kind;
-                    }
-                    pair
-                }
-            };
-            if *last_vote != Some(list_id) {
-                rank += 1;
-                old.score += weight / (RRF_K + rank as f64);
-                *last_vote = Some(list_id);
-            }
-        }
-    }
-    let mut hits: Vec<_> = merged
-        .into_iter()
-        .map(|((source, path_or_id), (hit, _))| RagHitItem {
-            source,
-            path_or_id,
-            ..hit
-        })
-        .collect();
-    rank_hits(&mut hits);
-    hits
+    super::intent::fuse_rrf_weighted(lexical, vectors, BM25_WEIGHT, VECTOR_WEIGHT, RRF_K)
 }
 
 /// A project-scoped compact index and its row-aligned, policy-safe previews.
@@ -131,36 +79,6 @@ pub enum VectorSearch {
     Fallback(VectorFallbackReason),
 }
 
-/// Whether the vector stage contributed to this retrieval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorMode {
-    /// BM25 and vector lists were fused with reciprocal-rank fusion.
-    HybridRrf,
-    /// Only lexical results are returned; see `vector_fallback_reason`.
-    LexicalFallback,
-}
-
-/// Why a configured vector stage returned no vector list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VectorFallbackReason {
-    /// The provider had no query embedding for this request.
-    NoQueryEmbedding,
-    /// No local embedder is configured or it reported itself unhealthy.
-    EmbedderUnavailable,
-    /// No vector collection exists for the requested project.
-    NoCollection,
-    /// The shard search or preview lookup failed.
-    SearchFailed,
-    /// The stage exceeded [`VECTOR_STAGE_TIMEOUT_MS`](super::VECTOR_STAGE_TIMEOUT_MS) (or the remaining stage budget).
-    StageTimeout,
-    /// All vector workers were occupied when this request arrived.
-    WorkerSaturated,
-    /// The provider panicked or its worker thread could not start.
-    ProviderFailed,
-}
-
 pub struct CompactQuery {
     pub embedding: fw_core::rag_compact::QuantizedVector,
     pub index: Arc<fw_core::rag_compact::QuantizedIndex>,
@@ -186,51 +104,6 @@ impl CompactQuery {
         rank_hits(&mut hits);
         hits
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RagStageTimings {
-    #[serde(skip)]
-    pub retrieval: RetrievalReceipt,
-    /// SQLite FTS5 BM25 stage (also accepted as `fts_ms`).
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fts_ms")]
-    pub lexical_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_ms: Option<u64>,
-    /// Reciprocal-rank fusion stage (also accepted as `rrf_ms`).
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "rrf_ms")]
-    pub fusion_ms: Option<u64>,
-    /// Wall time of the whole retrieval; recorded only when a vector stage is configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub total_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_mode: Option<VectorMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vector_fallback_reason: Option<VectorFallbackReason>,
-    /// True when thread retrieval errored during a hybrid search and was omitted so other sources could still contribute.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub threads_degraded: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-impl RagStageTimings {
-    pub(crate) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// Outcome returned by a [`RagRetriever`] implementation.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RagRetrievalOutcome {
-    /// Index was available and returned zero or more hits.
-    Hits(Vec<RagHitItem>),
-    /// Index is missing, unconfigured, or unreadable (fail-open).
-    Unavailable,
-    /// Retrieval timed out within the backend (fail-open).
-    Timeout,
 }
 
 /// Pluggable read-only retrieval backend for [`DynamicRagStage`](super::DynamicRagStage).

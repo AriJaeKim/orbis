@@ -98,9 +98,13 @@ fn intent(dir: &Path) -> io::Result<Option<Intent>> {
     )?)?))
 }
 
-/// True when launchd or systemd runs this process and restarts it after a failure exit. A
-/// registered daemon that was started by hand is not supervised.
+/// True when `--supervise`, launchd or systemd runs this process and restarts it after a
+/// failure exit. A registered daemon that was started by hand is not supervised.
 fn supervised(dir: &Path) -> bool {
+    super::supervisor::is_parent(dir) || in_registered_job(dir)
+}
+
+fn in_registered_job(dir: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Ok(Some(id)) = super::registration(dir) {
         #[cfg(target_os = "linux")]

@@ -83,3 +83,154 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 .fw-detach-return-btn:hover{border-color:var(--u-accent,var(--accent,#60a5fa));color:var(--u-accent,
   var(--accent,#60a5fa))}
 }
+
+/* ── High-Signal Home Operational Cockpit (Theme Studio tokens only, 4 UI styles) ── */
+#tab-home .fw-hc-shell { gap: 16px; }
+#tab-home .fw-hc-head {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px;
+}
+#tab-home .fw-hc-head-copy { min-width: 0; }
+#tab-home .fw-hc-subtitle { margin: 2px 0 0; font-size: 13px; color: var(--ink-2); }
+#tab-home .fw-hc-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#tab-home .fw-hc-status-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: var(--u-r-pill, 999px); font-size: 12px; font-weight: 600;
+  color: var(--ink); background: var(--fw-surface-card, var(--bg-card));
+  border: 1px solid var(--line-strong, var(--line));
+}
+#tab-home .fw-hc-updated { font-size: 11px; color: var(--ink-3); }
+#tab-home .fw-hc-root { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+#tab-home .fw-hc-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+#tab-home .fw-hc-section-title {
+  margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--ink-3);
+}
+#tab-home .fw-hc-quick-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr)); gap: 8px;
+}
+#tab-home .fw-hc-quick-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 10px 12px;
+  text-align: left; cursor: pointer; color: var(--ink);
+  background: var(--fw-surface-card, var(--bg-card));
+  border: 1px solid var(--line); border-radius: var(--u-r-row, 12px);
+  transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+}
+#tab-home .fw-hc-quick-btn:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent) 8%, var(--fw-surface-raised, var(--bg-raised)));
+}
+#tab-home .fw-hc-quick-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+#tab-home .fw-hc-quick-ico {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: var(--u-r-row, 8px);
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+#tab-home .fw-hc-quick-copy { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+#tab-home .fw-hc-quick-label { font-size: 13px; font-weight: 600; color: var(--ink); }
+#tab-home .fw-hc-quick-desc {
+  font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#tab-home .fw-hc-pulse-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px;
+}
+#tab-home .fw-hc-card {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px;
+  color: var(--ink); background: var(--fw-surface-card, var(--bg-card));
+  border: 1px solid var(--line); border-radius: var(--u-r-card, 14px);
+}
+#tab-home .fw-hc-card-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0;
+}
+#tab-home .fw-hc-card-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); }
+#tab-home .fw-hc-card-sub { font-size: 11px; color: var(--ink-3); }
+#tab-home .fw-hc-kv {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding: 5px 0; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+}
+#tab-home .fw-hc-kv:first-of-type { border-top: 0; padding-top: 2px; }
+#tab-home .fw-hc-k { font-size: 12px; color: var(--ink-2); }
+#tab-home .fw-hc-v { font-size: 12px; font-weight: 600; text-align: right; color: var(--ink); overflow-wrap: anywhere; }
+#tab-home .fw-hc-v.is-ok { color: var(--ok); }
+#tab-home .fw-hc-v.is-warn { color: var(--amber); }
+#tab-home .fw-hc-v.is-danger { color: var(--danger); }
+#tab-home .fw-hc-v.is-accent { color: var(--accent); }
+#tab-home .fw-hc-v.is-unknown { color: var(--ink-3); }
+#tab-home .fw-hc-meter { display: flex; flex-direction: column; gap: 4px; }
+#tab-home .fw-hc-meter-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#tab-home .fw-hc-meter-name { font-size: 12px; font-weight: 600; color: var(--ink); }
+#tab-home .fw-hc-meter-meta {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px;
+  font-size: 11px; color: var(--ink-2);
+}
+#tab-home .fw-hc-track {
+  height: 6px; width: 100%; overflow: hidden; border-radius: var(--u-r-pill, 999px);
+  background: color-mix(in srgb, var(--ink) 10%, var(--bg-well));
+}
+#tab-home .fw-hc-fill { height: 100%; border-radius: var(--u-r-pill, 999px); transition: width 180ms ease; }
+#tab-home .fw-hc-fill.is-ok { background: var(--ok); }
+#tab-home .fw-hc-fill.is-warn { background: var(--amber); }
+#tab-home .fw-hc-fill.is-danger { background: var(--danger); }
+#tab-home .fw-hc-fill.is-accent { background: var(--accent); }
+#tab-home .fw-hc-fill.is-unknown { background: transparent; }
+#tab-home .fw-hc-badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; font-size: 10px; font-weight: 600;
+  border-radius: var(--u-r-pill, 999px); border: 1px solid var(--line);
+  color: var(--ink-2); background: color-mix(in srgb, var(--bg-well) 70%, transparent);
+}
+#tab-home .fw-hc-badge.is-ok {
+  color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+#tab-home .fw-hc-badge.is-warn {
+  color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+#tab-home .fw-hc-badge.is-danger {
+  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+#tab-home .fw-hc-badge.is-accent {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+#tab-home .fw-hc-summary-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px;
+}
+#tab-home .fw-hc-summary-card { padding: 12px 14px; }
+#tab-home .fw-hc-summary-card p { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
+
+/* All 4 UI styles parity: gallery, instrument, glass, material */
+:root[data-design-theme="gallery"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn, .fw-hc-status-pill) {
+  background: var(--bg-card); border-color: var(--line); box-shadow: none;
+}
+:root[data-design-theme="instrument"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn) {
+  background: var(--bg-card); border-color: var(--line-strong, var(--line)); border-radius: 6px;
+}
+:root[data-design-theme="instrument"] #tab-home .fw-hc-v { font-variant-numeric: tabular-nums; }
+:root[data-design-theme="glass"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn, .fw-hc-status-pill) {
+  background: color-mix(in srgb, var(--fw-surface-card, var(--bg-card)) 84%, transparent);
+  border-color: color-mix(in srgb, var(--ink) 14%, transparent);
+  -webkit-backdrop-filter: var(--fw-glass-blur, blur(14px)); backdrop-filter: var(--fw-glass-blur, blur(14px));
+}
+:root[data-design-theme="material"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn) {
+  background: var(--fw-surface-card, var(--bg-card));
+  border-color: var(--line);
+  border-radius: var(--md-sys-shape-corner-large, 20px);
+  box-shadow: none;
+}
+:root[data-design-theme="material"] #tab-home .fw-hc-quick-ico { border-radius: var(--md-sys-shape-corner-full, 999px); }
+:root[data-theme="high-contrast"] #tab-home :is(.fw-hc-card, .fw-hc-quick-btn, .fw-hc-status-pill) {
+  border-color: var(--line-strong, var(--ink));
+}
+@media (forced-colors: active) {
+  #tab-home :is(.fw-hc-card, .fw-hc-quick-btn, .fw-hc-status-pill, .fw-hc-badge) {
+    background: Canvas; color: CanvasText; border-color: CanvasText;
+  }
+  #tab-home .fw-hc-fill { background: Highlight; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #tab-home :is(.fw-hc-quick-btn, .fw-hc-fill) { transition: none; }
+}
+[data-mode="default"] #backlogPanel.is-hc-revealed { display: block !important; }

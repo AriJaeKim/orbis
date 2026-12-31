@@ -15,7 +15,7 @@ pub(crate) fn projects_changed(live: Option<&LiveServices>, policy: Option<&RagP
         &mut job,
         &live.sync,
         path.to_owned(),
-        live.fw_dir.clone(),
+        live.rag_root().map(Path::to_owned),
         store.clone(),
     ) {
         job.error = Some(reason);

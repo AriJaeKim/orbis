@@ -126,6 +126,7 @@ impl Store {
         let db = Connection::open_with_flags(&self.0, flags)?;
         db.busy_timeout(Duration::from_millis(rag_sqlite::SQLITE_BUSY_TIMEOUT_MS))?;
         db.pragma_update(None, "trusted_schema", false)?;
+        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
         if create {
             db.pragma_update(None, "journal_mode", "WAL")?;
@@ -298,6 +299,43 @@ mod tests {
     use crate::provider_outage_budget::{breaker_failed, charge};
 
     const NOW: i64 = 1_792_411_200_000;
+
+    #[test]
+    fn deleted_rows_leave_no_bytes_on_disk() {
+        const CANARY: &str = "canary-held-prompt-5d1f0c";
+        let dir = std::env::temp_dir().join(format!("fw-outage-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        let copies = || -> usize {
+            ["", "-wal", "-journal"]
+                .iter()
+                .filter_map(|suffix| std::fs::read(dir.join(format!("{DATABASE}{suffix}"))).ok())
+                .map(|bytes| {
+                    bytes
+                        .windows(CANARY.len())
+                        .filter(|window| *window == CANARY.as_bytes())
+                        .count()
+                })
+                .sum()
+        };
+        // Closing the only connection checkpoints the WAL into the database file.
+        let db = store.create().unwrap();
+        db.execute_batch("CREATE TABLE canary(value TEXT)").unwrap();
+        for index in 0..100 {
+            db.execute(
+                "INSERT INTO canary VALUES(?1)",
+                [format!("{CANARY}-{index}")],
+            )
+            .unwrap();
+        }
+        drop(db);
+        assert_eq!(copies(), 100);
+        let db = store.create().unwrap();
+        db.execute("DELETE FROM canary", []).unwrap();
+        drop(db);
+        assert_eq!(copies(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn row(budget: Budget) -> BudgetRow {
         BudgetRow {

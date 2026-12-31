@@ -143,11 +143,11 @@ pub struct EpochResult {
 /// Seeded Thread RAG ranking pilot; its starting params mirror live `thread_rag` knobs.
 pub fn builtin_thread_rag(now: DateTime<Utc>) -> Experiment {
     let params = json!({
-        "search_limit": crate::thread_rag::DEFAULT_SEARCH_LIMIT,
-        "title_match_boost": crate::thread_rag::TITLE_MATCH_BOOST,
-        "exact_phrase_bonus": crate::thread_rag::EXACT_PHRASE_BONUS,
-        "trigram_bonus_weight": crate::thread_rag::TRIGRAM_BONUS_WEIGHT,
-        "min_multi_term_coverage_ratio": crate::thread_rag::MIN_MULTI_TERM_COVERAGE_RATIO,
+        "search_limit": crate::ports::ranking::DEFAULT_SEARCH_LIMIT,
+        "title_match_boost": crate::thread_rank::TITLE_MATCH_BOOST,
+        "exact_phrase_bonus": crate::thread_rank::EXACT_PHRASE_BONUS,
+        "trigram_bonus_weight": crate::thread_rank::TRIGRAM_BONUS_WEIGHT,
+        "min_multi_term_coverage_ratio": crate::thread_rank::MIN_MULTI_TERM_COVERAGE_RATIO,
     });
     Experiment {
         id: BUILTIN_THREAD_RAG_ID.into(),

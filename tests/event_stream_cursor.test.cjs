@@ -37,6 +37,7 @@ function client(options = {}, ctx = load()) {
   const stream = ctx.fwDelegateEvents.connect({
     url: "/v1/events/stream", EventSource: FakeSource, storage,
     onChange: changes => batches.push(plain(changes)), onOpenRequests: p => opened.push(plain(p)),
+    random: () => 1,
     setTimeout: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; },
     clearTimeout: timer => { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); },
     ...options,
@@ -119,9 +120,9 @@ test("W6 a replayed event is applied once", async () => {
   assert.deepEqual(c.batches.map(b => b.map(x => x.task_id)), [["run-1"], ["run-2"]]);
 });
 
-test("W7 every sequenced event moves the cursor and an idle heartbeat does not", async () => {
+test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat does not", async () => {
   const c = client();
-  const names = ["thread_message_delta", "local_reading_updated", "heartbeat", "daemon_draining",
+  const names = ["thread_message_delta", "model_catalog_drift", "local_reading_updated", "heartbeat", "daemon_draining",
     "harness_prompt_started", "harness_prompt_finished"];
   for (const [i, name] of names.entries()) {
     const id = "a-" + (i + 1);
@@ -130,12 +131,14 @@ test("W7 every sequenced event moves the cursor and an idle heartbeat does not",
     assert.equal(c.storage.map.get(KEY), "a-" + (i + 1), name);
   }
   // The browser repeats the last ID on events that carry none.
-  c.sources[0].send("heartbeat", {}, "a-6");
+  c.sources[0].send("heartbeat", {}, "a-" + names.length);
   assert.equal(c.timers.length, 0);
   assert.equal(c.batches.length, 0);
   // The daemon owns the event list, so a new sequenced event must be added here too.
   const sse = fs.readFileSync(path.join(__dirname, "../rust/crates/fw-daemon/src/sse/events.rs"), "utf8");
-  const wire = [...sse.matchAll(/^\s+Self::\w+ \{ \.\. \} => "([a-z]+_[a-z_]+|heartbeat)",$/gm)].map(m => m[1]);
+  const eventName = sse.match(/^    pub fn event_name\([^{}]*\{([\s\S]*?)^    \}/m);
+  assert.ok(eventName, "expected LiveEvent::event_name in sse/events.rs");
+  const wire = [...eventName[1].matchAll(/=> "([^"]+)",/g)].map(m => m[1]);
   assert.deepEqual([...new Set(wire)].sort(), [...names, "delegate_state_changed"].sort());
 });
 

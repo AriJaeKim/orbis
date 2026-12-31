@@ -9,19 +9,22 @@ use super::prompt_provider_selection::task_target;
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
 #[derive(Default)]
 pub(super) struct PromptTurn<'a> {
-    pub(super) account_watch: bool,
+    /// Only the lock-holding drainer may supply a batch, never a prompt request.
+    pub(super) account_watch: Option<&'a [crate::wake_inbox::InboxEvent]>,
     pub(super) interactive_pin: bool,
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
     pub(super) asynchronous: bool,
     /// Context window the recorded history was sized for, when one target is known.
     pub(super) history_window: Option<u64>,
+    pub(super) recorded_window: Option<loopback_text::RecordedWindow>,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) restore_reservation: Option<crate::storage::FileLock>,
     pub(super) active: Option<ActiveThreadPrompt<'a>>,
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
+    pub(super) replay_claim: Option<crate::idempotency_receipts::Claim>,
     pub(super) delegate_id: Option<String>,
     /// Thread this request creates, when it carries `create_thread`.
     pub(super) new_thread: Option<String>,
@@ -105,7 +108,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
             Some(active) => Some(active),
-            None => return error(409, "thread_prompt_already_running"),
+            None => {
+                let restoring = config.prompt_threads.as_ref()
+                    .and_then(|store| store.lock().ok())
+                    .is_some_and(|store| store.has_active_thread_restore_lock(id).unwrap_or(false));
+                return error(409, if restoring { "restore_already_in_flight" } else { "thread_prompt_already_running" });
+            }
         },
         None => {
             if let Some(config) = config {
@@ -117,6 +125,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             None
         }
     };
+    // A concurrent delivery can finish between observing the thread and taking its slot.
+    if recovery.is_none() && req.delivery_mode.is_some() && turn.active.is_some()
+        && let Some(cfg) = config
+        && prompt_delivery::traced_without_journal(cfg, options.prompt_id.as_deref())
+    {
+        return error(409, "duplicate_request_id");
+    }
     if recovery.is_none()
         && let Some((id, cfg)) = thread_id.as_deref().zip(config)
         && cfg.scheduled_turn
@@ -157,12 +172,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let mut pacing_status;
     let pacing_snapshot;
     let snap = if toggle_state.is_some() || toggle_unavailable {
-        pacing_status = snap.status.clone();
         if let Some(state) = &toggle_state {
-            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut pacing_status, state);
-            crate::runtime::overlay_persisted_pacing_modes(&mut pacing_status, &Value::Null, Some(state));
-        } else if let Some(status) = pacing_status.as_object_mut() {
-            status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+            pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, state);
+        } else {
+            pacing_status = snap.status.clone();
+            if let Some(status) = pacing_status.as_object_mut() {
+                status.insert("pre_reset_burn_settings_unavailable".into(), Value::Bool(true));
+            }
         }
         pacing_snapshot = Snapshot { status: &pacing_status, providers: snap.providers };
         &pacing_snapshot
@@ -170,6 +186,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         snap
     };
 
+    let ml_isolation = toggle_state
+        .as_ref()
+        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     turn.capture(config, submitted.as_deref(), req.project.as_deref(), &options);
     if let Some((tid, cfg)) = thread_id.as_deref().zip(config) {
         if let Some(store) = cfg.prompt_threads.as_deref()
@@ -186,9 +205,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
             }
         }
         if req.touches_ml != Some(true)
-            && cfg
-                .prompt_wake_inbox
-                .has_pending_ml_account_watch(tid, MAX_QUEUED_WAKE_NOTICES_PER_PROMPT)
+            && cfg.prompt_wake_inbox.has_pending_ml_account_watch(
+                tid, req.provider.as_deref().unwrap_or_default(), req.model.as_deref(), ml_isolation,
+            )
         {
             req.touches_ml = Some(true);
         }
@@ -199,11 +218,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     context_task.touches_ml = req.touches_ml;
     let is_auto = prompt_thread_admission::auto_field(req.provider.as_deref());
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
-        && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
+        && recording.is_some() && !is_auto && turn.account_watch.is_none() && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
-    let ml_isolation = toggle_state
-        .as_ref()
-        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     let ml_isolation_override = config
         .and_then(|cfg| cfg.task_routing_toggles.as_ref())
         .map(|_| ml_isolation);
@@ -225,9 +241,17 @@ pub(super) fn respond_api_prompt_inner<'a>(
     };
     // Decide before applying inline context, selecting an inline provider or requiring
     // an inline executor. Thread admission has already restored persisted pins.
-    if recovery.is_none() && admission.saved_route.is_none() && let Some(input) = prompt_dispatch::automatic_delegate(
+    if recovery.is_none() && admission.saved_route.is_none() && let Some(mut input) = prompt_dispatch::automatic_delegate(
         &req, &options, is_auto, toggle_state.as_ref(), services, turn,
     ) {
+        // Workers receive the claimed posts even behind other wakes. Inline turns
+        // only receive the mixed inbox window checked above.
+        if let prompt_dispatch::PromptRoute::Worker(worker) = &mut input
+            && turn.account_watch.is_some_and(|batch| batch.iter().any(batch_wake_notice::wake_is_ml_tainted))
+        {
+            worker["touches_ml"] = Value::Bool(true);
+            context_task.touches_ml = Some(true);
+        }
         // History assembly must authorize a concrete member of a restricted
         // project. Keep the worker request Auto so placement still applies its
         // own quotas, assignment checks and permitted fallbacks at launch.
@@ -283,7 +307,11 @@ pub(super) fn respond_api_prompt_inner<'a>(
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), p)
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, p)
     });
-    if admission.recorded_thread_ml && !native_local_pin {
+    // apply_context has already consumed the wire history. Inspect the verified
+    // messages before an Auto model hint can select a provider.
+    if (admission.recorded_thread_ml && !native_local_pin)
+        || history_messages.iter().any(|message| message.has_ml_context())
+    {
         req.touches_ml = Some(true);
         context_task.touches_ml = Some(true);
     }
@@ -296,6 +324,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         )
     });
     let mut saved_task = None;
+    let mut saved_level = None;
     if let (Some((provider, model)), Some(policy)) = (&admission.saved_route, &saved_policy)
         && prompt_thread_admission::auto_field(req.provider.as_deref())
         && prompt_thread_admission::auto_field(req.model.as_deref())
@@ -311,13 +340,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
         let native_pin = recording.is_some() && assignment.is_none()
             && req.project.is_none() && req.provider.is_none();
         let interactive_pin = native_pin && config.is_some_and(|cfg| cfg.interactive_browser)
-            && !turn.account_watch;
+            && turn.account_watch.is_none();
         if toggle_unavailable {
             return error(503, "auto_routing_unavailable");
         }
         if !native_pin && !req.attachments.iter().any(is_image_attachment) {
             saved_task = match configured_task_route_with_rule(
-                config, policy, &req.prompt, &req.touched_paths, snap, now,
+                config, toggle_state.as_ref(), policy, &req.prompt, &req.touched_paths, snap, now,
             ) {
                 Ok(configured) => configured,
                 Err(code) => return error(503, code),
@@ -327,13 +356,18 @@ pub(super) fn respond_api_prompt_inner<'a>(
             || !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
             || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
             || crate::runner::targets::ml_target(provider, model);
+        let level = saved_task.as_ref().and_then(|task| {
+            prompt_provider_selection::saved_task_effort(task, provider, model, policy, snap.providers)
+        });
         if ml_ok
+            && (saved_task.is_none() || level.is_some())
             && !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), provider)
             && (native_pin || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, provider, now))
             && schedule_runner::admission::endpoint_flags_available(snap.status, snap.providers, provider)
             && (native_pin
-                || prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config, saved_task.as_ref()))
+                || prompt_provider_selection::allows_saved_route(&req, provider, model, policy, config))
         {
+            saved_level = level.map(|level| (model.as_str(), level));
             turn.interactive_pin = interactive_pin;
             req.provider = Some(provider.clone());
             if !model.is_empty() && !model.eq_ignore_ascii_case("auto") {
@@ -387,7 +421,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = Some(model.to_owned());
         }
         // select_provider ranks this below the thread's level once the final model is known.
-        task_effort = effort_open.then_some(effort);
+        let level = saved_level
+            .filter(|(id, _)| req.model.as_deref() == Some(*id))
+            .map_or(effort, |(_, level)| level);
+        task_effort = effort_open.then_some(level);
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,
@@ -547,7 +584,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         } else {
             configured_rule.as_ref().is_some_and(|rule| {
                 select_task_route_from_providers(
-                    snap.status, &peers, rule, policy_ref, true, false, now,
+                    &Snapshot { status: snap.status, providers: &peers },
+                    rule, policy_ref, toggle_state.as_ref(), true, false, now,
                 )
                 .is_ok()
             }) || select_cloud_candidate(

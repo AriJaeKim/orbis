@@ -1,10 +1,15 @@
 """Archive comparison, promotion and release verification."""
+import hashlib
+import io
 import json
 import os
+import stat
 import time
 import zipfile
 from .release_profiles import (UU, TOP, BINARIES, DEFAULT_PROFILE, RELEASE_PROFILES, Stop,
     manifest_filename, archive_filename, patch_filename)
+
+ARCHIVE_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def write_text(path, text):
@@ -16,8 +21,8 @@ def utc_now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
-def zip_entries(path):
-    """{package-relative path: (sha256, data, ZipInfo)} of a full zip (its one top folder stripped)."""
+def zip_entries(path, *, patch_base=False):
+    """Index (sha256, data, ZipInfo) by relative path. Patch bases retain only VERSION data."""
     out = {}
     prefix = TOP + '/'
     with zipfile.ZipFile(path) as zf:
@@ -29,19 +34,35 @@ def zip_entries(path):
             rel = UU.safe_rel(info.filename[len(prefix):])
             if rel in out:
                 raise Stop('duplicate archive entry: ' + rel)
-            data = zf.read(info)
-            out[rel] = (UU.sha256_bytes(data), data, info)
+            if patch_base:
+                digest = hashlib.sha256()
+                data = bytearray() if rel == 'VERSION' else None
+                with zf.open(info) as member:
+                    while chunk := member.read(ARCHIVE_STREAM_CHUNK_BYTES):
+                        digest.update(chunk)
+                        if data is not None:
+                            data.extend(chunk)
+                out[rel] = (digest.hexdigest(), data, info)
+            else:
+                data = zf.read(info)
+                out[rel] = (UU.sha256_bytes(data), data, info)
     if 'VERSION' not in out:
         raise Stop('%s has no VERSION file' % path)
     return out
 
 
-def build_patch(out, stage, prev_version, version, new_entries, profile=DEFAULT_PROFILE):
+def build_patch(out, stage, prev_version, version, new_entries, base, profile=DEFAULT_PROFILE):
     prev_zip = os.path.join(out, archive_filename(prev_version, profile))
     if not os.path.isfile(prev_zip):
         raise Stop('no previous full zip %s to diff against (build %s first, or drop --from %s)'
                    % (prev_zip, prev_version, prev_version))
-    old_entries = zip_entries(prev_zip)
+    if base is None or base['file'] != os.path.basename(prev_zip):
+        raise Stop('no signed manifest identity for patch base ' + prev_zip)
+    # Diff exactly the bytes we authenticated, even if the path is replaced.
+    data = UU.read_bytes(prev_zip, 'patch base', base['size'])
+    if len(data) != base['size'] or UU.sha256_bytes(data) != base['sha256']:
+        raise Stop('patch base does not match the signed manifest: ' + prev_zip)
+    old_entries = zip_entries(io.BytesIO(data), patch_base=True)
     old_version = old_entries['VERSION'][1].decode('utf-8', 'replace').strip()
     if old_version != prev_version:
         raise Stop('%s holds VERSION %s, not %s' % (prev_zip, old_version, prev_version))
@@ -71,17 +92,42 @@ def file_entry(path):
     return {'file': os.path.basename(path), 'sha256': UU.sha256_file(path), 'size': os.path.getsize(path)}
 
 
-def load_old_manifest(out, profile=DEFAULT_PROFILE):
+def read_manifest(path, pub, profile):
+    m = UU.parse_manifest(UU.read_bytes(path, 'manifest', UU.MAX_MANIFEST_BYTES))
+    UU.verify_manifest(m, pub)
+    metadata = m.get('profile', {'id': DEFAULT_PROFILE})
+    if not isinstance(metadata, dict) or metadata.get('id') != profile:
+        raise UU.Refused('manifest does not match profile ' + profile)
+    if m['full']['file'] != archive_filename(m['latest'], profile):
+        raise UU.Refused('manifest full archive does not match version and profile')
+    for patch in m.get('patches', []):
+        if patch['file'] != patch_filename(patch['from'], patch['to'], profile):
+            raise UU.Refused('manifest patch does not match versions and profile')
+    previous = m.get('previous_full', {})
+    if not isinstance(previous, dict) or m['latest'] in previous:
+        raise UU.Refused('invalid previous full archive history')
+    for version, entry in previous.items():
+        UU._check_entry(entry, 'previous_full')
+        try:
+            UU.version_key(version)
+        except ValueError as e:
+            raise UU.Refused('invalid previous archive version') from e
+        if entry['file'] != archive_filename(version, profile):
+            raise UU.Refused('previous archive does not match version and profile')
+    return m
+
+
+def load_old_manifest(out, pub, profile=DEFAULT_PROFILE):
     path = os.path.join(out, manifest_filename(profile))
-    if not os.path.isfile(path):
-        return {}
     try:
-        with open(path, encoding='utf-8') as f:
-            m = json.load(f)
-        return m if isinstance(m, dict) else {}
-    except (OSError, ValueError) as e:
-        print('warning: ignoring the unreadable previous %s: %s' % (path, e))
+        info = os.lstat(path)
+    except FileNotFoundError:
         return {}
+    except OSError as e:
+        raise Stop('cannot inspect previous manifest: %s' % e) from e
+    if not stat.S_ISREG(info.st_mode):
+        raise Stop('previous manifest is not a regular file: ' + path)
+    return read_manifest(path, pub, profile)
 
 
 def check_archive_identity(path, entry):
@@ -98,10 +144,7 @@ def promote_release(stage, out, archives, published, profile=DEFAULT_PROFILE):
     manifest_name = manifest_filename(profile)
     identities = {}
     for entry in published:
-        try:
-            UU._check_entry(entry, 'published archive')
-        except UU.UpdateError:
-            continue
+        UU._check_entry(entry, 'published archive')
         name = os.path.normcase(entry['file'])
         identities.setdefault(name, set()).add((entry['sha256'], entry['size']))
 
@@ -140,8 +183,7 @@ def verify_archive_set(out, public_key, *, retained_out=None, profile=DEFAULT_PR
     problems = []
     try:
         pub = UU.load_public_key(public_key)
-        m = UU.parse_manifest(UU.read_bytes(path, 'manifest'))
-        UU.verify_manifest(m, pub)
+        m = read_manifest(path, pub, profile)
     except UU.UpdateError as e:
         print('verify: %s' % e)
         return 1
@@ -166,22 +208,13 @@ def verify_archive_set(out, public_key, *, retained_out=None, profile=DEFAULT_PR
                 v = ents['VERSION'][1].decode('utf-8', 'replace').strip()
                 if v != m['latest']:
                     problems.append('full: VERSION inside is %s, manifest says %s' % (v, m['latest']))
-                prof = m.get('profile')
-                if prof is not None:
-                    if not isinstance(prof, dict) or prof.get('id') not in RELEASE_PROFILES:
-                        problems.append('manifest: invalid profile metadata')
-                    else:
-                        if prof['id'] != profile:
-                            problems.append('manifest: profile is %s, expected %s' % (prof['id'], profile))
-                        expected_bins = RELEASE_PROFILES[prof['id']]['binaries']
-                        for b in expected_bins:
-                            if b not in ents and (b + '.exe') not in ents:
-                                problems.append('full: missing %s binary for profile %s' % (b, prof['id']))
-                        for b in BINARIES:
-                            if b not in expected_bins and (b in ents or (b + '.exe') in ents):
-                                problems.append('full: unexpected %s binary for profile %s' % (b, prof['id']))
-                elif profile != DEFAULT_PROFILE:
-                    problems.append('manifest: missing profile metadata for %s' % profile)
+                expected_bins = RELEASE_PROFILES[profile]['binaries']
+                for b in BINARIES:
+                    images = [ents[n][1] for n in (b, b + '.exe') if n in ents]
+                    if b in expected_bins and (not images or not all(images)):
+                        problems.append('full: missing or empty %s binary for profile %s' % (b, profile))
+                    elif b not in expected_bins and images:
+                        problems.append('full: unexpected %s binary for profile %s' % (b, profile))
             except (Stop, UU.UpdateError, zipfile.BadZipFile) as e:
                 problems.append('full: %s' % e)
         else:
@@ -189,7 +222,10 @@ def verify_archive_set(out, public_key, *, retained_out=None, profile=DEFAULT_PR
                 with zipfile.ZipFile(fpath) as zf:
                     pj = json.loads(zf.read(UU.PATCH_JSON).decode('utf-8'))
                     for rel, h in pj['files'].items():
-                        if UU.sha256_bytes(zf.read(rel)) != h:
+                        data = zf.read(rel)
+                        if not data and rel.removesuffix('.exe') in BINARIES:
+                            problems.append('%s: empty executable %s' % (label, rel))
+                        if UU.sha256_bytes(data) != h:
                             problems.append('%s: %s does not match patch.json' % (label, rel))
                     if pj.get('from') != entry['from'] or pj.get('to') != entry['to']:
                         problems.append('%s: patch.json from/to differ from the manifest' % label)

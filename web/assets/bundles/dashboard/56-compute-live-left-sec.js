@@ -157,6 +157,12 @@
       if (badge && badge.textContent !== "DEMO MODE") badge.textContent = "DEMO MODE";
       return;
     }
+    const stale = !liveLastOkMs || Date.now() - liveLastOkMs > LIVE_STALE_MS;
+    const hold = Boolean(stale || liveUsingCachedSnapshot || liveFetchErr || !liveData);
+    if (quotaOnHold !== hold) {
+      quotaOnHold = hold;
+      renderMaximizeUsage();
+    }
     window.__fwRefreshOrchPipeline?.();
     updateProGuideCountdown();
     updateTailscaleReconnectPill();
@@ -169,13 +175,12 @@
         ageEl.textContent = liveFetchErr ? "RETRY" : "…";
       } else {
         const ageS = Math.max(0, Math.round((Date.now() - liveLastOkMs) / 1000));
-        ageEl.textContent = ageS + "s";
+        if (ageEl.textContent !== ageS + "s") ageEl.textContent = ageS + "s";
       }
     }
     if (badge) {
       const cached = liveUsingCachedSnapshot || (liveFetchErr && liveData);
       const stopped = !cached && liveData && String(liveData.providers?.level || "").toUpperCase() === "STOP";
-      const stale = liveLastOkMs && Date.now() - liveLastOkMs > 20000;
       const label = cached ? "CACHED" : !liveData ? (liveFetchErr ? "RECONNECTING" : "CONNECTING")
         : stopped ? "LIVE · STOP" : stale ? "LIVE · STALE" : "LIVE";
       if (badge.textContent !== label) badge.textContent = label;
@@ -191,19 +196,25 @@
 
   function hydrateFromLive(data, opts) {
     if (fwDemoActive() || fwSyntheticSnapshot(data)) return;
+    // The header timer tracks poll freshness independently of rendered content.
+    // A background pass must never count as a completed foreground render.
+    const forceRender = !!(opts && opts.force);
+    const background = !forceRender && shouldSkipBackgroundHydrate();
+    const prItemsSnap = openPrView(data?.open_prs);
+    const { generated_at, snapshot_age_s, ...content } = data;
+    const snapFp = JSON.stringify([state.mode, background, prItemsSnap.recent.length, content]);
+    liveData = data;
+    window.liveData = window.__fwLiveSnapshot = data;
+    if (!forceRender && liveRenderFp.snapshot === snapFp) return false;
     hydrateDelegatePreference(data?.toggles);
     ossSwitch.hydrate(data?.toggles);
     renderFallbackModels(data);
-    const forceRender = !!(opts && opts.force);
-    if (!forceRender && shouldSkipBackgroundHydrate()) {
-      liveData = data;
-      window.liveData = window.__fwLiveSnapshot = data;
+    if (background) {
       updateLiveHeaderStatus();
+      liveRenderFp.snapshot = snapFp;
       return;
     }
     try { if (window.fwUx5 && typeof window.fwUx5.onLive === "function") window.fwUx5.onLive(data); } catch (_) {}
-    liveData = data;
-    window.liveData = window.__fwLiveSnapshot = data;
     if (data && data.rag && typeof data.rag === "object") {
       window.__fwLastLiveRag = data.rag;
       if (window.FW_RAG_VISUAL && typeof window.FW_RAG_VISUAL.setLiveRag === "function") {
@@ -211,38 +222,6 @@
       }
     }
 
-    const gqSnap = (data && data.gate_queue) || {};
-    const prItemsSnap = openPrView(data?.open_prs);
-    const promptCountSnap = (data && Array.isArray(data.active_prompts)) ? data.active_prompts.length : 0;
-    const snapFp = [
-      String((data && (data.generated_at || data.ts)) || ""),
-      "p" + promptCountSnap,
-      "r" + (gqSnap.running || []).length,
-      "q" + (gqSnap.queued || []).length,
-      "pr" + prItemsSnap.recent.length,
-      state.mode,
-      fwSliceFingerprint({
-        providers: data && data.providers,
-        hardware: data && data.hardware,
-        gate_queue: gqSnap,
-        open_prs: [data?.open_prs?.ok, prItemsSnap.visible],
-        services: data && data.services,
-        fleet: data && data.fleet,
-        local_stores: data && data.local_stores,
-        hooks: data && data.hooks,
-        audit_log: data && data.audit_log,
-        skills: data && data.skills,
-        team_gate: data && data.team_gate,
-        rag: data && data.rag
-      })
-    ].join("|");
-
-    if (!forceRender && liveRenderFp.snapshot === snapFp) {
-      // Identical /v1/live snapshot: keep elapsed timers & console synced without rewriting DOM
-      syncPromptConsoleWithLive(data);
-      updateLiveHeaderStatus();
-      return;
-    }
     if (forceRender) {
       invalidateLiveRenderFingerprints("all");
     }

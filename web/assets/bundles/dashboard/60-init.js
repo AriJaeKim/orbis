@@ -120,7 +120,6 @@
     renderHooksControl();
     renderProEnvSettings();
     renderCoreConnect();
-    renderEncryptionPanel();
     renderMaximizeUsage();
     void hydrateLiveMaximizeUsage();
     renderOverviewStatus();

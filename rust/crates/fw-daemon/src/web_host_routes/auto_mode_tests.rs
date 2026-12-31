@@ -362,6 +362,7 @@ mod auto_mode_tests {
 
     mod saved_route_policy_tests {
         include!("saved_route_policy_tests.rs");
+        include!("context_reset_tests.rs");
     }
 
     mod saved_route_tests {
@@ -558,6 +559,32 @@ mod auto_replay {
     }
 
     #[test]
+    fn auto_fallback_cannot_reactivate_catch_up_from_an_older_snapshot() {
+        use crate::dispatch_eval::usage::catch_up_burn_tests::{active, snapshot};
+        let mut ctx = context(true);
+        ctx.local_auto_fallback = false;
+        ctx.providers["claude"]["enabled"] = json!(true);
+        ctx.status = snapshot(ctx.now, 47.0);
+        ctx.task_rule = crate::auto_task_routing::default_rules().into_iter()
+            .find(|rule| rule.tier == crate::auto_task_routing::TaskTier::Standard);
+        assert!(ctx.task_rule.is_some());
+        assert!(active(&ctx.status, None, ctx.now));
+        let later = ctx.now + chrono::Duration::seconds(30);
+        assert!(!active(&snapshot(later, 50.0), None, later));
+
+        let exec = Runner {
+            tool: false,
+            failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+            calls: Mutex::default(),
+        };
+        dispatch_auto(&exec, &request(), None, ctx, &mut || {}).ok().unwrap();
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].provider, "codex");
+        assert!(!active(&snapshot(later, 49.0), None, later));
+    }
+
+    #[test]
     fn fallback_provider_keeps_the_turns_permission() {
         let exec = Runner {
             tool: false,
@@ -642,7 +669,7 @@ mod auto_replay {
             let calls = exec.calls.lock().unwrap();
             // The limit survives a fallback in case a later attempt is Claude.
             assert_eq!(calls[1].permission_mode, Some(ClaudePermissionMode::AcceptEdits));
-            assert_eq!(calls[1].effort, None);
+            assert_eq!(calls[1].effort.as_deref(), Some("medium"));
         }
     }
 

@@ -1,6 +1,7 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type AuthInitRequest = {
+  confirmation_code: string;
   password: string;
   username: string;
 };
@@ -12,6 +13,7 @@ export type AuthStatus = {
   authenticated: boolean;
   enabled: boolean;
   lockout_remaining_s: number;
+  owner_confirmation_available?: boolean;
 };
 export type ClientHealth = {
   checked: number;
@@ -128,6 +130,13 @@ export type HealthReport = {
   skill_dir: string;
   status: Health;
 };
+export type HealthResponse = {
+  environment: string;
+  ok: boolean;
+  schema_version: number;
+  service: string;
+  version: string;
+};
 export type HookRepairRequest = {
   apply?: boolean;
 };
@@ -228,6 +237,13 @@ export type ProvidersResponse = {
   providers: ProviderRegistry;
   schema_version: number;
 };
+export type ReadyResponse = {
+  max_snapshot_age_s: number;
+  ready: boolean;
+  ready_reason: string;
+  schema_version: number;
+  snapshot_age_s?: number | null;
+};
 export type RepairChange = {
   client: string;
   event: string;
@@ -264,10 +280,105 @@ export type Unrepairable = {
   path: string;
   reason: string;
 };
+export type HygieneV1Requests = {
+  patchHygieneConfig: {
+  enabled?: boolean;
+  interval_minutes?: number;
+  low_disk_target_min_age_minutes?: number;
+  min_free_gb?: number;
+  roots?: Array<string>;
+  target_min_age_minutes?: number;
+  worktree_min_age_minutes?: number;
+};
+  postHygieneRun: {
+  dry_run: boolean;
+  reason: string;
+  scope: "all" | "worktrees" | "targets";
+};
+};
+export type HygieneV1Responses = {
+  patchHygieneConfig: {
+  enabled?: boolean;
+  interval_minutes?: number;
+  low_disk_target_min_age_minutes?: number;
+  min_free_gb?: number;
+  roots?: Array<string>;
+  target_min_age_minutes?: number;
+  worktree_min_age_minutes?: number;
+};
+  postHygieneRun: {
+  after_free_bytes?: number | null;
+  before_free_bytes?: number | null;
+  candidates?: Array<string>;
+  dry_run?: boolean;
+  finished_at?: number;
+  last_full_sweep?: number | null;
+  partially_removed?: Array<{
+  path?: string;
+  reason?: string;
+}>;
+  reason?: string;
+  reclaimed_bytes?: number;
+  removed_targets?: Array<string>;
+  removed_worktrees?: Array<string>;
+  skipped?: Array<{
+  path?: string;
+  reason?: string;
+}>;
+};
+  getHygieneStatus: {
+  config?: {
+  enabled?: boolean;
+  interval_minutes?: number;
+  low_disk_target_min_age_minutes?: number;
+  min_free_gb?: number;
+  roots?: Array<string>;
+  target_min_age_minutes?: number;
+  worktree_min_age_minutes?: number;
+};
+  disk_free_gb?: number | null;
+  estop?: boolean;
+  last_report?: {
+  after_free_bytes?: number | null;
+  before_free_bytes?: number | null;
+  candidates?: Array<string>;
+  dry_run?: boolean;
+  finished_at?: number;
+  last_full_sweep?: number | null;
+  partially_removed?: Array<{
+  path?: string;
+  reason?: string;
+}>;
+  reason?: string;
+  reclaimed_bytes?: number;
+  removed_targets?: Array<string>;
+  removed_worktrees?: Array<string>;
+  skipped?: Array<{
+  path?: string;
+  reason?: string;
+}>;
+} | null;
+  next_scheduled_sweep?: number | null;
+  root_errors?: Array<{
+  path?: string;
+  reason?: string;
+}>;
+};
+};
 
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
   return {
+    async postAuthInit<T>(request: Request<"POST", typeof V1_ROUTES.postAuthInit, T>) {
+      return request("POST", V1_ROUTES.postAuthInit); },
+    async postAuthLogin<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogin, T>) {
+      return request("POST", V1_ROUTES.postAuthLogin); },
+    async postAuthLogout<T>(request: Request<"POST", typeof V1_ROUTES.postAuthLogout, T>) {
+      return request("POST", V1_ROUTES.postAuthLogout); },
+    async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
+      return request("GET", V1_ROUTES.getAuthStatus); },
+    async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
+      return request("GET", V1_ROUTES.getCutoverReadiness); },
     async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
       return request("GET", V1_ROUTES.getDoctor); },
     async deleteEstop<T>(request: Request<"DELETE", typeof V1_ROUTES.deleteEstop, T>) {
@@ -284,6 +395,12 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("GET", V1_ROUTES.getHooksWriteScan); },
     async putHooksWriteScan<T>(request: Request<"PUT", typeof V1_ROUTES.putHooksWriteScan, T>) {
       return request("PUT", V1_ROUTES.putHooksWriteScan); },
+    async patchHygieneConfig<T>(request: Request<"PATCH", typeof V1_ROUTES.patchHygieneConfig, T>) {
+      return request("PATCH", V1_ROUTES.patchHygieneConfig); },
+    async postHygieneRun<T>(request: Request<"POST", typeof V1_ROUTES.postHygieneRun, T>) {
+      return request("POST", V1_ROUTES.postHygieneRun); },
+    async getHygieneStatus<T>(request: Request<"GET", typeof V1_ROUTES.getHygieneStatus, T>) {
+      return request("GET", V1_ROUTES.getHygieneStatus); },
     async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
       return request("POST", V1_ROUTES.postPairingApprove); },
     async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
@@ -292,6 +409,20 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postPairingDisconnect); },
     async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
       return request("GET", V1_ROUTES.getPairingSessions); },
+    async postPeersEstop<T>(request: Request<"POST", typeof V1_ROUTES.postPeersEstop, T>) {
+      return request("POST", V1_ROUTES.postPeersEstop); },
+    async getPeersIdentity<T>(request: Request<"GET", typeof V1_ROUTES.getPeersIdentity, T>) {
+      return request("GET", V1_ROUTES.getPeersIdentity); },
+    async postPeersIdentityHost<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityHost, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityHost); },
+    async postPeersIdentityPin<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityPin, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityPin); },
+    async postPeersIdentityRevoke<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityRevoke, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityRevoke); },
+    async postPeersIdentityRotate<T>(request: Request<"POST", typeof V1_ROUTES.postPeersIdentityRotate, T>) {
+      return request("POST", V1_ROUTES.postPeersIdentityRotate); },
+    async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
+      return request("GET", V1_ROUTES.getStandaloneCutover); },
     async postTokenEfficiencyApply<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyApply, T>) {
       return request("POST", V1_ROUTES.postTokenEfficiencyApply); },
     async postTokenEfficiencyRollback<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyRollback, T>) {

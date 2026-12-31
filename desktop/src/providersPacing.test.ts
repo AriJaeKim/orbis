@@ -183,12 +183,14 @@ describe("changePacing", () => {
     const prev = demoState();
     const result = await changePacing(prev, "nope", "hold", true);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(UNKNOWN_PROVIDER.message);
+    expect(result.actionError).toBe(`Pacing not changed. ${UNKNOWN_PROVIDER.message}`);
   });
 
   it("calls set_provider_pacing_mode with camelCase providerId when live", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     const reply = rawView();
+    reply.overrides_persisted = true;
+    reply.persisted_modes = { claude: "hold" };
     const row = reply.pacing.find((r: { provider_id: string }) => r.provider_id === "anthropic");
     row.mode = "hold";
     tauriMocks.invoke.mockResolvedValue(reply);
@@ -199,24 +201,102 @@ describe("changePacing", () => {
     expect(result.state?.data?.pacing.find((r) => r.provider_id === "anthropic")).toMatchObject({ mode: "hold", session_override: true });
   });
 
+  it.each([
+    { scenario: "an empty map", persisted_modes: {} },
+    { scenario: "a contradictory alias hold", persisted_modes: { anthropic: "normal", claude: "hold" } },
+  ])("does not confirm a default-matching native row with $scenario", async ({ persisted_modes }) => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockResolvedValue({ ...rawView(), overrides_persisted: true, persisted_modes });
+    const prev = liveState();
+    const result = await changePacing(prev, "anthropic", "normal", false);
+    expect(result.state).toBe(prev);
+    expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+  });
+
+  it("checks a custom provider's persisted mode before sanitizing the native view", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const reply = rawView();
+    reply.overrides_persisted = true;
+    reply.persisted_modes = { "local-lm": "slow" };
+    reply.pacing.find((r: { provider_id: string }) => r.provider_id === "local-lm").mode = "slow";
+    tauriMocks.invoke.mockResolvedValue(reply);
+    const result = await changePacing(liveState(), "local-lm", "slow", false);
+    expect(result.actionError).toBeNull();
+    expect(result.state?.data?.pacing.find(r => r.provider_id === "local-lm")?.mode).toBe("slow");
+    expect(result.state?.data?.persisted_modes).toBeUndefined();
+  });
+
   it("never changes demo data locally inside the window; a live error keeps the previous view", async () => {
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.invoke.mockRejectedValue({ code: "unknown_provider", message: UNKNOWN_PROVIDER.message });
     const prev = liveState();
     const result = await changePacing(prev, "anthropic", "hold", false);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(UNKNOWN_PROVIDER.message);
+    expect(result.actionError).toBe(`Pacing not changed. ${UNKNOWN_PROVIDER.message}`);
   });
 
-  it("rejects a malformed live reply instead of keeping it", async () => {
+  it.each(["absent", "http_disabled", "invalid_endpoint"])("keeps the pre-write refusal reason for %s", async code => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockRejectedValue({ code, message: "The daemon is unavailable." });
+    const prev = liveState();
+    const result = await changePacing(prev, "anthropic", "hold", false);
+    expect(result.state).toBe(prev);
+    expect(result.actionError).toBe("Pacing not changed. The daemon is unavailable.");
+  });
+
+  it("only treats native config_unavailable as a definite refusal on HTTP 503", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    const prev = liveState();
+    const error = {
+      code: "http_error", daemon_code: "config_unavailable", next_action: "check_status",
+      message: "The daemon could not read its configuration, so the setting was not saved.",
+    };
+    tauriMocks.invoke.mockRejectedValueOnce({ ...error, http_status: 503 })
+      .mockRejectedValueOnce({ ...error, http_status: 500 });
+    const refused = await changePacing(prev, "anthropic", "hold", false);
+    expect(refused.actionError).toBe(`Pacing not changed. ${error.message} (config_unavailable)`);
+    const uncertain = await changePacing(prev, "anthropic", "hold", false);
+    expect(uncertain.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+  });
+
+  it("keeps a generic native HTTP 503 without a daemon code unconfirmed", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockRejectedValue({
+      code: "http_error", http_status: 503, next_action: "wait",
+      message: "The daemon harness is busy right now. Wait a moment before trying again.",
+    });
+    const prev = liveState();
+    const result = await changePacing(prev, "anthropic", "hold", false);
+    expect(result.state).toBe(prev);
+    expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+  });
+
+  it.each(["timeout", "unreachable", "malformed_response", "unconfigured"])(
+    "leaves a native pacing change unconfirmed on %s", async (code) => {
+      tauriMocks.isTauri.mockReturnValue(true);
+      tauriMocks.invoke.mockRejectedValue({ code, message: "Unable to confirm the result" });
+      const prev = liveState();
+      const result = await changePacing(prev, "anthropic", "hold", false);
+      expect(result.state).toBe(prev);
+      expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+    },
+  );
+
+  it.each(["malformed", "unverified", "stale", "missing provider"])("does not confirm a %s native readback", async (kind) => {
     tauriMocks.isTauri.mockReturnValue(true);
     const reply = rawView();
-    reply.registry.schema_version = 2;
+    reply.overrides_persisted = true;
+    reply.persisted_modes = { anthropic: "hold" };
+    const row = reply.pacing.find((r: { provider_id: string }) => r.provider_id === "anthropic");
+    row.mode = kind === "stale" ? "normal" : "hold";
+    if (kind === "malformed") reply.registry.schema_version = 2;
+    if (kind === "unverified") reply.effective_verified = false;
+    if (kind === "missing provider") reply.pacing = [];
     tauriMocks.invoke.mockResolvedValue(reply);
     const prev = liveState();
     const result = await changePacing(prev, "anthropic", "hold", false);
     expect(result.state).toBe(prev);
-    expect(result.actionError).toBe(SCHEMA_MISMATCH.message);
+    expect(result.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
   });
 
   it("loads the live view through get_providers_pacing and sanitizes it", async () => {

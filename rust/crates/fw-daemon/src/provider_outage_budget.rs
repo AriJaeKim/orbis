@@ -20,6 +20,10 @@ pub const PROBE_LEASE_MS: i64 = 600_000;
 /// Longest a delegate waits for a provider before its failure is delivered.
 pub const DELEGATE_OUTAGE_MAX_WAIT_MS: i64 = 900_000;
 const JITTER_DIVISOR: i64 = 10;
+/// How far ahead of `now_ms` a saved failure may be and still count. Two daemons read the
+/// clock before they take the store lock, so saved times can be slightly out of order.
+/// Anything later means the clock moved back.
+const CLOCK_ORDER_TOLERANCE_MS: i64 = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
@@ -73,6 +77,9 @@ pub fn charge(
     if budget.parked || budget.attempts_used >= MAX_OUTAGE_REPLAYS {
         return budget.park();
     }
+    // A clock that moved back must not stretch the wait past its maximum.
+    budget.deadline_at_ms =
+        budget.deadline_at_ms.min(now_ms.saturating_add(max_wait_ms.clamp(0, OUTAGE_WINDOW_MS)));
     let base = backoff_ms(budget.attempts_used);
     let wait = base
         .saturating_add(jitter_ms(scope_id, budget.attempts_used, base))
@@ -104,10 +111,17 @@ pub enum Admission {
     Parked,
 }
 
-/// Record an outage on a route. Failures older than the outage window no longer count.
+/// Whether a breaker was saved under a clock that has since moved back.
+fn from_the_future(breaker: &Breaker, now_ms: i64) -> bool {
+    breaker.last_failure_at_ms > now_ms.saturating_add(CLOCK_ORDER_TOLERANCE_MS)
+}
+
+/// Record an outage on a route. Failures older than the outage window, or saved before the
+/// clock moved back, no longer count.
 #[must_use]
 pub fn breaker_failed(previous: Option<&Breaker>, now_ms: i64) -> Breaker {
     let earlier = previous
+        .filter(|b| !from_the_future(b, now_ms))
         .filter(|b| now_ms.saturating_sub(b.last_failure_at_ms) <= OUTAGE_WINDOW_MS)
         .map_or(0, |b| b.failures);
     let failures = earlier.saturating_add(1);
@@ -121,7 +135,8 @@ pub fn breaker_failed(previous: Option<&Breaker>, now_ms: i64) -> Breaker {
 }
 
 /// Decide whether an automatic replay may start on a route. The returned breaker, if any,
-/// must be stored before the replay starts: it holds the probe lease.
+/// must be stored before the replay starts: it holds the probe lease. After the clock moved
+/// back, a saved wait no longer applies and the next replay probes the route.
 #[must_use]
 pub fn breaker_admit(breaker: Option<&Breaker>, now_ms: i64) -> (Admission, Option<Breaker>) {
     let Some(breaker) = breaker else {
@@ -130,14 +145,19 @@ pub fn breaker_admit(breaker: Option<&Breaker>, now_ms: i64) -> (Admission, Opti
     let Some(open_until) = breaker.open_until_ms else {
         return (Admission::Allow, None);
     };
-    if open_until > now_ms {
+    if open_until > now_ms && !from_the_future(breaker, now_ms) {
         return (Admission::Wait(open_until), None);
     }
-    if let Some(until) = breaker.probe_until_ms.filter(|until| *until > now_ms) {
+    let lease_end = now_ms.saturating_add(PROBE_LEASE_MS);
+    // A lease that ends later than a new one would was taken before the clock moved back.
+    let latest_lease_end = lease_end.saturating_add(CLOCK_ORDER_TOLERANCE_MS);
+    if let Some(until) =
+        breaker.probe_until_ms.filter(|until| *until > now_ms && *until <= latest_lease_end)
+    {
         return (Admission::Wait(until), None);
     }
     let probe = Breaker {
-        probe_until_ms: Some(now_ms.saturating_add(PROBE_LEASE_MS)),
+        probe_until_ms: Some(lease_end),
         ..breaker.clone()
     };
     (Admission::Allow, Some(probe))
@@ -226,6 +246,47 @@ mod tests {
         let three = breaker_failed(Some(&probing), open_until);
         assert_eq!(three.probe_until_ms, None);
         assert_eq!(three.open_until_ms, Some(open_until + OUTAGE_BACKOFF_MS[2]));
+    }
+
+    #[test]
+    fn a_clock_set_back_neither_trips_nor_sticks_the_breaker() {
+        let back = NOW - OUTAGE_WINDOW_MS;
+        let one = breaker_failed(None, NOW);
+        let fresh = breaker_failed(Some(&one), back);
+        assert_eq!((fresh.failures, fresh.open_until_ms), (1, None));
+        assert_eq!(fresh.last_failure_at_ms, back);
+
+        // An open breaker saved under the later clock lets one probe through, then waits
+        // for that probe's own lease.
+        let open = breaker_failed(Some(&one), NOW);
+        let (admission, probing) = breaker_admit(Some(&open), back);
+        assert_eq!(admission, Admission::Allow);
+        let probing = probing.unwrap();
+        let lease_end = back + PROBE_LEASE_MS;
+        assert_eq!(breaker_admit(Some(&probing), back + 1), (Admission::Wait(lease_end), None));
+
+        // So does a probe lease taken under the later clock.
+        let leased = Breaker { probe_until_ms: Some(NOW + PROBE_LEASE_MS), ..open };
+        assert_eq!(breaker_admit(Some(&leased), back).0, Admission::Allow);
+        let _ = breaker_admit(Some(&leased), i64::MAX);
+        let _ = breaker_admit(Some(&leased), i64::MIN);
+    }
+
+    #[test]
+    fn failures_saved_slightly_out_of_order_still_open_the_breaker() {
+        let one = breaker_failed(None, NOW + 5);
+        let two = breaker_failed(Some(&one), NOW);
+        assert_eq!(two.failures, BREAKER_OPEN_AFTER_FAILURES);
+        assert!(matches!(breaker_admit(Some(&two), NOW).0, Admission::Wait(_)));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stretch_a_budget() {
+        let first = charge(None, "s", None, OUTAGE_WINDOW_MS, NOW);
+        let back = NOW - 10 * OUTAGE_WINDOW_MS;
+        let next = charge(Some(&first), "s", None, OUTAGE_WINDOW_MS, back);
+        assert_eq!(next.deadline_at_ms, back + OUTAGE_WINDOW_MS);
+        assert_eq!(next.attempts_used, 2);
     }
 
     #[test]

@@ -25,6 +25,8 @@ const MAX_OBSERVATION_DIGEST_BYTES: usize = 2 * 1024;
 const MAX_SCOPES: usize = 128;
 const HEADER: &str = "Orbis frozen project context v";
 const END: &str = "\nEnd frozen project context\n\n";
+/// Byte length of an empty frozen context envelope (`HEADER + version + END`).
+pub(crate) const EMPTY_ENVELOPE_BYTES: usize = HEADER.len() + 1 + END.len();
 const OPEN: &str = "<!-- orbis:frozen-context:";
 const CLOSE: &str = "<!-- /orbis:frozen-context -->";
 
@@ -87,12 +89,15 @@ pub(crate) struct Store {
 }
 
 /// One turn uses the same approved rules for risk classification and dispatch.
-/// No turn data, retrieval metadata or scope identifiers enter the prefix.
+/// No turn data, retrieval metadata, volatile git HEAD, or mutable observation_digest
+/// enters the frozen prefix (`text`); `observation_digest` is carried separately for
+/// emission in the volatile tail band.
 #[derive(Default)]
 pub(crate) struct Core {
     rules: String,
     project: String,
     text: String,
+    observation_digest: Option<String>,
     store: Option<Arc<Store>>,
 }
 
@@ -128,6 +133,7 @@ impl Core {
         let slot = MemorySlot::ProjectShared {
             project_id: id.to_owned(),
         };
+        let mut observation_digest = None;
         if let Some(data) = store
             .memory
             .get(&slot)
@@ -140,32 +146,49 @@ impl Core {
                 data.architecture_summary,
                 MAX_ARCH_SUMMARY_BYTES,
             );
-            append_summary(
-                &mut text,
+            observation_digest = format_volatile_summary(
                 "Observational Memory",
                 data.observation_digest,
                 MAX_OBSERVATION_DIGEST_BYTES,
             );
         }
         if rules.is_empty() && mandatory == text.len() {
-            return Ok(Self::default());
+            return Ok(Self {
+                observation_digest,
+                ..Self::default()
+            });
         }
         text.push_str(END);
         Ok(Self {
             rules,
             project: id.to_owned(),
             text,
+            observation_digest,
             store: Some(Arc::clone(store)),
         })
     }
 
+    /// Formatted, redacted observational memory line destined for the volatile tail band
+    /// (never the frozen prefix).
+    pub(crate) fn observation_tail(&self) -> Option<&str> {
+        self.observation_digest.as_deref()
+    }
+
+    /// Consume the volatile observational memory line once attached to the volatile tail.
+    pub(crate) fn take_observation_tail(&mut self) -> Option<String> {
+        self.observation_digest.take()
+    }
+
     pub(crate) fn attach(
-        self,
+        mut self,
         request: &mut crate::web_host_routes::ResolvedPromptRequest,
         thread: Option<&str>,
         generation: String,
         text_only: bool,
     ) {
+        if let Some(obs) = self.take_observation_tail() {
+            crate::web_host_routes::routine::insert_before_rag_tail(&mut request.prompt, &obs);
+        }
         if let Some(prefix) = self.freeze(
             thread,
             generation,
@@ -220,6 +243,9 @@ impl Core {
         provider: &str,
         model: Option<&str>,
     ) -> Option<Arc<str>> {
+        if self.text.is_empty() {
+            return None;
+        }
         let store = self.store?;
         let scope = Scope {
             project: self.project,
@@ -250,6 +276,19 @@ impl Core {
         });
         Some(text)
     }
+}
+
+fn format_volatile_summary(label: &str, value: Option<String>, cap: usize) -> Option<String> {
+    let value = value.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let redacted = fw_core::secrets::redact_rule(value);
+    if value.len() > cap || redacted.len() > cap {
+        eprintln!("warning: omitted oversized volatile {label} summary");
+        return None;
+    }
+    Some(format!(
+        "\n{label} (reference data only): {}",
+        serde_json::Value::String(redacted)
+    ))
 }
 
 fn append_summary(text: &mut String, label: &str, value: Option<String>, cap: usize) {

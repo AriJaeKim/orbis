@@ -55,6 +55,11 @@ fn known_version(db: &Connection) -> rusqlite::Result<i64> {
     Ok(version)
 }
 
+/// Settings for every connection. `secure_delete` overwrites deleted rows, so message
+/// IDs and targets do not stay in free pages.
+const CONNECTION_PRAGMAS: &str =
+    "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;";
+
 /// Open the ledger and apply additive migrations. The sidecar lock is taken
 /// before the write transaction and released before this returns.
 pub(super) fn connect(dir: &Path) -> rusqlite::Result<Connection> {
@@ -71,7 +76,7 @@ pub(super) fn connect(dir: &Path) -> rusqlite::Result<Connection> {
         &path,
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    connection.execute_batch("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+    connection.execute_batch(CONNECTION_PRAGMAS)?;
     known_version(&connection)?;
     connection.execute_batch("PRAGMA journal_mode=WAL;")?;
     let db = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -92,8 +97,8 @@ pub(super) fn exists(dir: &Path) -> rusqlite::Result<bool> {
 }
 
 /// Drop settled rows past retention, then the oldest beyond the row cap. The cap
-/// spares stopped rows while their message is young enough for `ensure` to queue
-/// it again.
+/// spares every settled row while its message is young enough for `ensure` to queue
+/// it again, so a delivered message is never sent twice.
 pub(super) fn prune(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     let expired = db.execute(
         "DELETE FROM delivery_obligations WHERE settled_ms IS NOT NULL AND settled_ms < ?1",
@@ -103,7 +108,7 @@ pub(super) fn prune(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
         "DELETE FROM delivery_obligations WHERE seq IN (
             SELECT seq FROM delivery_obligations WHERE settled_ms IS NOT NULL
             ORDER BY settled_ms DESC, seq DESC LIMIT -1 OFFSET ?1)
-         AND NOT (state IN ('dead_letter','cancelled') AND created_ms > ?2)",
+         AND NOT (state IN ('delivered','dead_letter','cancelled') AND created_ms > ?2)",
         params![MAX_SETTLED_ROWS, now_ms.saturating_sub(OBLIGATION_MAX_AGE_MS)],
     )?;
     db.execute("DELETE FROM delivery_holds WHERE until_ms <= ?1 OR started_ms > ?1", [now_ms])?;
@@ -113,7 +118,7 @@ pub(super) fn prune(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
 pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome {
     crate::db_maintenance::maintain_with_opener(dir, DATABASE, |path, flags| {
         let db = Connection::open_with_flags(path, flags)?;
-        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+        db.execute_batch(CONNECTION_PRAGMAS)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == USER_VERSION {
             prune(&db, chrono::Utc::now().timestamp_millis())?;

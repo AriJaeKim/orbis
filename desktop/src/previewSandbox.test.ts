@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { html as dashboardHtml } from "./webDashboardFixture";
+import tauriConfig from "../src-tauri/tauri.conf.json";
+import { buildPreviewSrcdoc, previewDocument, PREVIEW_CSP, PREVIEW_LINK_SCRIPT, PREVIEW_SANDBOX } from "./previewSandbox";
 
 // Behavioral containment tests for the shipping inline HTML preview sandbox in web/index.html.
 type Sandbox = {
@@ -131,5 +133,111 @@ describe("loadSandboxedVisual", () => {
     await sandbox.loadSandboxedVisual(card);
     expect(iframe.srcdoc).toBe(sandbox.buildSandboxedSrcdoc(raw));
     expectLockedDown(parse(iframe.srcdoc));
+  });
+});
+
+describe("desktop preview policy", () => {
+  it("allows only data: and blob: media and forbids network and nesting", () => {
+    const doc = parse(buildPreviewSrcdoc('<script>fetch("https://evil.example/x")</script>'));
+    const policy = directives(doc);
+    expect(policy.get("img-src")).toBe("data: blob:");
+    expect(policy.get("media-src")).toBe("data: blob:");
+    expect(policy.get("font-src")).toBe("data:");
+    for (const name of REQUIRED_NONE) expect(policy.get(name), name).toBe("'none'");
+    expect(PREVIEW_SANDBOX).toBe("allow-scripts");
+  });
+
+  it("drops author policies, refresh redirects and base tags", () => {
+    const out = buildPreviewSrcdoc(
+      `<html><head><base href="https://evil.example/"><meta HTTP-EQUIV="content-security-policy" content="${ATTACKER_CSP}">`
+      + '<meta http-equiv="refresh" content="0;url=https://evil.example/"></head><body><p>hi</p></body></html>');
+    expect(out).not.toContain("evil.example");
+    const doc = parse(out);
+    expect(doc.head.firstElementChild?.getAttribute("content")).toBe(PREVIEW_CSP);
+    expect(doc.body.textContent).toBe("hi");
+  });
+
+  it("refuses oversized documents", () => {
+    expect(() => buildPreviewSrcdoc("x".repeat(2 * 1024 * 1024 + 1))).toThrow("too large");
+  });
+});
+
+it("strips the preview marker and wraps only bare fragments", () => {
+  expect(previewDocument("<!-- orbis_html_preview -->\n<p>x</p>"))
+    .toBe('<!doctype html><html><head><meta charset="utf-8"></head><body><p>x</p></body></html>');
+  expect(previewDocument("\uFEFF<!DOCTYPE html><html></html>")).toBe("<!DOCTYPE html><html></html>");
+  expect(previewDocument("just words")).toBe("just words");
+});
+
+describe("preview link script", () => {
+  const run = (page: Document, parent: unknown, scrollTo: unknown = () => {}) =>
+    new Function("addEventListener", "parent", "document", "scrollTo", PREVIEW_LINK_SCRIPT)(
+      page.addEventListener.bind(page), parent, page, scrollTo);
+
+  it("is the one inline script the desktop policy allows, by hash", async () => {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(PREVIEW_LINK_SCRIPT));
+    const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+    const scripts = tauriConfig.app.security.csp.split(";").find(part => part.trim().startsWith("script-src "));
+    expect(scripts!.trim()).toBe(`script-src 'self' 'sha256-${hash}'`);
+  });
+
+  it("follows the policy and precedes author content", () => {
+    const doc = parse(buildPreviewSrcdoc("<html><head><script>mine()</script></head><body></body></html>"));
+    const [policy, script] = doc.head.children;
+    expect(policy.matches(CSP_SELECTOR)).toBe(true);
+    expect(script.textContent).toBe(PREVIEW_LINK_SCRIPT);
+  });
+
+  it("reports http(s) links only, and stops every other navigation", () => {
+    const sent: unknown[] = [];
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = `<a href="https://a.test/x"><b>1</b></a><a href="HTTP://b.test">2</a>
+      <a href="javascript:alert(1)">3</a><a href="file:///C:/a">4</a><a href="/rel">5</a><a href="#here">6</a><i>7</i>`;
+    run(page, { postMessage: (...args: unknown[]) => sent.push(args) });
+    const allowed = [...page.querySelectorAll("b, a:not(:first-child), i")].map(node =>
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+    expect(sent).toEqual([
+      [{ type: "orbis-preview-link", href: "https://a.test/x" }, "*"],
+      [{ type: "orbis-preview-link", href: "HTTP://b.test" }, "*"],
+    ]);
+    // Only the plain text keeps its default action.
+    expect(allowed).toEqual([false, false, false, false, false, false, true]);
+  });
+
+  it("keeps fragments local and prefers an explicit top target to scrolling to the start", () => {
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = '<a href="#"></a><a href=" #TOP "></a><a href="#missing"></a><a href="#top"></a>'
+      + '<a href="https://"></a><h2 id="top"></h2>';
+    const target = page.getElementById("top")!;
+    target.scrollIntoView = vi.fn();
+    const postMessage = vi.fn();
+    const scrollTo = vi.fn();
+    run(page, { postMessage }, scrollTo);
+    for (const link of page.querySelectorAll("a")) {
+      expect(link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))).toBe(false);
+    }
+    expect(scrollTo.mock.calls).toEqual([[0, 0], [0, 0]]);
+    expect(target.scrollIntoView).toHaveBeenCalledOnce();
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("scrolls to an in-page target instead of navigating", () => {
+    const page = document.implementation.createHTMLDocument();
+    page.body.innerHTML = `<a href="#section">1</a><a href="#old">2</a><a href="#a%20b">3</a><a href="#100%">4</a>
+      <a href="#gone">5</a><a href=" # ">6</a><svg><a xlink:href="#section"><text>7</text></a></svg><a>8</a>
+      <h2 id="section"></h2><a name="old"></a><p id="a b"></p><p id="100%"></p>`;
+    const seen: string[] = [];
+    for (const node of page.querySelectorAll<HTMLElement>("[id], [name]")) {
+      node.scrollIntoView = () => { seen.push(node.id || node.getAttribute("name")!); };
+    }
+    const postMessage = vi.fn();
+    const scrollTo = vi.fn();
+    run(page, { postMessage }, scrollTo);
+    const allowed = [...page.querySelectorAll("a:not([name])")].map(node =>
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+    expect(allowed).toEqual([false, false, false, false, false, false, false, true]);
+    expect(seen).toEqual(["section", "old", "a b", "100%", "section"]);
+    expect(scrollTo.mock.calls).toEqual([[0, 0]]);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 });

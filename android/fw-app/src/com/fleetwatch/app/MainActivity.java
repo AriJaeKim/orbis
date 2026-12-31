@@ -27,6 +27,7 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -58,6 +59,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.fleetwatch.app.ConnectionStateDecider.Transport;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -72,6 +75,7 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -161,7 +165,6 @@ public final class MainActivity extends Activity {
     private View progress;
     private long lastBackMs = -1;
     private ConnectivityManager connectivity;
-    private boolean certificateFailure;
     private TextView errorDetail;
     private TextView errorAction;
     private TextView switchBack;
@@ -412,7 +415,7 @@ public final class MainActivity extends Activity {
                     "No file picker available on this device",
                     Toast.LENGTH_SHORT
                 ).show();
-                return false;
+                return true; // We already cancelled the callback. WebView must not cancel it again.
             }
         });
         WebShellClient webShell = new WebShellClient(this);
@@ -432,7 +435,8 @@ public final class MainActivity extends Activity {
                             "text/plain",
                             "utf-8",
                             HttpURLConnection.HTTP_FORBIDDEN,
-                            "Forbidden",
+                            allowed && cleartextBlocked && request.isForMainFrame()
+                                    ? connectionState.vpnBlockedReason : "Forbidden",
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
@@ -467,10 +471,11 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(v, url, favicon);
+                long id = connectionState.onNavigationStarted(savedUrl(MainActivity.this), url);
+                if (id < 0) return;
                 clearPendingAudioPermissionRequest();
-                currentNavigationUrl = url != null ? url : "";
-                currentNavigationId = connectionState.onNavigationStarted();
-                certificateFailure = false;
+                currentNavigationUrl = url;
+                currentNavigationId = id;
                 lastBackMs = -1;
                 progress.animate().cancel();
                 progress.setScaleX(PROGRESS_START_FRACTION);
@@ -481,13 +486,18 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                String server = savedUrl(MainActivity.this);
+                if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return;
                 progress.setScaleX(1f);
                 progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
                         .withEndAction(() -> progress.setVisibility(View.GONE)).start();
-                String server = savedUrl(MainActivity.this);
                 ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
                         currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
                         !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
+                if (page.transportFailure != null) {
+                    renderOfflineError(server, page.transportFailure, null, "");
+                    return;
+                }
                 if (page.injectPhoneSettings) {
                     v.evaluateJavascript(PhoneSettingsBridge.script(
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
@@ -505,13 +515,8 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    if (certificateFailure) return;
-                    if (error != null && ConnectionStateDecider.transportFailure(error.getErrorCode())
-                            && ApkUpdateVerifier.isSameOrigin(
-                                    savedUrl(MainActivity.this), request.getUrl().toString())) {
-                        probeServers(false, false);
-                    }
-                    showOfflineError(error != null ? error.getErrorCode() : 0, false,
+                    int code = error != null ? error.getErrorCode() : 0;
+                    showOfflineError(code, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
             }
@@ -520,24 +525,24 @@ public final class MainActivity extends Activity {
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
                 int status = response.getStatusCode();
-                if (status >= 500 && ApkUpdateVerifier.isSameOrigin(
-                        savedUrl(MainActivity.this), request.getUrl().toString())) probeServers(false, false);
-                if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
-                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
-                            request.getUrl(), "HTTP " + status);
-                }
+                if (status < HttpURLConnection.HTTP_BAD_REQUEST) return;
+                String server = savedUrl(MainActivity.this);
+                String url = request.getUrl().toString();
+                ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
+                        currentNavigationId, server, url, status, response.getReasonPhrase());
+                if (error == null) return;
+                renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
+                if (status >= 500) probeServers(false, false);
             }
 
             @Override
             public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
                 handler.cancel();
                 String failingUrl = error != null ? error.getUrl() : null;
-                if (failingUrl != null && !ApkUpdateVerifier.isSameOrigin(savedUrl(MainActivity.this), failingUrl)) {
-                    return;
+                if (failingUrl != null) {
+                    showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE,
+                            true, Uri.parse(failingUrl), "");
                 }
-                certificateFailure = true;
-                connectionState.cancelProbe();
-                showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
     }
@@ -1023,12 +1028,10 @@ public final class MainActivity extends Activity {
     }
 
     private void reloadPage() {
+        connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            if (webView != null) {
-                webView.stopLoading();
-            }
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         String current = webView != null ? webView.getUrl() : null;
@@ -1287,15 +1290,23 @@ public final class MainActivity extends Activity {
         return overlay;
     }
 
-    private void showOfflineError(int code, boolean tlsFailure) {
-        showOfflineError(code, tlsFailure, null, "");
+    private void showVpnError(String server) {
+        if (webView != null) webView.stopLoading();
+        ConnectionStateDecider.Decision error = connectionState.onVpnLost(currentNavigationId, server);
+        if (error != null) renderOfflineError(server, error, null, "");
     }
 
     private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
-        ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
-                !url.isEmpty(), code, tlsFailure, url);
-        connectionState.onMainFrameFailure(currentNavigationId, decision.action);
+        ConnectionStateDecider.Decision decision = connectionState.onMainFrameError(
+                currentNavigationId, url, failed == null ? null : failed.toString(), code, tlsFailure);
+        if (decision == null) return;
+        renderOfflineError(url, decision, failed, summary);
+        if (decision.retryTransport) probeServers(false, false);
+    }
+
+    private void renderOfflineError(String url, ConnectionStateDecider.Decision decision,
+                                    Uri failed, CharSequence summary) {
         progress.animate().cancel();
         progress.setVisibility(View.GONE);
         if (webView != null) webView.setVisibility(View.INVISIBLE);
@@ -1415,8 +1426,8 @@ public final class MainActivity extends Activity {
         return !isCleartextUrl(url) || hasActiveVpnTransport(this);
     }
 
-    private boolean healthy(String url) throws IOException {
-        if (!transportAllowed(url)) return false;
+    private int healthStatus(String url) throws IOException {
+        if (!transportAllowed(url)) throw new IOException("VPN unavailable");
         URL endpoint = URI.create(url).resolve("/v1/health").toURL();
         HttpURLConnection request = (HttpURLConnection) endpoint.openConnection();
         try {
@@ -1424,81 +1435,57 @@ public final class MainActivity extends Activity {
             request.setConnectTimeout(HEALTH_TIMEOUT_MS);
             request.setReadTimeout(HEALTH_TIMEOUT_MS);
             request.setUseCaches(false);
-            int code = request.getResponseCode();
-            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
-                throw new SecurityException("Health check requires authorization");
-            }
-            return code == HttpURLConnection.HTTP_OK;
+            return request.getResponseCode();
         } finally {
             request.disconnect();
         }
     }
 
-    private boolean reachablePeer(String url) {
-        try {
-            return healthy(url);
-        } catch (IOException | RuntimeException unavailable) {
-            return false;
-        }
-    }
-
     private void probeServers(boolean switchBack, boolean disconnected) {
+        if (isDestroyed() || isFinishing()) return;
         ServerHistory history = serverHistory();
         String primary = primaryServer();
-        if (history.current.isEmpty() || isDestroyed() || isFinishing()
-                || (switchBack ? primary.isEmpty() : certificateFailure || history.recent.isEmpty())) return;
-        if (!switchBack) {
-            history.recent.removeIf(url -> !connectionState.canFailOverTo(url));
-            if (history.recent.isEmpty()) return;
-        }
-        if (switchBack || disconnected) connectionState.cancelProbe();
-        long generation = connectionState.beginProbe();
-        if (generation < 0) return;
+        ConnectionStateDecider.Probe probe = connectionState.beginProbe(
+                history, switchBack ? primary : null, disconnected);
+        if (probe == null) return;
         healthWorker.execute(() -> {
-            if (!connectionState.isCurrentProbe(generation)) return;
-            String target = "";
-            if (switchBack) {
-                if (reachablePeer(primary)) target = primary;
-            } else if (disconnected || primaryOffline(history.current)) {
-                target = history.firstHealthy(url ->
-                        connectionState.isCurrentProbe(generation) && reachablePeer(url));
-            }
-            String selected = target;
+            probe.check(this::healthStatus);
             runOnUiThread(() -> {
-                if (!connectionState.finishProbe(generation) || isFinishing() || isDestroyed()
-                        || !history.current.equals(savedUrl(this))) return;
-                if (selected.isEmpty() || !transportAllowed(selected)) {
-                    if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
-                    return;
+                if (isFinishing() || isDestroyed()) return;
+                switch (probe.finish(savedUrl(this), this::transportAllowed)) {
+                    case SWITCH:
+                        String original = primary.isEmpty() ? history.current : primary;
+                        String selected = probe.selected();
+                        persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
+                        loadSavedUrl();
+                        break;
+                    case RETRY_CURRENT:
+                        loadSavedUrl();
+                        break;
+                    case UNAVAILABLE:
+                        if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
+                        break;
+                    case IGNORE:
+                        break;
                 }
-                if (!switchBack) connectionState.recordFailover(history.current);
-                String original = primary.isEmpty() ? history.current : primary;
-                persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
-                loadSavedUrl();
             });
         });
     }
 
-    private boolean primaryOffline(String server) {
-        try {
-            return !healthy(server);
-        } catch (javax.net.ssl.SSLException | RuntimeException unsafe) {
-            return false;
-        } catch (IOException offline) {
-            return true;
-        }
-    }
-
     private void loadSavedUrl() {
-        connectionState.cancelProbe();
+        connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
-            showOfflineError(0, false);
+            if (webView != null) webView.stopLoading();
+            ConnectionStateDecider.Decision setup = ConnectionStateDecider.decide(false, 0, false, saved);
+            if (connectionState.onMainFrameFailure(currentNavigationId, setup)) {
+                renderOfflineError(saved, setup, null, "");
+            }
             showUrlDialog();
             return;
         }
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
@@ -1625,77 +1612,100 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    // The default network includes the app's VPN. Only retry a failed load, never a live session.
-    private final class ReconnectCallback extends ConnectivityManager.NetworkCallback {
-        private Network lastNetwork;
-        private boolean validated;
+    // VPN routes can arrive after capabilities, or change without replacing the default network.
+    private final class ReconnectCallback extends ConnectivityManager.NetworkCallback implements Runnable {
+        @Override public void onAvailable(Network network) { refresh(); }
+        @Override public void onLost(Network network) { refresh(); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { refresh(); }
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) { refresh(); }
 
-        @Override
-        public void onLost(Network network) {
-            if (network.equals(lastNetwork)) lastNetwork = null;
+        private void refresh() {
+            // Sample outside the callback, after queued events from the departing network.
+            healthHandler.removeCallbacks(this);
+            healthHandler.post(this);
         }
 
-        @Override
-        public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-            boolean ready = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-            boolean restored = !network.equals(lastNetwork) || (ready && !validated);
-            lastNetwork = network;
-            validated = ready;
-            if (this != networkCallback || !restored || isFinishing() || isDestroyed()) return;
-            if (connectionState.takeNetworkRetry(!isCleartextUrl(savedUrl(MainActivity.this))
-                    || hasActiveVpnTransport(MainActivity.this))) {
+        @Override public void run() {
+            if ((this != networkCallback && this != vpnCallback) || isFinishing() || isDestroyed()) return;
+            Network active;
+            NetworkCapabilities caps;
+            try {
+                active = connectivity.getActiveNetwork();
+                caps = active == null ? null : connectivity.getNetworkCapabilities(active);
+            } catch (RuntimeException unavailable) {
+                return; // The foreground health check can still recover.
+            }
+            EnumSet<Transport> transports = EnumSet.noneOf(Transport.class);
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transports.add(Transport.VPN);
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) transports.add(Transport.WIFI);
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transports.add(Transport.CELLULAR);
+            }
+            if (hasActiveVpnTransport(MainActivity.this)) transports.add(Transport.TAILSCALE);
+            if (connectionState.onNetworkChanged(active == null ? 0 : active.getNetworkHandle(),
+                    transports, caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    isCleartextUrl(savedUrl(MainActivity.this)))) {
                 loadSavedUrl();
             }
         }
     }
 
     private ReconnectCallback networkCallback;
+    private ReconnectCallback vpnCallback;
 
     @Override
     protected void onStart() {
         super.onStart();
         if (webView != null) webView.onResume();
-        connectivity = getSystemService(ConnectivityManager.class);
-        if (connectivity != null) {
-            try {
-                networkCallback = new ReconnectCallback();
-                connectivity.registerDefaultNetworkCallback(networkCallback, new Handler(Looper.getMainLooper()));
-            } catch (RuntimeException unavailable) {
-                connectivity = null; // Manual retry remains available if callback registration is denied.
-            }
-        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        connectionState.setForeground(true);
         healthHandler.post(healthTick);
         updatePictureInPictureParams();
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity == null) return;
+        try {
+            networkCallback = new ReconnectCallback();
+            connectivity.registerDefaultNetworkCallback(networkCallback, healthHandler);
+        } catch (RuntimeException unavailable) {
+            networkCallback = null;
+        }
+        try {
+            vpnCallback = new ReconnectCallback();
+            NetworkRequest vpn = new NetworkRequest.Builder()
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build();
+            connectivity.registerNetworkCallback(vpn, vpnCallback, healthHandler);
+        } catch (RuntimeException unavailable) {
+            vpnCallback = null;
+        }
     }
 
     @Override
     protected void onPause() {
         lastBackMs = -1;
         healthHandler.removeCallbacks(healthTick);
-        connectionState.cancelProbe();
+        connectionState.setForeground(false);
+        if (networkCallback != null) connectivity.unregisterNetworkCallback(networkCallback);
+        if (vpnCallback != null) connectivity.unregisterNetworkCallback(vpnCallback);
+        networkCallback = vpnCallback = null;
+        connectivity = null;
         super.onPause();
     }
 
     @Override
     protected void onStop() {
         if (webView != null) webView.onPause();
-        if (connectivity != null) {
-            connectivity.unregisterNetworkCallback(networkCallback);
-            networkCallback = null;
-            connectivity = null;
-        }
         COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        connectionState.cancelProbe();
+        connectionState.setForeground(false);
         healthHandler.removeCallbacks(healthTick);
         healthWorker.shutdownNow();
         clearPendingAudioPermissionRequest();

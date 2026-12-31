@@ -27,7 +27,15 @@
     const pinned = listEl.querySelectorAll('[data-chat-pinned="1"]');
     const lastPinned = pinned.length ? pinned[pinned.length - 1] : null;
     const anchorCandidate = lastPinned ? (lastPinned.closest?.(".fw-chats-thread-wrap") || lastPinned) : null;
-    const anchor = anchorCandidate && anchorCandidate.parentNode === listEl ? anchorCandidate : null;
+    let anchor = anchorCandidate && anchorCandidate.parentNode === listEl ? anchorCandidate : null;
+    // The local bridge belongs under this computer, even when a peer has pinned rows.
+    const local = listEl.querySelector("[data-chat-local]");
+    if (local) {
+      anchor = local;
+      for (let row = local.nextElementSibling; row && !row.hasAttribute("data-chat-computer"); row = row.nextElementSibling) {
+        if (row.matches('[data-chat-pinned="1"]') || row.querySelector('[data-chat-pinned="1"]')) anchor = row;
+      }
+    }
     const placeRows = (nodes) => {
       if (!nodes.length) return;
       if (!anchor) { listEl.prepend(...nodes); return; }

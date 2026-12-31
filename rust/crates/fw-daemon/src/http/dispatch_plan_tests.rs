@@ -17,27 +17,27 @@ fn dispatch_eval_worker_plan_matches_complexity_and_filters_held_or_author_fallb
     for (task, model, effort) in [
         (
             json!({"task_kind":"mechanical","risk_level":"low"}),
-            "gemini-helium",
+            "gemini-4-hydrogen",
             "low",
         ),
         (
             json!({"task_kind":"implementation","risk_level":"medium"}),
-            "gemini-4-neon",
-            "medium",
+            "gemini-helium",
+            "high",
         ),
         (
             json!({"task_kind":"review","risk_level":"medium"}),
-            "gemini-4-neon",
-            "medium",
+            "gemini-helium",
+            "high",
         ),
         (
             json!({"task_kind":"implementation","risk_level":"medium","scope_size":"large"}),
-            "gemini-4-neon",
+            "gemini-helium",
             "high",
         ),
         (
             json!({"task_kind":"fix","risk_level":"high"}),
-            "gemini-4-neon",
+            "gemini-helium",
             "high",
         ),
     ] {
@@ -194,7 +194,7 @@ fn dispatch_eval_preview_and_auto_delegate_use_the_same_path_and_author_constrai
     let mut task = json!({"task_kind":"blind_review", "risk_level":"medium",
         "author_provider":"gemini","reviewer_family":"codex","prompt":"Review the change","touched_paths":["src/reader.rs"]});
     let preview = body(&request("/v1/dispatch/evaluate", &task));
-    assert_eq!(preview["model_id"], "gpt-6.2-sol");
+    assert_eq!(preview["model_id"], "gpt-6.3-astra");
     let delegate = |task: &Value| {
         let mut input = task.clone();
         input["parent_thread_id"] = json!("parent");
@@ -526,6 +526,21 @@ fn delegate_placement_always_toggle_changes_real_prompt_dispatch_and_honors_off(
 
 #[test]
 fn dispatch_eval_recommends_the_exact_text_endpoint_that_delegates_can_launch() {
+    check_text_endpoints(None);
+}
+
+#[test]
+fn dispatch_evaluate_cloud_offload_preserves_text_only_preview_and_launch() {
+    let mut rules = crate::auto_task_routing::default_rules();
+    rules.push(serde_json::from_value(json!({
+        "name":"Summary","id":"summary","enabled":true,"priority":10,
+        "task_match":"summarize","primary":"claude-opus-5-6","fallbacks":[],
+        "offload":"gemini-4-neon"
+    })).unwrap());
+    check_text_endpoints(Some(rules));
+}
+
+fn check_text_endpoints(rules: Option<Vec<crate::auto_task_routing::AutoRoutingRule>>) {
     let (root, mut svc, stub) = session_harness();
     let policy = AutoPolicyStore::new(&root);
     let toggles = ToggleStore::new(&root);
@@ -533,6 +548,7 @@ fn dispatch_eval_recommends_the_exact_text_endpoint_that_delegates_can_launch() 
         .apply_patch(
             &crate::toggles::TogglePatch {
                 prefer_local_colab_mesh_delegates: Some(true),
+                auto_routing_rules: rules,
                 ..Default::default()
             },
             at(NOW).timestamp_millis(),

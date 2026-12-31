@@ -1,21 +1,26 @@
 //! Read-only SQLite scanner for T3 threads with queued `freshContext=true` restores.
 use super::{CandidateTurn, WatchdogConfig, elapsed_secs};
-use crate::t3_chat::{active_question, sendable, valid};
-use chrono::DateTime;
+use crate::t3_chat::{parse_json_timestamp_ms, parse_sql_timestamp_ms, sendable, valid};
+use crate::t3_pending::{Interaction, interaction};
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
 const MAX_CANDIDATE_THREADS_PER_TICK: usize = 32;
 const MAX_QUEUED_ROWS_PER_SCAN: i64 = 256;
+const ACTIVITY_WINDOW_ROWS: i64 = 16;
 const MAX_CHECKPOINT_ID_BYTES: usize = 256;
-/// Minimum accepted integer epoch-millisecond timestamp (`1e11` ms, ~1973-03-03).
-/// Rejects smaller integers (such as Unix seconds) fail-closed so seconds are
-/// never misread as milliseconds.
-const MIN_EPOCH_MS: i64 = 100_000_000_000;
 
-pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<CandidateTurn> {
-    let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json \
+// Keep the full sort key between ticks. An offset would skip restores when
+// earlier rows finish, and a timestamp alone would skip ties.
+pub(super) type Cursor = Option<(SqlValue, i64, String)>;
+
+pub(super) fn collect_candidates(
+    db: &Connection,
+    daemon_dir: &Path,
+    cursor: &mut Cursor,
+) -> Vec<CandidateTurn> {
+    let sql = "SELECT r.thread_id, r.run_id, r.requested_at, r.payload_json, r.ordinal \
          FROM orchestration_v2_projection_runs r \
          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
          JOIN projection_projects p ON p.project_id = t.project_id \
@@ -24,27 +29,41 @@ pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<Cand
            AND json_extract(r.payload_json, '$.freshContext') = 1 \
            AND t.archived_at IS NULL AND t.deleted_at IS NULL \
            AND p.archived_at IS NULL AND p.deleted_at IS NULL \
-         ORDER BY r.requested_at ASC, r.ordinal ASC \
-         LIMIT ?1";
+           AND (NOT ?1 OR r.requested_at > ?2 OR (?2 IS NULL AND r.requested_at IS NOT NULL) \
+                OR (r.requested_at IS ?2 AND (r.ordinal, r.run_id) > (?3, ?4))) \
+         ORDER BY r.requested_at, r.ordinal, r.run_id \
+         LIMIT ?5";
     let Ok(mut stmt) = db.prepare(sql) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([MAX_QUEUED_ROWS_PER_SCAN], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(3)?,
-        ))
-    }) else {
+    let has_cursor = cursor.is_some();
+    let (at, ordinal, id) = cursor.take().unwrap_or((SqlValue::Null, 0, String::new()));
+    let args = rusqlite::params![has_cursor, at, ordinal, id, MAX_QUEUED_ROWS_PER_SCAN + 1];
+    let Ok(mut rows) = stmt.query(args) else {
         return Vec::new();
     };
     let mut seen_threads = HashSet::new();
     let mut candidates = Vec::new();
-    for row in rows.flatten() {
-        let (thread_id, queued_run_id, payload_raw) = row;
-        if candidates.len() >= MAX_CANDIDATE_THREADS_PER_TICK {
+    let mut last = None;
+    let mut scanned = 0;
+    while let Ok(Some(row)) = rows.next() {
+        // The lookahead row belongs to the next page. On exhaustion wrap
+        // to the oldest queued restore, including previously busy threads.
+        if scanned == MAX_QUEUED_ROWS_PER_SCAN || candidates.len() == MAX_CANDIDATE_THREADS_PER_TICK {
+            *cursor = last;
             break;
         }
+        scanned += 1;
+        let (Ok(at), Ok(ordinal), Ok(queued_run_id)) =
+            (row.get(2), row.get(4), row.get::<_, String>(1))
+        else {
+            continue;
+        };
+        last = Some((at, ordinal, queued_run_id.clone()));
+        let (Ok(thread_id), Ok(payload_raw)) = (row.get::<_, String>(0), row.get::<_, String>(3))
+        else {
+            continue;
+        };
         let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
             continue;
         };
@@ -57,7 +76,7 @@ pub(super) fn collect_candidates(db: &Connection, daemon_dir: &Path) -> Vec<Cand
         if !sendable(daemon_dir, &thread_id) {
             continue;
         }
-        if !matches!(active_question(db, &thread_id), Ok(false)) {
+        if !matches!(interaction(db, &thread_id), Ok(Interaction::None)) {
             continue;
         }
         let Some((active_run_id, active_started_at_ms)) = find_active_run(db, &thread_id) else {
@@ -106,7 +125,7 @@ pub(super) fn verify_candidate_still_stuck(
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(false);
-    if !thread_active || !matches!(active_question(db, thread_id), Ok(false)) {
+    if !thread_active || !matches!(interaction(db, thread_id), Ok(Interaction::None)) {
         return false;
     }
     let queued_still_waiting = db
@@ -126,28 +145,12 @@ pub(super) fn verify_candidate_still_stuck(
     if !queued_still_waiting {
         return false;
     }
-    let Some(active_payload_raw) = db
-        .query_row(
-            "SELECT payload_json \
-             FROM orchestration_v2_projection_runs \
-             WHERE run_id = ?1 AND thread_id = ?2 \
-               AND completed_at IS NULL \
-               AND status IN ('running', 'starting', 'preparing')",
-            [active_run_id, thread_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    else {
+    let Some((current_id, active_started_at_ms)) = find_active_run(db, thread_id) else {
         return false;
     };
-    let Ok(active_payload) = serde_json::from_str::<Value>(&active_payload_raw) else {
+    if current_id != active_run_id {
         return false;
-    };
-    let Some(active_started_at_ms) = parse_active_started_at_ms(&active_payload) else {
-        return false;
-    };
+    }
     if elapsed_secs(now_ms, active_started_at_ms) < config.stuck_turn_age_secs {
         return false;
     }
@@ -169,7 +172,7 @@ fn find_active_run(db: &Connection, thread_id: &str) -> Option<(String, i64)> {
              FROM orchestration_v2_projection_runs \
              WHERE thread_id = ?1 AND completed_at IS NULL \
                AND status IN ('running', 'starting', 'preparing') \
-             ORDER BY ordinal ASC LIMIT 1",
+             ORDER BY ordinal DESC, run_id DESC LIMIT 1",
             [thread_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -286,13 +289,17 @@ fn latest_activity_ms(
 ) -> rusqlite::Result<i64> {
     let mut latest = started_at_ms;
     // Fail closed if `orchestration_v2_projection_turn_items` cannot be read.
+    // A low-ordinal tool can finish after newer items. Check both bounded
+    // windows, preserving payload timestamps from the newest ordinals.
     let mut item_stmt = db.prepare(
-        "SELECT updated_at, payload_json \
-         FROM orchestration_v2_projection_turn_items \
-         WHERE run_id = ?1 \
-         ORDER BY ordinal DESC LIMIT 16",
+        "SELECT * FROM (SELECT updated_at, payload_json \
+             FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
+             ORDER BY ordinal DESC LIMIT ?2) \
+         UNION ALL SELECT * FROM (SELECT updated_at, payload_json \
+             FROM orchestration_v2_projection_turn_items WHERE run_id = ?1 \
+             ORDER BY updated_at DESC, ordinal DESC LIMIT ?2)",
     )?;
-    let item_rows = item_stmt.query_map([active_run_id], |row| {
+    let item_rows = item_stmt.query_map(rusqlite::params![active_run_id, ACTIVITY_WINDOW_ROWS], |row| {
         Ok((row.get::<_, SqlValue>(0)?, row.get::<_, Option<String>>(1)?))
     })?;
     for row in item_rows {
@@ -357,43 +364,139 @@ fn extract_checkpoint_id(payload: &Value) -> Option<String> {
     .map(str::to_owned)
 }
 
-fn parse_json_timestamp_ms(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        return epoch_ms(n);
-    }
-    parse_str_timestamp_ms(val.as_str()?.trim())
-}
-
-fn parse_sql_timestamp_ms(val: &SqlValue) -> Option<i64> {
-    match val {
-        SqlValue::Integer(n) => epoch_ms(*n),
-        SqlValue::Text(s) => parse_str_timestamp_ms(s.trim()),
-        _ => None,
-    }
-}
-
-fn parse_str_timestamp_ms(raw: &str) -> Option<i64> {
-    if raw.is_empty() {
-        return None;
-    }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.timestamp_millis())
-        .or_else(|| raw.parse::<i64>().ok().and_then(epoch_ms))
-}
-
-fn epoch_ms(n: i64) -> Option<i64> {
-    (n >= MIN_EPOCH_MS).then_some(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::t3_chat::MIN_EPOCH_MS;
     use crate::t3_chat::stuck_turn_watchdog::{
-        MS_PER_SEC, run_pass_with,
+        MS_PER_SEC, run_page_with, run_pass_with,
         tests::{BASE_NOW_SECS, Fixture, THREAD_ID, iso, ok_receipt},
     };
     use serde_json::json;
+
+    #[test]
+    fn queued_restores_progress_past_both_caps_and_wrap_on_tied_timestamps() {
+        let fix = Fixture::new("paged-restores");
+        let db = fix.db();
+        let dir = fix._daemon_dir.path();
+        // The first page has no active runs. The next page fills the candidate
+        // budget. All requests start with the same timestamp and ordinal.
+        let count = MAX_QUEUED_ROWS_PER_SCAN + MAX_CANDIDATE_THREADS_PER_TICK as i64 + 1;
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?1)
+             INSERT INTO orchestration_v2_projection_threads
+             SELECT printf('mcp:launch:page-%03d', n), 'proj-1', 'Page', NULL, NULL, '{}' FROM seq",
+            [count],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT 'queued-' || thread_id, thread_id, 2, 'codex', 'codex', 'queued', ?1, NULL, ?2
+             FROM orchestration_v2_projection_threads WHERE thread_id LIKE 'mcp:launch:page-%'",
+            [iso(BASE_NOW_SECS - 1200), json!({"freshContext": true}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT 'active-' || thread_id, thread_id, 1, 'codex', 'codex', 'running', ?1, NULL, ?2
+             FROM orchestration_v2_projection_threads
+             WHERE thread_id LIKE 'mcp:launch:page-%' AND thread_id > ?3",
+            [iso(BASE_NOW_SECS - 2400), json!({"startedAt": iso(BASE_NOW_SECS - 2400)}).to_string(),
+             format!("mcp:launch:page-{MAX_QUEUED_ROWS_PER_SCAN:03}")],
+        ).unwrap();
+        // SQLite puts NULL timestamps first. Both page boundaries fall
+        // within that tie, with one non-null timestamp on the last page.
+        db.execute(
+            "UPDATE orchestration_v2_projection_runs SET requested_at = NULL
+             WHERE status = 'queued' AND thread_id < ?1",
+            [format!("mcp:launch:page-{count:03}")],
+        ).unwrap();
+        let mut cursor = None;
+        assert!(collect_candidates(&db, dir, &mut cursor).is_empty());
+        assert!(matches!(cursor, Some((SqlValue::Null, _, _))));
+        assert_eq!(collect_candidates(&db, dir, &mut cursor).len(), MAX_CANDIDATE_THREADS_PER_TICK);
+        // Removing the preceding row must not skip the last request.
+        db.execute("UPDATE orchestration_v2_projection_runs SET status = 'cancelled' WHERE run_id = ?1",
+                   [&cursor.as_ref().unwrap().2]).unwrap();
+        let last = collect_candidates(&db, dir, &mut cursor);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].thread_id, format!("mcp:launch:page-{count:03}"));
+        assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn next_tick_recovers_stuck_thread_after_full_page_of_young_turns() {
+        let fix = Fixture::new("watchdog-next-page");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        let db = fix.db();
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < ?1)
+             INSERT INTO orchestration_v2_projection_threads
+             SELECT printf('mcp:launch:young-%03d', n), 'proj-1', 'Young', NULL, NULL, '{}' FROM seq",
+            [MAX_CANDIDATE_THREADS_PER_TICK as i64],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_runs
+             SELECT status || thread_id, thread_id, ordinal, 'codex', 'codex', status, ?1, NULL, payload
+             FROM orchestration_v2_projection_threads CROSS JOIN
+                (SELECT 'running' status, 1 ordinal, ?2 payload UNION ALL SELECT 'queued', 2, ?3)
+             WHERE thread_id LIKE 'mcp:launch:young-%'",
+            [iso(now - 3600), json!({"startedAt": iso(now - 30)}).to_string(),
+             json!({"freshContext": true}).to_string()],
+        ).unwrap();
+        let cursor = std::sync::Mutex::default();
+        let tick = || run_page_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), || now * MS_PER_SEC, &cursor,
+            |_, _, plan, recheck| {
+                assert_eq!(plan.thread_id, THREAD_ID);
+                assert!(recheck(false));
+                ok_receipt(plan)
+            },
+        );
+        let first = tick();
+        assert_eq!(first.scanned, MAX_CANDIDATE_THREADS_PER_TICK);
+        assert_eq!(first.restarted, 0);
+        assert_eq!(tick().restarted, 1);
+    }
+
+    #[test]
+    fn newest_active_ordinal_wins_and_is_rechecked_before_restart() {
+        let fix = Fixture::new("watchdog-latest");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        for ordinal in 3..=20 {
+            fix.insert_run(&format!("run-{ordinal}"), ordinal, "running", now - 2400,
+                           json!({"startedAt": iso(now - 2400)}));
+        }
+        let report = run_pass_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), now * MS_PER_SEC,
+            |_, _, plan, recheck| {
+                assert_eq!(plan.active_run_id, "run-20");
+                assert!(recheck(false));
+                fix.insert_run("newer", 21, "starting", now, json!({"startedAt": iso(now)}));
+                assert!(!recheck(false));
+                Err(crate::t3_chat::DeliveryError::NotSendable)
+            },
+        );
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.restarted, 0);
+    }
+
+    #[test]
+    fn recently_updated_early_item_keeps_long_turn_live() {
+        let fix = Fixture::new("watchdog-late-update");
+        let now = BASE_NOW_SECS;
+        setup_completed_and_active_runs(&fix, now);
+        fix.insert_turn_item("recent", "run-active", 1, now - 5);
+        for n in 2..=ACTIVITY_WINDOW_ROWS + 1 {
+            fix.insert_turn_item(&format!("old-{n}"), "run-active", n, now - 1800);
+        }
+        let report = run_pass_with(
+            &fix.live, &fix.threads, WatchdogConfig::default(), now * MS_PER_SEC,
+            |_, _, _, _| panic!("recent activity must prevent recovery"),
+        );
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.restarted, 0);
+    }
 
     fn setup_completed_and_active_runs(fix: &Fixture, now_secs: i64) {
         let codex_sel = json!({"instanceId": "codex", "model": "gpt-6.3-astra"});
@@ -490,7 +593,7 @@ mod tests {
         setup_completed_and_active_runs(&fix, now_secs);
         fix.db()
             .execute_batch(
-                "CREATE TABLE orchestration_v2_projection_nodes(
+                r#"CREATE TABLE orchestration_v2_projection_nodes(
                     node_id TEXT PRIMARY KEY,
                     thread_id TEXT NOT NULL,
                     run_id TEXT
@@ -500,14 +603,16 @@ mod tests {
                     thread_id TEXT NOT NULL,
                     node_id TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{"responseCapability":{"type":"live"}}'
                  );
                  INSERT INTO orchestration_v2_projection_nodes VALUES
                     ('node-old', 'mcp:launch:watchdog-1', 'run-old'),
                     ('node-active', 'mcp:launch:watchdog-1', 'run-active');
-                 INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                 INSERT INTO orchestration_v2_projection_runtime_requests
+                    (runtime_request_id, thread_id, node_id, status, resolved_at) VALUES
                     ('req-old', 'mcp:launch:watchdog-1', 'node-old', 'pending', NULL),
-                    ('req-active', 'mcp:launch:watchdog-1', 'node-active', 'pending', NULL);",
+                    ('req-active', 'mcp:launch:watchdog-1', 'node-active', 'pending', NULL);"#,
             )
             .unwrap();
 

@@ -6,12 +6,12 @@
 //! UI and MCP agents (`theme_set`) stay in sync without editing raw configs.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{Response, SCHEMA_VERSION, error, json_response},
-    storage,
-};
+pub mod color_tokens;
+
+use crate::storage;
 use chrono::Utc;
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -35,7 +35,7 @@ pub const DEFAULT_THEME_PRESET: &str = "obsidian";
 pub const DEFAULT_INTERFACE_STYLE: &str = "glass";
 pub const DEFAULT_SIDEBAR_DENSITY: &str = "comfortable";
 
-pub const THEME_PRESETS: [&str; 7] = [
+pub const THEME_PRESETS: [&str; 8] = [
     "obsidian",
     "alabaster",
     "midnight-neon",
@@ -43,8 +43,9 @@ pub const THEME_PRESETS: [&str; 7] = [
     "amber-terminal",
     "sakura-anime",
     "high-contrast",
+    "xreal-hud",
 ];
-pub const INTERFACE_STYLES: [&str; 3] = ["gallery", "instrument", "glass"];
+pub const INTERFACE_STYLES: [&str; 4] = ["gallery", "instrument", "glass", "material"];
 pub const SIDEBAR_DENSITIES: [&str; 3] = ["compact", "comfortable", "spacious"];
 
 /// Orders read-modify-write updates in this process; the sidecar lock orders
@@ -121,6 +122,7 @@ impl SidebarRowPatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiThemePatch {
+    pub expected_revision: Option<u64>,
     pub reset: Option<bool>,
     pub theme_preset: Option<String>,
     pub interface_style: Option<String>,
@@ -132,13 +134,17 @@ impl UiThemePatch {
         self.reset != Some(true)
             && self.theme_preset.is_none()
             && self.interface_style.is_none()
-            && self.sidebar_rows.as_ref().is_none_or(SidebarRowPatch::is_empty)
+            && self
+                .sidebar_rows
+                .as_ref()
+                .is_none_or(SidebarRowPatch::is_empty)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiThemeError {
     Invalid(&'static str),
+    Conflict,
     TooLarge,
     Corrupt,
     Busy,
@@ -149,6 +155,7 @@ impl UiThemeError {
     pub fn response(self) -> Response {
         match self {
             Self::Invalid(code) => error(400, code),
+            Self::Conflict => error(409, "theme_changed"),
             Self::TooLarge => error(413, "payload_too_large"),
             Self::Corrupt => error(500, "ui_theme_store_corrupt"),
             Self::Busy => error(503, "ui_theme_store_busy"),
@@ -252,10 +259,9 @@ impl UiThemeStore {
             Ok(false) => return Ok(UiThemeState::default()),
             Err(_) => return Err(UiThemeError::Unavailable),
         }
-        let bytes =
-            storage::read(&path, MAX_STORE_BYTES).map_err(|_| UiThemeError::Unavailable)?;
-        let value =
-            parse_strict(&bytes, limits(MAX_STORE_BYTES)).map_err(|_| UiThemeError::Corrupt)?;
+        let bytes = storage::read(&path, MAX_STORE_BYTES).map_err(|_| UiThemeError::Unavailable)?;
+        let value = fw_core::json::parse_config(&bytes, limits(MAX_STORE_BYTES))
+            .map_err(|_| UiThemeError::Corrupt)?;
         if !value.is_object() {
             return Err(UiThemeError::Corrupt);
         }
@@ -279,6 +285,9 @@ impl UiThemeStore {
             .map_err(|_| UiThemeError::Busy)?;
 
         let current = self.load()?;
+        if patch.expected_revision.is_some_and(|revision| revision != current.revision) {
+            return Err(UiThemeError::Conflict);
+        }
         let mut next = if patch.reset == Some(true) {
             UiThemeState {
                 revision: current.revision,
@@ -328,6 +337,7 @@ impl UiThemeStore {
 }
 
 fn state_response(state: &UiThemeState) -> Response {
+    let tokens = color_tokens::resolve_preset_tokens(&state.theme_preset);
     json_response(
         200,
         &json!({
@@ -338,6 +348,7 @@ fn state_response(state: &UiThemeState) -> Response {
             "theme_preset": state.theme_preset,
             "interface_style": state.interface_style,
             "sidebar_rows": state.sidebar_rows,
+            "tokens": tokens,
             "supported_theme_presets": THEME_PRESETS,
             "supported_interface_styles": INTERFACE_STYLES,
             "supported_sidebar_densities": SIDEBAR_DENSITIES,

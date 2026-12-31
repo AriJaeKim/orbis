@@ -329,7 +329,7 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     let secret_owned = leaked_secret.to_owned();
     let home_owned = leaked_home.to_owned();
     let auth_owned = expected_auth.clone();
-    let (port, seen, handle) = spawn_mock_daemon(2, Duration::ZERO, move |route, auth| {
+    let (port, seen, handle) = spawn_mock_daemon(4, Duration::ZERO, move |route, auth| {
         assert_eq!(auth, auth_owned);
         if route == RAG_THREADS_SEARCH_PATH {
             (
@@ -387,45 +387,42 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
         .to_string(),
     );
 
-    let bin = env!("CARGO_BIN_EXE_fw-hook-shim");
-    let mut child = Command::new(bin)
-        .arg("--module")
-        .arg(MODULE_NAME)
-        .arg("--config")
-        .arg(&hooks_cfg)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn fw-hook-shim");
+    let invoke = |input: &Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fw-hook-shim"))
+            .args(["--module", MODULE_NAME, "--config"])
+            .arg(&hooks_cfg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fw-hook-shim");
+        let payload = serde_json::to_vec(input).unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).expect("valid JSON envelope")
+    };
 
-    let input = json!({
-        "hook_event_name": HOOK_EVENT_USER_PROMPT_SUBMIT,
-        "prompt": "How does Fleet Watch attach RAG context without busting KV cache?"
-    })
-    .to_string();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .expect("write stdin");
-
-    let output = child.wait_with_output().expect("wait child");
+    let mut input = crate::antigravity_prompt();
+    let parsed = invoke(&input);
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    input["invocationNum"] = json!(4);
+    assert_eq!(invoke(&input), json!({}));
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "repeat must skip retrieval");
+    let state = std::fs::read_to_string(tmp.path.join("daemon/prompt-inject-dedup.json")).unwrap();
+    for field in ["lastUserInput", "conversationId"] {
+        assert!(!state.contains(input[field].as_str().unwrap()));
+    }
+    input["lastUserInput"] = json!("Find the RAG pipeline specification for the deployment");
+    let next = invoke(&input);
+    assert!(next["injectSteps"][0]["systemMessage"]["systemMessage"].is_string());
+    assert_eq!(seen.load(Ordering::SeqCst), 4);
     handle.join().expect("mock daemon join");
 
-    assert!(output.status.success());
-    assert_eq!(seen.load(Ordering::SeqCst), 2);
-
-    let stdout_str = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let parsed: Value = serde_json::from_str(stdout_str.trim()).expect("valid JSON envelope");
-    assert_eq!(
-        parsed["hookSpecificOutput"]["hookEventName"],
-        HOOK_EVENT_USER_PROMPT_SUBMIT
-    );
-    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+    assert!(parsed.get("hookSpecificOutput").is_none());
+    let ctx = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
-        .expect("additionalContext string");
+        .expect("native system message");
     assert!(ctx.starts_with(CONTEXT_HEADER));
     assert!(ctx.contains("[thread] RAG Pipeline Spec (assistant):"));
     assert!(ctx.contains("[doc]"));

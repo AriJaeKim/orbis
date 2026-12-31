@@ -61,6 +61,77 @@ describe("PeerConfigSyncCard", () => {
     await waitFor(() => expect(own.disabled).toBe(false));
   });
 
+  it.each(["saved", "refused"])("keeps a %s role change across minimize and expand", async (outcome) => {
+    const load = vi.fn(async () => parsePeerConfigSync(reply()));
+    let finish!: () => void;
+    const save = () => new Promise<ReturnType<typeof parsePeerConfigSync>>((resolve, reject) => {
+      finish = () => outcome === "saved"
+        ? resolve(parsePeerConfigSync(reply({ local_role: "worker", config_revision: 8 })))
+        : reject(new Error("HTTP 409"));
+    });
+    render(<PeerConfigSyncCard load={load} save={save} />);
+    const label = "Config role for This computer";
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "worker" } });
+    fireEvent.click(screen.getByRole("button", { name: /Minimize/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Expand/ }));
+    const role = screen.getByLabelText(label) as HTMLSelectElement;
+    expect(role.disabled).toBe(true);
+    await act(async () => { finish(); });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(role.disabled).toBe(false);
+    if (outcome === "saved") {
+      expect(role.value).toBe("worker");
+      expect(screen.getByRole("status").textContent).toContain("Revision 8");
+    } else {
+      expect(role.value).toBe("main");
+      expect(screen.getByRole("alert").textContent).toContain("Could not update config sync");
+    }
+  });
+
+  it("keeps a refusal received while minimized through the expansion poll until the next change", async () => {
+    const load = vi.fn().mockResolvedValueOnce(parsePeerConfigSync(reply()))
+      .mockResolvedValue(parsePeerConfigSync(reply({ config_revision: 9 })));
+    let refuse!: () => void;
+    const save = vi.fn().mockImplementationOnce(() => new Promise((_, reject) => {
+      refuse = () => reject(new Error("HTTP 409"));
+    })).mockResolvedValue(parsePeerConfigSync(reply({ config_revision: 10 })));
+    render(<PeerConfigSyncCard load={load} save={save} />);
+    const label = "Config role for This computer";
+    fireEvent.change(await screen.findByLabelText(label), { target: { value: "worker" } });
+    fireEvent.click(screen.getByRole("button", { name: /Minimize/ }));
+    await act(async () => { refuse(); });
+    fireEvent.click(screen.getByRole("button", { name: /Expand/ }));
+    await screen.findByText(/Revision 9/);
+    expect(screen.getByRole("alert").textContent).toContain("Could not update config sync");
+    expect((screen.getByLabelText(label) as HTMLSelectElement).value).toBe("main");
+    fireEvent.click(screen.getByRole("button", { name: "Sync Now" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await screen.findByText(/Revision 10/);
+  });
+
+  it("ignores a pre-save poll that resolves after returning to the view and saving", async () => {
+    vi.useFakeTimers();
+    const original = parsePeerConfigSync(reply());
+    const updated = parsePeerConfigSync(reply({ local_role: "worker", config_revision: 8 }));
+    let finishPoll!: () => void;
+    let finishSave!: () => void;
+    const load = vi.fn().mockResolvedValueOnce(original).mockImplementationOnce(() =>
+      new Promise(resolve => { finishPoll = () => resolve(original); }));
+    const save = () => new Promise<typeof updated>(resolve => { finishSave = () => resolve(updated); });
+    const view = (active: boolean) => <KeepAlive active={active}><PeerConfigSyncCard load={load} save={save} /></KeepAlive>;
+    const { rerender } = render(view(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(load).toHaveBeenCalledTimes(2);
+    const role = screen.getByLabelText("Config role for This computer") as HTMLSelectElement;
+    fireEvent.change(role, { target: { value: "worker" } });
+    rerender(view(false));
+    rerender(view(true));
+    await act(async () => { finishSave(); });
+    expect(role.value).toBe("worker");
+    await act(async () => { finishPoll(); });
+    expect(screen.getByRole("status").textContent).toContain("Revision 8");
+  });
+
   it("names backup fallback and explains a stopped sync", async () => {
     const load = async () =>
       parsePeerConfigSync(reply({ local_role: "worker", status: "fallback_active", error: "another_main" }));

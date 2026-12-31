@@ -10,11 +10,20 @@ from .doctor_common import (REQUIRED_BINARIES, MCP_SERVER_NAMES, _PYTHON_EXECUTA
 
 
 def _tokenize_command(cmd: str) -> list[str]:
-    """Split a shell command string into tokens without executing anything."""
+    """Return the executable and arguments, skipping leading shell assignments."""
+    lexer = shlex.shlex(cmd, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        # Keep Windows path separators while checking quotes even inside --arg="...".
+        lexer.escape = ""
     try:
-        return shlex.split(cmd, posix=(os.name != "nt"))
+        for token in lexer:
+            if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
+                return [token, *lexer]
     except ValueError:
-        return cmd.strip().split()
+        return []
+    return []
 
 
 def _token_basename(token: str) -> str:
@@ -41,10 +50,7 @@ def _is_python_command(tokens: list[str]) -> bool:
 
 def _references_binary(tokens: list[str], binary_stem: str) -> bool:
     targets = {binary_stem.lower(), f"{binary_stem.lower()}.exe"}
-    for tok in tokens:
-        if _token_basename(tok) in targets:
-            return True
-    return False
+    return bool(tokens) and _token_basename(tokens[0]) in targets
 
 
 def check_binaries(install_dir: Path) -> dict[str, Any]:
@@ -202,6 +208,7 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
 
     total_hook_count = 0
     rust_hook_count = 0
+    malformed_command = False
     legacy_python_hooks: list[dict[str, str]] = []
 
     for event_name in sorted(hooks_root.keys(), key=str):
@@ -212,16 +219,18 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
             if not isinstance(group, dict):
                 continue
             nested = group.get("hooks")
-            entries = nested if isinstance(nested, list) else ([group] if "command" in group else [])
+            entries = nested if isinstance(nested, list) else [group]
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                cmd = entry.get("command")
-                if not isinstance(cmd, str) or not cmd.strip():
+                if entry.get("type", "command" if "command" in entry else None) != "command":
                     continue
                 total_hook_count += 1
-                tokens = _tokenize_command(cmd)
-                if _references_binary(tokens, "fw-hook-shim"):
+                cmd = entry.get("command")
+                tokens = _tokenize_command(cmd) if isinstance(cmd, str) else []
+                if not tokens or not tokens[0].strip():
+                    malformed_command = True
+                elif _references_binary(tokens, "fw-hook-shim"):
                     rust_hook_count += 1
                 elif _is_python_command(tokens):
                     legacy_python_hooks.append(
@@ -232,9 +241,12 @@ def check_claude_hooks(home: Path) -> dict[str, Any]:
                     )
 
     legacy_count = len(legacy_python_hooks)
-    if rust_hook_count == 0:
+    if malformed_command:
         status = "fail"
-        reason: str | None = "no_rust_hooks_found"
+        reason: str | None = "malformed_hook_command"
+    elif rust_hook_count == 0:
+        status = "fail"
+        reason = "no_rust_hooks_found"
     elif legacy_count > 0:
         status = "fail"
         reason = "legacy_python_hooks_present"

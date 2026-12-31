@@ -167,3 +167,80 @@ fn slot_refill_invalid_external_cpu_clears_but_absent_or_null_is_unknown() {
     input.snapshot.current_cpu_pct = Some(f64::NAN);
     assert!(sanitize(input).is_none());
 }
+
+use super::admission::queued;
+use crate::runner::{SessionService, StubAgentRunner};
+use crate::threads::ThreadStore;
+use std::sync::Arc;
+
+fn meter_hold_at(sample: usize) {
+    let root = crate::storage::tests::TempDir::new("refill-meter-update");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let mut runtime = SlotRefillRuntime::new(crate::auto_policy::AutoPolicyStore::new(&dir));
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let mut held = normal();
+    held["meters"]["codex"]["hold"] = json!(true);
+    let updates = runtime.meters.clone();
+    let mut samples = 0;
+    super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || {
+        samples += 1;
+        if samples == sample { updates.publish(&held, Some(epoch_now())); }
+        Some(0)
+    }, Some(&svc), || Some(40.)).unwrap();
+    assert_eq!(samples, sample);
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(summary(&dir)["dispatch_status"], "provider_held");
+    assert!(fw_hooks::auto_refill::advisory(root.path()).is_none());
+    assert_eq!(summary(&dir)["planned_refills"], 0);
+}
+
+#[test]
+fn slot_refill_new_meter_hold_during_planning_invalidates_advisory() {
+    meter_hold_at(2);
+}
+
+#[test]
+fn slot_refill_new_meter_hold_before_prompt_approval_prevents_launch() {
+    meter_hold_at(3);
+}
+
+#[test]
+fn slot_refill_interrupt_stops_claims_and_launches() {
+    for (interrupt_at, expected_claims) in [(2, 0), (3, 1)] {
+        let root = crate::storage::tests::TempDir::new("refill-interrupt");
+        let dir = root.path().join("daemon");
+        let (mut ledger, db, _, _) = queued(&dir);
+        ledger.upsert(&crate::backlog::Entry {
+            repo: "another".into(),
+            title: "Improve documentation".into(),
+            worktree: Some(checkout(&dir, "another")),
+            branch: Some("second".into()),
+            ..Default::default()
+        }).unwrap();
+        set(&dir, true);
+        let runner = Arc::new(StubAgentRunner::new());
+        let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+        let mut samples = 0;
+        tick(&dir, &normal(), Some(epoch_now()), || {
+            samples += 1;
+            if samples == interrupt_at {
+                svc.admission.interrupt();
+            }
+            Some(0)
+        }, Some(&svc), || Some(40.)).unwrap();
+        assert_eq!(samples, interrupt_at);
+        assert!(runner.recorded_runs().is_empty());
+        let claims: i64 = db.query_row(
+            "SELECT count(*) FROM backlog_events WHERE event_kind='auto_refill_claimed'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(claims, expected_claims);
+        let queued: i64 = db.query_row(
+            "SELECT count(*) FROM backlog_items WHERE status='todo'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(queued, 2);
+    }
+}

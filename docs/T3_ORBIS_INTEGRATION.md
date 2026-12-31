@@ -57,7 +57,7 @@ Both requests require daemon authentication. POST to `/v1/threads/:id/handoff` w
 
 ## Milestone 2 daemon contract
 
-Both GET routes use the daemon's normal bearer or session authentication. Configure the HTTP usage provider with the daemon origin and `/v1/integrations/t3/quota-source`. This aliases `/v1/t3/quota`, including provider instance mappings and freshness rules. An empty account list means no usable windows. A measured zero with a valid reset remains zero.
+Both GET routes use the daemon's normal bearer or session authentication. Configure the HTTP usage provider with the daemon origin and `/v1/integrations/t3/quota-source`. An empty account list means no usable windows. A measured zero with a valid reset remains zero.
 
 `/v1/integrations/t3` reports the local bridge TCP probe, available quota freshness, the latest usage scan timestamp and deduplicated session count, project summaries and in-process leases. A fresh source does not prove that a client consumed it. `syncConfirmed` stays null without a client acknowledgment. Offline or missing evidence yields unknown freshness or null data.
 

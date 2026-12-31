@@ -1,6 +1,6 @@
 use super::{
     AgentProvider, AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink,
-    RunHandle, RunRequest, RunnerError,
+    LaunchCommit, RunHandle, RunRequest, RunnerError, RunnerPermit,
 };
 use crate::threads::DelegateState;
 use chrono::Utc;
@@ -17,7 +17,7 @@ pub enum StubBehavior {
     CompleteImmediately { summary: String },
     /// Immediately emit a [`DelegateState::Failed`] event during `start()`.
     FailImmediately { summary: String },
-    /// Fail `start()` with [`RunnerError::ExecutionFailed`].
+    /// Fail `start()` with [`RunnerError::StartRejected`].
     FailStart { message: String },
 }
 
@@ -34,6 +34,7 @@ pub struct RecordedRun {
 }
 
 struct StubEntry {
+    write: bool,
     record: RecordedRun,
     sink: Arc<dyn CompletionSink>,
 }
@@ -181,6 +182,11 @@ impl AgentRunner for StubAgentRunner {
         true // This runner only records plans.
     }
 
+    fn active_write_count(&self) -> Option<usize> {
+        Some(self.runs.lock().ok()?.values()
+            .filter(|entry| entry.write && !entry.record.state.is_terminal()).count())
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(
@@ -203,7 +209,7 @@ impl AgentRunner for StubAgentRunner {
             .clone();
 
         if let StubBehavior::FailStart { message } = behavior {
-            return Err(RunnerError::ExecutionFailed(message));
+            return Err(RunnerError::StartRejected(message));
         }
 
         let (state, summary, emit_now) = match behavior {
@@ -241,6 +247,7 @@ impl AgentRunner for StubAgentRunner {
             runs.insert(
                 request.run_id.clone(),
                 StubEntry {
+                    write: request.permission_mode != super::PermissionMode::ReadOnly,
                     record: record.clone(),
                     sink: sink.clone(),
                 },
@@ -267,6 +274,21 @@ impl AgentRunner for StubAgentRunner {
             plan: plan.clone(),
             summary,
         })
+    }
+
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        // `FailStart` stands for a refused preflight check.
+        if !matches!(self.behavior.lock().as_deref(), Ok(StubBehavior::FailStart { .. })) {
+            commit()?;
+        }
+        self.start_reserved(request, plan, sink, permit)
     }
 
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {

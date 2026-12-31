@@ -70,20 +70,22 @@ pub(crate) fn dispatch_auto(
     let mut capacity_refused = false;
     let mut cloud_capacity = false;
     let mut tried_loopback = initial_request.provider == "auto";
-    let mut task_fallback_exhausted = ctx.task_rule.is_none();
     let mut current_req = initial_request.clone();
     let mut last_err: Option<PromptError> = None;
     let mut no_eligible_provider = false;
     let mut only_local_attempts = true;
     let mut only_unavailable = true;
 
-    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES {
+    // An ML Claude decline has up to three non-Claude retries.
+    let mut attempt_limit = MAX_AUTO_FALLBACK_CANDIDATES;
+    for attempt_num in 1..=MAX_AUTO_FALLBACK_CANDIDATES + 3 {
         let attempt_started = Instant::now();
         // A local model hint can try a named endpoint, then the loopback pool,
         // before the first cloud selection. Preserve actual cloud failures.
         only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
+        let selected_model = current_req.model.clone();
         if ctx.policy.claude_ml_context_isolation
             && ctx.policy.ml_isolation()
             && is_cloud_candidate
@@ -101,6 +103,15 @@ pub(crate) fn dispatch_auto(
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
         } else if let Err(err) = restore {
             Err(err)
+        } else if current_req.model != selected_model
+            && current_req.effort.is_some()
+            && supported_thread_effort(
+                current_req.effort.as_deref(), current_req.model.as_deref(),
+                &current_req.provider, &remaining_providers,
+            ).is_none()
+        {
+            // ML isolation can replace the model either here or during history restoration.
+            Err(PromptError::InvalidInput("invalid_effort".into()))
         } else if ctx.policy.excludes_ml_target(&current_req.provider, current_req.model.as_deref()) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if ctx.policy.claude_ml_context_isolation
@@ -283,10 +294,23 @@ pub(crate) fn dispatch_auto(
                     tried_loopback = true;
                     disable_provider_in_map(&mut remaining_providers, "bonsai");
                 } else {
-                    disable_provider_in_map(&mut remaining_providers, &current_req.provider);
+                    if ctx.policy.ml_isolation()
+                        && crate::dispatch_eval::ml_isolation::is_claude_identifier(&current_req.provider)
+                    {
+                        // A declined Claude attempt invalidates the whole family for this replay.
+                        disable_provider_in_map(&mut remaining_providers, "claude");
+                        ctx.task_rule = Some(crate::auto_task_routing::ml_retry_rule(ctx.task_rule.as_ref()));
+                        attempt_limit = attempt_num + 3;
+                    } else if matches!(err, PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_))
+                        || !ctx.task_rule.as_mut().is_some_and(|rule| {
+                            current_req.model.as_deref().is_some_and(|id| rule.skip_attempted_model(id))
+                        })
+                    {
+                        disable_provider_in_map(&mut remaining_providers, &current_req.provider);
+                    }
                 }
 
-                if attempt_num >= MAX_AUTO_FALLBACK_CANDIDATES {
+                if attempt_num >= attempt_limit {
                     break;
                 }
 
@@ -316,6 +340,19 @@ pub(crate) fn dispatch_auto(
                     && (oversized || err.permits_loopback_retry(current_is_cloud, true))
                     && executor.loopback_retry_available(&ctx.policy, retry_model.as_deref());
 
+                // Both vision and text retries use the new route's admitted effort.
+                // Keep a requested model only when it can also serve that level.
+                let cloud_retry = |provider: String, model: String, level: EffortLevel| {
+                    let effort = level.as_str();
+                    let selected = model_for_fallback_provider(
+                        &provider, Some(model.clone()), ctx.requested_model.as_deref(),
+                    ).filter(|id| {
+                        id == &model || supported_thread_effort(
+                            Some(effort), Some(id), &provider, &remaining_providers,
+                        ).is_some()
+                    }).unwrap_or(model);
+                    (provider, Some(selected), Some(effort.to_owned()), false)
+                };
                 let next_candidate: Option<(String, Option<String>, Option<String>, bool)> =
                     if should_try_loopback_now {
                         tried_loopback = true;
@@ -335,14 +372,7 @@ pub(crate) fn dispatch_auto(
                             ctx.toggles.as_ref(),
                             ctx.now,
                         ) {
-                            Ok((p, m)) => {
-                                let model = model_for_fallback_provider(
-                                    &p,
-                                    m,
-                                    ctx.requested_model.as_deref(),
-                                );
-                                Some((p, model, current_req.effort.clone(), false))
-                            }
+                            Ok(route) => Some(cloud_retry(route.provider, route.model, route.effort)),
                             Err(PromptError::ForbiddenModel(msg)) => {
                                 last_err = Some(PromptError::ForbiddenModel(msg));
                                 None
@@ -352,32 +382,26 @@ pub(crate) fn dispatch_auto(
                     } else {
                         let mut picked: Option<(String, Option<String>, Option<String>, bool)> =
                             None;
-                        if !task_fallback_exhausted
-                            && let Some(ref rule) = ctx.task_rule
-                        {
-                            match select_task_route_from_providers(
-                                &ctx.status,
-                                &remaining_providers,
+                        // A resolved rule owns the tier for the whole retry chain.
+                        // Reclassifying after exhaustion can promote a Light task to Sol.
+                        if let Some(ref rule) = ctx.task_rule {
+                            if let Ok(route) = select_task_route_from_providers(
+                                &Snapshot { status: &ctx.status, providers: &remaining_providers },
                                 rule,
                                 Some(&ctx.policy),
+                                ctx.toggles.as_ref(),
                                 true,
                                 false,
                                 ctx.now,
                             ) {
-                                Ok(route) => {
-                                    picked = Some((
-                                        route.provider,
-                                        Some(route.model),
-                                        Some(route.effort.as_str().to_owned()),
-                                        false,
-                                    ));
-                                }
-                                Err(_) => {
-                                    task_fallback_exhausted = true;
-                                }
+                                picked = Some((
+                                    route.provider,
+                                    Some(route.model),
+                                    Some(route.effort.as_str().to_owned()),
+                                    false,
+                                ));
                             }
-                        }
-                        if picked.is_none() && ctx.policy.allows_tier(AutoRouteTier::Cloud) {
+                        } else if ctx.policy.allows_tier(AutoRouteTier::Cloud) {
                             match select_cloud_candidate(
                                 &ctx.status,
                                 &remaining_providers,
@@ -387,13 +411,10 @@ pub(crate) fn dispatch_auto(
                                 tried_loopback || cloud_capacity,
                                 ctx.now,
                             ) {
-                                Ok((p, m)) => {
-                                    let model = model_for_fallback_provider(
-                                        &p,
-                                        m,
-                                        ctx.requested_model.as_deref(),
-                                    );
-                                    picked = Some((p, model, current_req.effort.clone(), false));
+                                Ok(route) => {
+                                    picked = Some(cloud_retry(
+                                        route.provider.as_str().into(), route.model, route.effort,
+                                    ));
                                 }
                                 Err("forbidden_model") => {
                                     last_err = Some(PromptError::ForbiddenModel(
@@ -403,7 +424,7 @@ pub(crate) fn dispatch_auto(
                                 Err(_) => {}
                             }
                         }
-                        if picked.is_none() && !cloud_capacity
+                        if picked.is_none() && ctx.task_rule.is_none() && !cloud_capacity
                             && !matches!(last_err, Some(PromptError::ForbiddenModel(_)))
                             && !tried_loopback
                             && ctx.local_auto_fallback
@@ -457,15 +478,24 @@ pub(crate) fn dispatch_auto(
                         );
                     }
                     let agy = matches!(next_provider.as_str(), "gemini" | "antigravity" | "agy");
+                    let model = next_model.as_deref().or(agy.then_some(AGY_DEFAULT_MODEL));
                     let next_effort = supported_thread_effort(
                         ctx.thread_effort.as_deref(),
-                        next_model.as_deref().or(agy.then_some(AGY_DEFAULT_MODEL)),
+                        model,
+                        &next_provider,
+                        &remaining_providers,
                     )
-                    .or(next_effort);
+                    .or_else(|| supported_thread_effort(
+                        next_effort.as_deref(), model, &next_provider, &remaining_providers,
+                    ));
                     let effort = match next_provider.as_str() {
+                        _ if next_model.as_deref()==Some("gemini-pro-orchestrator-neon") => None,
                         _ if agy => fw_core::direct_cli_runner::agy_effort(
                             next_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
-                            normalize_agy_effort(next_effort.as_deref()),
+                            normalize_agy_effort(next_effort.as_deref()).or_else(|| {
+                                let tier = ctx.task_rule.as_ref().map_or(TaskTier::Standard, |r|r.tier);
+                                crate::dispatch_eval::effort_matrix::target(next_model.as_deref()?,tier).map(|e|e.as_str())
+                            }),
                         ).map(str::to_owned),
                         _ => next_effort.filter(|level| {
                             request_validation::model_effort(next_model.as_deref(), level)

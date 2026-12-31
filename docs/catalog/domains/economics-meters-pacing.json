@@ -1,0 +1,169 @@
+{
+  "capabilities": {
+    "Delegation balance policy": [
+      "delegation/balance"
+    ],
+    "Local-first analytics": [
+      "analytics"
+    ],
+    "Pacing modes": [
+      "pacing",
+      "providers/pacing-mode"
+    ],
+    "Provider token efficiency": [
+      "token-efficiency"
+    ],
+    "Usage meters & token economics": [
+      "token-economics"
+    ]
+  },
+  "domain": "economics-meters-pacing",
+  "entries": [
+    {
+      "id": "token-efficiency",
+      "status": "Live & Wired",
+      "summary": "**Token Efficiency ({status}).** On the Monitor / Safety tab under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.",
+      "title": "Token Efficiency",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/custom-config/02-build-form-fields.js",
+          "import(\"/assets/token_efficiency.js\")"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.getTokenEfficiencyStatus"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.postTokenEfficiencyApply"
+        ],
+        [
+          "web/assets/token_efficiency.js",
+          "V1_ROUTES.postTokenEfficiencyRollback"
+        ],
+        [
+          "rust/crates/fw-cli/src/lib.rs",
+          "token_efficiency::run"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+          "token_efficiency::respond"
+        ]
+      ]
+    },
+    {
+      "id": "subscription-optimization",
+      "requires": {
+        "settings": [
+          "Subscription Optimization"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "Web Settings includes **Subscription Optimization**.",
+      "title": "Subscription Optimization"
+    },
+    {
+      "id": "token-economics",
+      "status": "Live & Wired",
+      "summary": "**Token economics** · {status}. The desktop reads usage totals from the daemon cache. The totals distinguish priced usage from unpriced tokens and report cache savings when rates are available.",
+      "title": "Token economics",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/server/binding.rs",
+          "TokenEconomicsCache::spawn("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "cache.trigger_refresh()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/token_economics/rollups.rs",
+          "fn snapshot("
+        ],
+        [
+          "desktop/src/panelS4Feeds.ts",
+          "read(\"GET\", S4_ROUTES.tokenEconomics)"
+        ],
+        [
+          "desktop/src/panelS4Feeds.ts",
+          "V1_ROUTES.getTokenEconomics"
+        ]
+      ]
+    },
+    {
+      "id": "analytics-scorecard",
+      "status": "Live & Wired",
+      "summary": "**Local-first analytics scorecard** · {status}. A bounded writer stores watched PR outcomes, CI transitions, review receipts and host samples in local SQLite. DailyUsage, ModelCall and review verdicts have no live producer. Live samples cover only the local host, so Jain fairness stays unknown until two hosts report. Missing peer-idle telemetry leaves guard_breach_asymmetry_pct unknown. Watched PRs alone cannot measure cost, rework or flakes. With a daemon bearer, `fleet-watch ops analytics-scorecard` reads the fleet totals, `analytics-export` returns CSV or JSON and `analytics-weekly` renders a Markdown digest from timestamped facts and hourly samples in JST. Missing data stays unknown. A full writer queue can drop observations.",
+      "title": "Local-first analytics scorecard",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/pr_watch.rs",
+          "pr_links::observe("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_links.rs",
+          "AnalyticsEvent::PrOutcome("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_watch.rs",
+          "AnalyticsEvent::OpMetric("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "AnalyticsWorker::start_global("
+        ],
+        [
+          "rust/crates/fw-daemon/src/reviews.rs",
+          "AnalyticsEvent::ReviewOutcome("
+        ],
+        [
+          "rust/crates/fw-daemon/src/resource_telemetry.rs",
+          "AnalyticsEvent::HostSample("
+        ],
+        [
+          "rust/crates/fw-daemon/src/db_maintenance.rs",
+          ".prune_expired("
+        ],
+        [
+          "rust/crates/fw-daemon/src/analytics_sqlite.rs",
+          "self.tx.try_send("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "analytics_routes::respond_fleet_scorecard"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "analytics_routes::respond_analytics_export"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "analytics_routes::respond_weekly_digest"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/fleet-scorecard\")"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/export\")"
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "(\"GET\", \"/v1/analytics/digest/weekly\")"
+        ]
+      ]
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Token Economics, Meters & Pacing",
+  "source_modules": [
+    "http/rw_options",
+    "meters",
+    "token_economics",
+    "balance_input",
+    "analytics_routes",
+    "analytics_sqlite"
+  ]
+}

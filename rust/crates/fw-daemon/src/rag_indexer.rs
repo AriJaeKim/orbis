@@ -120,7 +120,8 @@ pub(crate) fn respond(
         let Some(store) = policy.cloned() else {
             return error(503, "policy_unavailable");
         };
-        if let Err(reason) = launch(&mut job, &live.sync, path, live.fw_dir.clone(), store) {
+        let root = live.rag_root().map(Path::to_owned);
+        if let Err(reason) = launch(&mut job, &live.sync, path, root, store) {
             return error(503, reason);
         }
     }
@@ -221,7 +222,7 @@ fn persist_config(skill_dir: &Path, interval: Option<Duration>) -> Result<(), &'
     let limits = fw_core::json::Limits::default();
     storage::verify_dir_no_reparse(skill_dir).map_err(|_| "config_unreadable")?;
     let mut config = match storage::read(&path, limits.max_bytes) {
-        Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).map_err(|_| "config_invalid")?,
+        Ok(bytes) => fw_core::json::parse_config(&bytes, limits).map_err(|_| "config_invalid")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(_) => return Err("config_unreadable"),
     };

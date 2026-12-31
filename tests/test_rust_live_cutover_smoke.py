@@ -212,6 +212,17 @@ class SmokeTests(Base):
             self.assertEqual(report["smoke"][step]["status"], "fail")
             self.assertEqual(report["smoke"][step]["reason"], reason, (name, kind))
 
+    def test_usage_hook_must_answer_with_prompt_context(self):
+        for out in (b"", b"{}", b'{"hookSpecificOutput": null}',
+                    b'{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"x"}}',
+                    b'{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit"}}',
+                    b'{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"  "}}',
+                    b'{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":1}}'):
+            with self.subTest(out=out), mock.patch.object(smoke, "_run", return_value=(0, out)):
+                report = self.report({"fw-hooks": self.cmd("hook")})
+                self.assertEqual(report["smoke"]["hook"]["status"], "fail")
+                self.assertEqual(report["verdict"], "fail")
+
     def test_missing_command_is_skipped_never_pass(self):
         report = self.report({})
         self.assertEqual(report["verdict"], "skipped")

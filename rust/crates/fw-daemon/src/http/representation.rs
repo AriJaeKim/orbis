@@ -89,7 +89,9 @@ pub(super) fn representation_for(
             }
         }
         Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        | Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry
+        | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
         | Resource::DashboardSnapshot
         | Resource::Ready
@@ -104,8 +106,10 @@ pub(super) fn representation_for(
         | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
         | Resource::Peers
+        | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
         | Resource::DelegationBalance
         | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy
@@ -145,7 +149,7 @@ pub(super) fn representation_for(
         | Resource::ThreadProfile(_)
         | Resource::ThreadBookmark(_)
         | Resource::ThreadLifecycle(_)
-        | Resource::ThreadRestore(_)
+        | Resource::ThreadRestore(_) | Resource::ThreadContext(_)
         | Resource::ThreadMessages(_)
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
@@ -158,6 +162,7 @@ pub(super) fn representation_for(
         | Resource::DelegateCancel(_)
         | Resource::DelegateLogs(_)
         | Resource::Verify
+        | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
         | Resource::WorktreePrune
         | Resource::Worktrees
         | Resource::Worktree(_)
@@ -171,8 +176,8 @@ pub(super) fn representation_for(
         | Resource::DispatchT3
         | Resource::DispatchLedger
         | Resource::SafeConsoleCheck
-        | Resource::FleetPeers
-        | Resource::Estop
+        | Resource::FleetPeers | Resource::FleetThreads
+        | Resource::Estop | Resource::PeerEstop
         | Resource::WakeStatus
         | Resource::WakePoll
         | Resource::WakeDelivery
@@ -188,6 +193,7 @@ pub(super) fn representation_for(
         | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::SchedulePreview
         | Resource::Schedules
         | Resource::Schedule(_)
@@ -240,7 +246,7 @@ pub(super) fn representation_for(
         | Resource::MemoryFiles
         | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
@@ -279,6 +285,7 @@ pub(super) fn representation_for(
         | Resource::ProviderEval
         | Resource::ProviderOutcome
         | Resource::ModelDrift(_)
+        | Resource::Onboarding(_)
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
         | Resource::ImportService
@@ -303,7 +310,9 @@ pub(super) fn representation_for(
         | Resource::PreviewStatus
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
-        | Resource::PreviewHtmlValidate => {
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => {
             unreachable!("route handled by dedicated responder")
         }
     }

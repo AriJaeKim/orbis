@@ -1,12 +1,13 @@
 //! Shared shim argument validation for execution and registration discovery.
 use crate::guards::{BRANCHES, COMMANDS, GuardCli, PATHS};
 use crate::{
-    child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
+    post_build_hygiene, child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
     write_security_scan,
 };
 use std::path::PathBuf;
 
 pub enum Mode {
+    PostBuildHygiene { config: Option<PathBuf>, skill_dir: Option<PathBuf> },
     Guard(GuardCli),
     UsageHook {
         skill_dir: PathBuf,
@@ -43,36 +44,9 @@ pub enum Mode {
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(String, Mode)> {
-    let mut config: Option<PathBuf> = None;
-    let mut module: Option<String> = None;
-    let mut skill_dir: Option<PathBuf> = None;
-    let mut quiet = false;
-    let mut wrap = false;
-    let mut compact = false;
-
-    let mut iter = args.into_iter();
-    while let Some(flag) = iter.next() {
-        match flag.to_str()? {
-            "--config" if config.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                config = Some(value.into());
-            }
-            "--module" if module.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                module = Some(value.into_string().ok()?);
-            }
-            "--skill-dir" if skill_dir.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                skill_dir = Some(value.into());
-            }
-            "--quiet" => quiet = true,
-            "--wrap" => wrap = true,
-            "--compact" => compact = true,
-            _ => return None,
-        }
-    }
-
-    let module = module?;
+    let fw_core::context_precedence::hook_command::ShimArgs {
+        config, module, skill_dir, quiet, wrap, compact,
+    } = fw_core::context_precedence::hook_command::parse_flags(args)?;
     let mode = match module.as_str() {
         PATHS
         | BRANCHES
@@ -87,6 +61,12 @@ pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(
                 config: config?,
                 module: module.clone(),
             }))
+        }
+        post_build_hygiene::MODULE_NAME => {
+            if quiet || wrap || compact || (config.is_none() && skill_dir.is_none()) {
+                return None;
+            }
+            Some(Mode::PostBuildHygiene { config, skill_dir })
         }
         "usage_hook" => {
             if config.is_some() || quiet || wrap {
@@ -143,12 +123,6 @@ pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(
             Some(Mode::LessonPromptInject { config, skill_dir })
         }
         handoff_snapshot::MODULE_NAME => {
-            if quiet || wrap || compact {
-                return None;
-            }
-            if config.is_none() && skill_dir.is_none() {
-                return None;
-            }
             Some(Mode::HandoffSnapshot { config, skill_dir })
         }
         child_checkpoint::MODULE_NAME => {

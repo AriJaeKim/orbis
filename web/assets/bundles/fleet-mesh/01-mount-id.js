@@ -319,11 +319,13 @@
     return [];
   }
 
-  async function refreshMesh() {
+  async function refreshMesh(background = false) {
     if (state.loading || state.saving) return;
     const generation = ++state.generation;
+    const snapshot = () => JSON.stringify([state.peers, state.sharing, state.fallbackMode, state.confirmed, state.error]);
+    const before = background === true ? snapshot() : null;
     state.loading = true;
-    render();
+    if (before === null) render();
     async function read(response) {
       if (!response.ok) throw Error(response.status === HTTP_UNAUTHORIZED ? "Auth required" : "HTTP " + response.status);
       const data = await response.json();
@@ -346,7 +348,7 @@
     } finally {
       if (generation === state.generation) {
         state.loading = false;
-        render();
+        if (before !== snapshot()) render();
       }
     }
   }

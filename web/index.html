@@ -239,9 +239,9 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   function fwBusy() {
     if (Date.now() - lastInputMs < INTERACTION_ACTIVE_MS) return true;
     const running = row => /^(running|working|active|streaming|queued|starting|pending|in_progress)$/i.test(row?.status || row?.state);
-    const anyRunning = rows => Array.isArray(rows) && rows.some(running);
+    const prompts = globalThis.__fwLiveSnapshot?.active_prompts, anyRunning = rows => Array.isArray(rows) && rows.some(running);
     return !!(globalThis.__fwOrchIsRunning?.() || anyRunning(globalThis.__fwAllDelegates)
-      || anyRunning(globalThis.__fwAllAdhocThreads) || globalThis.__fwLiveSnapshot?.active_prompts?.length);
+      || anyRunning(globalThis.__fwAllAdhocThreads) || (Array.isArray(prompts) ? prompts.length : Number.isInteger(prompts) && prompts > 0));
   }
   function noteInput() {
     if (document.hidden) return;
@@ -460,11 +460,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
   function normalizeTab(raw) {
     if (raw === "chats" || raw === "overview") return "overview";
-    if (raw === "project" || raw === "timeline" || raw === "quotas") return "quotas";
+    if (raw === "work" || raw === "project" || raw === "timeline" || raw === "quotas") return "quotas";
     if (raw === "orbit" || raw === "constellation") return "constellation";
-    if (raw === "monitor" || raw === "usage" || raw === "devices" || raw === "queues" || raw === "pipeline") return "monitor";
+    if (raw === "monitor" || raw === "limits" || raw === "usage" || raw === "devices" || raw === "queues" || raw === "pipeline") return "monitor";
     if (raw === "safety" || raw === "fleet") return "fleet";
-    return "overview";
+    return "home";
   }
   var prefs = null;
   try {
@@ -510,8 +510,9 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
   try {
     var dt = window.localStorage.getItem("fw.designTheme") || "";
-    if (dt === "gallery" || dt === "instrument" || dt === "glass") {
+    if (dt === "gallery" || dt === "instrument" || dt === "glass" || dt === "material") {
       root.setAttribute("data-design-theme", dt);
+      root.setAttribute("data-interface-style", dt);
     }
   } catch (_) {}
   try {
@@ -690,27 +691,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <button type="button" id="environmentBadge" title="Environment profiles" aria-haspopup="dialog">UNKNOWN</button>
       </div>
 
-      <!-- Desktop 5-Tab Navigation (Chats / Project / Orbis / Monitor / Fleet) -->
       <nav class="desktop-nav" aria-label="Primary navigation">
-        <button class="nav-tab is-active" type="button" data-tab="chats">Chats</button>
-        <button class="nav-tab" type="button" data-tab="project">Project</button>
-        <button class="nav-tab nav-tab-orbit" type="button" data-tab="constellation">
-          <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <ellipse cx="9" cy="9" rx="7.2" ry="3.2" transform="rotate(-28 9 9)" stroke="currentColor" stroke-width="1.35"/>
-            <ellipse cx="9" cy="9" rx="7.2" ry="3.2" transform="rotate(28 9 9)" stroke="currentColor" stroke-width="1.15" opacity="0.65"/>
-            <circle cx="9" cy="9" r="2.1" fill="currentColor"/>
-            <circle cx="14.6" cy="5.7" r="1.25" fill="currentColor"/>
-          </svg>
-          <span data-plain-label="Orbis" data-tech-label="Orbis">Orbis</span>
-        </button>
-        <button class="nav-tab" type="button" data-tab="monitor">Monitor</button>
+        <button class="nav-tab is-active" type="button" data-tab="home">Home</button>
+        <button class="nav-tab" type="button" data-tab="chats">Chats</button>
+        <button class="nav-tab" type="button" data-tab="work">Work</button>
         <button class="nav-tab" type="button" data-tab="fleet">Fleet</button>
+        <button class="nav-tab" type="button" data-tab="usage">Usage</button>
       </nav>
 
       <div class="header-controls">
         <div class="mode-switcher-wrap" id="headerModeWrap">
           <button class="mode-switcher-btn" id="headerModeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="headerModeMenu" title="Switch experience mode">
-            <span class="led ok" id="headerModeLed" aria-hidden="true"></span>
+            <span class="led" id="headerModeLed" aria-hidden="true"></span>
             <span class="mode-pill-prefix">Mode:</span>
             <span id="headerModeLabel">Default</span>
             <span class="mode-pill-caret" aria-hidden="true">▾</span>
@@ -790,8 +782,30 @@ window.__fwCreatePressHold = fwCreatePressHold;
   <!-- 3. MAIN CONTENT -->
   <main class="app-main">
 
-    <!-- ═══ TAB 1: CHATS (Replaces Overview per UI Design Guide v1.1; preserves #tab-overview ID) ═══ -->
-    <section class="tab-panel is-active" id="tab-overview" aria-label="Chats">
+    <!-- ═══ HOME AND CHATS (legacy #tab-overview) ═══ -->
+    <section class="tab-panel is-active" id="tab-home" aria-label="Home">
+      <div class="stack fw-hc-shell">
+        <div class="fw-hc-head">
+          <div class="fw-hc-head-copy">
+            <h1 class="display-head">Home</h1>
+            <p class="fw-hc-subtitle">Live operational state &amp; one-click navigation</p>
+          </div>
+          <div class="fw-hc-head-meta">
+            <span class="fw-hc-status-pill" id="homeHealth" role="status" aria-live="polite">Unknown</span>
+            <span class="fw-hc-updated mono" id="homeCockpitUpdated">Waiting for live data</span>
+            <button class="mini-btn" id="homeCockpitRefreshBtn" type="button" title="Refresh operational status">Refresh</button>
+          </div>
+        </div>
+        <div id="homeCockpit" class="fw-hc-root" aria-label="Operational cockpit"></div>
+        <div class="fw-hc-summary-grid">
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Pending decisions</h2><p id="homeDecisions">Unknown</p></div>
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Running jobs</h2><p id="homeJobs">Unknown</p></div>
+          <div class="panel fw-hc-summary-card"><h2 class="panel-title">Usage</h2><p id="homeUsage">Unknown</p></div>
+        </div>
+        <div class="panel"><h2 class="panel-title">Pinned projects</h2><div id="homeProjects" class="fw-proj-pills">Loading…</div></div>
+      </div>
+    </section>
+    <section class="tab-panel" id="tab-overview" aria-label="Chats">
       <div class="fw-chats-shell" id="fwChatsShell">
         <div class="fw-chats-backdrop" id="fwChatsBackdrop" hidden></div>
         <aside class="fw-chats-sidebar" id="fwChatsSidebar" aria-label="Chat threads">
@@ -920,7 +934,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <button class="mini-btn fw-chats-sb-toggle" id="chatsToggleSidebarBtn" type="button" aria-label="Open threads sidebar"><svg width="14" height="14"
                 viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" style="margin-right:5px;vertical-align:-2px;"><path
                 d="M3 4.5h12M3 9h12M3 13.5h12"/></svg><span>Threads</span></button>
-              <span class="led ok" id="chatsHeaderLed"></span>
+              <span class="led" id="chatsHeaderLed"></span>
               <span class="fw-chats-active-title" id="chatsActiveTitle">New Chat</span>
               <span class="tag mono" id="chatsActiveSourceTag">Native</span>
               <button type="button" class="mono" id="chatContext" aria-label="Context Window">Ctx —</button>
@@ -1128,7 +1142,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <div class="fw-auto-wrap new-only" id="composerAutoWrap">
                 <button class="composer-auto-pill fw-auto-compact" id="composerAutoPill" type="button" aria-expanded="false" aria-describedby="composerAutoTip"
                   title="Auto: Fleet Watch picks the best model &amp; effort for your goal using live quotas and speed.">
-                  <span class="led ok"></span>
+                  <span class="led"></span>
                   <span>Auto</span>
                 </button>
                 <div class="fw-auto-tip" id="composerAutoTip" role="tooltip">
@@ -1229,10 +1243,23 @@ window.__fwCreatePressHold = fwCreatePressHold;
     </section>
 
     <!-- ═══ TAB 2: TIMELINE & GRAPHING (replaces Quotas tab; preserves tab-quotas ID) ═══ -->
-    <section class="tab-panel" id="tab-quotas" aria-label="Project">
+    <section class="tab-panel" id="tab-quotas" aria-label="Work">
       <div class="timeline-stack">
 
-        <!-- ═══ PROJECTS HUB & PROJECT DETAIL WORKSPACE ═══ -->
+        <div class="fw-proj-pills" role="group" aria-label="Work">
+          <label>Project <select class="settings-input" id="workProjectScope"><option value="">All projects</option></select></label>
+          <button class="mini-btn" type="button" data-work-section="schedules">Schedules</button>
+          <button class="mini-btn" type="button" data-work-section="loops">Loops</button>
+          <button class="mini-btn" type="button" data-work-section="pipeline">Queues &amp; gates</button>
+        </div>
+          <details class="panel" id="fwApprovalInbox">
+            <summary class="panel-head">Runtime Approval Inbox <span class="tag mono" id="fwApprovalCount" title="Open requests" hidden></span></summary>
+            <div class="panel-body">
+              <button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
+              <span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
+              <div id="fwApprovalRequests" style="overflow-wrap:anywhere"></div>
+            </div>
+          </details>
         <div class="fw-proj-shell" id="fwProjectsRoot">
           <!-- HUB VIEW -->
           <div id="fwProjectsHub" class="fw-proj-shell">
@@ -1386,7 +1413,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <!-- 1. DEDICATED ORCHESTRATOR + GOAL -->
               <div class="fw-proj-detail-card" data-proj-card="goal">
                 <div class="fw-proj-sec-head">
-                  <div class="fw-proj-sec-title"><span class="led ok"></span><span>Orchestrator &amp; Goal</span></div>
+                  <div class="fw-proj-sec-title"><span class="led"></span><span>Orchestrator &amp; Goal</span></div>
                   <span class="fw-proj-chip is-orch">Never Held by Pacing</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1458,7 +1485,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <!-- 4. PROJECT TIMELINE -->
               <div class="fw-proj-detail-card" data-proj-card="goal">
                 <div class="fw-proj-sec-head">
-                  <div class="fw-proj-sec-title"><span class="led ok"></span><span>Project Timeline</span><span class="tag mono" id="fwProjTimelinePct">0%</span></div>
+                  <div class="fw-proj-sec-title"><span class="led"></span><span>Project Timeline</span><span class="tag mono" id="fwProjTimelinePct">0%</span></div>
                 </div>
                 <div class="fw-proj-list" id="fwProjTimelineList"></div>
                 <div class="fw-proj-inline-form">
@@ -1517,7 +1544,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <!-- 8. PROJECT PROMPTER -->
               <div class="fw-proj-detail-card is-wide" data-proj-card="prompter">
                 <div class="fw-proj-sec-head">
-                  <div class="fw-proj-sec-title"><span class="led ok"></span><span>Project Prompter</span><span class="mono" id="fwProjPrompterTarget"
+                  <div class="fw-proj-sec-title"><span class="led"></span><span>Project Prompter</span><span class="mono" id="fwProjPrompterTarget"
                     style="font-size:11px;color:var(--ink-3);"></span></div>
                 </div>
                 <div class="fw-proj-pills" id="fwProjPrompterChips">
@@ -1580,7 +1607,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
           <div class="panel-head">
             <div class="panel-title">
-              <span class="led ok" id="parallelLanesLed"></span>
+              <span class="led" id="parallelLanesLed"></span>
               <span>Parallel Work Lanes</span>
               <span class="fw-min-summary mono" id="parallelLanesSummary">Loading…</span>
             </div>
@@ -1601,13 +1628,13 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="panel rag-panel hide-in-new" id="overviewOpenPrsPanel" data-overview-block="openPrs" data-min-id="overview-open-prs">
           <div class="panel-head">
             <div class="panel-title">
-              <span class="led ok" id="openPrsLed"></span>
+              <span class="led" id="openPrsLed"></span>
               <span data-plain-label="Pending Reviews" data-tech-label="Open PRs">Open PRs</span>
               <button class="fw-help-btn" type="button" data-fw-tip="reviews" aria-label="What are Reviews and Open PRs?">?</button>
               <span class="fw-min-summary" id="openPrsMinSummary">Loading…</span>
             </div>
             <div class="fw-head-right">
-              <span class="tag ok" id="ragLatencyTag">LIVE</span>
+              <span class="tag" id="ragLatencyTag">Unknown</span>
               <button class="mini-btn is-accent" id="ragRunTraceBtn" type="button">Refresh Live</button>
               <button class="fw-min-btn" type="button" data-min-target="overview-open-prs" aria-expanded="true" aria-label="Minimize Open PRs" title="Minimize / Expand">&minus;</button>
             </div>
@@ -1694,7 +1721,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <details class="fw-declutter-details" id="fwProjRegressionDetails">
           <summary class="fw-declutter-summary">
             <span class="fw-declutter-summary-left">
-              <span class="led ok"></span>
+              <span class="led"></span>
               <span>Regression Gate Receipts</span>
               <span class="tag mono" id="fwProjRegMirrorPill">Receipts</span>
             </span>
@@ -1844,7 +1871,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             </div>
             <div class="orbit-prompter-controls">
               <div class="composer-auto-pill new-only" id="orbitAutoPill" aria-label="Automatic model selection">
-                <span class="led ok"></span>
+                <span class="led"></span>
                 <span>Auto (Fleet Watch chooses best model)</span>
               </div>
               <select class="tool-select hide-in-new" id="orbitEnv" data-target-role="computer" aria-label="Orbis target computer">
@@ -1985,7 +2012,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
               <div class="orb-stage-hud-top">
                 <div class="orb-calm-summary-pill" id="orbCalmSummaryPill" role="status" aria-live="polite">
-                  <span class="led ok" aria-hidden="true"></span>
+                  <span class="led" aria-hidden="true"></span>
                   <span id="orbCalmSummaryText">Connecting to live telemetry…</span>
                 </div>
                 <div class="orb-hud-stack">
@@ -2131,239 +2158,16 @@ window.__fwCreatePressHold = fwCreatePressHold;
     </section>
 
     <!-- ═══ TAB 4: MONITOR (Usage, Devices, Queues & Live Telemetry) ═══ -->
-    <section class="tab-panel" id="tab-monitor" aria-label="Monitor">
-      <!-- SIMPLE MONITOR -->
-      <div class="simple-only simple-shell">
-        <!-- (a) 1-sentence plain-English status -->
-        <div class="simple-status-card" id="simpleStatusCard" data-overview-block="statusBanner" data-min-id="overview-simple-status">
-          <div class="simple-status-eyebrow">
-            <span class="simple-status-eyebrow-left">
-              <span class="led ok" id="simpleStatusLed"></span>
-              <span id="simpleStatusBadge">Ready</span>
-              <span class="fw-min-summary" id="simpleStatusMinSummary">Connecting to /v1/live…</span>
-            </span>
-            <button class="fw-min-btn" type="button" data-min-target="overview-simple-status" aria-expanded="true" aria-label="Minimize status summary" title="Minimize / Expand">&minus;</button>
-          </div>
-          <p class="simple-status-sentence" id="simpleStatusSentence">Loading live telemetry from your private tailnet host…</p>
-        </div>
-
-        <!-- (c) Providers lead the Monitor tab (Default & Vibe): above Devices, Agents & Reviews -->
-        <div id="overviewProvidersSlotSimple" data-overview-block="providerBlocks"></div>
-        <!-- (a1) Pass #13: Lead with Live Multi-Device, Active Agents/Sessions & Pending Reviews -->
-        <span id="fleetHubSlotSimple" hidden></span>
-        <div class="panel dfh-panel" id="defaultFleetHubPanel" data-min-id="overview-default-hub">
-          <div class="panel-head" style="margin-bottom:0;">
-            <div class="panel-title">
-              <span class="led ok" id="dfhStatusLed"></span>
-              <span>Devices, Agents &amp; Reviews</span>
-              <button class="fw-help-btn" type="button" data-fw-tip="devices" aria-label="What is Devices, Agents and Reviews?">?</button>
-              <span class="fw-min-summary" id="dfhMinSummary">Connecting to live telemetry…</span>
-            </div>
-            <div class="fw-head-right">
-              <span class="tag ok mono" id="dfhSummaryTag">Syncing live…</span>
-            </div>
-          </div>
-          <div class="dfh-grid">
-            <div class="dfh-col">
-              <div class="dfh-col-head">
-                <span>Connected Devices</span>
-                <span class="tag ok mono" id="dfhDevicesCountTag">— online</span>
-              </div>
-              <div class="dfh-list" id="dfhDevicesList">
-                <div class="live-empty-note">Loading live tailnet devices…</div>
-              </div>
-              <button type="button" class="mini-btn" id="dfhDevicesToggle" aria-controls="dfhDevicesList" aria-expanded="false" hidden>Show all devices</button>
-            </div>
-
-            <div class="dfh-col">
-              <div class="dfh-col-head">
-                <span>Active Agents &amp; Sessions <button class="fw-help-btn" type="button" data-fw-tip="agentBrain" aria-label="What is Agent Brain?">?</button></span>
-                <span style="display:inline-flex;align-items:center;gap:6px;">
-                  <button class="mini-btn" id="openThreadInspectorBtn" type="button" title="Inspect ephemeral threads and all subagents">Inspect</button>
-                  <span class="tag accent mono" id="dfhAgentsCountTag">— active</span>
-                </span>
-              </div>
-              <div class="dfh-list" id="dfhAgentsList">
-                <div class="live-empty-note">Loading live agents &amp; runners…</div>
-              </div>
-            </div>
-
-            <div class="dfh-col">
-              <div class="dfh-col-head">
-                <span>Pending Reviews <button class="fw-help-btn" type="button" data-fw-tip="reviews" aria-label="What are Reviews?">?</button></span>
-                <span class="tag amber mono" id="dfhPendingCountTag">— open</span>
-              </div>
-              <div class="dfh-list" id="dfhReviewsList">
-                <div class="live-empty-note">Loading live open PRs…</div>
-              </div>
-            </div>
-            <section class="dfh-col" id="dfhT3" aria-label="T3 Code">
-              <div>
-                <div class="dfh-col-head">
-                  <span>T3 Code</span>
-                  <button type="button" class="mini-btn" id="t3Refresh" aria-label="Refresh T3 Code">Refresh</button>
-                </div>
-                <span id="t3Bridge" role="status">Checking bridge...</span>
-              </div>
-              <div>
-                <b>Active threads &amp; subagents</b>
-                <ul id="t3Activity"></ul>
-              </div>
-              <div>
-                <b>Projects</b>
-                <ul id="t3ProjectList"></ul>
-              </div>
-            </section>
-          </div>
-        </div>
-
-        <!-- Maximize Usage Mode omitted from Overview -->
-        <div id="overviewMaxTokenSlotSimple" hidden style="display:none;"></div>
-
-        <div class="panel" id="simpleFleetQueuePanel" data-min-id="fleet-simple-queue" style="margin-top:6px;">
-          <div class="panel-head">
-            <div>
-              <div class="panel-title">
-                <span class="led accent" id="simpleFleetQueueLed"></span>
-                <span>What's Running Right Now</span>
-              </div>
-              <div class="section-sub" style="margin-top:2px;">Live CORE gate verification queue and open Fleet Watch PRs.</div>
-            </div>
-            <div class="fw-head-right">
-              <span class="tag ok mono" id="simpleFleetQueueTag">LOADING…</span>
-              <button class="fw-min-btn" type="button" data-min-target="fleet-simple-queue" aria-expanded="true" aria-label="Minimize Live Queue" title="Minimize / Expand">&minus;</button>
-            </div>
-          </div>
-          <div id="simpleFleetRunningMount" class="stack">
-            <div class="live-empty-note">Loading live queue…</div>
-          </div>
-        </div>
-
-        <div class="fleet-head-row">
-          <div class="fleet-head-copy">
-            <h1 class="display-head">Your Devices &amp; Memory</h1>
-            <p class="section-sub">Swipe any device card to inspect system info. Everything runs locally unless you switch it on.</p>
-          </div>
-        </div>
-        <div id="simpleFleetMachines" class="stack"></div>
-      </div>
-
-      <!-- PRO MONITOR: Usage & Compute, Devices, Queues & Pipeline -->
-      <div class="pro-only stack">
-        <div class="fleet-head-row">
-          <div class="fleet-head-copy">
-            <h1 class="display-head">Usage, Queues &amp; Devices</h1>
-            <p class="section-sub">Live provider quotas, Colab &amp; local compute, connected devices, and CORE gate queues.</p>
-          </div>
-        </div>
-        <div class="sub-tabs" role="tablist" aria-label="Monitor sections">
-          <button class="sub-tab is-active" type="button" data-monitor-sub="compute">Usage &amp; Compute</button>
-          <button class="sub-tab" type="button" data-monitor-sub="machines">Devices</button>
-          <button class="sub-tab" type="button" data-monitor-sub="pipeline">Queues &amp; Pipeline</button>
-        </div>
-        <div class="fleet-subpanel is-active" id="fleet-compute">
-          <div class="stack">
-        <!-- Providers lead the Monitor tab (above Devices and Guidance & Pace Summary) -->
-        <div id="overviewProvidersSlotPro" data-overview-block="providerBlocks"></div>
-        <span id="fleetHubSlotPro" hidden></span>
-
-        <!-- Plain-English Guidance (Collapsed secondary summary by default so KPIs + Providers lead) -->
-        <details class="fw-declutter-details" id="fwMonGuidanceDetails">
-          <summary class="fw-declutter-summary">
-            <span class="fw-declutter-summary-left">
-              <span class="led ok"></span>
-              <span>Guidance &amp; Pace Summary</span>
-              <span class="tag mono" id="fwMonGuideMirrorPill">LIVE</span>
-            </span>
-            <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
-          </summary>
-          <div class="fw-declutter-body">
-        <div class="guidance-strip" id="proGuidanceCard" data-overview-block="statusBanner" data-min-id="overview-guide">
-          <div class="guidance-head">
-            <div class="guidance-head-left">
-              <span class="guidance-kicker">Guide</span>
-              <span class="guidance-pill" id="proGuidePill">LIVE</span>
-              <span class="guidance-countdown mono is-empty" id="proGuideCountdown"></span>
-              <span class="guidance-min-summary" id="proGuideMinSummary">Connecting to live /v1/live telemetry…</span>
-            </div>
-            <div class="guidance-actions">
-              <button class="fw-min-btn" type="button" data-min-target="overview-guide" aria-expanded="true" aria-label="Minimize Guide banner" title="Minimize / Expand">&minus;</button>
-              <button class="fw-dismiss-btn" id="dismissProGuideBtn" type="button" aria-label="Dismiss Guide banner" title="Dismiss Guide banner (restore in Customize Fleet Watch)">&times;</button>
-            </div>
-          </div>
-          <div class="guidance-body" id="proGuideBody">
-            <div class="guidance-headline" id="proGuidanceText">Connecting to live /v1/live telemetry…</div>
-            <p class="guidance-sub" id="proGuideSub">Waiting for live /v1/live provider snapshot.</p>
-            <div class="guidance-chips" id="proGuideChips"></div>
-            <details class="guidance-raw" id="proGuideRawDetails">
-              <summary class="guidance-raw-summary">
-                <span class="guidance-raw-chev" aria-hidden="true">&#9656;</span>
-                <span>Raw pace line</span>
-              </summary>
-              <pre class="guidance-raw-pre mono" id="proGuideRawText">Waiting for raw pace line…</pre>
-            </details>
-          </div>
-        </div>
-          </div>
-        </details>
-
-        <!-- Dense KPI Strip (Minimizable LIVE TELEMETRY box) -->
-        <div class="kpi-box" id="proKpiCard" data-overview-block="kpiStrip" data-min-id="overview-kpi-strip">
-          <div class="kpi-box-head">
-            <div class="kpi-box-head-left">
-              <span class="led ok"></span>
-              <span class="kpi-box-title">LIVE TELEMETRY</span>
-              <span class="fw-min-summary" id="kpiMinSummary">Loading live telemetry…</span>
-            </div>
-            <button class="fw-min-btn" type="button" data-min-target="overview-kpi-strip" aria-expanded="true" aria-label="Minimize Live Telemetry" title="Minimize / Expand">&minus;</button>
-          </div>
-          <div class="kpi-strip" id="proKpiStrip">
-            <div class="kpi-cell">
-              <div class="kpi-label"><span id="kpiClaudeLabel">Claude 5h/7d</span><span class="led" id="kpiClaudeLed"></span></div>
-              <div class="kpi-val" id="kpiClaudeVal">—</div>
-              <div class="kpi-sub" id="kpiClaudeSub">Loading…</div>
-            </div>
-            <div class="kpi-cell">
-              <div class="kpi-label"><span id="kpiCodexLabel">Codex 7d</span><span class="led" id="kpiCodexLed"></span></div>
-              <div class="kpi-val" id="kpiCodexVal">—</div>
-              <div class="kpi-sub" id="kpiCodexSub">Loading…</div>
-            </div>
-            <div class="kpi-cell">
-              <div class="kpi-label"><span>RAM / Commit</span><span class="led ok" id="kpiRamLed"></span></div>
-              <div class="kpi-val" id="kpiRamVal">—</div>
-              <div class="kpi-sub" id="kpiRamSub">Loading…</div>
-            </div>
-            <div class="kpi-cell">
-              <div class="kpi-label"><span>CORE Gate</span><span class="led accent" id="kpiStreamsLed"></span></div>
-              <div class="kpi-val" id="kpiStreamsVal">—</div>
-              <div class="kpi-sub" id="kpiStreamsSub">Loading…</div>
-            </div>
-            <div class="kpi-cell">
-              <div class="kpi-label"><span>Open FW PRs</span><span class="led ok" id="kpiPrsLed"></span></div>
-              <div class="kpi-val" id="kpiPrsVal">—</div>
-              <div class="kpi-sub" id="kpiPrsSub">Loading…</div>
-            </div>
-            <div class="kpi-cell">
-              <div class="kpi-label"><span>Local Services</span><span class="led ok" id="kpiRagLed"></span></div>
-              <div class="kpi-val" id="kpiRagVal">—</div>
-              <div class="kpi-sub" id="kpiRagSub">Loading…</div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Prominent Maximize Token Mode control (Pro mode) -->
-        <div id="overviewMaxTokenSlotPro" hidden style="display:none;"></div>
-
-        <!-- USAGE, QUOTAS & TOKEN ECONOMICS (Moved from Timeline to Overview) -->
+    <section class="tab-panel" id="tab-monitor" aria-label="Usage">
         <div class="stack" id="overviewUsageMovedStack" style="margin-top:4px;">
         <!-- 3. QUOTA & MAXIMIZE TOKEN MODE DETAILS (collapsed by default for clean primary scan) -->
         <details class="timeline-quota-details" id="timelineQuotaDetails">
           <summary class="timeline-quota-summary">
             <div class="timeline-quota-summary-left">
               <div class="timeline-quota-summary-title">
-                <span>Quota &amp; Maximize Token Mode</span>
+                <span>Limits &amp; Maximize Token Mode</span>
                 <span class="tag amber mono" id="timelineMaxUsageBadge">Maximize Token: Unknown</span>
-                <span class="tag ok mono" id="timelineQuotaSummaryPill">Loading live quotas…</span>
+                <span class="tag mono" id="timelineQuotaSummaryPill">Loading live quotas…</span>
               </div>
               <div class="timeline-quota-summary-sub" id="timelineQuotaSummarySub">Live provider meters, Team Gate pools &amp; Maximize Token Mode</div>
             </div>
@@ -2375,7 +2179,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <button class="new-advanced-toggle-btn new-only" id="newAdvancedQuotasToggle" type="button" aria-expanded="true" aria-controls="maximizeUsageCard">
                 <span class="new-advanced-summary-left">
                   <span>Maximize Token Mode</span>
-                  <span class="new-advanced-hint" id="newAdvancedQuotasHint">Maximize Token: ON · per-provider levers</span>
+                  <span class="new-advanced-hint" id="newAdvancedQuotasHint">Maximize Token settings</span>
                 </span>
                 <span class="new-advanced-chevron" aria-hidden="true">▾</span>
               </button>
@@ -2383,34 +2187,32 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="maxu-head">
                   <div class="maxu-head-copy">
                     <div class="maxu-title-row">
-                      <span class="led ok" id="maxuMasterLed"></span>
+                      <span class="led" id="maxuMasterLed"></span>
                       <h2 class="maxu-title">Maximize Token Mode</h2>
-                      <span class="tag ok" id="maxuMasterTag">~40% → 90–98%</span>
+                      <span class="tag" id="maxuMasterTag">Unknown</span>
                     </div>
-                    <p class="maxu-desc">Turns ~40% average subscription use into ~90–98% value on known live providers while holding any Unknown provider fail-closed (Unknown ≠ 0%).</p>
+                    <p class="maxu-desc">Adjust pacing for providers with measured usage.</p>
                   </div>
-                  <button class="hw-toggle" id="maxuMasterToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Maximize Token Mode"></button>
+                  <button class="hw-toggle" id="maxuMasterToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
                 </div>
 
-                <div class="maxu-live-pill is-on" id="maxuLiveStatusPill" role="status" aria-live="polite">
-                  <span class="led ok" id="maxuLivePillLed"></span>
-                  <span id="maxuLivePillText">Maximize Token Mode: ON · Loading live provider windows…</span>
+                <div class="maxu-live-pill" id="maxuLiveStatusPill" role="status" aria-live="polite">
+                  <span class="led" id="maxuLivePillLed"></span>
+                  <span id="maxuLivePillText">Loading provider windows…</span>
                 </div>
 
                 <div class="maxtoken-prov-grid maxtoken-inline-grid" id="maxuProviderChips" aria-label="Live per-provider Maximize Token Mode status"></div>
 
                 <div class="maxu-readout" id="maxuReadout">
                   <div class="maxu-readout-top">
-                    <span class="maxu-readout-kicker">Projected Known-Provider Utilization</span>
+                    <span class="maxu-readout-kicker">Provider usage</span>
                     <span class="tag amber" id="maxuStatusBadge">Awaiting Live Telemetry</span>
                   </div>
                   <div class="maxu-readout-val-row">
                     <span class="maxu-big-val is-unknown" id="maxuProjectedVal">Unknown</span>
                     <span class="tag mono" id="maxuDeltaBadge">No live reading</span>
                   </div>
-                  <div class="maxu-track" aria-label="Projected subscription utilization meter">
-                    <div class="maxu-target-zone" title="Target 90–98% value zone"></div>
-                    <div class="maxu-baseline-tick" title="Typical ~40% unoptimized baseline"></div>
+                  <div class="maxu-track" aria-label="Subscription utilization meter">
                     <div class="maxu-fill is-unknown" id="maxuProgressFill" style="width:0%"></div>
                   </div>
                   <div class="maxu-readout-foot">
@@ -2423,63 +2225,63 @@ window.__fwCreatePressHold = fwCreatePressHold;
                     <div class="maxu-mod-copy">
                       <div class="maxu-mod-head">
                         <span class="maxu-mod-name">1. 5h Window Kickoff</span>
-                        <span class="maxu-mod-gain" id="maxuGain-kickoff">+16%</span>
                       </div>
                       <div class="maxu-mod-desc">Start rolling 5h clock early for 3 windows/day</div>
                     </div>
-                    <button class="hw-toggle" id="maxuSwitch-kickoff" type="button" role="switch" aria-checked="true" data-maxu-mod="kickoff" aria-label="Toggle 5h Window Kickoff"></button>
+                    <button class="hw-toggle" id="maxuSwitch-kickoff" type="button" role="switch" aria-checked="false"
+                      data-maxu-mod="kickoff" aria-label="Toggle 5h Window Kickoff"></button>
                   </div>
 
                   <div class="maxu-mod-row">
                     <div class="maxu-mod-copy">
                       <div class="maxu-mod-head">
                         <span class="maxu-mod-name">2. Weekly Glide Path</span>
-                        <span class="maxu-mod-gain" id="maxuGain-glidePath">+14%</span>
                       </div>
                       <div class="maxu-mod-desc">Auto-escalate tier/effort when under pace, step down when ahead</div>
                     </div>
-                    <button class="hw-toggle" id="maxuSwitch-glidePath" type="button" role="switch" aria-checked="true" data-maxu-mod="glidePath" aria-label="Toggle Weekly Glide Path"></button>
+                    <button class="hw-toggle" id="maxuSwitch-glidePath" type="button" role="switch" aria-checked="false"
+                      data-maxu-mod="glidePath" aria-label="Toggle Weekly Glide Path"></button>
                   </div>
 
                   <div class="maxu-mod-row">
                     <div class="maxu-mod-copy">
                       <div class="maxu-mod-head">
                         <span class="maxu-mod-name">3. End-of-Window Burn</span>
-                        <span class="maxu-mod-gain" id="maxuGain-endBurn">+11%</span>
                       </div>
                       <div class="maxu-mod-desc">Drain queued tests/docs/audits before reset</div>
                     </div>
-                    <button class="hw-toggle" id="maxuSwitch-endBurn" type="button" role="switch" aria-checked="true" data-maxu-mod="endBurn" aria-label="Toggle End-of-Window Burn"></button>
+                    <button class="hw-toggle" id="maxuSwitch-endBurn" type="button" role="switch" aria-checked="false"
+                      data-maxu-mod="endBurn" aria-label="Toggle End-of-Window Burn"></button>
                   </div>
 
                   <div class="maxu-mod-row">
                     <div class="maxu-mod-copy">
                       <div class="maxu-mod-head">
                         <span class="maxu-mod-name">4. Cache-Warmth Batching</span>
-                        <span class="maxu-mod-gain" id="maxuGain-cacheBatch">+8%</span>
                       </div>
                       <div class="maxu-mod-desc">Group same-repo work inside 5-min prompt-cache TTL</div>
                     </div>
-                    <button class="hw-toggle" id="maxuSwitch-cacheBatch" type="button" role="switch" aria-checked="true" data-maxu-mod="cacheBatch" aria-label="Toggle Cache-Warmth Batching"></button>
+                    <button class="hw-toggle" id="maxuSwitch-cacheBatch" type="button" role="switch" aria-checked="false"
+                      data-maxu-mod="cacheBatch" aria-label="Toggle Cache-Warmth Batching"></button>
                   </div>
 
                   <div class="maxu-mod-row">
                     <div class="maxu-mod-copy">
                       <div class="maxu-mod-head">
                         <span class="maxu-mod-name">5. Cross-Provider Spillover</span>
-                        <span class="maxu-mod-gain" id="maxuGain-spillover">+7%</span>
                       </div>
                       <div class="maxu-mod-desc">Route overflow to secondary sub or local Bonsai at 85% of 5h window</div>
                     </div>
-                    <button class="hw-toggle" id="maxuSwitch-spillover" type="button" role="switch" aria-checked="true" data-maxu-mod="spillover" aria-label="Toggle Cross-Provider Spillover"></button>
+                    <button class="hw-toggle" id="maxuSwitch-spillover" type="button" role="switch" aria-checked="false"
+                      data-maxu-mod="spillover" aria-label="Toggle Cross-Provider Spillover"></button>
                   </div>
                 </div>
 
                 <!-- Transparent Active Usage-Mode Levers (individually toggleable & persisted) -->
                 <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line-subtle);">
                   <div class="panel-head" style="margin-bottom:8px;">
-                    <div class="panel-title"><span class="led ok"></span><span>What Usage Mode Is Doing</span></div>
-                    <span class="tag ok mono" id="usageEffActiveTag">6/6 Active</span>
+                    <div class="panel-title"><span class="led"></span><span>What Usage Mode Is Doing</span></div>
+                    <span class="tag mono" id="usageEffActiveTag">Unknown</span>
                   </div>
                   <div class="maxu-modules" id="usageEffLeversList" role="group" aria-label="Individual Usage Mode efficiency levers">
                     <div class="maxu-mod-row">
@@ -2487,42 +2289,42 @@ window.__fwCreatePressHold = fwCreatePressHold;
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Local Symbol RAG (FTS5)</span></div>
                         <div class="maxu-mod-desc">Read exact symbol slices instead of whole files to cut prompt tokens</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="symbol_rag" aria-label="Toggle Local Symbol RAG"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="symbol_rag" aria-label="Toggle Local Symbol RAG"></button>
                     </div>
                     <div class="maxu-mod-row">
                       <div class="maxu-mod-copy">
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Local BGE-Small Embeddings</span></div>
                         <div class="maxu-mod-desc">Semantic retrieval on local CPU vectors (0 cloud embedding tokens)</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="local_embeddings" aria-label="Toggle Local BGE-Small Embeddings"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="local_embeddings" aria-label="Toggle Local BGE-Small Embeddings"></button>
                     </div>
                     <div class="maxu-mod-row">
                       <div class="maxu-mod-copy">
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Compact Review Packets</span></div>
                         <div class="maxu-mod-desc">Send focused diffs &amp; caller slices to reviewers instead of full repo scans</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="review_packets" aria-label="Toggle Compact Review Packets"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="review_packets" aria-label="Toggle Compact Review Packets"></button>
                     </div>
                     <div class="maxu-mod-row">
                       <div class="maxu-mod-copy">
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Bonsai &amp; Colab Pre-Audits</span></div>
                         <div class="maxu-mod-desc">Offload security/ReDoS pre-checks &amp; specs to local Bonsai / Colab GPU (enable_thinking: off)</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="local_offload" aria-label="Toggle Bonsai and Colab Pre-Audits"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="local_offload" aria-label="Toggle Bonsai and Colab Pre-Audits"></button>
                     </div>
                     <div class="maxu-mod-row">
                       <div class="maxu-mod-copy">
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Step-Down Quota Pacing</span></div>
                         <div class="maxu-mod-desc">Cap cloud providers to 1 stream when ahead of weekly pace so quotas never hit walls</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="step_down_pacing" aria-label="Toggle Step-Down Quota Pacing"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="step_down_pacing" aria-label="Toggle Step-Down Quota Pacing"></button>
                     </div>
                     <div class="maxu-mod-row">
                       <div class="maxu-mod-copy">
                         <div class="maxu-mod-head"><span class="maxu-mod-name">Bounded CORE Workers (4)</span></div>
                         <div class="maxu-mod-desc">Keep local verification under 80% committed RAM to avoid OOM retries</div>
                       </div>
-                      <button class="hw-toggle" type="button" role="switch" aria-checked="true" data-usage-lever="bounded_workers" aria-label="Toggle Bounded CORE Workers"></button>
+                      <button class="hw-toggle" type="button" role="switch" aria-checked="false" data-usage-lever="bounded_workers" aria-label="Toggle Bounded CORE Workers"></button>
                     </div>
                   </div>
                 </div>
@@ -2603,6 +2405,230 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div id="tokenEconomicsBody"></div>
         </section>
         </div>
+      <!-- SIMPLE MONITOR -->
+      <div class="simple-only simple-shell">
+        <!-- (a) 1-sentence plain-English status -->
+        <div class="simple-status-card" id="simpleStatusCard" data-overview-block="statusBanner" data-min-id="overview-simple-status">
+          <div class="simple-status-eyebrow">
+            <span class="simple-status-eyebrow-left">
+              <span class="led" id="simpleStatusLed"></span>
+              <span id="simpleStatusBadge">Unknown</span>
+              <span class="fw-min-summary" id="simpleStatusMinSummary">Connecting to /v1/live…</span>
+            </span>
+            <button class="fw-min-btn" type="button" data-min-target="overview-simple-status" aria-expanded="true" aria-label="Minimize status summary" title="Minimize / Expand">&minus;</button>
+          </div>
+          <p class="simple-status-sentence" id="simpleStatusSentence">Loading live telemetry from your private tailnet host…</p>
+        </div>
+
+        <!-- (c) Providers lead the Monitor tab (Default & Vibe): above Devices, Agents & Reviews -->
+        <div id="overviewProvidersSlotSimple" data-overview-block="providerBlocks"></div>
+        <!-- (a1) Pass #13: Lead with Live Multi-Device, Active Agents/Sessions & Pending Reviews -->
+        <span id="fleetHubSlotSimple" hidden></span>
+        <div class="panel dfh-panel" id="defaultFleetHubPanel" data-min-id="overview-default-hub">
+          <div class="panel-head" style="margin-bottom:0;">
+            <div class="panel-title">
+              <span class="led" id="dfhStatusLed"></span>
+              <span>Devices, Agents &amp; Reviews</span>
+              <button class="fw-help-btn" type="button" data-fw-tip="devices" aria-label="What is Devices, Agents and Reviews?">?</button>
+              <span class="fw-min-summary" id="dfhMinSummary">Connecting to live telemetry…</span>
+            </div>
+            <div class="fw-head-right">
+              <span class="tag mono" id="dfhSummaryTag">Syncing live…</span>
+            </div>
+          </div>
+          <div class="dfh-grid">
+            <div class="dfh-col">
+              <div class="dfh-col-head">
+                <span>Connected Devices</span>
+                <span class="tag mono" id="dfhDevicesCountTag">— online</span>
+              </div>
+              <div class="dfh-list" id="dfhDevicesList">
+                <div class="live-empty-note">Loading live tailnet devices…</div>
+              </div>
+              <button type="button" class="mini-btn" id="dfhDevicesToggle" aria-controls="dfhDevicesList" aria-expanded="false" hidden>Show all devices</button>
+            </div>
+
+            <div class="dfh-col">
+              <div class="dfh-col-head">
+                <span>Active Agents &amp; Sessions <button class="fw-help-btn" type="button" data-fw-tip="agentBrain" aria-label="What is Agent Brain?">?</button></span>
+                <span style="display:inline-flex;align-items:center;gap:6px;">
+                  <button class="mini-btn" id="openThreadInspectorBtn" type="button" title="Inspect ephemeral threads and all subagents">Inspect</button>
+                  <span class="tag accent mono" id="dfhAgentsCountTag">— active</span>
+                </span>
+              </div>
+              <div class="dfh-list" id="dfhAgentsList">
+                <div class="live-empty-note">Loading live agents &amp; runners…</div>
+              </div>
+            </div>
+
+            <div class="dfh-col">
+              <div class="dfh-col-head">
+                <span>Pending Reviews <button class="fw-help-btn" type="button" data-fw-tip="reviews" aria-label="What are Reviews?">?</button></span>
+                <span class="tag amber mono" id="dfhPendingCountTag">— open</span>
+              </div>
+              <div class="dfh-list" id="dfhReviewsList">
+                <div class="live-empty-note">Loading live open PRs…</div>
+              </div>
+            </div>
+            <section class="dfh-col" id="dfhT3" aria-label="T3 Code">
+              <div>
+                <div class="dfh-col-head">
+                  <span>T3 Code</span>
+                  <button type="button" class="mini-btn" id="t3Refresh" aria-label="Refresh T3 Code">Refresh</button>
+                </div>
+                <span id="t3Bridge" role="status">Checking bridge...</span>
+              </div>
+              <div>
+                <b>Active threads &amp; subagents</b>
+                <ul id="t3Activity"></ul>
+              </div>
+              <div>
+                <b>Projects</b>
+                <ul id="t3ProjectList"></ul>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Maximize Usage Mode omitted from Overview -->
+        <div id="overviewMaxTokenSlotSimple" hidden style="display:none;"></div>
+
+        <div class="panel" id="simpleFleetQueuePanel" data-min-id="fleet-simple-queue" style="margin-top:6px;">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">
+                <span class="led accent" id="simpleFleetQueueLed"></span>
+                <span>What's Running Right Now</span>
+              </div>
+              <div class="section-sub" style="margin-top:2px;">Live CORE gate verification queue and open Fleet Watch PRs.</div>
+            </div>
+            <div class="fw-head-right">
+              <span class="tag mono" id="simpleFleetQueueTag">LOADING…</span>
+              <button class="fw-min-btn" type="button" data-min-target="fleet-simple-queue" aria-expanded="true" aria-label="Minimize Live Queue" title="Minimize / Expand">&minus;</button>
+            </div>
+          </div>
+          <div id="simpleFleetRunningMount" class="stack">
+            <div class="live-empty-note">Loading live queue…</div>
+          </div>
+        </div>
+
+        <div class="fleet-head-row">
+          <div class="fleet-head-copy">
+            <h1 class="display-head">Your Devices &amp; Memory</h1>
+            <p class="section-sub">Swipe any device card to inspect system info. Everything runs locally unless you switch it on.</p>
+          </div>
+        </div>
+        <div id="simpleFleetMachines" class="stack"></div>
+      </div>
+
+      <!-- PRO MONITOR: Usage & Compute, Devices, Queues & Pipeline -->
+      <div class="pro-only stack">
+        <div class="fleet-head-row">
+          <div class="fleet-head-copy">
+            <h1 class="display-head">Usage, Queues &amp; Devices</h1>
+            <p class="section-sub">Live provider quotas, Colab &amp; local compute, connected devices, and CORE gate queues.</p>
+          </div>
+        </div>
+        <div class="sub-tabs" role="tablist" aria-label="Monitor sections">
+          <button class="sub-tab is-active" type="button" data-monitor-sub="compute">Usage &amp; Compute</button>
+          <button class="sub-tab" type="button" data-monitor-sub="machines">Devices</button>
+          <button class="sub-tab" type="button" data-monitor-sub="pipeline">Queues &amp; Pipeline</button>
+        </div>
+        <div class="fleet-subpanel is-active" id="fleet-compute">
+          <div class="stack">
+        <!-- Providers lead the Monitor tab (above Devices and Guidance & Pace Summary) -->
+        <div id="overviewProvidersSlotPro" data-overview-block="providerBlocks"></div>
+        <span id="fleetHubSlotPro" hidden></span>
+
+        <!-- Plain-English Guidance (Collapsed secondary summary by default so KPIs + Providers lead) -->
+        <details class="fw-declutter-details" id="fwMonGuidanceDetails">
+          <summary class="fw-declutter-summary">
+            <span class="fw-declutter-summary-left">
+              <span class="led"></span>
+              <span>Guidance &amp; Pace Summary</span>
+              <span class="tag mono" id="fwMonGuideMirrorPill">LIVE</span>
+            </span>
+            <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
+          </summary>
+          <div class="fw-declutter-body">
+        <div class="guidance-strip" id="proGuidanceCard" data-overview-block="statusBanner" data-min-id="overview-guide">
+          <div class="guidance-head">
+            <div class="guidance-head-left">
+              <span class="guidance-kicker">Guide</span>
+              <span class="guidance-pill" id="proGuidePill">LIVE</span>
+              <span class="guidance-countdown mono is-empty" id="proGuideCountdown"></span>
+              <span class="guidance-min-summary" id="proGuideMinSummary">Connecting to live /v1/live telemetry…</span>
+            </div>
+            <div class="guidance-actions">
+              <button class="fw-min-btn" type="button" data-min-target="overview-guide" aria-expanded="true" aria-label="Minimize Guide banner" title="Minimize / Expand">&minus;</button>
+              <button class="fw-dismiss-btn" id="dismissProGuideBtn" type="button" aria-label="Dismiss Guide banner" title="Dismiss Guide banner (restore in Customize Fleet Watch)">&times;</button>
+            </div>
+          </div>
+          <div class="guidance-body" id="proGuideBody">
+            <div class="guidance-headline" id="proGuidanceText">Connecting to live /v1/live telemetry…</div>
+            <p class="guidance-sub" id="proGuideSub">Waiting for live /v1/live provider snapshot.</p>
+            <div class="guidance-chips" id="proGuideChips"></div>
+            <details class="guidance-raw" id="proGuideRawDetails">
+              <summary class="guidance-raw-summary">
+                <span class="guidance-raw-chev" aria-hidden="true">&#9656;</span>
+                <span>Raw pace line</span>
+              </summary>
+              <pre class="guidance-raw-pre mono" id="proGuideRawText">Waiting for raw pace line…</pre>
+            </details>
+          </div>
+        </div>
+          </div>
+        </details>
+
+        <!-- Dense KPI Strip (Minimizable LIVE TELEMETRY box) -->
+        <div class="kpi-box" id="proKpiCard" data-overview-block="kpiStrip" data-min-id="overview-kpi-strip">
+          <div class="kpi-box-head">
+            <div class="kpi-box-head-left">
+              <span class="led"></span>
+              <span class="kpi-box-title">LIVE TELEMETRY</span>
+              <span class="fw-min-summary" id="kpiMinSummary">Loading live telemetry…</span>
+            </div>
+            <button class="fw-min-btn" type="button" data-min-target="overview-kpi-strip" aria-expanded="true" aria-label="Minimize Live Telemetry" title="Minimize / Expand">&minus;</button>
+          </div>
+          <div class="kpi-strip" id="proKpiStrip">
+            <div class="kpi-cell">
+              <div class="kpi-label"><span id="kpiClaudeLabel">Claude 5h/7d</span><span class="led" id="kpiClaudeLed"></span></div>
+              <div class="kpi-val" id="kpiClaudeVal">—</div>
+              <div class="kpi-sub" id="kpiClaudeSub">Loading…</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label"><span id="kpiCodexLabel">Codex 7d</span><span class="led" id="kpiCodexLed"></span></div>
+              <div class="kpi-val" id="kpiCodexVal">—</div>
+              <div class="kpi-sub" id="kpiCodexSub">Loading…</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label"><span>RAM / Commit</span><span class="led" id="kpiRamLed"></span></div>
+              <div class="kpi-val" id="kpiRamVal">—</div>
+              <div class="kpi-sub" id="kpiRamSub">Loading…</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label"><span>CORE Gate</span><span class="led accent" id="kpiStreamsLed"></span></div>
+              <div class="kpi-val" id="kpiStreamsVal">—</div>
+              <div class="kpi-sub" id="kpiStreamsSub">Loading…</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label"><span>Open FW PRs</span><span class="led" id="kpiPrsLed"></span></div>
+              <div class="kpi-val" id="kpiPrsVal">—</div>
+              <div class="kpi-sub" id="kpiPrsSub">Loading…</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label"><span>Local Services</span><span class="led" id="kpiRagLed"></span></div>
+              <div class="kpi-val" id="kpiRagVal">—</div>
+              <div class="kpi-sub" id="kpiRagSub">Loading…</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Prominent Maximize Token Mode control (Pro mode) -->
+        <div id="overviewMaxTokenSlotPro" hidden style="display:none;"></div>
+
+        <!-- USAGE, QUOTAS & TOKEN ECONOMICS (Moved from Timeline to Overview) -->
+
 
           </div>
         </div>
@@ -2622,7 +2648,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="panel-head">
               <div class="panel-title"><span class="led accent"></span><span>CORE Gate Queue (Live)</span></div>
               <div class="fw-head-right">
-                <span class="tag ok" id="pipelineGateTag">LOADING…</span>
+                <span class="tag" id="pipelineGateTag">LOADING…</span>
                 <button class="fw-min-btn" type="button" data-min-target="fleet-pipeline-loops" aria-expanded="true" aria-label="Minimize CORE Gate Queue" title="Minimize / Expand">&minus;</button>
               </div>
             </div>
@@ -2631,7 +2657,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
           <div class="panel" id="fleetHooksWaterfallPanel" data-min-id="fleet-pipeline-hooks">
             <div class="panel-head">
-              <div class="panel-title"><span class="led ok"></span><span>Open Fleet-Watch PRs</span></div>
+              <div class="panel-title"><span class="led"></span><span>Open Fleet-Watch PRs</span></div>
               <div class="fw-head-right">
                 <span class="tag mono" id="pipelinePrCountTag">—</span>
                 <button class="fw-min-btn" type="button" data-min-target="fleet-pipeline-hooks" aria-expanded="true" aria-label="Minimize Open PRs" title="Minimize / Expand">&minus;</button>
@@ -2671,6 +2697,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
     <!-- ═══ TAB 5: FLEET (INCLUDING PIPELINE SUB-TAB) ═══ -->
     <section class="tab-panel" id="tab-fleet" aria-label="Fleet">
+      <button class="nav-tab" type="button" data-tab="constellation">Orbit map</button>
+      <section class="panel" aria-labelledby="fleetThreadsTitle">
+        <div class="panel-head"><h2 class="panel-title" id="fleetThreadsTitle">Network activity</h2></div>
+        <div class="stack" id="fleetThreads">Loading live threads...</div>
+      </section>
       <!-- SIMPLE FLEET (Devices, Memory & What's Running) -->
       <div class="simple-only simple-shell">
         <!-- (b) 1 clean Safe / Fast toggle button (Default mode only) -->
@@ -2707,7 +2738,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div>
             <h1 class="display-head">Safety guard settings</h1>
             <p class="section-sub">Guard preferences require valid rules and client registration. Enforcement is unverified.</p>
-            <div class="trust-pill" data-trust-pill="safety-simple" style="margin-top:8px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
+            <div class="trust-pill" data-trust-pill="safety-simple" style="margin-top:8px;"><span class="led"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <div class="fw-head-right">
             <span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
@@ -2853,21 +2884,21 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <button class="fw-min-btn" type="button" data-min-target="fleet-rag-engine" aria-expanded="true" aria-label="Minimize RAG Engine Type" title="Minimize / Expand">&minus;</button>
               </div>
             </div>
-            <p class="section-sub" style="margin:0 0 10px;">Choose how Fleet Watch indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
+            <p class="section-sub" style="margin:0 0 10px;">Choose how Orbis indexes and recalls local threads, docs, and project context via <code class="mono">/v1/rag/engine</code>.</p>
             <div class="fw-rag-engine-grid" id="fwRagEngineGrid" role="radiogroup" aria-label="RAG Engine Type">
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="hybrid_bge_small" disabled>
+                aria-checked="false" data-rag-engine="hybrid_bge_small">
                 <span class="fw-rag-opt-title">
                   <span>Hybrid FTS5 + Local BGE-Small</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag" id="fwRagBgeBadge">Local ONNX</span>
                 </span>
                 <span class="fw-rag-opt-desc">Full semantic + keyword recall on local CPU/GPU (~180 MB RAM)</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="binary_compact_1bit" disabled>
+                aria-checked="false" data-rag-engine="binary_compact_1bit">
                 <span class="fw-rag-opt-title">
                   <span>1-Bit Binary Compact</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag ok">32× Compact</span>
                 </span>
                 <span class="fw-rag-opt-desc">32× smaller quantized vectors built for constrained &amp; wearable devices</span>
               </button>
@@ -2879,10 +2910,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <span class="fw-rag-opt-desc">Pure SQLite FTS5 lexical search · zero embedding model · instant startup</span>
               </button>
               <button class="fw-rag-opt" type="button" role="radio"
-                aria-checked="false" data-rag-engine="external_http" disabled>
+                aria-checked="false" data-rag-engine="external_http">
                 <span class="fw-rag-opt-title">
                   <span>Custom HTTP / External</span>
-                  <span class="tag">Unavailable</span>
+                  <span class="tag">External</span>
                 </span>
                 <span class="fw-rag-opt-desc">Delegate retrieval to an external Qdrant, Chroma, or custom HTTP RAG service</span>
               </button>
@@ -2995,14 +3026,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             </form>
           </details>
 
-          <details class="panel" id="fwApprovalInbox">
-            <summary class="panel-head">Runtime Approval Inbox <span class="tag mono" id="fwApprovalCount" title="Open requests" hidden></span></summary>
-            <div class="panel-body">
-              <button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
-              <span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
-              <div id="fwApprovalRequests" style="overflow-wrap:anywhere"></div>
-            </div>
-          </details>
+
 
           <details class="panel" id="fwStandingGrants">
             <summary class="panel-head">Standing Grants <span class="tag mono" id="fwStandingGrantsBadge">Unknown</span></summary>
@@ -3087,7 +3111,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
           <div class="panel" id="fleetRagPanel" data-min-id="fleet-rag-server">
             <div class="panel-head">
-              <div class="panel-title"><span class="led ok"></span><span>Rag Server</span></div>
+              <div class="panel-title"><span class="led"></span><span>Rag Server</span></div>
               <div class="fw-head-right">
                 <span class="fw-backing-file-info mono" data-backing-subsystem="rag">path unavailable</span>
                 <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="rag" title="View RAG JSON">JSON</button>
@@ -3170,14 +3194,14 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div class="safety-pro-head-copy">
             <h1 class="display-head">Policy &amp; Hook Settings</h1>
             <p class="section-sub">Guard selections require an enabled config, valid rules and client registration. Enforcement is unverified.</p>
-            <div class="trust-pill" data-trust-pill="safety-pro" style="margin-top:4px;"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
+            <div class="trust-pill" data-trust-pill="safety-pro" style="margin-top:4px;"><span class="led"></span><span>100% Local · Zero Phone-Home</span></div>
           </div>
           <button class="keycap-btn is-accent" id="simBlockBtn" type="button">Refresh Audit</button>
         </div>
 
         <div class="panel" id="proSafetyRulesPanel" data-min-id="safety-rules">
           <div class="panel-head">
-            <div class="panel-title"><span class="led ok"></span><span>Safety Rules &amp; Interceptors</span></div>
+            <div class="panel-title"><span class="led"></span><span>Safety Rules &amp; Interceptors</span></div>
             <div class="fw-head-right">
               <span class="fw-backing-file-info mono" data-backing-subsystem="safety">path unavailable</span>
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="safety" title="View Safety JSON">JSON</button>
@@ -3263,52 +3287,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
           </div>
         </details>
 
-        <!-- (9) Safety Pro: Encryption-at-Rest choice (Collapsed secondary by default) -->
-        <details class="fw-declutter-details" id="fwSafetyEncDetails">
-          <summary class="fw-declutter-summary">
-            <span class="fw-declutter-summary-left">
-              <span class="led ok"></span>
-              <span>Encryption &amp; Transport</span>
-              <span class="tag ok mono" id="fwSafetyEncMirrorPill">OS Keychain / DPAPI</span>
-            </span>
-            <span class="fw-declutter-chev" aria-hidden="true">&#9662;</span>
-          </summary>
-          <div class="fw-declutter-body">
-        <div class="panel" id="proEncryptionPanel" data-min-id="safety-encryption">
-          <div class="panel-head">
-            <div class="panel-title"><span class="led ok" id="encStatusLed"></span><span>Encryption &amp; Transport</span><span class="preview-pill">Preview Selector</span></div>
-            <div class="fw-head-right">
-              <span class="tag ok mono" id="encActiveTag">OS Keychain / DPAPI</span>
-              <button class="fw-min-btn" type="button" data-min-target="safety-encryption" aria-expanded="true" aria-label="Minimize Encryption-at-Rest" title="Minimize / Expand">&minus;</button>
-            </div>
-          </div>
-          <p class="section-sub" style="margin-top:0;">Choose how local session logs, provider tokens, and cache indices are encrypted on this machine.</p>
-          <div class="enc-grid" id="proEncryptionGrid" role="radiogroup" aria-label="Encryption-at-Rest mode">
-            <button class="enc-option-btn is-active" type="button" role="radio" aria-checked="true" data-enc-mode="keychain">
-              <span class="enc-option-title"><span>OS Keychain / DPAPI</span><span class="tag ok">Recommended</span></span>
-              <span class="enc-option-sub">Hardware-backed OS vault (Windows DPAPI / macOS Keychain / Linux Secret Service)</span>
-            </button>
-            <button class="enc-option-btn" type="button" role="radio" aria-checked="false" data-enc-mode="passphrase">
-              <span class="enc-option-title"><span>Local Passphrase (AES-256-GCM)</span></span>
-              <span class="enc-option-sub">Zero-knowledge local cipher derived via Argon2id key stretching</span>
-            </button>
-            <button class="enc-option-btn" type="button" role="radio" aria-checked="false" data-enc-mode="hardware">
-              <span class="enc-option-title"><span>Hardware Key (FIDO2 / YubiKey)</span></span>
-              <span class="enc-option-sub">Requires physical security key touch to unlock local credentials</span>
-            </button>
-            <button class="enc-option-btn" type="button" role="radio" aria-checked="false" data-enc-mode="none">
-              <span class="enc-option-title"><span>None (Local Plaintext)</span><span class="tag amber">Unencrypted</span></span>
-              <span class="enc-option-sub">Stores local state in plaintext for debugging or external full-disk encryption</span>
-            </button>
-          </div>
-          <div class="enc-warning-callout" id="encryptionNoneWarning" role="alert">
-            <span class="enc-warning-badge">WARNING</span>
-            <span><strong>Local Plaintext active:</strong> session logs, cached prompts, and local tokens are stored unencrypted on disk. Switch back to OS Keychain /
-              DPAPI, AES-256-GCM, or Hardware Key unless your drive is independently encrypted.</span>
-          </div>
-        </div>
-          </div>
-        </details>
 
         <details class="fw-declutter-details" id="fwSafetyTeamGateDetails">
           <summary class="fw-declutter-summary">
@@ -3336,7 +3314,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <details class="fw-declutter-details" id="fwSafetyAuditDetails">
           <summary class="fw-declutter-summary">
             <span class="fw-declutter-summary-left">
-              <span class="led ok"></span>
+              <span class="led"></span>
               <span>Recent Run Log</span>
               <span class="tag mono" id="fwSafetyAuditMirrorPill">Events</span>
             </span>
@@ -3345,7 +3323,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div class="fw-declutter-body">
         <div class="panel" id="proAuditPanel" data-min-id="safety-audit">
           <div class="panel-head">
-            <div class="panel-title"><span class="led ok"></span><span>Recent Run Log</span></div>
+            <div class="panel-title"><span class="led"></span><span>Recent Run Log</span></div>
             <div class="fw-head-right">
               <span class="tag mono" id="auditCountTag">3 events</span>
               <button class="fw-min-btn" type="button" data-min-target="safety-audit" aria-expanded="true" aria-label="Minimize Recent Run Log" title="Minimize / Expand">&minus;</button>
@@ -3376,8 +3354,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <button class="mini-btn fw-json-mini-btn" type="button" data-json-subsystem="token_mode" title="View Token Mode JSON">JSON</button>
               <button class="mini-btn is-accent fw-cfg-add-btn" type="button" data-custom-config-add="pace" title="Create a custom Pace / Token Mode profile">+ New Custom Pace Profile</button>
               <span class="tag amber mono" id="ovMaxTokenStateTag">UNKNOWN</span>
-              <button class="hw-toggle" id="ovMaxTokenToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Maximize Token Mode"></button>
-              <button class="mini-btn" id="ovMaxTokenOpenTimelineBtn" type="button" title="Open Maximize Token Mode levers in Timeline">Levers</button>
+              <button class="hw-toggle" id="ovMaxTokenToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
+              <button class="mini-btn" id="ovMaxTokenOpenTimelineBtn" type="button" title="Open Usage limits">Levers</button>
             </div>
           </div>
           <div class="maxtoken-ov-sub" id="ovMaxTokenSub">Loading per-provider live token states…</div>
@@ -3456,9 +3434,9 @@ window.__fwCreatePressHold = fwCreatePressHold;
       <div class="panel companion-card is-hidden" id="companionCard" data-min-id="overview-companion">
         <div class="panel-head" style="margin-bottom:8px;">
           <div class="panel-title">
-            <span class="led ok" id="companionMoodLed"></span>
+            <span class="led" id="companionMoodLed"></span>
             <span id="companionHeaderName">Mika</span>
-            <span class="tag ok mono" id="companionMoodBadge">HAPPY</span>
+            <span class="tag mono" id="companionMoodBadge">Unknown</span>
             <span class="fw-min-summary" id="companionMinSummary">All clear · listening to /v1/live</span>
           </div>
           <div class="fw-head-right">
@@ -3491,37 +3469,22 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
   </main>
 
-  <!-- 4. FIXED BOTTOM 5-TAB NAVIGATION (MOBILE: Chats / Project / Orbis / Monitor / Fleet) -->
   <nav class="bottom-nav" aria-label="Mobile navigation">
-    <button class="bottom-tab is-active" type="button" data-tab="chats">
+    <button class="bottom-tab is-active" type="button" data-tab="home">
+      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M2 8 9 2l7 6v8h-5v-5H7v5H2Z" stroke="currentColor" stroke-width="1.4"/></svg>
+      <span>Home</span>
+    </button>
+    <button class="bottom-tab" type="button" data-tab="chats">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
         <path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h8.6A1.7 1.7 0 0 1 15 4.2v6.6a1.7 1.7 0 0 1-1.7 1.7H7.4l-3.1 2.6a.4.4 0 0 1-.66-.3v-2.3H4.7A1.7 1.7 0 0 1 3 10.8V4.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
       </svg>
       <span>Chats</span>
     </button>
-    <button class="bottom-tab" type="button" data-tab="project">
+    <button class="bottom-tab" type="button" data-tab="work">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
         <path d="M2.5 5.2A1.7 1.7 0 0 1 4.2 3.5h3.1l1.6 1.8h4.9a1.7 1.7 0 0 1 1.7 1.7v6.3a1.7 1.7 0 0 1-1.7 1.7H4.2a1.7 1.7 0 0 1-1.7-1.7V5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
       </svg>
-      <span>Project</span>
-    </button>
-    <button class="bottom-tab bottom-tab-orbit" type="button" data-tab="constellation" aria-label="Orbis 3D Visualizer">
-      <span class="orbit-medallion" aria-hidden="true">
-        <svg width="21" height="21" viewBox="0 0 22 22" fill="none">
-          <circle cx="11" cy="11" r="8.2" stroke="currentColor" stroke-width="1" stroke-opacity="0.28" stroke-dasharray="2 2"/>
-          <ellipse cx="11" cy="11" rx="8.6" ry="3.7" transform="rotate(-28 11 11)" stroke="currentColor" stroke-width="1.4"/>
-          <ellipse cx="11" cy="11" rx="8.6" ry="3.7" transform="rotate(28 11 11)" stroke="currentColor" stroke-width="1.2" stroke-opacity="0.65"/>
-          <circle cx="11" cy="11" r="2.3" fill="currentColor"/>
-          <circle cx="17.6" cy="7.2" r="1.45" fill="currentColor"/>
-        </svg>
-      </span>
-      <span class="bottom-tab-orbit-label">Orbis</span>
-    </button>
-    <button class="bottom-tab" type="button" data-tab="monitor">
-      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <path d="M2.5 10.5h3.1l1.8-5 2.7 7.5 1.8-4.5h3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <span>Monitor</span>
+      <span>Work</span>
     </button>
     <button class="bottom-tab" type="button" data-tab="fleet">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -3531,6 +3494,12 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <circle cx="5.2" cy="12.9" r="0.9" fill="currentColor"/>
       </svg>
       <span>Fleet</span>
+    </button>
+    <button class="bottom-tab" type="button" data-tab="usage">
+      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M2.5 10.5h3.1l1.8-5 2.7 7.5 1.8-4.5h3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Usage</span>
     </button>
     <button class="bottom-orb-action bottom-mode" type="button" aria-haspopup="dialog">
       <svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
@@ -3710,10 +3679,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
                       </span>
                       <div>
                         <div class="guided-indicator-title">Safe &amp; Guided</div>
-                        <div class="guided-indicator-desc">Checks each step and protects your files automatically</div>
+                        <div class="guided-indicator-desc">Review which checks are enabled in Safety.</div>
                       </div>
                     </div>
-                    <span class="tag ok">Active</span>
+                    <span class="tag">Guided mode</span>
                   </div>
 
                   <div class="switch-row">
@@ -3776,20 +3745,20 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-row">
               <div>
                 <div class="setting-name">Maximize Token Mode</div>
-                <div class="setting-desc" id="settingsMaxUsageDesc">Projected ~96% value · 5/5 levers active</div>
+                <div class="setting-desc" id="settingsMaxUsageDesc">Waiting for settings</div>
               </div>
-              <button class="hw-toggle" id="settingsMaxUsageToggle" type="button" role="switch" aria-checked="true" aria-label="Toggle Maximize Token Mode"></button>
+              <button class="hw-toggle" id="settingsMaxUsageToggle" type="button" role="switch" aria-checked="false" aria-label="Toggle Maximize Token Mode"></button>
             </div>
             <div class="maxu-settings-chips" id="settingsMaxUsageChips" role="group" aria-label="Quick toggle Maximize Token Mode levers">
-              <button class="maxu-mini-chip is-on" type="button" data-maxu-mod="kickoff" aria-pressed="true"><span class="led ok"></span><span>5h Kickoff</span></button>
-              <button class="maxu-mini-chip is-on" type="button" data-maxu-mod="glidePath" aria-pressed="true"><span class="led ok"></span><span>Glide Path</span></button>
-              <button class="maxu-mini-chip is-on" type="button" data-maxu-mod="endBurn" aria-pressed="true"><span class="led ok"></span><span>End Burn</span></button>
-              <button class="maxu-mini-chip is-on" type="button" data-maxu-mod="cacheBatch" aria-pressed="true"><span class="led ok"></span><span>Cache Batch</span></button>
-              <button class="maxu-mini-chip is-on" type="button" data-maxu-mod="spillover" aria-pressed="true"><span class="led ok"></span><span>Spillover</span></button>
+              <button class="maxu-mini-chip" type="button" data-maxu-mod="kickoff" aria-pressed="false"><span class="led"></span><span>5h Kickoff</span></button>
+              <button class="maxu-mini-chip" type="button" data-maxu-mod="glidePath" aria-pressed="false"><span class="led"></span><span>Glide Path</span></button>
+              <button class="maxu-mini-chip" type="button" data-maxu-mod="endBurn" aria-pressed="false"><span class="led"></span><span>End Burn</span></button>
+              <button class="maxu-mini-chip" type="button" data-maxu-mod="cacheBatch" aria-pressed="false"><span class="led"></span><span>Cache Batch</span></button>
+              <button class="maxu-mini-chip" type="button" data-maxu-mod="spillover" aria-pressed="false"><span class="led"></span><span>Spillover</span></button>
             </div>
             <div class="setting-row" style="padding-top:2px;">
-              <span class="mono" style="font-size:10.5px; color:var(--ink-3);" id="settingsMaxUsageNote">~40% avg → ~96% value · Unknown ≠ 0% per provider</span>
-              <button class="mini-btn is-accent" id="settingsOpenQuotasBtn" type="button">Open Timeline</button>
+              <span class="mono" style="font-size:10.5px; color:var(--ink-3);" id="settingsMaxUsageNote">Waiting for provider readings</span>
+              <button class="mini-btn is-accent" id="settingsOpenQuotasBtn" type="button">Open Usage limits</button>
             </div>
           </div>
 
@@ -3799,7 +3768,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             data-settings-subtitle="Server URL, updates and reload.">
             <div class="setting-row" style="padding-bottom:2px; gap:8px; flex-wrap:wrap;">
               <div class="setting-group-label" style="margin:0;">App &amp; Connection</div>
-              <span class="tag ok mono" id="fwCurrentOriginTag">—</span>
+              <span class="tag mono" id="fwCurrentOriginTag">—</span>
             </div>
             <div class="setting-desc">Configure the Fleet Watch server URL, check GitHub releases with SHA256 verification, remove the auto-updater completely, or reload the interface.</div>
             <div class="customize-field is-full" style="margin-top:4px;">
@@ -3929,10 +3898,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <summary>Quick Jump &amp; Live Commands</summary>
               <div class="settings-fold-body">
             <div class="quick-chips">
-              <button class="chip-btn" type="button" data-cfw-jump="constellation">3D Orbis (26 nodes)</button>
-              <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
+              <button class="chip-btn" type="button" data-cfw-jump="constellation">Orbit map</button>
+              <button class="chip-btn" type="button" data-cfw-jump="limits">Pace &amp; Quotas</button>
               <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
-              <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
+              <button class="chip-btn" type="button" data-cfw-jump="pipeline">Hooks &amp; Pipeline</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
               <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
             </div>
@@ -4009,14 +3978,17 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="settings-page" id="settingsPageAppearance" role="tabpanel" aria-labelledby="settingsTabAppearance" data-settings-page-panel="appearance">
 
           <div class="fw-settings-tier-head">Everyday</div>
-          <!-- Component Design Style (Gallery / Instrument / Glass) -->
+          <!-- Component Design Style (Gallery / Instrument / Glass / Material 3) -->
           <div class="setting-group" id="settingsDesignThemeGroup" data-settings-open
             data-settings-subtitle="Overall interface style.">
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Interface Style</div>
               <span class="tag mono" id="settingsDesignThemeBadge">Glass</span>
             </div>
-            <div class="setting-desc">Switch between Gallery Monochrome, Precision Instrument, and Calm Frosted Glass styling.</div>
+            <div class="setting-desc">
+              Switch between Gallery Monochrome, Precision Instrument,
+              Calm Frosted Glass, and Material 3 Expressive styling.
+            </div>
             <div class="theme-gallery-grid" id="designThemeSeg" role="group" aria-label="Interface design style">
               <button class="theme-card" type="button" data-design-theme-pick="gallery" aria-pressed="false">
                 <div class="theme-card-top"><span class="theme-card-name">Gallery</span><span class="theme-card-badge">Monochrome</span></div>
@@ -4032,6 +4004,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="theme-card-top"><span class="theme-card-name">Glass</span><span class="theme-card-badge">Frosted</span></div>
                 <div class="theme-swatches"><span class="theme-swatch" style="background:#0B0E16"></span><span class="theme-swatch"
                   style="background:#1D253B"></span><span class="theme-swatch" style="background:#60A5FA"></span><span class="theme-swatch" style="background:#A78BFA"></span></div>
+              </button>
+              <button class="theme-card" type="button" data-design-theme-pick="material" aria-pressed="false">
+                <div class="theme-card-top">
+                  <span class="theme-card-name">Material 3</span>
+                  <span class="theme-card-badge">Expressive</span>
+                </div>
+                <div class="theme-swatches">
+                  <span class="theme-swatch" style="background:#141218"></span>
+                  <span class="theme-swatch" style="background:#2B2930"></span>
+                  <span class="theme-swatch" style="background:#D0BCFF"></span>
+                  <span class="theme-swatch" style="background:#EFB8C8"></span>
+                </div>
               </button>
             </div>
           </div>
@@ -4247,7 +4231,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             data-settings-subtitle="Describe a palette in words; checked for contrast.">
             <details class="settings-fold" id="settingsVibeThemeFold">
               <summary><span class="setting-group-label">Vibe a Theme</span>
-                <span class="tag ok mono" id="vibeContrastBadge">WCAG AA</span>
+                <span class="tag mono" id="vibeContrastBadge">WCAG AA</span>
                 </summary>
               <div class="settings-fold-body">
             <div class="setting-desc">Describe any aesthetic — synthesizes a contrast-guarded palette, matching background &amp; Orbis rings locally.</div>
@@ -4392,7 +4376,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-row" style="padding-bottom:2px;">
               <div class="setting-group-label" style="margin:0;">Providers &amp; Models</div>
               <span style="display:inline-flex;align-items:center;gap:6px;">
-                <span class="tag ok mono" id="settingsProvidersCountTag">8/8 built-in</span>
+                <span class="tag mono" id="settingsProvidersCountTag">Unknown</span>
                 <button class="mini-btn is-accent" id="settingsProvidersAddUniversalBtn" type="button">+ Add Provider</button>
               </span>
             </div>
@@ -4599,15 +4583,18 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
           <details class="setting-group fw-monitor" id="threadMailboxPanel"><summary class="setting-group-label">Thread Mailbox</summary></details>
           <div class="setting-group"
-            data-settings-subtitle="Default model for text generation.">
-            <div class="setting-group-label">Default Text-Gen / Local Model</div>
+            data-settings-subtitle="A model name saved in this browser.">
+            <div class="setting-group-label">Saved Model Preference</div>
             <div class="setting-row">
               <div>
-                <div class="setting-name">Primary Fallback &amp; Drafts</div>
-                <div class="setting-desc">Used for quick commands &amp; local routing</div>
+                <div class="setting-name">Preferred model</div>
+                <div class="setting-desc">
+                  Saved in this browser only.
+                  It does not change routing, fallbacks or which model answers.
+                </div>
               </div>
               <div class="setting-control-stack">
-                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Default Text-Gen Model"></select>
+                <select class="tool-select setting-control" id="settingsDefaultModel" aria-label="Preferred model"></select>
                 <form id="settingsCustomModelForm" hidden>
                   <input class="tool-select setting-control" id="settingsCustomModelId" aria-label="Custom model ID" placeholder="Model ID" required maxlength="256">
                   <button type="submit" class="tool-btn">Save model</button>
@@ -4692,7 +4679,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="fw-wa-ingest-card" id="fwWaIngestResult" hidden>
               <div class="fw-wa-ingest-head">
                 <span class="setting-name" id="fwWaIngestTitle">Model Capability Ingestion</span>
-                <span class="tag ok mono" id="fwWaIngestModelTag">—</span>
+                <span class="tag mono" id="fwWaIngestModelTag">—</span>
               </div>
               <div class="fw-wa-metrics-row">
                 <div class="fw-wa-metric">
@@ -4801,7 +4788,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   </div>
                   <div class="customize-field">
                     <label for="settingsAddProvPct">Current Load (%)</label>
-                    <input class="settings-input mono" id="settingsAddProvPct" type="number" min="0" max="100" value="0">
+                    <input class="settings-input mono" id="settingsAddProvPct" type="number"
+                      min="0" max="100" placeholder="Blank = unknown">
                   </div>
                   <div class="customize-field is-full">
                     <label for="settingsAddProvRemaining">Health Endpoint / Status Note</label>
@@ -5121,10 +5109,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-desc">Synced with Fleet → RAG &amp; Stores via <code class="mono">/v1/rag/engine</code>.</div>
             <div class="settings-prompt-row" style="margin-top:6px;">
               <select class="tool-select" id="fwEngineRagEngineSelect" aria-label="RAG Engine Type">
-                <option value="hybrid_bge_small" disabled>Hybrid FTS5 + Local BGE-Small (Unavailable)</option>
-                <option value="binary_compact_1bit" disabled>1-Bit Binary Compact (Unavailable)</option>
+                <option value="hybrid_bge_small">Hybrid FTS5 + Local BGE-Small</option>
+                <option value="binary_compact_1bit">1-Bit Binary Compact</option>
                 <option value="fts5_keyword_only" selected>FTS5 Keyword-Only (Default)</option>
-                <option value="external_http" disabled>Custom HTTP / External (Unavailable)</option>
+                <option value="external_http">Custom HTTP / External</option>
                 <option value="tree_index">Markdown Tree Index</option>
                 <option value="hybrid">Hybrid Tree + Keyword</option>
                 <option value="off">Off</option>
@@ -5159,9 +5147,12 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div class="setting-group is-fold-card" id="settingsCoreGroup"
             data-settings-subtitle="Core daemon options.">
             <details class="settings-fold" id="settingsCoreFold">
-              <summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag ok mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
+              <summary><span>Local Engine Core (Bundled or Custom Daemon)</span><span class="tag mono" id="settingsCoreModeStatusTag">Bundled fw-core</span></summary>
               <div class="settings-fold-body">
-            <div class="setting-desc">Run with the bundled local Rust engine or point Fleet Watch at your own daemon or binary.</div>
+            <div class="setting-desc">
+              Run the bundled local Rust engine, or check that your own daemon or binary responds.
+              This page keeps using its own daemon.
+            </div>
             <div class="core-connect-card">
               <div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection (Settings)">
                 <button class="seg-btn is-active" id="settingsCoreBundledBtn" type="button" role="radio" aria-checked="true"
@@ -5186,7 +5177,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <div class="settings-prompt-row" style="margin-top:4px;">
                     <input class="settings-input mono" id="settingsCustomCoreEndpoint" type="text" placeholder="http://127.0.0.1:7842 or /usr/local/bin/fw-core"
                       aria-label="Custom daemon endpoint or local binary path">
-                    <button class="keycap-btn is-accent" id="settingsVerifyCustomCoreBtn" type="button">Verify &amp; Connect</button>
+                    <button class="keycap-btn is-accent" id="settingsVerifyCustomCoreBtn" type="button">Verify</button>
                   </div>
                 </div>
                 <div class="core-cmd-row" style="margin-top:6px;">
@@ -5194,7 +5185,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <button class="mini-btn" id="settingsCopyCoreBridgeBtn" type="button">Copy</button>
                 </div>
                 <div class="core-status-msg" id="settingsCoreCustomStatus" role="status" aria-live="polite" style="margin-top:6px;">
-                  Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify &amp; Connect.
+                  Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.
                 </div>
               </div>
             </div>
@@ -5279,7 +5270,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="uth-hooks-info">
                   <div class="uth-hooks-title">
                     <span>Local Engine Core</span>
-                    <span class="tag ok mono" id="uthCoreBadge">Bundled fw-core</span>
+                    <span class="tag mono" id="uthCoreBadge">Bundled fw-core</span>
                   </div>
                   <div class="uth-hooks-sub">Switch between Bundled Rust Core (fw-core) or connect your own custom daemon.</div>
                 </div>
@@ -5354,7 +5345,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <span class="ob-collapse-chev" aria-hidden="true">▸</span>
                   <span class="ob-section-title" style="color:var(--ink);">Computers &amp; Compute Fleet</span>
                 </span>
-                <span class="tag ok mono" id="settingsComputeCountTag">3/5 active</span>
+                <span class="tag mono" id="settingsComputeCountTag">Unknown</span>
               </summary>
               <div class="ob-collapse-body">
                 <div class="compute-chip-grid" id="settingsComputeFleetGrid" role="group" aria-label="Computers and compute fleet"></div>
@@ -5476,7 +5467,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                   <span class="ob-collapse-chev" aria-hidden="true">▸</span>
                   <span class="ob-section-title" style="color:var(--ink);">Tailscale Envs</span>
                 </span>
-                <span class="tag ok mono" id="settingsTailscaleSummaryTag">Mesh ON</span>
+                <span class="tag mono" id="settingsTailscaleSummaryTag">Mesh ON</span>
               </summary>
               <div class="ob-collapse-body">
                 <div class="ob-option-row">
@@ -5539,6 +5530,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div class="setting-group" id="settingsDiagnosticsGroup"
             data-settings-subtitle="Logs and health checks.">
             <div class="setting-group-label">Diagnostics &amp; Reset</div>
+            <details id="traceInspector"><summary>Daemon trace history</summary></details>
             <div class="setting-row">
               <div>
                 <div class="setting-name">Reset Appearance &amp; Companion</div>
@@ -5576,7 +5568,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
           <div class="setting-group"
             data-settings-subtitle="Version, build and license.">
             <div class="setting-group-label">License &amp; Build</div>
-            <div class="trust-pill" data-trust-pill="settings"><span class="led ok"></span><span>100% Local · Zero Phone-Home</span></div>
+            <div class="trust-pill" data-trust-pill="settings"><span class="led"></span><span>100% Local · Zero Phone-Home</span></div>
             <div class="setting-row">
               <div>
                 <div class="setting-name" id="settingsBuildName">Orbis</div>
@@ -5614,7 +5606,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="setting-desc">Change tiers in Settings &rarr; General &rarr; Experience Presets, or replay the guided tour.</div>
           </div>
           <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-            <span class="tag ok mono" id="customizeCurrentModeTag">Mode: Default</span>
+            <span class="tag mono" id="customizeCurrentModeTag">Mode: Default</span>
             <button class="keycap-btn" id="customizeOpenModeBtn" type="button">Change Mode</button>
             <button class="keycap-btn is-accent" id="customizeOpenOnboardingBtn" type="button">Replay Tour</button>
           </div>
@@ -5670,7 +5662,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
               </div>
               <div class="customize-field">
                 <label for="addProvPct">Current Load (%)</label>
-                <input class="settings-input mono" id="addProvPct" type="number" min="0" max="100" value="25">
+                <input class="settings-input mono" id="addProvPct" type="number"
+                  min="0" max="100" placeholder="Blank = unknown">
               </div>
               <div class="customize-field is-full">
                 <label for="addProvRemaining">Status / Remaining</label>
@@ -5695,9 +5688,12 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="setting-group" id="customizeCoreGroup">
           <div class="setting-row" style="padding-bottom:2px;">
             <div class="setting-group-label" style="margin:0;">Install / Connect Your Own Core</div>
-            <span class="tag ok mono" id="coreModeStatusTag">Bundled fw-core</span>
+            <span class="tag mono" id="coreModeStatusTag">Bundled fw-core</span>
           </div>
-          <div class="setting-desc">Run with the bundled local Rust engine or point Fleet Watch at your own daemon or binary.</div>
+          <div class="setting-desc">
+            Run the bundled local Rust engine, or check that your own daemon or binary responds.
+            This page keeps using its own daemon.
+          </div>
           <div class="core-connect-card">
             <div class="segmented is-full is-two" role="radiogroup" aria-label="Core runtime selection">
               <button class="seg-btn is-active" id="coreBundledBtn" type="button" role="radio" aria-checked="true"
@@ -5722,7 +5718,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <div class="settings-prompt-row" style="margin-top:4px;">
                   <input class="settings-input mono" id="customCoreEndpoint" type="text" placeholder="http://127.0.0.1:7842 or /usr/local/bin/fw-core"
                     aria-label="Custom daemon endpoint or local binary path">
-                  <button class="keycap-btn is-accent" id="verifyCustomCoreBtn" type="button">Verify &amp; Connect</button>
+                  <button class="keycap-btn is-accent" id="verifyCustomCoreBtn" type="button">Verify</button>
                 </div>
               </div>
               <div class="core-cmd-row" style="margin-top:6px;">
@@ -5730,7 +5726,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
                 <button class="mini-btn" id="copyCoreBridgeBtn" type="button">Copy</button>
               </div>
               <div class="core-status-msg" id="coreCustomStatus" role="status" aria-live="polite" style="margin-top:6px;">
-                Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify &amp; Connect.
+                Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.
               </div>
             </div>
           </div>
@@ -5746,10 +5742,10 @@ window.__fwCreatePressHold = fwCreatePressHold;
         <div class="setting-group">
           <div class="setting-group-label">Quick Jump &amp; Live Commands</div>
           <div class="quick-chips">
-            <button class="chip-btn" type="button" data-cfw-jump="constellation">3D Orbis (26 nodes)</button>
-            <button class="chip-btn" type="button" data-cfw-jump="quotas">Pace &amp; Quotas</button>
+            <button class="chip-btn" type="button" data-cfw-jump="constellation">Orbit map</button>
+            <button class="chip-btn" type="button" data-cfw-jump="limits">Pace &amp; Quotas</button>
             <button class="chip-btn" type="button" data-cfw-jump="safety">Safety Rules</button>
-            <button class="chip-btn" type="button" data-cfw-jump="fleet:pipeline">Hooks &amp; Pipeline</button>
+            <button class="chip-btn" type="button" data-cfw-jump="pipeline">Hooks &amp; Pipeline</button>
             <button class="chip-btn" type="button" data-cfw-cmd="Strict Safety">Set Safe Tempo</button>
             <button class="chip-btn" type="button" data-cfw-cmd="Toggle Flashy Mode">Toggle Flashy Visuals</button>
           </div>
@@ -5771,7 +5767,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
       <div class="onboarding-head">
         <div>
           <div class="onboarding-eyebrow">
-            <span class="tag ok mono" id="onboardingStepPill">Step 1 of 3</span>
+            <span class="tag mono" id="onboardingStepPill">Step 1 of 3</span>
             <span class="tag mono">30s Tour · Private Live</span>
           </div>
           <h2 class="onboarding-title" id="onboardingTitle">Pick how you work</h2>
@@ -5788,7 +5784,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               <div class="ob-mode-card-top">
                 <span class="ob-mode-title-group">
                   <span class="ob-mode-title">Default</span>
-                  <span class="tag ok">Guided</span>
+                  <span class="tag">Guided</span>
                 </span>
                 <span class="ob-mode-radio" aria-hidden="true"></span>
               </div>
@@ -5852,7 +5848,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
             <div class="ob-pillar-card">
               <div class="ob-pillar-top">
                 <span>Multiple Devices</span>
-                <span class="tag ok mono" id="obPillarDevicesTag">Live</span>
+                <span class="tag mono" id="obPillarDevicesTag">Live</span>
               </div>
               <div class="ob-pillar-desc">Watch your desktop, tailnet peers, and mobile companion together in one calm dashboard — no jumping between windows.</div>
             </div>
@@ -5893,7 +5889,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
               &ldquo;Check my connected devices, summarize pending reviews, and inspect live quota headroom.&rdquo;
             </div>
             <div class="ob-sample-badges">
-              <span class="tag ok">Read-only live check</span>
+              <span class="tag">Read-only live check</span>
               <span class="tag accent">Thinking trace</span>
               <span class="tag">Zero repo mutations</span>
             </div>
@@ -5964,7 +5960,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
         </div>
 
         <div class="orb-guide-section-head" id="orbGuideLegendSection">
-          <span class="led ok"></span>
+          <span class="led"></span>
           <span>Orbis Legend</span>
         </div>
 
@@ -6174,6 +6170,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
         </button>
       </div>
     </header>
+    <div id="threadContextActions" role="group" aria-label="Thread context" hidden>
+      <button type="button" class="mini-btn" id="threadClearRestore" title="Save the latest reply as a handoff and start a fresh context">Clear &amp; Restore</button>
+      <button type="button" class="mini-btn" id="threadClearContext" title="Start fresh without a handoff">Clear Context</button>
+      <span id="threadContextStatus" role="status" aria-live="polite"></span>
+    </div>
     <div class="orch-stream-wrap">
       <aside id="sideChat" aria-label="Side Chat" hidden>
         <header><strong>Side Chat</strong><button type="button" aria-label="Close Side Chat">×</button></header>
@@ -6390,7 +6391,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script src="/assets/t3_sent_badges.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
 <script src="/assets/thread_pages.js"></script>
-<script src="/assets/event_stream_cursor.js"></script>
+<script src="/assets/event_stream_cursor.js"></script><script src="/assets/multitab_sse_mux.js"></script>
 <script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
 <script src="/assets/dispatch_preview.js"></script>
@@ -6402,6 +6403,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script src="/assets/rich_text_markdown.js"></script>
 <script src="/assets/model_catalog_panel.js"></script>
 <script src="/assets/operator_panel.js"></script>
+<script src="/assets/bundles/fleet-threads.js"></script>
 <script src="/assets/model_drift_panel.js"></script>
 <script src="/assets/pr_watch_panel.js"></script>
 <script src="/assets/prompt_budget_panel.js"></script>
@@ -7831,7 +7833,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 <dialog id="fwJsonInspectorDialog" aria-labelledby="fwJiTitle">
   <header class="fw-ji-head">
     <div class="fw-ji-title-wrap">
-      <span class="led ok" id="fwJiLed"></span>
+      <span class="led" id="fwJiLed"></span>
       <span class="fw-ji-title" id="fwJiTitle">Live JSON Inspector</span>
       <span class="tag mono" id="fwJiSourceTag">—</span>
     </div>
@@ -8124,7 +8126,6 @@ function openServerOrigin(raw) {
       ["pipelineWtCountTag", "fwMonWtMirrorPill", "—"],
       ["fwRagEngineActiveTag", "fwFleetRagEngineMirrorPill", "Configure"],
       ["safetyGranularHooksTag", "fwSafetyHooksMirrorPill", "Hooks"],
-      ["encActiveTag", "fwSafetyEncMirrorPill", "Keychain"],
       ["auditCountTag", "fwSafetyAuditMirrorPill", "Events"]
     ];
     for (var i = 0; i < pairs.length; i++) {
@@ -9060,7 +9061,7 @@ function openServerOrigin(raw) {
       if (typeof window.switchTab === "function") {
         window.switchTab("devices");
       } else {
-        const monBtn = document.querySelector('[data-tab="monitor"]');
+        const monBtn = document.querySelector('[data-tab="usage"]');
         if (monBtn) monBtn.click();
       }
       if (typeof window.switchMonitorSub === "function") {
@@ -9838,47 +9839,67 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
   const sheet = document.getElementById("settingsSheet");
   const input = document.getElementById("settingsSearchInput");
   const count = document.getElementById("settingsSearchCount");
-  if (!sheet || !input) return;
-  function applyFilter() {
-    const q = String(input.value || "").trim().toLowerCase();
-    const groups = Array.from(sheet.querySelectorAll(".settings-page .setting-group"));
-    if (!q) {
-      sheet.classList.remove("is-searching");
-      for (const g of groups) {
-        g.classList.remove("is-search-hidden");
-        const folds = g.querySelectorAll ? g.querySelectorAll("details.settings-fold") : [];
-        for (const f of folds) {
-          if (f.dataset && f.dataset.fwSearchOpened === "1") {
-            f.open = false;
-            delete f.dataset.fwSearchOpened;
-          }
-        }
-      }
-      if (count) { count.hidden = true; count.textContent = ""; }
-      return;
+  const body = document.getElementById("settingsSheetBody");
+  if (!sheet || !input || !body) return;
+
+  // Count cards and standalone controls once. Pages and provider wrappers only
+  // inherit visibility from their children, including the inactive subpane.
+  const containers = ".settings-page, #fwxProvShell, .fwx-pane, .fwx-subtabs, .stack";
+  const chrome = ".fw-settings-tier-head, .fwx-grid-bar, .fwx-reset-foot, .fw-grid-drop-preview";
+  const normalize = text => String(text || "").trim().replace(/\s+/g, " ").toLowerCase();
+  function filterItem(item, q) {
+    let hits = 0;
+    if (item.matches(containers)) {
+      for (const child of item.children) hits += filterItem(child, q);
+    } else if (q && !item.hidden && !item.matches(chrome) && normalize(item.textContent).includes(q)) {
+      hits = 1;
     }
-    sheet.classList.add("is-searching");
+    if (item.matches("[data-fwx-subtab]")) {
+      // An inactive tab can be the only result. Keep it keyboard reachable.
+      item.tabIndex = q ? (hits ? 0 : -1) : (item.getAttribute("aria-selected") === "true" ? 0 : -1);
+    }
+    item.classList.toggle("is-search-hidden", !!q && !hits);
+    return hits;
+  }
+
+  function applyFilter() {
+    const q = normalize(input.value);
+    sheet.classList.toggle("is-searching", !!q);
     let shown = 0;
-    for (const g of groups) {
-      const match = (g.textContent || "").toLowerCase().includes(q);
-      g.classList.toggle("is-search-hidden", !match);
-      if (match) {
-        shown++;
-        const folds = g.querySelectorAll ? g.querySelectorAll("details.settings-fold") : [];
-        for (const f of folds) {
-          if (!f.open && f.dataset) {
-            f.open = true;
-            f.dataset.fwSearchOpened = "1";
-          }
+    for (const page of body.querySelectorAll(".settings-page")) shown += filterItem(page, q);
+    for (const fold of body.querySelectorAll("details.settings-fold, details.setting-group, details.core-connect-card")) {
+      if (q && !fold.closest(".is-search-hidden")) {
+        if (!fold.open) {
+          fold.open = true;
+          fold.dataset.fwSearchOpened = "1";
         }
+      } else if (fold.dataset.fwSearchOpened === "1") {
+        fold.open = false;
+        delete fold.dataset.fwSearchOpened;
       }
     }
     if (count) {
-      count.hidden = false;
-      count.textContent = shown + (shown === 1 ? " match" : " matches");
+      count.hidden = !q;
+      count.textContent = q ? shown + (shown === 1 ? " match" : " matches") : "";
     }
   }
-  input.addEventListener("input", applyFilter);
+
+  // Provider and drawer controls can mount after the user has started typing.
+  const observer = new MutationObserver(applyFilter);
+  function searchChanged() {
+    observer.disconnect();
+    applyFilter();
+    body.scrollTop = 0;
+    if (normalize(input.value)) observer.observe(body, { childList: true, subtree: true });
+  }
+  input.addEventListener("input", searchChanged);
+  body.addEventListener("click", event => {
+    // The provider shell selects the subtab first. Reveal its normal pane.
+    if (!sheet.classList.contains("is-searching") || !event.target.closest("[data-fwx-subtab]")) return;
+    input.value = "";
+    searchChanged();
+    document.getElementById("settingsTabProviders").click();
+  });
 })();
 </script>
 
@@ -10049,6 +10070,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
 <script defer src="assets/estop_banner.js"></script>
+<script defer src="assets/trace_inspector.js"></script>
 <script defer src="assets/chats_delegate_recovery.js"></script>
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>
@@ -10059,8 +10081,10 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/t3_text_threads.js"></script>
 <script defer src="assets/ui_theme_sync.js"></script>
 <link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
+<link id="fwMaterial3ExpressiveCss" rel="stylesheet" href="assets/styles/material3-expressive.css">
 <script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
 <style id="fwPerfP4Css">
+  #tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
 /* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
 .fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
 .card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }

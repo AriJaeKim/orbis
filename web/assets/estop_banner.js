@@ -6,11 +6,17 @@
   const BANNER_ID = "fwEstopAlertBanner";
   const PANEL_ID = "fwEstopControlPanel";
   const MAX_REASON_CHARS = 240;
+  const REQUEST_TIMEOUT_MS = 10_000;
 
   function cleanText(value) {
     if (typeof value !== "string") return null;
     const cleaned = value.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "").trim();
     return cleaned ? cleaned.slice(0, MAX_REASON_CHARS) : null;
+  }
+
+  function resumable(stop) {
+    return stop.active === true && !stop.corrupt && !stop.unconfirmed && !stop.stale &&
+      stop.canControl === true && !!stop.activated_at?.trim() && !!stop.activated_by?.trim();
   }
 
   function errorLabel(data, status) {
@@ -30,18 +36,19 @@
       options.headers = { "Content-Type": "application/json" };
       options.body = JSON.stringify(body);
     }
-    let response;
     try {
-      response = await fetchFn(url, options);
+      return await root.fwTimedRequest(REQUEST_TIMEOUT_MS, async signal => {
+        const response = await fetchFn(url, { ...options, signal });
+        let data = null;
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok || !data || typeof data !== "object") {
+          return { ok: false, status: response.status, data, error: errorLabel(data, response.status) };
+        }
+        return { ok: true, status: response.status, data, error: null };
+      });
     } catch (err) {
       return { ok: false, status: 0, data: null, error: (err && err.message) || "network_error" };
     }
-    let data = null;
-    try { data = await response.json(); } catch (_) { data = null; }
-    if (!response.ok || !data || typeof data !== "object") {
-      return { ok: false, status: response.status, data, error: errorLabel(data, response.status) };
-    }
-    return { ok: true, status: response.status, data, error: null };
   }
 
   function createController(options) {
@@ -69,6 +76,10 @@
 
     let inFlight = null;
     let refetchQueued = false;
+    let retryAt = 0;
+    let retryDelay = 0;
+    // A clear reading can arrive while the banner stays paused pending confirmation.
+    let lastReportedActive = null;
     // Monotonic sequence incremented on every SSE ESTOP transition or operator
     // mutation so an older in-flight GET can never overwrite newer state.
     let stateSeq = 0;
@@ -85,74 +96,53 @@
 
     function applyEstopStatus(data, confirmed) {
       state.active = data.active === true;
+      lastReportedActive = state.active;
       state.corrupt = data.corrupt === true;
       state.reason = cleanText(data.reason);
       state.activated_at = typeof data.activated_at === "string" ? data.activated_at : null;
-      state.activated_by = cleanText(data.activated_by);
+      state.activated_by = typeof data.activated_by === "string" ? data.activated_by : null;
       state.scope = typeof data.scope === "string" ? data.scope : "global";
       state.stale = false;
+      retryAt = retryDelay = 0;
       state.error = mutationError;
       if (confirmed) state.unconfirmed = false;
     }
 
+    function markStale(error, status) {
+      state.stale = true;
+      if (status === 0) state.unconfirmed = true;
+      state.error = mutationError || error || "invalid_status_response";
+      // Allow the first heartbeat immediately. Only repeated failures back off.
+      retryAt = Date.now() + retryDelay;
+      retryDelay = Math.min(30_000, retryDelay ? retryDelay * 2 : 1000);
+      emit();
+    }
+
     async function fetchOnce() {
       const reqSeq = stateSeq;
-      if (!fetchFn || !routes.getStatus) {
-        state.stale = true;
-        state.error = mutationError || "routes_unavailable";
-        emit();
-        return snapshot();
-      }
+      if (!fetchFn || !routes.getStatus) return markStale("routes_unavailable");
       let unauthorized = false;
       if (routes.getEstop) {
         const res = await requestJson(fetchFn, "GET", routes.getEstop);
-        if (reqSeq !== stateSeq) {
-          // A newer SSE event or operator mutation arrived while this GET was in flight.
-          return snapshot();
-        }
+        if (reqSeq !== stateSeq) return;
         if (res.ok && typeof res.data.active === "boolean") {
           state.canControl = true;
           applyEstopStatus(res.data, !refetchQueued);
-          emit();
-          return snapshot();
+          return emit();
         }
-        if (res.status === 401 || res.status === 403) {
-          unauthorized = true;
-        } else {
-          // Fail closed: keep pause indicator visible if active or unconfirmed.
-          state.stale = true;
-          state.error = mutationError || res.error;
-          emit();
-          return snapshot();
-        }
+        unauthorized = res.status === 401 || res.status === 403;
+        if (!unauthorized) return markStale(res.error, res.status);
       }
       // A rejected bearer must not shadow a valid session cookie.
       const statusRes = await requestJson(fetchFn, "GET", routes.getStatus, undefined, { omitBearer: unauthorized });
-      if (reqSeq !== stateSeq) {
-        return snapshot();
+      if (reqSeq !== stateSeq) return;
+      state.canControl = false;
+      state.reason = state.activated_at = state.activated_by = null;
+      if (!statusRes.ok || typeof statusRes.data?.estop?.active !== "boolean") {
+        return markStale(statusRes.error, statusRes.status);
       }
-      if (unauthorized || !routes.getEstop) {
-        state.canControl = false;
-        state.reason = state.activated_at = state.activated_by = null;
-      }
-      if (statusRes.ok && typeof statusRes.data?.estop?.active === "boolean") {
-        state.active = statusRes.data.estop.active;
-        state.corrupt = false;
-        if (!state.active) {
-          state.reason = null;
-          state.activated_at = null;
-          state.activated_by = null;
-        }
-        state.stale = false;
-        state.error = mutationError;
-        if (!refetchQueued) state.unconfirmed = false;
-        emit();
-        return snapshot();
-      }
-      state.stale = true;
-      state.error = mutationError || statusRes.error || "invalid_status_response";
+      applyEstopStatus({ active: statusRes.data.estop.active }, !refetchQueued);
       emit();
-      return snapshot();
     }
 
     function refresh(opts) {
@@ -181,33 +171,21 @@
       const isMarker = snap.reason === "estop_changed";
       const hasFlag = typeof snap.estop?.active === "boolean";
       if (!isMarker && !hasFlag) return false;
-      if (!isMarker && hasFlag && snap.estop.active && state.active === true
-          && !state.unconfirmed && !state.stale) return false;
+      // A busy stream may never emit an idle heartbeat. Repeats share its retry guard.
+      if (!isMarker && snap.estop.active === lastReportedActive) return handleHeartbeat();
+      if (hasFlag) lastReportedActive = snap.estop.active;
 
-      if (hasFlag && snap.estop.active === true) {
-        // Engage fail-closed immediately, invalidating any earlier in-flight GET.
-        stateSeq += 1;
-        state.active = true;
-        state.unconfirmed = true;
-        emit();
-        void refresh({ preserveError: true });
-        return true;
-      }
-      if (isMarker || state.active === true || state.unconfirmed || state.active === null) {
-        // Never release a pause from an unconfirmed SSE marker alone.
-        stateSeq += 1;
-        if (state.active === true || isMarker) {
-          state.unconfirmed = true;
-          emit();
-        }
-        void refresh({ preserveError: true });
-        return true;
-      }
-      return false;
+      // Transitions and markers supersede earlier GETs. Only confirmation can release a pause.
+      stateSeq += 1;
+      if (snap.estop?.active === true) state.active = true;
+      state.unconfirmed = true;
+      emit();
+      void refresh({ preserveError: true });
+      return true;
     }
 
     function handleHeartbeat() {
-      if (state.unconfirmed && !inFlight) {
+      if ((state.stale || state.unconfirmed) && !inFlight && !state.busy && Date.now() >= retryAt) {
         void refresh({ preserveError: true });
         return true;
       }
@@ -234,8 +212,14 @@
           needRefresh = true;
           // A GET issued before this failure settled describes pre-mutation state.
           stateSeq += 1;
+          const estopChanged = res.status === 409 && (res.data?.error?.code || res.data?.error) === "estop_changed";
+          if (res.status === 0 || estopChanged || res.status >= 500 || (res.status >= 200 && res.status < 300)) {
+            state.unconfirmed = true;
+          }
           if (res.status === 401 || res.status === 403) state.canControl = false;
-          state.error = mutationError = res.error;
+          state.error = mutationError = estopChanged
+            ? "Stop changed. Review the latest stop before resuming."
+            : (res.error || "invalid_status_response");
         }
       } finally {
         state.busy = false;
@@ -250,41 +234,36 @@
       return mutate("POST", routes.postEstop, cleaned ? { reason: cleaned } : {});
     }
 
-    function clear() {
-      return mutate("DELETE", routes.deleteEstop);
+    function clear(expected = snapshot()) {
+      if (!resumable(expected) || !resumable(state) || expected.activated_at !== state.activated_at ||
+          expected.activated_by !== state.activated_by) {
+        state.error = mutationError = "Stop changed or unavailable. Refresh and review before resuming.";
+        emit();
+        return Promise.resolve(snapshot());
+      }
+      const { activated_at, activated_by } = expected;
+      const sep = routes.deleteEstop.includes("?") ? "&" : "?";
+      const url = `${routes.deleteEstop}${sep}activated_at=${encodeURIComponent(activated_at)}&activated_by=${encodeURIComponent(activated_by)}`;
+      return mutate("DELETE", url);
     }
 
     return {
-      refresh,
-      handleSseEvent,
-      handleHeartbeat,
-      engage,
-      clear,
-      getState: snapshot,
-      subscribe(fn) {
-        listeners.add(fn);
-        return () => listeners.delete(fn);
-      },
+      refresh, handleSseEvent, handleHeartbeat, engage, clear, getState: snapshot,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     };
   }
 
   function makeEl(doc) {
     return function el(tag, props, children) {
       const node = doc.createElement(tag);
-      if (props) {
-        for (const [k, v] of Object.entries(props)) {
-          if (k === "style" && typeof v === "string") {
-            if (node.style && typeof node.style === "object") node.style.cssText = v;
-            else node.setAttribute?.("style", v);
-          } else if (v !== undefined) {
-            node[k] = v;
-          }
-        }
+      for (const [key, value] of Object.entries(props || {})) {
+        if (key === "style" && typeof value === "string") {
+          if (node.style && typeof node.style === "object") node.style.cssText = value;
+          else node.setAttribute?.("style", value);
+        } else if (value !== undefined) node[key] = value;
       }
-      if (children) {
-        for (const child of children) {
-          if (child !== null && child !== undefined) node.append(child);
-        }
+      for (const child of children || []) {
+        if (child != null) node.append(child);
       }
       return node;
     };
@@ -295,13 +274,11 @@
     const doc = cfg.document || (typeof document !== "undefined" ? document : null);
     if (!doc) return null;
     const el = makeEl(doc);
-    const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : true));
+    const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : false));
     const ctrl = cfg.controller || createController(cfg);
 
-    const oldBanner = doc.getElementById ? doc.getElementById(BANNER_ID) : null;
-    if (oldBanner && oldBanner.remove) oldBanner.remove();
-    const oldPanel = doc.getElementById ? doc.getElementById(PANEL_ID) : null;
-    if (oldPanel && oldPanel.remove) oldPanel.remove();
+    doc.getElementById?.(BANNER_ID)?.remove?.();
+    doc.getElementById?.(PANEL_ID)?.remove?.();
 
     const bannerText = el("span", { id: "fwEstopBannerText", textContent: "" });
     const bannerResumeBtn = el("button", {
@@ -323,7 +300,7 @@
     banner.setAttribute("aria-live", "assertive");
 
     const statusTag = el("span", { id: "fwEstopStatusTag", className: "tag mono", textContent: "Checking…" });
-    const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading Global ESTOP status…" });
+    const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading daemon ESTOP status…" });
     detailEl.setAttribute("role", "status");
     const reasonInput = el("input", {
       type: "text",
@@ -361,7 +338,7 @@
       style: "margin-bottom:12px;padding:12px;",
     }, [
       el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" }, [
-        el("strong", { textContent: "Global Emergency Stop (ESTOP)" }),
+        el("strong", { textContent: "Emergency stop (this daemon)" }),
         statusTag,
       ]),
       detailEl,
@@ -373,7 +350,10 @@
       ]),
     ]);
 
+    let rendered;
     function render(s) {
+      const key = JSON.stringify(s);
+      if (key === rendered) return;
       const isPaused = s.active === true;
       banner.hidden = !isPaused;
       banner.style.display = isPaused ? "flex" : "none";
@@ -388,12 +368,12 @@
         bannerText.textContent = "";
       }
       bannerResumeBtn.hidden = !isPaused || s.canControl === false;
-      bannerResumeBtn.disabled = s.busy || s.canControl === false;
+      bannerResumeBtn.disabled = s.busy || !resumable(s);
 
       if (s.active === true) {
         statusTag.textContent = s.corrupt ? "Active (Corrupt)" : (s.unconfirmed ? "Active (Confirming…)" : "Active");
       } else if (s.active === false) {
-        statusTag.textContent = s.stale ? "Inactive (Stale)" : "Inactive";
+        statusTag.textContent = s.unconfirmed ? "Confirming…" : s.stale ? "Inactive (Stale)" : "Inactive";
       } else {
         statusTag.textContent = "Unavailable (?)";
       }
@@ -403,7 +383,7 @@
       } else if (s.active === true) {
         const meta = [];
         if (s.reason) meta.push("Reason: " + s.reason);
-        if (s.activated_by) meta.push("By: " + s.activated_by);
+        if (s.activated_by) meta.push("By: " + cleanText(s.activated_by));
         if (s.activated_at) meta.push("Since: " + s.activated_at);
         if (s.canControl === false) meta.push("Local API bearer required to resume.");
         detailEl.textContent = meta.length ? meta.join(" · ") : "New daemon work is paused.";
@@ -417,18 +397,21 @@
 
       const controlsLocked = s.busy || s.canControl === false;
       engageBtn.disabled = controlsLocked;
-      resumeBtn.disabled = controlsLocked || s.active === false;
+      resumeBtn.disabled = controlsLocked || !resumable(s);
       reasonInput.disabled = controlsLocked;
       refreshBtn.disabled = s.busy;
+      rendered = key;
     }
 
     const doEngage = async () => {
-      if (!(await confirmFn("Engage Global ESTOP? New daemon work will pause until resumed."))) return;
+      if (!(await confirmFn("Stop new work on the connected computer? Other computers are unaffected."))) return;
       await ctrl.engage(reasonInput.value);
     };
     const doClear = async () => {
-      if (!(await confirmFn("Resume daemon work and clear Global ESTOP?"))) return;
-      await ctrl.clear();
+      const stop = ctrl.getState();
+      if (!resumable(stop) || !(await confirmFn("Resume new work on the connected computer?\nStopped by " +
+          cleanText(stop.activated_by) + " at " + cleanText(stop.activated_at)))) return;
+      await ctrl.clear(stop);
     };
     engageBtn.addEventListener("click", () => { void doEngage(); });
     resumeBtn.addEventListener("click", () => { void doClear(); });
@@ -457,15 +440,9 @@
     createController,
     mount,
     activeController: null,
-    handleSseEvent(payload) {
-      return api.activeController ? api.activeController.handleSseEvent(payload) : false;
-    },
-    handleHeartbeat() {
-      return api.activeController ? api.activeController.handleHeartbeat() : false;
-    },
-    refresh(opts) {
-      return api.activeController ? api.activeController.refresh(opts) : Promise.resolve(null);
-    },
+    handleSseEvent: payload => api.activeController?.handleSseEvent(payload) ?? false,
+    handleHeartbeat: () => api.activeController?.handleHeartbeat() ?? false,
+    refresh: opts => api.activeController?.refresh(opts) ?? Promise.resolve(null),
   };
   root.fwEstopBanner = api;
 

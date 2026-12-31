@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 pub(crate) mod audit;
@@ -170,8 +170,23 @@ struct PauseRecord {
 // while paused so file IDs cannot be recycled. Only absence in that same
 // directory or an explicit DELETE advancing the shared clear generation may
 // release the pause. Never cache a negative sentinel lookup.
-static PAUSED: LazyLock<Mutex<HashMap<PathBuf, PauseRecord>>> =
+type PauseSlot = Arc<Mutex<Option<PauseRecord>>>;
+static PAUSED: LazyLock<Mutex<HashMap<PathBuf, PauseSlot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Serialize a check with mutations of its own state directory. Never hold the
+// registry during filesystem I/O or let a busy, unrelated directory deny work.
+fn pause_slot(dir: &Path) -> io::Result<PauseSlot> {
+    let key = pause_key(dir);
+    let mut slots = PAUSED.lock().map_err(|_| storage::invalid("ESTOP registry poisoned"))?;
+    if let Some(slot) = slots.get(&key) {
+        return Ok(slot.clone());
+    }
+    // A live guard or a remembered pause must keep its slot across replacement.
+    slots.retain(|_, slot| Arc::strong_count(slot) > 1
+        || !slot.try_lock().is_ok_and(|record| record.is_none()));
+    Ok(slots.entry(key).or_default().clone())
+}
 
 // Keep the original spelling for filesystem access. Case folding is only for
 // the Windows map key, after checking every component for redirects.
@@ -184,24 +199,45 @@ fn pause_key(dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn active(dir: &Path) -> bool {
-    check(dir).unwrap_or(true)
+    check(dir, None).unwrap_or(true)
 }
 
-fn check(dir: &Path) -> io::Result<bool> {
+/// Resolve the directory's synchronization slot before dialing. The final
+/// check still verifies the directory and reads the current sentinel and latch.
+pub(crate) struct DispatchCheck {
+    dir: PathBuf,
+    slot: PauseSlot,
+}
+
+impl DispatchCheck {
+    pub(crate) fn prepare(dir: &Path) -> io::Result<Self> {
+        let dir = resolve_siblings(dir)?.absolute;
+        Ok(Self { slot: pause_slot(&dir)?, dir })
+    }
+
+    pub(crate) fn blocked_before_write(&self) -> bool {
+        check(&self.dir, Some(&self.slot)).unwrap_or(true)
+    }
+}
+
+fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
     let paths = resolve_siblings(dir)?;
     let dir = paths.absolute.as_path();
-    let key = pause_key(dir);
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
     let state_vdir = VerifiedDir::strict(dir)?;
     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
-    let mut paused = PAUSED
-        .lock()
-        .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+    let slot;
+    let mut paused = if let Some(prepared) = prepared {
+        prepared.try_lock().map_err(|_| storage::invalid("ESTOP state busy"))?
+    } else {
+        slot = pause_slot(dir)?;
+        slot.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?
+    };
     // Read clear generation BEFORE probing ESTOP/latch so a concurrent clear()
     // that finishes after we observe ESTOP always produces a strictly greater gen.
     let gen_before = read_clear_gen(&parent_vdir, &paths.gen_name)?;
     let current = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?;
-    if let Some(record) = paused.get(&key)
+    if let Some(record) = paused.as_ref()
         && record.handle != current
         && gen_before <= record.clear_gen
     {
@@ -215,17 +251,11 @@ fn check(dir: &Path) -> io::Result<bool> {
                     .and_then(|fresh| Ok(fresh.dir_id()? == state_vdir.dir_id()?))
                     .unwrap_or(false) =>
         {
-            paused.remove(&key);
+            *paused = None;
             Ok(false)
         }
         _ => {
-            paused.insert(
-                key,
-                PauseRecord {
-                    handle: current,
-                    clear_gen: gen_before,
-                },
-            );
+            *paused = Some(PauseRecord { handle: current, clear_gen: gen_before });
             Ok(true)
         }
     }
@@ -287,33 +317,37 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
 pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> io::Result<()> {
     storage::ensure_dir_no_reparse(dir)?;
     let lock = storage::store_lock(&resolve_siblings(dir)?.lock_path);
-    let result = engage_locked(dir, reason, now, lock.is_ok());
+    let result = engage_locked(dir, reason, now, lock.is_ok(), "local_api");
     drop(lock?);
     result
 }
 
 /// Every local engage ends here, with or without an event bus.
-fn engage_locked(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
-    let result = write_pause(dir, reason, now, locked);
+fn engage_locked(
+    dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
+) -> io::Result<()> {
+    let result = write_pause(dir, reason, now, locked, actor);
     // Close after the pause is written. A failed write can still have paused this process.
     crate::t3_chat::close_sessions();
     result
 }
 
-fn write_pause(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
+fn write_pause(
+    dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool, actor: &str,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
         reason: reason.and_then(clean_text),
         activated_at: now,
-        activated_by: "local_api".into(),
+        activated_by: actor.into(),
         scope: "global".into(),
     })?;
     storage::ensure_dir_no_reparse(dir)?;
     let paths = resolve_siblings(dir)?;
     let dir = paths.absolute.as_path();
-    let key = pause_key(dir);
+    let slot = pause_slot(dir)?;
     storage::regular_exists_no_follow(&dir.join(NAME))?;
     {
-        let mut paused = PAUSED
+        let mut paused = slot
             .lock()
             .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
         storage::ensure_dir_no_reparse(dir)?;
@@ -324,13 +358,7 @@ fn write_pause(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: b
         let gen_res = read_clear_gen(&parent_vdir, &paths.gen_name);
         let clear_gen = gen_res.as_ref().copied().unwrap_or(u64::MAX);
         let current = Handle::from_file(parent_vdir.pin_subdir(&paths.dir_name, &state_vdir)?)?;
-        paused.insert(
-            key,
-            PauseRecord {
-                handle: current,
-                clear_gen,
-            },
-        );
+        *paused = Some(PauseRecord { handle: current, clear_gen });
         // Write the durable pause first via handle-bound replace. Still block work
         // in the state directory if its parent is read-only, and surface the failure.
         let latched = if locked {
@@ -376,11 +404,11 @@ fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Res
 fn clear_locked(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Result<()> {
     let paths = resolve_siblings(dir)?;
     let dir = paths.absolute.as_path();
-    let key = pause_key(dir);
+    let slot = pause_slot(dir)?;
     if !dir.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let mut paused = PAUSED
+    let mut paused = slot
         .lock()
         .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
     storage::verify_dir_no_reparse(dir)?;
@@ -458,7 +486,7 @@ fn clear_locked(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Result
         })?;
         sync_verified_dir(&parent_vdir)?;
     }
-    paused.remove(&key);
+    *paused = None;
     Ok(())
 }
 

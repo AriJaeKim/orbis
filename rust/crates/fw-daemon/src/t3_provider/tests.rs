@@ -225,9 +225,15 @@ fn refuse_ambiguous_wrong_disabled_or_api_instances() {
         put(&dir.join(id).join("auth.json"), CODEX);
     }
     assert!(find(home, "codex").is_none());
-    let select = |id| {
-        let q =
-            T3QuotaConfig::from_config(&json!({"t3_provider_instance_ids":{"codex":id}})).unwrap();
+    for id in ["../one", "bad:stream"] {
+        assert!(T3QuotaConfig::from_config(&json!({
+            "t3_provider_instance_ids": {"codex": id}
+        })).is_err());
+    }
+    // Keep the resolver check independent of the stricter configuration parser.
+    let select = |id: &str| {
+        let mut q = T3QuotaConfig::default();
+        q.provider_instance_ids.insert("codex".into(), id.into());
         resolve(home, "codex", &q, |_| false)
     };
     for id in ["../one", "bad:stream", "CON", "missing", "codex_2"] {
@@ -621,7 +627,10 @@ fn stages_enabled_user_mcp_servers_into_private_homes_and_omits_disabled() {
         }],
         "instructions": {"release": "Read the checklist."}
     });
-    put(&state.join("skills.json"), skills.to_string().as_bytes());
+    let mut settings =
+        crate::shared_skills::parse_for_put(skills.to_string().as_bytes()).unwrap();
+    crate::shared_skills::verify_before_save(&[], &mut settings, None).unwrap();
+    crate::shared_skills::save(&state, &settings).unwrap();
     put(
         &home.join(".claude.json"),
         br#"{"mcpServers":{"active-srv":{"command":"npx","args":["-y","srv"]},"paused-srv":{"command":"npx","disabled":true}},"unrelated":"skip"}"#,

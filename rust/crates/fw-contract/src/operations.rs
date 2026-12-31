@@ -7,13 +7,24 @@ use crate::{
 use schemars::JsonSchema;
 use serde_json::Value;
 
+#[derive(JsonSchema)]
+pub struct FleetScorecardResponse {
+    pub schema_version: u32,
+    pub window: Value,
+    pub data_completeness: Value,
+    pub kpis: Value,
+    pub cycle_time_minutes: Value,
+    pub review_turnaround_minutes: Value,
+    pub breakdown: Vec<Value>,
+}
+
 #[derive(Default, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EstopRequest {
     pub reason: Option<String>,
 }
 
-#[derive(serde::Serialize, JsonSchema)]
+#[derive(serde::Serialize, serde::Deserialize, JsonSchema)]
 pub struct EstopStatus {
     pub active: bool,
     pub corrupt: bool,
@@ -97,6 +108,38 @@ pub enum RagEngineType {
 }
 
 #[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalRagAdapter {
+    Generic,
+    Qdrant,
+    Chroma,
+}
+
+#[derive(JsonSchema)]
+pub struct BgeModelAvailability {
+    pub ready: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_dir: Option<String>,
+    pub model_file_present: bool,
+    pub tokenizer_file_present: bool,
+    pub ort_runtime_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_hint: Option<String>,
+}
+
+#[derive(JsonSchema)]
+pub struct ExternalRagProbeResult {
+    pub reachable: bool,
+    pub adapter: ExternalRagAdapter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(JsonSchema)]
 pub struct RagEngineOption {
     pub id: RagEngineType,
     pub label: String,
@@ -111,6 +154,16 @@ pub struct RagEngineConfig {
     pub engine: RagEngineType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_adapter: Option<ExternalRagAdapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bge_model_dir: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -120,6 +173,16 @@ pub struct RagEngineUpdate {
     pub engine: RagEngineType,
     #[serde(default)]
     pub external_url: Option<String>,
+    #[serde(default)]
+    pub external_adapter: Option<ExternalRagAdapter>,
+    #[serde(default)]
+    pub external_api_key_env: Option<String>,
+    #[serde(default)]
+    pub external_collection: Option<String>,
+    #[serde(default)]
+    pub external_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub bge_model_dir: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -127,6 +190,20 @@ pub struct RagEngineResponse {
     pub schema_version: u8,
     pub engine: RagEngineType,
     pub external_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_adapter: Option<ExternalRagAdapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bge_model_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bge_status: Option<BgeModelAvailability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_health: Option<ExternalRagProbeResult>,
     pub updated_at_ms: i64,
     pub config: RagEngineConfig,
     pub choices: Vec<RagEngineOption>,

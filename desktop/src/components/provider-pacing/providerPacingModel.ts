@@ -1,6 +1,8 @@
 import { PACING_MODE_CATALOG, type PacingMode } from "../../generated/pacing-modes";
 
 export const MAX_PARALLEL_STREAMS = 64;
+/** Same threshold as RESERVE_5H_WARN_PCT in toggles/providers.rs and the web dashboard. */
+export const RESERVE_5H_WARN_PCT = 50;
 
 export const providerNames = {
   claude: "Claude",
@@ -68,14 +70,23 @@ export function pacingProviderIds(...configs: Array<ProviderPacingConfig | undef
   return out;
 }
 
+/** Returns an inline warning when keeping more than 50% of the 5h window free. */
+export function reserve5hWarning(reserve5hPct: number): string | null {
+  if (!Number.isFinite(reserve5hPct) || reserve5hPct <= RESERVE_5H_WARN_PCT || reserve5hPct > 100) {
+    return null;
+  }
+  const stopAt = Number((100 - reserve5hPct).toFixed(4));
+  return `Keeps ${reserve5hPct}% of the 5h window free. Workers stop at ${stopAt}% used.`;
+}
+
 export function validateProviderPacing(pacing: ProviderPacing, saved?: ProviderPacing): string[] {
   const { mode, reserve5hPct, hardCapPct, maxParallelStreams } = pacing;
   const errors: string[] = [];
   if (!Object.hasOwnProperty.call(paceModes, mode)) errors.push("Select a pace mode.");
   // The daemon accepts a wider range than the editor. Only validate limits
   // that this patch will write, so a saved alias limit cannot block a hold.
-  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 50 && reserve5hPct <= 99)) {
-    errors.push("5h reserve must be between 50% and 99%.");
+  if (reserve5hPct !== saved?.reserve5hPct && !(reserve5hPct >= 0 && reserve5hPct <= 100)) {
+    errors.push("5h reserve must be between 0% and 100%.");
   }
   if (hardCapPct !== saved?.hardCapPct && !(hardCapPct >= 50 && hardCapPct <= 100)) {
     errors.push("Hard cap must be between 50% and 100%.");
@@ -105,9 +116,9 @@ export function isProviderPacingDirty(saved: ProviderPacingConfig, draft: Provid
 export type InstallPlatform = "windows" | "unix";
 
 const commands: Record<ProviderId, Record<InstallPlatform, string>> = {
-  claude: { windows: "npm install -g @anthropic-ai/claude-code", unix: "npm install -g @anthropic-ai/claude-code" },
-  codex: { windows: "npm install -g @openai/codex", unix: "npm install -g @openai/codex" },
-  gemini: { windows: "npm install -g @google/gemini-cli", unix: "npm install -g @google/gemini-cli" },
+  claude: { windows: "npm.cmd install -g @anthropic-ai/claude-code", unix: "npm install -g @anthropic-ai/claude-code" },
+  codex: { windows: "npm.cmd install -g @openai/codex", unix: "npm install -g @openai/codex" },
+  gemini: { windows: "npm.cmd install -g @google/gemini-cli", unix: "npm install -g @google/gemini-cli" },
   bonsai: { windows: "python bonsai_mcp_server.py", unix: "python3 bonsai_mcp_server.py" },
   ollama: { windows: "winget install --id Ollama.Ollama --exact", unix: "brew install ollama" },
 };
@@ -116,11 +127,18 @@ export function buildProviderInstallScript(providerId: ProviderId, platform: Ins
   const command = commands[providerId][platform];
   const windows = platform === "windows";
   const extension = windows ? ".ps1" : ".sh";
+  const filename = `${providerId}-setup${extension}`;
   const description = providerId === "bonsai"
     ? "# Launch the existing Bonsai MCP server from its harness directory."
     : `# Install the ${providerNames[providerId]} CLI.`;
   const lines = windows
-    ? [description, "$ErrorActionPreference = 'Stop'", command, "exit $LASTEXITCODE"]
+    ? [
+      description,
+      `# After review, run from the download folder: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\${filename}`,
+      "$ErrorActionPreference = 'Stop'",
+      command,
+      "exit $LASTEXITCODE",
+    ]
     : ["#!/bin/sh", description, `exec ${command}`];
-  return { command, extension, filename: `${providerId}-setup${extension}`, lines };
+  return { command, extension, filename, lines };
 }

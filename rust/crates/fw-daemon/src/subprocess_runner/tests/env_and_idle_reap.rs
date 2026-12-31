@@ -121,7 +121,7 @@ fn codex_npm_shim_runs_node_with_script_before_args() {
     let plan = helper_plan("echo", "x");
     let extra = vec![
         "-c".to_owned(),
-        "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]".to_owned(),
+        "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]".to_owned(),
     ];
     let child_env = prepare_delegate_env(&plan, &BTreeMap::new(), PermissionMode::default());
     let cmd = build_std_command(&exe, script.as_deref(), &plan, &extra, child_env);
@@ -645,7 +645,7 @@ fn assert_limited_delegates_stop(
         } else {
             // The refusal also frees the only slot, or the next start would hit capacity.
             assert!(
-                matches!(&result, Err(RunnerError::ExecutionFailed(got)) if got == code),
+                matches!(&result, Err(RunnerError::StartRejected(got)) if got == code),
                 "{program} {mode:?}: {result:?}"
             );
         }

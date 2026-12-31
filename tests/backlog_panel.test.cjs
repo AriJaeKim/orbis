@@ -87,6 +87,49 @@ test("backlog panel filters, creates, transitions by ID and submits receipts", a
   assert.equal(summary().textContent, "Status summary unavailable. Request failed (503).");
 });
 
+test("manual proposals use review actions only and surface duplicate matches", async () => {
+  let panel, duplicate = false;
+  const posts = [];
+  const item = {id: "BL-0071", title: "Review", repo: "app", status: "proposed", priority: "P1"};
+  const document = {
+    getElementById: id => id === "backlogPanel" && {before: node => { panel = node; }},
+    createElement: tag => new Element(tag)
+  };
+  const fetch = async (url, opts) => {
+    if (opts.method === "POST") posts.push([url, JSON.parse(opts.body)]);
+    return {ok: true, text: async () => SUMMARY, json: async () => opts.method === "POST"
+      ? {deduped: duplicate, existing_id: item.id, existing_status: "proposed"}
+      : {items: [item], counts: {total: 1}}};
+  };
+  run({document, fetch, URLSearchParams});
+  await settle();
+  const find = label => panel.nodes().find(n => n.textContent === label || n["aria-label"] === label);
+  const submit = form => form.onsubmit({preventDefault() {}});
+  for (duplicate of [false, true]) {
+    find("Initial status").value = "proposed";
+    find("Title").value = " Review ";
+    find("Repository").value = "app";
+    find("Priority").value = "P1";
+    find("Notes").value = " why ";
+    await submit(panel.nodes().find(n => n.tag === "form"));
+    assert.deepEqual(posts.at(-1), ["/v1/backlog/propose",
+      {project: "app", title: "Review", priority: "P1", description: "why", source: "manual"}]);
+    assert.equal(find("Filter by status").value, duplicate ? "all" : "proposed");
+  }
+  assert.ok(find("Already exists: BL-0071 (proposed). 1 items"));
+  for (const label of ["Complete", "Drop", "Approve ? in progress"]) assert.equal(find(label), undefined);
+  await find("Promote to todo").onclick();
+  assert.deepEqual(posts.at(-1), ["/v1/backlog/BL-0071/promote", {}]);
+  const reason = find("Dismissal reason");
+  const dismiss = panel.nodes().find(n => n.children.includes(reason));
+  reason.value = " ";
+  await submit(dismiss);
+  assert.equal(posts.length, 3);
+  reason.value = " obsolete ";
+  await submit(dismiss);
+  assert.deepEqual(posts.at(-1), ["/v1/backlog/BL-0071/dismiss", {reason: "obsolete"}]);
+});
+
 test("backlog status summary reports a clean ledger and rejects unrecognised bodies", async () => {
   let panel, body = "## Backlog\nCounts: {\"total\":0,\"by_status\":{},\"by_priority\":{}}\nlast_reconciled_at: 2026-12-15T09:00:00Z\n";
   const document = {

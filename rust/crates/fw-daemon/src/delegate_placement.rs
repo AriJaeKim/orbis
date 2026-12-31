@@ -1,19 +1,4 @@
-fn delegate_requirements(required: &[String], provider: &str) -> Result<Vec<String>, Response> {
-    let mut requirements = required.to_vec();
-    for cap in &mut requirements {
-        if matches!(cap.as_str(), "provider:gemini" | "provider:antigravity") {
-            *cap = "provider:agy".into();
-        }
-    }
-    let capability = format!("provider:{provider}");
-    if !requirements.contains(&capability) {
-        requirements.push(capability);
-    }
-    if !crate::workload_balancer::valid_capabilities(&requirements) {
-        return Err(error(400, "invalid_delegate_placement"));
-    }
-    Ok(requirements)
-}
+use delegate_guards::delegate_requirements;
 
 fn place_delegate(
     body: &[u8],
@@ -270,19 +255,13 @@ fn place_admitted_delegate(
     }
     task.inspect_recorded_prompt(&input.prompt, if include_history { balance.recorded.history } else { &[] });
     let ml = task.has_ml_context();
-    let toggle_state = if ml || input.provider == "auto" {
-        toggles.map(ToggleStore::load).transpose().map_err(|_| error(503, "auto_routing_unavailable"))?
-    } else {
-        None
-    };
-    let ml_isolation = if let Some(state) = &toggle_state {
-        state.safety_guardrails.claude_ml_context_isolation
-    } else if ml || input.provider == "auto" {
-        svc.ml_isolation_enabled()
-    } else {
-        true
-    };
-    if ml_isolation && task.excludes_claude_endpoint(&input.provider) { return Err(error(409, "claude_ml_context_excluded")); }
+    let toggle_state = delegate_guards::placement_settings(
+        toggles, svc, ml || input.provider == "auto",
+    )?;
+    let pacing_status = crate::dispatch_eval::usage::routing_status(snap.status, &toggle_state);
+    let snap = &Snapshot { status: &pacing_status, providers: snap.providers };
+    let ml_isolation = toggle_state.safety_guardrails.claude_ml_context_isolation;
+    if ml_isolation && task.excludes_claude_target(&input.provider, input.model.as_deref()) { return Err(error(409, "claude_ml_context_excluded")); }
     let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
     let text_only = packet_allowed && isolation.is_none() && input.worktree.is_none()
@@ -313,18 +292,18 @@ fn place_admitted_delegate(
                 .map_err(map_service_error)?;
         }
         let risk_text = task.risk_text(&input.prompt, input.task_packet.as_ref());
+        let context = crate::auto_policy::DelegatePolicyInput {
+            task: &task, risk_text: &risk_text, review: balance.review,
+        };
         let (mut route_policy, admitted, classification) = policy
-            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some((&task, &risk_text)), || {
+            .authorize_auto_delegate(&input.parent_thread_id, &input.prompt, Some(context), || {
                 let parent = svc
                     .get_thread(&input.parent_thread_id)
                     .map_err(|err| match err {
                         ServiceError::NotFound(_) => (404, "not_found"),
                         _ => (503, "auto_policy_unavailable"),
                     })?;
-                if parent.archived {
-                    return Err((409, "thread_archived"));
-                }
-                Ok(())
+                if parent.archived { Err((409, "thread_archived")) } else { Ok(()) }
             })
             .map_err(|(status, code)| error(status, code))?;
         if input.task_kind.is_none() {
@@ -341,7 +320,7 @@ fn place_admitted_delegate(
         let (services, ram) = delegate_guards::admit_placement(&admitted, &classification, svc, live, now,
             mode == PermissionMode::ReadOnly,
             mode == PermissionMode::ReadOnly && balance.portable.is_some())?;
-        peers_only = balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct;
+        peers_only = balance.refill_peer.is_some() || (balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct);
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;
         ram_pct = Some(ram);
@@ -391,7 +370,8 @@ fn place_admitted_delegate(
     // Portable requests require linked sessions with a result channel.
     let peer_live = if balance.portable.is_some() { None } else { live };
     let supports = |name: &str, report: &crate::workload_balancer::linked::Report| {
-        link_allowed(name) && (balance.portable.is_none() || report.results)
+        balance.refill_peer.is_none_or(|target| target == name)
+            && link_allowed(name) && (balance.portable.is_none() || report.results)
     };
     let mut attempted = Vec::new();
     let mut preferred_peer = None;
@@ -404,20 +384,17 @@ fn place_admitted_delegate(
         crate::provider_ingest::validate_model_id(model).map_err(|_| error(400, "invalid_model"))?;
         (record.id.clone(), model.clone(), None)
     } else if let Some(provider) = loopback {
-        if let Some(exec) = balance.schedule_loopback {
-            pinned = Some((exec, input.model.clone().ok_or_else(|| error(400, "invalid_request"))?));
-            local_limit = Some(crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
-        }
-        (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
+        local_limit = balance.schedule_loopback.as_ref().map(|_| crate::auto_router::MAX_CONCURRENT_LOCAL_REQUESTS);
+        let (exec, model) =
+            dispatch_evaluate::explicit_loopback(svc, snap, provider, input.model.as_deref(), balance.schedule_loopback)?;
+        pinned = Some((exec, model.clone()));
+        (provider.to_owned(), model, None)
     } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
         route_policy.claude_ml_context_isolation = ml_isolation;
-        let rules = if let Some(state) = toggle_state {
-            prefer = state.prefer_local_colab_mesh_delegates;
-            state.auto_routing_rules
-        } else {
-            crate::auto_task_routing::default_rules()
-        };
-        let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &route_policy);
+        prefer = toggle_state.prefer_local_colab_mesh_delegates;
+        let rule = crate::auto_task_routing::resolve_task(
+            &toggle_state.auto_routing_rules, &input.prompt, &route_policy,
+        );
         // Cloud admission supplies the provider capability for peer placement. A
         // missing cloud route must not prevent an eligible text-only delegate.
         let probe_peers = input.text_only != Some(true) && balance.authenticated && batch.is_none()
@@ -426,7 +403,7 @@ fn place_admitted_delegate(
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
             balancer.allows_implicit_local(name, svc, balance.telemetry, ram_pct).unwrap_or(false)
         });
-        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), false, now)
+        let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)
             .and_then(|route| route.first_available(&mut attempted, |name, model| {
                 let key = peers::provider_key(name);
                 if input.required_capabilities.iter().any(|cap| cap.strip_prefix("provider:")
@@ -599,10 +576,9 @@ fn place_admitted_delegate(
                 }
                 crate::runner::validate_delegate_fields(runner_provider, &model, &input.prompt, ml_isolation)
                     .map_err(map_service_error)?;
-                match svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider)) {
-                    Ok(mode) => input.permission_mode = Some(mode),
-                    Err(err) => return Err(map_service_error(err)),
-                }
+                if handoff { onboarding_routes::check_identity(svc, parent.project_id.as_deref(), balancer.peer_projects(&node_id), input.remote_project_id.as_deref())?; }
+                input.permission_mode = Some(svc.authorized_delegate_mode(&input.parent_thread_id, Some(mode), Some(runner_provider))
+                    .map_err(map_service_error)?);
                 if local_rules {return Err(error(409,"peer_requires_local_policy"));}
                 input.prompt.clone_from(&packet_prompt);
                 peer_export::filter(&mut input)?;
@@ -702,10 +678,9 @@ fn place_admitted_delegate(
         &mut input, isolation.as_ref(), runner_provider, &model, &packet_prompt,
     )?;
     if build && mode != PermissionMode::ReadOnly && input.text_only != Some(true)
-        && let Some(store) = toggles
+        && toggles.is_some()
     {
-        let settings = store.load().map_err(|_| error(503, "auto_routing_unavailable"))?;
-        crate::oss_reuse::append(&mut input.prompt, &settings);
+        crate::oss_reuse::append(&mut input.prompt, &toggle_state);
     }
     if let Some(paths) = input.touched_paths.as_deref().filter(|paths| !paths.is_empty()) {
         input.prompt.push_str("\nFile ownership (only these paths): ");
@@ -714,6 +689,9 @@ fn place_admitted_delegate(
     if input.prompt.len() > balance.scheduled_request_bytes.unwrap_or(packet_prompt.len()) + supplement_limit {
         return Err(error(413,"protected_context_too_large"));
     }
+    let _write_slot = balance.balancer
+        .filter(|_| mode != PermissionMode::ReadOnly)
+        .map(|b| b.reserve_write(svc, balance.telemetry)).transpose()?;
     match svc.create_prepared_delegate(
         StartDelegateRequest {
             id: input.id,
@@ -765,31 +743,7 @@ fn place_admitted_delegate(
     }
 }
 
-// Dropping an unstarted dispatch (including a failed thread spawn) must
-// release the reservation. Disarm just before the first possible wire write.
-#[derive(Default)]
-struct PendingPeer {
-    alternatives: Vec<crate::workload_balancer::PeerEndpoint>,
-    allow_local: bool,
-    local: Option<Box<CreateDelegateBody>>,
-    claim: Option<crate::execution_journal::Ticket>,
-    lookup: Option<crate::execution_journal::Ticket>,
-}
+include!("delegate_placement/pending_peer.rs");
 
-impl Drop for PendingPeer {
-    fn drop(&mut self) {
-        if let Some(ticket) = self.claim.take() && let Err(err) = ticket.release() {
-            eprintln!("peer receipt release failed: {err}");
-        }
-    }
-}
-
-impl PendingPeer {
-    fn new(claim: Option<crate::execution_journal::Ticket>, lookup: Option<crate::execution_journal::Ticket>) -> Self {
-        Self { claim, lookup, local: None, allow_local: false, alternatives: Vec::new() }
-    }
-
-    fn start(&mut self) -> Option<crate::execution_journal::Ticket> { self.claim.take() }
-}
 #[cfg(test)]
 mod delegate_placement { include!("delegate_placement/tests.rs"); }

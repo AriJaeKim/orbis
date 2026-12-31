@@ -2,7 +2,8 @@
 //! per item.
 //!
 //! `items` holds 2 to 16 objects. The top-level `prompt` is the shared brief and each item's
-//! `prompt` is its own work; the delegate receives both. Every other top-level argument
+//! `prompt` is its own work. Between them, include only the named `sections` in the item's
+//! `include` list, in order. Every other top-level argument
 //! applies to each item unless the item overrides it. All items share one batch group, so
 //! the parent gets one inbox wake for the group. Every item is validated before the first
 //! request is sent. Requests go to the daemon in item order, one `POST /v1/delegates` each,
@@ -16,7 +17,7 @@ use super::delegate_tools::{
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +34,7 @@ const REJECTED: &str = "rejected";
 
 /// Whether this `delegate_task` call uses the batched form.
 pub fn is_batch(args: &Map<String, Value>) -> bool {
-    args.contains_key(ITEMS)
+    args.contains_key(ITEMS) || args.contains_key("sections")
 }
 
 /// JSON Schema for the `items` argument.
@@ -61,6 +62,10 @@ pub fn schema_property() -> Value {
                     "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_BYTES,
                     "description": "This item's work. The shared brief plus this text must fit the prompt byte limit."
                 },
+                "include": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Names of optional sections to append to the shared brief, in order."
+                },
                 "provider": {"type": "string", "minLength": 1, "maxLength": MAX_PROVIDER_BYTES},
                 "model": {"type": "string", "minLength": 1, "maxLength": MAX_MODEL_BYTES},
                 "worktree": {"type": "string", "minLength": 1, "maxLength": MAX_WORKTREE_BYTES},
@@ -82,10 +87,10 @@ fn safe_id(text: &str) -> bool {
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Group id for a call that did not name one. Unique per process and nanosecond.
-fn generated_group_id() -> String {
+/// Id for a call that did not name one. Unique per process and nanosecond.
+pub(super) fn generated_id(prefix: &str) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("batch-{nanos:x}-{:x}", std::process::id())
+    format!("{prefix}-{nanos:x}-{:x}", std::process::id())
 }
 
 /// One validated item: its caller label and the single-delegate arguments it expands to.
@@ -118,6 +123,11 @@ fn expand(args: &Map<String, Value>, group_id: &str) -> Result<Vec<Item>, BadArg
         .ok_or_else(|| BadArguments("prompt is required as the shared brief for items".to_owned()))?;
     let mut base = args.clone();
     base.remove(ITEMS);
+    let sections = base.remove("sections")
+        .map(serde_json::from_value::<HashMap<String, String>>)
+        .transpose()
+        .map_err(|_| BadArguments("sections must map names to strings".to_owned()))?
+        .unwrap_or_default();
     base.insert("batch_group_id".to_owned(), json!(group_id));
     base.insert("batch_size".to_owned(), json!(items.len()));
 
@@ -125,7 +135,10 @@ fn expand(args: &Map<String, Value>, group_id: &str) -> Result<Vec<Item>, BadArg
     let mut expanded = Vec::with_capacity(items.len());
     for (index, raw) in items.iter().enumerate() {
         let item = raw.as_object().ok_or_else(|| bad(index, "must be an object"))?;
-        if item.keys().any(|key| key != "id" && key != "prompt" && !ITEM_OVERRIDES.contains(&key.as_str())) {
+        if item.keys().any(|key| {
+            !matches!(key.as_str(), "id" | "prompt" | "include")
+                && !ITEM_OVERRIDES.contains(&key.as_str())
+        }) {
             return Err(bad(index, "unknown argument"));
         }
         let label = match item.get("id") {
@@ -143,10 +156,25 @@ fn expand(args: &Map<String, Value>, group_id: &str) -> Result<Vec<Item>, BadArg
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| bad(index, "prompt is required and must be a non-empty string"))?;
+        let mut brief = shared.to_owned();
+        if let Some(include) = item.get("include") {
+            let names = include.as_array().ok_or_else(|| bad(index, "include must be an array"))?;
+            for name in names {
+                let name = name.as_str().ok_or_else(|| bad(index, "include must contain strings"))?;
+                let section = sections
+                    .get(name)
+                    .ok_or_else(|| bad(index, "unknown section in include"))?;
+                if brief.len() + 2 + section.len() > MAX_PROMPT_BYTES {
+                    return Err(bad(index, "included sections exceed the prompt byte limit"));
+                }
+                brief.push_str("\n\n");
+                brief.push_str(section);
+            }
+        }
         let mut single = base.clone();
         single.insert(
             "prompt".to_owned(),
-            json!(format!("{shared}\n\n## Item {} of {}\n{own}", index + 1, items.len())),
+            json!(format!("{brief}\n\n## Item {} of {}\n{own}", index + 1, items.len())),
         );
         for key in ITEM_OVERRIDES {
             if let Some(value) = item.get(key) {
@@ -199,7 +227,7 @@ pub fn handle_call_in(
     daemon_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
     let group_id = match args.get("batch_group_id") {
-        None => generated_group_id(),
+        None => generated_id("batch"),
         Some(Value::String(text)) if safe_id(text) => text.clone(),
         Some(_) => return Err(BadArguments("invalid batch_group_id".to_owned())),
     };
@@ -261,7 +289,7 @@ mod tests {
     impl TempDir {
         fn new(label: &str) -> Self {
             let dir = std::env::temp_dir()
-                .join(format!("fw-mcp-batch-{label}-{}", generated_group_id()));
+                .join(format!("fw-mcp-batch-{label}-{}", generated_id("batch")));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -335,12 +363,13 @@ mod tests {
         ]);
         let out = handle_call_in(&args(json!({
             "prompt": "Shared brief",
+            "sections": {"api":"API details", "ui":"UI details"},
             "provider": "codex",
             "permission_mode": "read_only",
             "batch_group_id": "wave-2",
             "items": [
-                {"id": "a", "prompt": "Check A"},
-                {"id": "b", "prompt": "Check B", "provider": "claude", "model": "m-1"},
+                {"id": "a", "prompt": "Check A", "include": ["api"]},
+                {"id": "b", "prompt": "Check B", "include": ["ui", "api"], "provider": "claude", "model": "m-1"},
                 {"prompt": "Check C", "client_request_id": "req-c"}
             ]
         })), &dir.0).unwrap();
@@ -353,7 +382,9 @@ mod tests {
             assert_eq!(body["permission_mode"], "read_only");
             assert!(body.get(ITEMS).is_none());
             let prompt = body["prompt"].as_str().unwrap();
-            assert!(prompt.starts_with("Shared brief\n\n"));
+            let expected = ["API details\n\n", "UI details\n\nAPI details\n\n", ""][index];
+            assert!(prompt.starts_with(&format!("Shared brief\n\n{expected}## Item")));
+            assert!(body.get("sections").is_none() && body.get("include").is_none());
             assert!(prompt.contains(&format!("## Item {} of 3\n", index + 1)));
         }
         assert!(sent[0]["prompt"].as_str().unwrap().ends_with("Check A"));
@@ -428,6 +459,10 @@ mod tests {
         let dir = TempDir::new("invalid");
         let too_many: Vec<Value> = (0..=MAX_DELEGATE_BATCH_SIZE).map(|_| json!({"prompt": "x"})).collect();
         let cases = [
+            (json!({"prompt":"b","items":[{"prompt":"a"},{"prompt":"b","include":["missing"]}]}), "items[1]: unknown section"),
+            (json!({"prompt":"b","sections":{"a":1},"items":[{"prompt":"a"},{"prompt":"b"}]}), "sections must map"),
+            (json!({"prompt":"b","items":[{"prompt":"a","include":"a"},{"prompt":"b"}]}), "items[0]: include must"),
+            (json!({"prompt":"b","sections":{"a":"x".repeat(MAX_PROMPT_BYTES)},"items":[{"prompt":"a"},{"prompt":"b","include":["a"]}]}), "items[1]: included sections"),
             (json!({"prompt": "b", "items": [{"prompt": "only one"}]}), "items must be an array"),
             (json!({"prompt": "b", "items": too_many}), "items must be an array"),
             (json!({"prompt": "b", "items": "x"}), "items must be an array"),
@@ -454,6 +489,11 @@ mod tests {
         let descriptor = &crate::tools::delegate_tools::descriptors()[0];
         assert_eq!(descriptor["name"], DELEGATE_TASK);
         let items = &descriptor["inputSchema"]["properties"][ITEMS];
+        assert_eq!(descriptor["inputSchema"]["properties"]["sections"]["additionalProperties"]["type"], "string");
+        assert_eq!(items["items"]["properties"]["include"]["items"]["type"], "string");
+        let missing_items = args(json!({"prompt":"single","sections":{"a":"x"}}));
+        assert!(is_batch(&missing_items));
+        assert!(validate(&missing_items).is_err());
         assert_eq!(items["minItems"], MIN_DELEGATE_BATCH_SIZE);
         assert_eq!(items["maxItems"], MAX_DELEGATE_BATCH_SIZE);
         assert_eq!(items["items"]["required"], json!(["prompt"]));

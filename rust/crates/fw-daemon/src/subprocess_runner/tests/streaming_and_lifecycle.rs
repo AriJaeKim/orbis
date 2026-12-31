@@ -257,6 +257,7 @@ pub(super) fn test_stream_output() -> StreamOutput {
     use crate::runner::DelegateLogTail;
 
     let entry = Arc::new(ActiveRun {
+        write: true,
         seq: 0,
         provider: AgentProvider::Freehand,
         has_session_id: false,
@@ -452,7 +453,7 @@ fn delegate_exempts_only_its_active_parent() {
     .unwrap();
     assert!(matches!(
         runner.start(&sample_request("blocked", "hello"), &plan, sink),
-        Err(RunnerError::ExecutionFailed(reason)) if reason == "checkout busy or unresolved"
+        Err(RunnerError::StartRejected(reason)) if reason == "checkout busy or unresolved"
     ));
 }
 

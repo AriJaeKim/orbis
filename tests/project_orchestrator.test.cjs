@@ -76,28 +76,194 @@ test("project detail combines live, manual, ad-hoc and T3 rows without making au
   assert.equal(project.threads[0].id, "local-link");
 });
 
+function prompter(fetch) {
+  const projects = ["a", "b"].map(id => ({ id, mainThreadId: "t3:" + id, goal: "Goal " + id }));
+  if (fetch) Object.assign(projects[0], { revision: 1, pendingSync: true });
+  const previews = [];
+  const pending = new Map();
+  const input = { value: "", addEventListener(type, fn) { this[type] = fn; } };
+  const send = { addEventListener(type, fn) { this[type] = fn; } };
+  const status = { textContent: "Ready" }, goal = {};
+  const document = {
+    documentElement: { getAttribute() {} }, querySelectorAll: () => [],
+    getElementById: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input,
+      fwProjPrompterStatus: status, fwProjDetGoalInput: goal, fwProjPrompterLog: {} })[id]
+  };
+  const window = {
+    FW_DEMO: !fetch, location: { protocol: "https:" }, __fwPullToRefreshInstalled: true,
+    addEventListener() {}, dispatchEvent() {}, switchTab() {},
+    fwProjectOrchestrator: { preview(_, id) { previews.push(id); } },
+    fwReplySettings: { mountProject() {} },
+    fwSubmitProjectPrompt(project, text) {
+      const request = Promise.withResolvers();
+      pending.set(project.id, { ...request, text });
+      return request.promise;
+    }
+  };
+  const localStorage = { getItem: key => key === "fw.projects.v1" ? JSON.stringify(projects) : null };
+  vm.runInNewContext(require("./support/web_page.cjs").bundle("projects-overhaul.js"),
+    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {},
+      fetch, Event, crypto: { randomUUID: () => "copy" } });
+  const open = window.FW_PROJECTS_API.open;
+  open("a");
+  function type(text) { input.value = text; input.input?.(); }
+  return { window, open, type, send, input, status, goal, pending, previews, api: window.FW_PROJECTS_API };
+}
+
 test("Project Prompter only clears the unchanged input for the submitted project", async () => {
-  const html = require("./support/web_page.cjs").dashboardPage();
-  const start = html.indexOf('const sendBtn = byId("fwProjPrompterSendBtn")');
-  const code = html.slice(start, html.indexOf('// Re-wire "Levers"', start));
   for (const change of ["none", "edit", "switch", "return"]) {
-    let click, accept;
-    const input = { value: "first" }, status = {};
-    const send = { addEventListener: (_, fn) => { click = fn; } };
-    const ctx = { projects: [{ id: "a", mainThreadId: "t3:lead" }], activeProjectId: "a",
-      byId: id => ({ fwProjPrompterSendBtn: send, fwProjPrompterInput: input, fwProjPrompterStatus: status })[id],
-      window: { fwSubmitProjectPrompt: () => new Promise(resolve => { accept = resolve; }) },
-      renderDetail() {} };
-    vm.runInNewContext(code, ctx);
-    const pending = click();
-    if (change === "return" || change === "switch") ctx.activeProjectId = "b";
-    if (change !== "none") input.value = "second";
-    if (change === "return") ctx.activeProjectId = "a";
-    accept({ ok: true, accepted: true });
-    await pending;
+    const { open, type, send, input, pending } = prompter();
+    type("first");
+    const sent = send.click();
+    if (change === "switch" || change === "return") open("b");
+    if (change === "return") open("a");
+    if (change !== "none") type("second");
+    pending.get("a").resolve({ ok: true, accepted: true });
+    await sent;
     assert.equal(input.value, change === "none" ? "" : "second", change);
     assert.equal(send.disabled, false);
   }
+});
+
+test("switching projects isolates prompts, in-flight sends, statuses and unsaved goal edits", async () => {
+  const { open, type, send, input, status, goal, pending } = prompter();
+  type("Ask A");
+  const first = send.click();
+  assert.equal(send.disabled, true);
+  open("b");
+  assert.equal(input.value, "");
+  assert.equal(status.textContent, "Ready");
+  assert.equal(send.disabled, false);
+  type("Ask B");
+  open("a");
+  assert.equal(input.value, "Ask A");
+  assert.equal(send.disabled, true);
+  open("b");
+  assert.equal(input.value, "Ask B");
+  const second = send.click();
+  assert.equal(pending.get("b").text, "Ask B");
+  goal.value = "Unsaved goal B";
+  type("Next draft B");
+  pending.get("a").resolve({ accepted: true });
+  await first;
+  assert.equal(goal.value, "Unsaved goal B");
+  assert.equal(input.value, "Next draft B");
+  assert.equal(send.disabled, true);
+  assert.match(status.textContent, /Running/);
+  pending.get("b").reject(new Error("Offline"));
+  await second;
+  assert.equal(goal.value, "Unsaved goal B");
+  assert.equal(input.value, "Next draft B");
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Offline");
+  open("a");
+  assert.equal(input.value, "");
+  assert.equal(status.textContent, "Sent to T3");
+  open("b");
+  assert.equal(input.value, "Next draft B");
+});
+
+async function beginConflictCopy(prepare) {
+  const post = Promise.withResolvers(), release = Promise.withResolvers();
+  const patch = Promise.withResolvers(), finish = Promise.withResolvers();
+  const fixture = prompter(async (_, { method }) => {
+    if (method === "GET") return { ok: true, json: async () => ({
+      projects: [{ id: "a", revision: 2, mainThreadId: "t3:remote" }]
+    }) };
+    if (method === "POST") {
+      post.resolve();
+      await release.promise;
+    } else if (method === "PATCH") {
+      patch.resolve();
+      if (!await finish.promise) return { ok: false, status: 503 };
+    }
+    return { ok: true, json: async () => ({ project: { revision: 1, mainThreadId: "t3:copy" } }) };
+  });
+  const { type, send, api } = fixture;
+  const local = api.list()[0];
+  prepare?.(fixture.window, local);
+  type("Send to original");
+  const sent = send.click();
+  const sync = api.sync();
+  await post.promise;
+  local.goal = "Edited during conflict resolution";
+  release.resolve();
+  await patch.promise;
+  assert.equal(local.id, "proj-copy");
+  return { ...fixture, sent, sync, finish: finish.resolve };
+}
+
+test("a native reply after a conflict copy resolves the provider and notifies the original project", async () => {
+  const response = Promise.withResolvers();
+  const calls = [];
+  const { sent, sync, finish } = await beginConflictCopy((window, local) => {
+    local.mainThreadId = "native-a";
+    window.FW_PROJECTS_API.resolved = (project, provider) => calls.push(["provider", project.id, provider]);
+    window.fwReplySettings.notify = (thread, project) => calls.push(["notify", thread, project]);
+    const dashboard = require("./support/web_page.cjs").bundle("dashboard.js");
+    const start = dashboard.indexOf("window.fwSubmitProjectPrompt =");
+    vm.runInNewContext(dashboard.slice(start, dashboard.indexOf("const onboardingDraft =", start)), {
+      window, AbortController, activePromptAbort: null, state: {}, apiProfiles: new Map(),
+      document: { documentElement: { getAttribute() {} } }, $: id => id === "composerEnv" ? {} : null,
+      getAskClarify: () => false, getDelegationSummary: () => "",
+      fetch(url, init) {
+        const body = JSON.parse(init.body);
+        calls.push([url, body.project, body.thread_id]);
+        return response.promise;
+      }
+    });
+  });
+  finish(true);
+  await sync;
+  response.resolve({ ok: true, json: async () => ({ ok: true, provider: "codex", reply: "Done" }) });
+  await sent;
+  assert.deepEqual(calls, [
+    ["/v1/prompt", "a", "native-a"],
+    ["provider", "a", "codex"],
+    ["notify", "native-a", "a"]
+  ]);
+});
+
+test("a conflict copy keeps a prompt typed during its follow-up save", async () => {
+  const { type, input, send, pending, sent, sync, finish } = await beginConflictCopy();
+  type("Draft for copy");
+  finish(true);
+  await sync;
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(input.value, "Draft for copy");
+  assert.equal(send.disabled, false);
+});
+
+test("a failed conflict-copy save leaves Send available on the copy", async () => {
+  const { type, send, status, pending, sent, sync, finish } = await beginConflictCopy();
+  finish(false);
+  await assert.rejects(sync, /Project sync failed/);
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Ready");
+  type("Ask copy");
+  const next = send.click();
+  assert.equal(pending.get("proj-copy").text, "Ask copy");
+  pending.get("proj-copy").resolve({ accepted: true });
+  await next;
+});
+
+test("a conflict copy during submission unlocks the original ID and previews its current thread", async () => {
+  const { open, send, status, pending, previews, sent, sync, finish } = await beginConflictCopy();
+  finish(true);
+  await sync;
+  open("a");
+  assert.equal(send.disabled, true);
+  const count = previews.length;
+  pending.get("a").resolve({ accepted: true });
+  await sent;
+  assert.equal(send.disabled, false);
+  assert.equal(status.textContent, "Sent to T3");
+  assert.deepEqual(previews.slice(count), ["t3:remote"]);
+  open("proj-copy");
+  assert.equal(status.textContent, "Ready");
 });
 
 test("appointed T3 preview and send use the literal bridge id", async () => {

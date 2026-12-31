@@ -337,7 +337,18 @@
       return { level: savedEffort(activeId()), labels: ["Auto", ...effortLabels(current)] };
     },
     composerOwnEffort: () => composerOwn,
-    pendingEffort: id => effortSaves.get(String(id || ""))?.done,
+    pendingEffort(id) {
+      const done = effortSaves.get(String(id || ""))?.done;
+      const queued = window.__fwPendingOfflinePrompts?.[0];
+      if (!done || !queued?.sending || queued.id !== window.__fwActivePromptId) return done;
+      // Some routing fields are read only after the effort save completes.
+      const route = window.__fwComposerSnapshot().route;
+      return done.then(() => {
+        if (window.__fwComposerSnapshot().route !== route) {
+          throw Error("Routing changed. Restore the original settings before retrying.");
+        }
+      });
+    },
     // A saved thread's level is applied by the daemon, which also drops one its model lacks.
     promptEffort(id, chosen) {
       const key = String(id || "");

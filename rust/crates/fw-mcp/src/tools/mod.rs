@@ -5,6 +5,7 @@ mod byte_budget;
 mod daemon_client;
 mod delegate_batch;
 mod delegate_lineage;
+mod delegate_target;
 pub mod delegate_tools;
 mod dispatch_evaluate;
 mod environment_link;
@@ -113,13 +114,19 @@ pub fn parse_fields(value: &Value) -> Result<Vec<String>, BadArguments> {
     Ok(fields)
 }
 
-/// Select only the requested top-level keys (always preserving `available` and `reason` if present).
+/// Select only the requested top-level keys (always preserving `available`, `reason`,
+/// `untrusted_external_content`, and `content_notice` if present).
 pub fn project_payload(payload: Value, fields: &[String]) -> Value {
     let Value::Object(map) = payload else {
         return payload;
     };
     let mut out = Map::new();
-    let mut wanted: Vec<&str> = vec!["available", "reason"];
+    let mut wanted: Vec<&str> = vec![
+        "available",
+        "reason",
+        "untrusted_external_content",
+        "content_notice",
+    ];
     for f in fields {
         if !wanted.contains(&f.as_str()) {
             wanted.push(f.as_str());
@@ -250,7 +257,8 @@ pub fn call_tool(
         "dispatch_evaluate" => dispatch_evaluate::handle_call(args, skill_dir),
         "orchestrator_capabilities" => orchestrator_tools::handle_call(args, skill_dir),
         name if project_memory::NAMES.contains(&name) => project_memory::handle_call(name, args, skill_dir),
-        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
+        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(
+            name, args, skill_dir, crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES),
         name if message_tools::NAMES.contains(&name) => message_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
         name if backlog_tools::NAMES.contains(&name) => backlog_tools::handle_call(name, args, skill_dir),
@@ -367,9 +375,7 @@ pub fn raw_tool_descriptor_with_context(
             .find(|desc| desc["name"] == name),
         "theme_set" => Some(theme_tools::descriptor()),
         name if pr_tools::is_pr_tool(name) && pr_tools::enabled(skill_dir) => {
-            pr_tools::descriptors()
-                .into_iter()
-                .find(|desc| desc["name"] == name)
+            pr_tools::descriptor_for(name)
         }
         _ => None,
     }
@@ -390,6 +396,7 @@ pub fn call_tool_with_context(
     pinned_agent: Option<&str>,
     now: f64,
     permission_mode: Option<&str>,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
     if let Some(mode) = permission_gate::limited(permission_mode) {
         let descriptor = raw_tool_descriptor_with_context(name, skill_dir, collab_file, pinned_agent)
@@ -400,6 +407,9 @@ pub fn call_tool_with_context(
     }
     if lesson_tools::is_lesson_tool(name) {
         return lesson_tools::handle_call(name, args, skill_dir, pinned_agent, now);
+    }
+    if thread_tools::NAMES.contains(&name) {
+        return thread_tools::handle_call(name, args, skill_dir, max_text_bytes);
     }
     call_tool_for(name, args, skill_dir, queue_file, collab_file, now)
 }

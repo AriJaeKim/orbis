@@ -1,17 +1,17 @@
 use super::{
-    MAX_QUERY_TERMS, MAX_THREAD_RAG_DELEGATES, MIN_TERM_LEN, RAG_STAGE_WORKER_THREAD_NAME,
-    RagEngineKind, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
-    RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch,
-    elapsed_ms,
-    retrieval::{fuse, rank_hits},
+    MAX_THREAD_RAG_DELEGATES, RAG_STAGE_WORKER_THREAD_NAME, RagEngineKind, RagHitItem,
+    RagRetrievalOutcome, RagRetriever, RagStageTimings, RagVectorProvider,
+    VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch, elapsed_ms,
+    intent::fuse_for_query,
+    retrieval::rank_hits,
+    tokenize::extract_query_terms,
 };
 use crate::{
     live_routes::RagBackend,
-    thread_rag::{MIN_SUBSTANTIVE_TERM_CHARS, ThreadRagQuery, is_rag_stopword, search_records},
+    thread_rag::{ThreadRagQuery, search_records},
     threads::{StoreError, ThreadStore},
 };
 use std::{
-    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicUsize, mpsc},
@@ -23,12 +23,6 @@ mod thread_search;
 use super::cancel::{Cancel, cancelled};
 
 const SCORE_FALLBACK_PROBE: f64 = 1.0;
-
-const STOP_WORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when", "where",
-    "which", "have", "does", "should", "could", "would", "please", "help", "can", "you", "are",
-    "was", "were", "will", "just", "only", "also", "then", "than", "your", "our", "their",
-];
 
 /// Production pure-Rust local retriever combining [`ThreadStore`] conversation RAG
 /// and an optional read-only [`RagBackend`] (`symbols.sqlite3` / `docs.sqlite3`).
@@ -319,8 +313,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
     ) -> (RagRetrievalOutcome, RagStageTimings) {
         let mut times = RagStageTimings::default();
         let started = Instant::now();
-        let outcome = match engine {
-            RagEngineKind::TreeIndex => {
+        let outcome = match (engine, self.federated.as_deref()) {
+            (RagEngineKind::TreeIndex, _) => {
                 let hits = self.query_tree(query, project, max_hits, metadata_only);
                 times.lexical_ms = Some(elapsed_ms(started));
                 times.retrieval.indexed_present = hits.as_ref().is_some_and(|rows| {
@@ -328,8 +322,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 });
                 hits.map_or(RagRetrievalOutcome::Unavailable, RagRetrievalOutcome::Hits)
             }
-            RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
-            RagEngineKind::SymbolAst => {
+            (RagEngineKind::None, _) => RagRetrievalOutcome::Hits(Vec::new()),
+            (RagEngineKind::SymbolAst, _) => {
                 match self.query_index_probe(query, max_hits, true, project) {
                     Some(hits) => {
                         times.retrieval.indexed_present = !hits.is_empty() || self.index_present(project, engine);
@@ -338,13 +332,20 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     None => RagRetrievalOutcome::Unavailable,
                 }
             }
-            RagEngineKind::DocThread => {
+            (RagEngineKind::DocThread, _) => {
                 match self.query_threads(query, project, max_hits, metadata_only) {
                     Ok(Some(hits)) => RagRetrievalOutcome::Hits(hits),
                     Ok(None) | Err(_) => RagRetrievalOutcome::Unavailable,
                 }
             }
-            RagEngineKind::Hybrid => 'hybrid: {
+            (RagEngineKind::Federated, Some(peer)) => {
+                peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
+            }
+            (RagEngineKind::Hybrid | RagEngineKind::Federated, _) => 'hybrid: {
+                // A configured peer may have no transport. Never expose local contents
+                // to a caller expecting a federated result in that case.
+                let fallback = engine == RagEngineKind::Federated;
+                let metadata_only = metadata_only || fallback;
                 // Scan conversations in parallel and keep healthy sources if that scan fails.
                 let pending = self.start_thread_search(query, project, max_hits, metadata_only);
                 let probe = self.query_index_probe(query, max_hits, false, project);
@@ -367,7 +368,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     }
                 }
                 times.retrieval.indexed_present = !hits.is_empty()
-                    || (lexical_available && self.index_present(project, engine));
+                    || (lexical_available && self.index_present(project, RagEngineKind::Hybrid));
                 hits.extend(threads.unwrap_or_default());
                 rank_hits(&mut hits);
                 if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
@@ -406,7 +407,7 @@ impl RagRetriever for CompositeLocalRagRetriever {
                             if !vectors.is_empty() {
                                 times.retrieval.indexed_present = true;
                                 let fusion_start = Instant::now();
-                                hits = fuse(hits, vectors);
+                                hits = fuse_for_query(query, hits, vectors);
                                 times.fusion_ms = Some(elapsed_ms(fusion_start));
                             }
                         }
@@ -425,14 +426,13 @@ impl RagRetriever for CompositeLocalRagRetriever {
                 }
                 super::tail::dedup_hits(&mut hits, metadata_only);
                 hits.truncate(max_hits.max(1));
+                if fallback {
+                    for hit in &mut hits {
+                        hit.snippet.clear();
+                    }
+                }
                 RagRetrievalOutcome::Hits(hits)
             }
-            RagEngineKind::Federated => match self.federated.as_deref() {
-                Some(peer) => {
-                    peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
-                }
-                None => RagRetrievalOutcome::Unavailable,
-            },
         };
         if (engine == RagEngineKind::SymbolAst && self.rag_backend.is_some())
             || (engine == RagEngineKind::DocThread && self.thread_state_dir.is_some())
@@ -518,54 +518,6 @@ fn run_vector_stage(
     }
 }
 
-/// Extract bounded, normalized lowercase search terms from a prompt for index probing.
-#[must_use]
-pub fn extract_query_terms(prompt: &str) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut terms = Vec::new();
-    let mut current = String::new();
-    let push_term = |raw: &str, seen: &mut BTreeSet<String>, terms: &mut Vec<String>| {
-        let trimmed = raw.trim_matches(|c| c == '_' || c == '-' || c == '.');
-        let min_chars = MIN_TERM_LEN.max(MIN_SUBSTANTIVE_TERM_CHARS);
-        if trimmed.chars().count() < min_chars
-            || STOP_WORDS.contains(&trimmed)
-            || is_rag_stopword(trimmed)
-        {
-            return;
-        }
-        if (trimmed.contains('-') || trimmed.contains('_'))
-            && !trimmed.split(['-', '_', '.']).any(|part| {
-                part.chars().count() >= min_chars
-                    && !STOP_WORDS.contains(&part)
-                    && !is_rag_stopword(part)
-            })
-        {
-            return;
-        }
-        if terms.len() < MAX_QUERY_TERMS && seen.insert(trimmed.to_owned()) {
-            terms.push(trimmed.to_owned());
-        }
-    };
-
-    for ch in prompt.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
-        } else if !current.is_empty() {
-            push_term(&current, &mut seen, &mut terms);
-            current.clear();
-            if terms.len() >= MAX_QUERY_TERMS {
-                break;
-            }
-        }
-    }
-    if !current.is_empty() && terms.len() < MAX_QUERY_TERMS {
-        push_term(&current, &mut seen, &mut terms);
-    }
-    terms
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,9 +543,7 @@ mod tests {
         assert_eq!(active.load(Relaxed), 0);
     }
 
-    #[test]
-    fn warmed_thread_search_reports_delegate_directory_failure() {
-        let dir = crate::storage::tests::temp_root("warm-delegate-error");
+    fn probe_retriever(dir: &Path) -> CompositeLocalRagRetriever {
         let db = dir.join("symbols.sqlite3");
         rusqlite::Connection::open(&db)
             .unwrap()
@@ -603,9 +553,34 @@ mod tests {
                  INSERT INTO symbols VALUES(1, 'probe.rs', 'turboprobe');",
             )
             .unwrap();
-        let retriever = CompositeLocalRagRetriever::new()
-            .with_thread_state_dir(&dir)
-            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(db)));
+        CompositeLocalRagRetriever::new()
+            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(db)))
+    }
+
+    #[test]
+    fn wearable_without_peer_returns_local_metadata_only() {
+        use crate::dynamic_rag::{DeviceTier, DynamicRagStage, RagPolicyConfig, RagRouteInput};
+        let dir = crate::storage::tests::TempDir::new("rag-peer-fallback");
+        let retriever = probe_retriever(dir.path());
+        let config = RagPolicyConfig {
+            rag_auto_inject: true,
+            device_tier: DeviceTier::ThinWearable,
+            federated_peer_available: true,
+            ..Default::default()
+        };
+        let stage = DynamicRagStage::with_static_policy(config, Some(Arc::new(retriever)));
+        let prompt = "Explain the architecture of the turboprobe module";
+        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        assert_eq!(result.decision.engine, RagEngineKind::Federated);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert!(result.prompt.contains("probe.rs"));
+        assert!(!result.prompt.contains("est_tokens="));
+    }
+
+    #[test]
+    fn warmed_thread_search_reports_delegate_directory_failure() {
+        let dir = crate::storage::tests::temp_root("warm-delegate-error");
+        let retriever = probe_retriever(&dir).with_thread_state_dir(&dir);
         let query = |engine| {
             retriever.retrieve(
                 engine,

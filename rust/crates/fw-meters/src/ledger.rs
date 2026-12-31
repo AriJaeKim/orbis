@@ -104,12 +104,15 @@ impl TokenCounts {
     }
 
     fn component_max(self, other: Self) -> Self {
+        // Output and reasoning split one billed total, which must not count twice.
+        let billed = (self.output + self.reasoning).max(other.output + other.reasoning);
+        let reasoning = self.reasoning.max(other.reasoning);
         Self {
             input: self.input.max(other.input),
             cache_read: self.cache_read.max(other.cache_read),
             cache_write: self.cache_write.max(other.cache_write),
-            output: self.output.max(other.output),
-            reasoning: self.reasoning.max(other.reasoning),
+            output: billed - reasoning,
+            reasoning,
         }
     }
 }
@@ -364,6 +367,12 @@ struct ClaudeUsage {
     #[serde(default, deserialize_with = "reported")]
     cache_creation_input_tokens: Option<u64>,
     output_tokens: u64,
+    output_tokens_details: Option<ClaudeOutputDetails>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeOutputDetails {
+    thinking_tokens: Option<u64>,
 }
 
 /// Serializable form of [`LedgerReader`], persisted by the incremental scan cache.
@@ -647,12 +656,20 @@ impl LedgerReader {
         let known = !row.sidechain
             && usage.cache_read_input_tokens.is_some()
             && usage.cache_creation_input_tokens.is_some();
+        // Claude counts thinking inside `output_tokens`; the categories here are disjoint.
+        let reasoning = usage
+            .output_tokens_details
+            .and_then(|details| details.thinking_tokens)
+            .unwrap_or_default();
         let tokens = TokenCounts {
             input: usage.input_tokens,
             cache_read: usage.cache_read_input_tokens.unwrap_or_default(),
             cache_write: usage.cache_creation_input_tokens.unwrap_or_default(),
-            output: usage.output_tokens,
-            reasoning: 0,
+            output: usage
+                .output_tokens
+                .checked_sub(reasoning)
+                .ok_or(LedgerError::InvalidRecord)?,
+            reasoning,
         };
         if tokens == TokenCounts::default() {
             self.evidence.interrupt();
@@ -760,6 +777,21 @@ fn identity(first: String, second: String) -> Result<(String, String), LedgerErr
         return Err(LedgerError::InvalidRecord);
     }
     Ok((first, second))
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    #[test]
+    fn claude_thinking_is_reasoning_and_counted_once() {
+        let row = r#"{"type":"assistant","sessionId":"s","requestId":"r","message":{"id":"m",
+"model":"x","usage":{"input_tokens":1,"output_tokens":100,
+"output_tokens_details":{"thinking_tokens":74}}}}"#
+            .replace('\n', "");
+        let ledger = super::read_ledger(row.as_bytes(), super::LedgerFormat::Claude).unwrap();
+        assert_eq!(ledger.tokens().components(), [1, 0, 0, 26, 74]);
+        let over = row.replace("74", "101");
+        assert!(super::read_ledger(over.as_bytes(), super::LedgerFormat::Claude).is_err());
+    }
 }
 
 #[cfg(test)]

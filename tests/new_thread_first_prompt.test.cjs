@@ -76,6 +76,7 @@ test("the first prompt creates its thread in one request and shows Sent when acc
   assert.equal(requests.length, 1);
   const [[, body]] = requests;
   assert.equal(body.thread_id, undefined);
+  assert.equal(body.history, undefined);
   assert.equal(body.async, true);
   assert.equal(body.log_in_thread, true);
   const { id, ...thread } = body.create_thread;

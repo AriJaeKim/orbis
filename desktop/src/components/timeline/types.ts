@@ -121,7 +121,6 @@ export interface MaximizeUsageLeverDef {
   index: number;
   label: string;
   description: string;
-  gain: number;
 }
 
 export type MaximizeUsageModules = Record<MaximizeUsageLeverKey, boolean>;
@@ -145,10 +144,6 @@ export interface MaximizeUsageProjection {
   enabled: boolean;
   activeCount: number;
   total: number;
-  baseline: number;
-  gain: number;
-  /** Null while mode is HOLD (fail-closed: never coerced to 0). */
-  projected: number | null;
 }
 
 export interface ProviderQuotaPill {
@@ -167,6 +162,7 @@ export interface StorageLike {
 }
 
 export interface MaximizeUsageControlProps {
+  connected?: boolean;
   providers?: ProviderQuotaPill[];
   /** External fail-closed unknown signal (e.g. stale daemon or missing meter probe). */
   telemetryUnknown?: boolean;
@@ -175,7 +171,7 @@ export interface MaximizeUsageControlProps {
   storage?: StorageLike | null;
   initialState?: Partial<MaximizeUsageState>;
   spilloverRouteLabel?: string;
-  allowTelemetryUnknownToggle?: boolean;
+  demo?: boolean;
   onStateChange?: (state: MaximizeUsageState, projection: MaximizeUsageProjection) => void;
   /** Optional extra quota breakdown content rendered inside the expanded <details> body. */
   children?: ReactNode;

@@ -21,7 +21,17 @@ use serde_json::json;
 
 const KIND: &str = "handoff_snapshot";
 
+// A clean boundary is audited and recoverable like a snapshot, but contains no
+// prior text and is never fed to the model or scheduled for bookmark restore.
+pub(super) fn is_reset(text: &str) -> bool {
+    text.strip_prefix(snapshot::MARKER) == Some("\nContext cleared.")
+}
+
 impl ThreadMessage {
+    pub(crate) fn is_context_reset(&self) -> bool {
+        self.is_handoff_snapshot() && is_reset(&self.content)
+    }
+
     pub(crate) fn is_handoff_snapshot(&self) -> bool {
         self.kind.as_deref() == Some(KIND)
     }
@@ -29,6 +39,7 @@ impl ThreadMessage {
 
 pub(crate) struct PendingClear {
     pub(crate) defer_restore: bool,
+    manual: bool,
     pub(crate) window_tokens: u64,
     pub(crate) user_turn: Option<ThreadMessage>,
     pub(crate) expected: Option<(u64, Box<crate::context_policy::ContextPolicy>)>,
@@ -56,6 +67,10 @@ fn snapshot_id(thread: &ThreadRecord, index: usize, text: &str) -> String {
 }
 
 impl ThreadRecord {
+    pub(crate) fn reset_marker() -> String {
+        format!("{}\nContext cleared.", snapshot::MARKER)
+    }
+
     /// Check historical snapshots too, including clears before the active one.
     pub(crate) fn audited_snapshot(&self, index: usize) -> bool {
         let m = &self.messages[index];
@@ -68,7 +83,7 @@ impl ThreadRecord {
     }
 
     pub(crate) fn verified_history(&self) -> Result<(&[ThreadMessage], bool), StoreError> {
-        let (history, active) = self.post_clear_messages();
+        let (history, active) = self.history_from_boundary();
         let corrupt = || StoreError::Corrupt("missing or invalid context handoff".into());
         let latest = self
             .messages
@@ -97,7 +112,7 @@ impl ThreadRecord {
         } else if latest.is_some() {
             return Err(corrupt());
         }
-        Ok((history, active))
+        Ok(Self::without_reset(history, active))
     }
 
     pub(crate) fn plan_clear(
@@ -105,6 +120,15 @@ impl ThreadRecord {
         assistant: &str,
         at: DateTime<Utc>,
     ) -> Result<PendingClear, StoreError> {
+        self.boundary(Self::handoff_text(&self.id, &self.provider, assistant, at)?, at)
+    }
+
+    pub(crate) fn handoff_text(
+        id: &str,
+        provider: &str,
+        assistant: &str,
+        at: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
         // Redact the entire source before the hook truncates or quotes any excerpt.
         let safe = redact_portable(assistant, MAX_MESSAGE_CONTENT_BYTES)?;
         let safe = bookmark::escape_markers(&crate::harness_api::redact_text(&safe));
@@ -114,7 +138,7 @@ impl ThreadRecord {
         {
             return Err(StoreError::InvalidInput("no safe handoff content".into()));
         }
-        let event = json!({"provider": self.provider, "session_id": self.id, "last_assistant_message": safe});
+        let event = json!({"provider": provider, "session_id": id, "last_assistant_message": safe});
         let data = snapshot::build_snapshot(
             event.as_object().unwrap(),
             &HandoffSnapshotOptions {
@@ -123,12 +147,29 @@ impl ThreadRecord {
             },
             Default::default(),
             &[],
-            Some(&self.id),
+            Some(id),
             at.timestamp(),
         );
         let rendered = std::str::from_utf8(&data).map_err(io::Error::other)?;
-        let summary = sanitize_handoff(&crate::harness_api::redact_text(rendered))?;
+        sanitize_handoff(&crate::harness_api::redact_text(rendered))
+    }
+
+    pub(crate) fn manual_clear(
+        &self,
+        reply: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<PendingClear, StoreError> {
+        let mut plan = match reply {
+            Some(text) => self.plan_clear(text, at)?,
+            None => self.boundary(Self::reset_marker(), at)?,
+        };
+        plan.manual = true;
+        Ok(plan)
+    }
+
+    fn boundary(&self, summary: String, at: DateTime<Utc>) -> Result<PendingClear, StoreError> {
         Ok(PendingClear {
+            manual: false,
             defer_restore: false,
             window_tokens: crate::handoff_budget::DEFAULT_CONTEXT_WINDOW,
             user_turn: None,
@@ -236,6 +277,10 @@ impl ThreadStore {
             )?;
             Some(!status.is_empty())
         };
+        (dirty().unwrap_or(true), self.has_busy_delegates(thread))
+    }
+
+    pub(crate) fn has_busy_delegates(&self, thread: &ThreadRecord) -> bool {
         let idle = self.all_delegates(
             || true,
             |run| {
@@ -244,7 +289,7 @@ impl ThreadStore {
                         && !self.is_pending_handover(&run).unwrap_or(true)
             },
         );
-        (dirty().unwrap_or(true), !matches!(idle, Ok(true)))
+        !matches!(idle, Ok(true))
     }
 
     /// Execute the 6-step fail-closed clear transaction.
@@ -292,9 +337,10 @@ impl ThreadStore {
             || thread.created_at != plan.created_at
             || thread.archived
             || thread.messages.last().is_none_or(|m| m.id != plan.tail)
-            || !effective.effective_policy.auto_clear_enabled
-            || !effective.effective_policy.auto_bookmark_enabled
-            || !effective.effective_policy.auto_restore_enabled
+            || (plan.manual && self.has_busy_delegates(&thread))
+            || (!plan.manual && (!effective.effective_policy.auto_clear_enabled
+                || !effective.effective_policy.auto_bookmark_enabled
+                || !effective.effective_policy.auto_restore_enabled))
         {
             return Err(StoreError::HistoryChanged);
         }
@@ -316,11 +362,16 @@ impl ThreadStore {
         let tx = self.stage_clear_bookmark(
             &key,
             prior_count,
-            BookmarkInput::handoff(BookmarkSource::AutoClear, &plan.summary, &msg_id),
+            BookmarkInput::handoff(
+                if plan.manual { BookmarkSource::Manual } else { BookmarkSource::AutoClear },
+                &plan.summary,
+                &msg_id,
+            ),
             plan.at,
             bookmark_writer,
         )?;
         // Step 4. An append alone cannot commit the boundary.
+        let manual_restore = plan.manual && !is_reset(&plan.summary);
         let recorded = plan.user_turn.is_some();
         let appended = self.append_batch_locked(
             id,
@@ -376,8 +427,9 @@ impl ThreadStore {
             }
         }
 
-        // Only prompt clears include the verified handoff in protected history.
-        let restored = plan.expected.is_some() && !plan.defer_restore;
+        // Manual restores commit the protected history immediately, without a provider turn.
+        let restored = manual_restore
+            || (plan.expected.is_some() && !plan.defer_restore);
         let verified = tx.finish(self, &key, plan.at, restored);
         if restored {
             Ok(verified.restore_bundle(

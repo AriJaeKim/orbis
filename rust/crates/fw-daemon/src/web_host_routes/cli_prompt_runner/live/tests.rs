@@ -1,4 +1,5 @@
 use super::*;
+use crate::web_host_routes::cli_prompt_effort::cli_prompt_runner_tests::burn_runner;
 
 fn request() -> ResolvedPromptRequest {
     ResolvedPromptRequest {
@@ -22,6 +23,27 @@ fn session() -> Session {
         queue: Arc::new(PromptSteerQueue::new()),
         recorded: String::new(),
         accepted_steer: Arc::default(),
+    }
+}
+
+#[test]
+fn restricted_turn_is_never_sent_without_authorization_for_actual_model() {
+    for (runner, model) in [
+        (StdCliPromptRunner::new(), "gpt-6.3-astra"),
+        (burn_runner(), "gpt-6.2-astra"),
+    ] {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (events, incoming) = mpsc::channel();
+        events.send(Some(json!({"id":1,"result":{}}))).unwrap();
+        events.send(Some(json!({"id":2,"result":{"thread":{"id":"t"},"model":model}}))).unwrap();
+        drop(events);
+        let result = session().exchange(
+            &runner, &request(), "begin".into(), &PromptTraceStore::new(), Instant::now(),
+            &mut || panic!("unauthorized turn handed off"),
+            generated_media::Outputs::new("codex", None, None), tx, incoming,
+        );
+        assert_eq!(result.unwrap_err(), PromptError::InvalidInput("restricted_effort_unauthorized".into()));
+        assert!(rx.try_iter().all(|frame| frame["method"] != "turn/start"));
     }
 }
 
@@ -69,16 +91,26 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
             json!({"method":"item/completed","params":{"threadId":"t","turnId":"a",
                 "item":{"type":"agentMessage","text":"stopped"}}}),
         );
+        reply(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"a",
+            "tokenUsage":{"last":{"inputTokens":123,"cachedInputTokens":100,"outputTokens":7,
+                "totalTokens":130,"unexpected":42}}}}));
+        reply(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"a",
+            "tokenUsage":{
+                "last":{"inputTokens":150,"cachedInputTokens":120,"outputTokens":9,"totalTokens":159},
+                "total":{"inputTokens":273,"cachedInputTokens":220,"outputTokens":16,"totalTokens":289}
+            }}}));
         reply(json!({"method":"turn/completed","params":{"threadId":"t",
                 "turn":{"id":"a","status":"completed"}}}));
         queue
     });
     let store = PromptTraceStore::new();
+    store.push_event("prompt_1", PromptTraceEvent::new("status", "Run", "", "running", 0)
+        .with_execution(json!({"provider":"codex","effort":"persistent"})));
     let mut handed = 0;
     let observed = session.clone();
     let result = session
         .exchange(
-            &StdCliPromptRunner::new(),
+            &burn_runner(),
             &request,
             request.prompt.clone(),
             &store,
@@ -95,6 +127,12 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
     assert!(server.join().unwrap().list("prompt_1").is_empty());
     let trace = store.snapshot("prompt_1", None);
     assert!(trace.done);
+    let fields = store.execution("prompt_1", "codex");
+    assert_eq!(fields["model"], "gpt-6.3-astra");
+    assert_eq!(fields["effort"], "persistent");
+    assert_eq!(fields["usage"], json!({
+        "input_tokens":273,"cached_input_tokens":220,"output_tokens":16,"total_tokens":289
+    }));
     assert!(
         trace
             .events
@@ -237,6 +275,7 @@ fn turn_start_write_failure_or_negative_response_preserves_prepared_input() {
         let queue = Arc::clone(&session.queue);
         let first = queue.enqueue("thread_1", "prepared", Utc::now()).unwrap().0;
         let mut request = request();
+        request.effort = None;
         let (held, _) = queue.apply_to_prompt("thread_1", &WakeInbox::new(), &mut request.prompt);
         let mut reservation = Some(held);
         let later = queue.enqueue("thread_1", "later", Utc::now()).unwrap().0;
@@ -304,7 +343,7 @@ fn full_writer_after_start_restores_unsent_steer_and_leaves_the_rest_in_order() 
     drop(events);
     let mut handed = 0;
     let result = session.exchange(
-        &StdCliPromptRunner::new(),
+        &burn_runner(),
         &request,
         request.prompt.clone(),
         &PromptTraceStore::new(),
@@ -335,7 +374,8 @@ fn rejection_allows_later_steers_and_completion_settles_only_the_pending_one() {
             .enqueue("thread_1", "thread input", Utc::now())
             .unwrap()
             .0;
-        let request = request();
+        let mut request = request();
+        request.effort = None;
         let (tx, rx) = mpsc::sync_channel::<Value>(16);
         let (events, incoming) = mpsc::channel();
         for frame in [

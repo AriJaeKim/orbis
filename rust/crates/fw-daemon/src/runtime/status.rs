@@ -114,6 +114,19 @@ pub(crate) fn clear_cloud_aliases(modes: &mut serde_json::Map<String, Value>, ke
     }
 }
 
+const MAX_DAEMON_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Both startup writers run under the corresponding primary or staging daemon lock.
+pub(super) fn append_daemon_log(dir: &Path, name: &str, message: &str) -> std::io::Result<()> {
+    let dir = fw_core::storage::VerifiedDir::strict(&crate::storage::to_absolute_no_collapse(dir)?)?;
+    let backup = format!("{}.1.log", name.strip_suffix(".log").unwrap_or(name));
+    let mut line = crate::logging::log_line(&format!("{} {message}", chrono::Utc::now()));
+    line.push('\n');
+    // rotating_append compares the existing size strictly against the supplied limit.
+    let limit = MAX_DAEMON_LOG_BYTES - line.len() as u64;
+    dir.rotating_append(name, &backup, limit, line.as_bytes())
+}
+
 /// Evaluate `context_precedence` at daemon startup, emit redacted diagnostics to the daemon log
 /// and stderr when non-`ok`, and attach the structured result to the startup status snapshot.
 pub(crate) fn record_startup_context_precedence(
@@ -135,14 +148,8 @@ pub(crate) fn record_startup_context_precedence(
             report.state.as_str(),
             report.reason
         );
-        eprintln!("{line}");
-        if let Ok((mut file, _)) = crate::storage::regular(
-            &state_dir.join(log_name),
-            std::fs::OpenOptions::new().create(true).append(true),
-        ) {
-            use std::io::Write;
-            let _ = writeln!(file, "{} {line}", chrono::Utc::now());
-        }
+        eprintln!("{}", crate::logging::log_line(&line));
+        let _ = append_daemon_log(state_dir, log_name, &line);
     }
     status["context_precedence"] = report.to_status_json();
     report
@@ -166,6 +173,52 @@ pub(crate) fn run_startup_context_precedence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_and_staging_rotate_independently_before_crossing_one_mib() {
+        let dir = crate::storage::tests::TempDir::new("daemon-log-rotation");
+        for (name, backup) in [
+            ("daemon.log", "daemon.1.log"),
+            ("daemon.staging.log", "daemon.staging.1.log"),
+        ] {
+            let active = dir.path().join(name);
+            let previous = dir.path().join(backup);
+            append_daemon_log(dir.path(), name, "first").unwrap();
+            assert!(!previous.exists());
+            let full = vec![b'a'; 1024 * 1024];
+            std::fs::write(&active, &full).unwrap();
+            append_daemon_log(dir.path(), name, "started pid=123").unwrap();
+            assert_eq!(std::fs::read(&previous).unwrap(), full);
+            let line = std::fs::read_to_string(&active).unwrap();
+            assert!(line.ends_with(" started pid=123\n"));
+            assert_eq!(line.lines().count(), 1);
+
+            // A partially full file that cannot fit the next record also rotates.
+            std::fs::write(&active, &full[1..]).unwrap();
+            append_daemon_log(dir.path(), name, "next").unwrap();
+            assert_eq!(std::fs::read(&previous).unwrap(), &full[1..]);
+            assert!(std::fs::read_to_string(active).unwrap().ends_with(" next\n"));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn daemon_log_keeps_one_bounded_utf8_record_and_redacts_secrets() {
+        let dir = crate::storage::tests::TempDir::new("daemon-log-line");
+        let message = format!(
+            "reason=bad\r\nforged\u{2028}line\u{2029}\x1b[31m\0 password=hunter2 {}",
+            "問題 ".repeat(2000)
+        );
+        append_daemon_log(dir.path(), "daemon.log", &message).unwrap();
+        let line = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+        assert!(line.len() <= crate::logging::MAX_LINE_BYTES);
+        assert!(line.ends_with("...\n"));
+        assert!(line.contains("reason=bad") && line.contains("問題"));
+        assert!(!line.contains("hunter2"));
+        assert!(!line.trim_end_matches('\n').contains(char::is_control));
+        assert_eq!(line.matches('\n').count(), 1);
+        assert!(!line.contains(['\u{2028}', '\u{2029}']));
+    }
 
     #[test]
     fn pacing_toggle_supersedes_stale_holds() {

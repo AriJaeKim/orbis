@@ -32,6 +32,7 @@ pub(super) struct LiveInputs<'a> {
     pub(super) status: &'a Value,
     pub(super) providers: &'a Value,
     pub(super) toggles: Option<&'a ToggleStore>,
+    pub(super) active_prompts: Option<usize>,
     pub(super) live: Option<&'a LiveServices>,
     pub(super) daemon_dir: Option<&'a Path>,
     pub(super) skill_dir: Option<&'a Path>,
@@ -68,6 +69,7 @@ impl LiveInputs<'_> {
             self.toggles,
             self.live,
             self.schedules,
+            self.active_prompts,
         )
     }
 
@@ -87,6 +89,7 @@ impl LiveInputs<'_> {
         build: Arc<SnapshotBuild>,
         previous: Arc<LiveBody>,
     ) {
+        let active_prompts = self.active_prompts;
         let (status, providers) = (self.status.clone(), self.providers.clone());
         let (toggles, live, schedules) =
             (self.toggles.cloned(), services.clone(), self.schedules.cloned());
@@ -106,6 +109,7 @@ impl LiveInputs<'_> {
                     providers: &providers,
                     toggles: toggles.as_ref(),
                     live: Some(&live),
+                    active_prompts,
                     daemon_dir: daemon_dir.as_deref(),
                     skill_dir: skill_dir.as_deref(),
                     fw_dir: fw_dir.as_deref(),
@@ -125,6 +129,7 @@ impl LiveInputs<'_> {
             providers,
             toggles,
             live,
+            active_prompts,
             daemon_dir: effective_daemon_dir,
             skill_dir: effective_skill_dir,
             fw_dir: effective_fw_dir,
@@ -143,12 +148,13 @@ impl LiveInputs<'_> {
             .map(|state| serde_json::to_value(state).unwrap_or(Value::Null))
             .unwrap_or(Value::Null);
 
+        let rag_root = live.map_or(effective_fw_dir, LiveServices::rag_root);
         let (rag_report, rag_db_path) = if let Some(rag) = live.and_then(|s| s.rag.as_ref()) {
             (
                 Some(rag.contents(refresh)),
                 rag.sync_path().map(Path::to_path_buf),
             )
-        } else if let Some(fdir) = effective_fw_dir {
+        } else if let Some(fdir) = rag_root {
             let candidate = fdir.join("index").join("symbols.sqlite3");
             let report = LocalRagBackend::new(&candidate).contents(refresh);
             (report.available.then_some(report), Some(candidate))
@@ -156,16 +162,11 @@ impl LiveInputs<'_> {
             (None, None)
         };
 
-        let vector_fw_dir = if live.and_then(|s| s.rag.as_ref()).is_some() {
-            live.and_then(|s| s.fw_dir.as_deref())
-        } else {
-            effective_fw_dir
-        };
         let toggle_dir = toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
         let effective_policy_dir = policy_dir.or(effective_daemon_dir).or(toggle_dir.as_deref());
         let (rag, rag_contents, rag_server) = match rag_report {
             Some(mut report) if report.available => {
-                populate_vector_stats(&mut report, vector_fw_dir);
+                populate_vector_stats(&mut report, rag_root);
                 if let Some(policy) =
                     crate::file_policy::Disclosure::current(effective_policy_dir, rag_db_path.as_deref())
                 {
@@ -364,6 +365,7 @@ impl LiveInputs<'_> {
         payload.insert("generated_at".into(), json!(now.to_rfc3339()));
         payload.insert("refresh".into(), json!(refresh));
         payload.insert("status".into(), crate::http::sanitize(status));
+        payload.insert("active_prompts".into(), json!(active_prompts));
         payload.insert("providers".into(), providers_val);
         payload.insert("colab".into(), colab_pacing);
         if let Some(dir) = effective_daemon_dir {

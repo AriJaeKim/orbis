@@ -1,7 +1,7 @@
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
 import { useId, useMemo, useReducer, useRef, useState } from "react";
 import { useFollowUps } from "./useFollowUps";
-import { reconcileWorkbenchMessages } from "./reconcileWorkbenchMessages";
+import { reconcileWorkbenchMessages, type EarlyEcho } from "./reconcileWorkbenchMessages";
 import { isOrchestratorLockedAutomatic, type UiComplexityMode } from "../../releaseUx";
 import type { SendMode } from "../../midTurn";
 import type { LiveChatComposerViewProps } from "./LiveChatComposerPanel";
@@ -385,10 +385,13 @@ export function useLiveChatComposer({
 
   // The reducer owns only local turns. A page can arrive before, during or after a send.
   const [links, setLinks] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [earlyEcho, setEarlyEcho] = useState<EarlyEcho>();
   const transcript = useMemo(() => recordedMessages
-    ? reconcileWorkbenchMessages(recordedMessages, state.messages, links)
-    : undefined, [recordedMessages, state.messages, links]);
+    ? reconcileWorkbenchMessages(recordedMessages, state.messages, links, earlyEcho)
+    : undefined, [recordedMessages, state.messages, links, earlyEcho]);
   if (transcript && transcript.links !== links) setLinks(transcript.links);
+  if (transcript && transcript.earlyEcho !== earlyEcho) setEarlyEcho(transcript.earlyEcho);
+  if (transcript?.retired.size) dispatch({ type: "RETIRE_RECORDED_MESSAGES", ids: transcript.retired });
   return {
     state: transcript ? { ...state, messages: transcript.messages } : state,
     recordedThread,

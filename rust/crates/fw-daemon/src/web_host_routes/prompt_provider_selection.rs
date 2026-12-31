@@ -194,7 +194,6 @@ pub(super) fn allows_saved_route(
     model: &str,
     policy: &AutoRoutePolicy,
     config: Option<&WebHostConfig>,
-    task: Option<&(TaskRoute, AutoRoutingRule)>,
 ) -> bool {
     let endpoint = match schedule_runner::admission::cloud_kind(provider) {
         Some(ProviderKind::Antigravity) => "gemini",
@@ -216,13 +215,40 @@ pub(super) fn allows_saved_route(
                             || exec.vision_provider_available("gemini")))
             });
     }
-    task.is_none_or(|(route, rule)| {
-        // Auto supplies a default model per eligible provider. Explicit pins and
-        // the Complex tier still require the model admitted for that route.
-        task_target(route, provider).is_some_and(|(id, _)| {
-            id == model || (rule.tier != TaskTier::Complex && rule.model == "auto")
-        })
-    })
+    true
+}
+
+/// A provider's winning model cannot lend its offer or effort to a saved sibling.
+pub(super) fn saved_task_effort(
+    (route, rule): &(TaskRoute, AutoRoutingRule),
+    provider: &str,
+    model: &str,
+    policy: &AutoRoutePolicy,
+    providers: &Value,
+) -> Option<EffortLevel> {
+    use crate::dispatch_eval::{canonical_id, capability_id, effort_matrix};
+
+    let (selected, effort) = task_target(route, provider)?;
+    if selected == model {
+        return Some(effort);
+    }
+    if rule.is_pro() || rule.is_pinned()
+        || matches!(rule.tier, TaskTier::Complex | TaskTier::Deep | TaskTier::Critical)
+    {
+        return None;
+    }
+    if prompt_thread_admission::auto_field(Some(model)) {
+        return Some(effort);
+    }
+    let kind = schedule_runner::admission::cloud_kind(provider)?;
+    let canonical = canonical_id(model);
+    let score_id = capability_id(policy, kind.as_str(), model, canonical);
+    if !policy.is_candidate_capable(kind.as_str(), score_id) {
+        return None;
+    }
+    let target = effort_matrix::target(canonical, rule.tier)?;
+    let wanted = if rule.effort == rule.tier.default_effort() { target } else { rule.effort };
+    effort_matrix::saved_effort(providers, kind, canonical, wanted)
 }
 
 /// Only the primary and admitted alternatives can satisfy a configured task rule.
@@ -236,10 +262,22 @@ pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&
 }
 
 /// The thread's saved effort, unless the selected model does not support it.
-pub(super) fn supported_thread_effort(saved: Option<&str>, model: Option<&str>) -> Option<String> {
+pub(crate) fn supported_thread_effort(
+    saved: Option<&str>,
+    model: Option<&str>,
+    provider: &str,
+    providers: &Value,
+) -> Option<String> {
     let carbon = model.is_some_and(fw_core::direct_cli_runner::is_carbon);
     saved
         .filter(|level| {
+            if let Some(model) = model
+                && let Some(kind) = ProviderKind::ALL.into_iter()
+                    .find(|&kind| provider_aliases(kind).contains(&provider))
+                && !crate::dispatch_eval::effort_matrix::offers_level(providers, kind, model, Some(level))
+            {
+                return false;
+            }
             if carbon {
                 fw_core::direct_cli_runner::CARBON_EFFORTS.contains(level)
             } else {
@@ -298,6 +336,7 @@ pub(super) fn select_provider(
     {
         match configured_task_route_with_rule(
             config,
+            toggle_state,
             policy,
             &req.prompt,
             &req.touched_paths,
@@ -314,6 +353,7 @@ pub(super) fn select_provider(
     } else {
         (None, None)
     };
+    let mut admitted_effort = None;
     let (provider, resolved_model) = match raw_provider {
         None | Some("auto") if has_image => {
             match select_vision_candidate_from_map(
@@ -325,7 +365,10 @@ pub(super) fn select_provider(
                 toggle_state,
                 now,
             ) {
-                Ok(route) => route,
+                Ok(route) => {
+                    admitted_effort = Some(route.effort);
+                    (route.provider, Some(route.model))
+                }
                 Err(err) => return Err(vision_error_response(&err)),
             }
         }
@@ -339,7 +382,8 @@ pub(super) fn select_provider(
                 .expect("auto_route_policy initialized for auto");
             let inferred_opt = requested_model
                 .as_deref()
-                .and_then(infer_provider_from_model);
+                .and_then(infer_provider_from_model)
+                .filter(|provider| !policy.excludes_ml_target(provider,requested_model.as_deref()));
 
             if policy.is_high_risk {
                 let cloud_inferred = inferred_opt.filter(|p| {
@@ -358,8 +402,9 @@ pub(super) fn select_provider(
                         true,
                         now,
                     ) {
-                        Ok((selected_provider, selected_model)) => {
-                            (selected_provider, selected_model)
+                        Ok(route) => {
+                            admitted_effort = Some(route.effort);
+                            (route.provider.as_str().to_owned(), Some(route.model))
                         }
                         Err("forbidden_model") => return Err(error(400, "forbidden_model")),
                         Err(_) => return Err(error(503, "no_eligible_provider")),
@@ -398,13 +443,11 @@ pub(super) fn select_provider(
                         false,
                         now,
                     ) {
-                        Ok((selected_provider, selected_model)) => {
-                            let fallback_model = if inferred_opt.is_some() {
-                                selected_model
-                            } else {
-                                requested_model.clone().or(selected_model)
-                            };
-                            (selected_provider, fallback_model)
+                        Ok(route) => {
+                            let model = requested_model.clone().filter(|_| inferred_opt.is_none())
+                                .unwrap_or_else(|| route.model.clone());
+                            if model == route.model { admitted_effort = Some(route.effort); }
+                            (route.provider.as_str().to_owned(), Some(model))
                         }
                         Err("forbidden_model") => return Err(error(400, "forbidden_model")),
                         Err(_) => return Err(error(503, "no_eligible_provider")),
@@ -463,11 +506,18 @@ pub(super) fn select_provider(
         return Err(error(403, "runtime_mode_ceiling"));
     }
 
+    if let Some(level) = effort.as_deref()
+        && resolved_model.is_some()
+        && supported_thread_effort(Some(level), resolved_model.as_deref(), &provider, snap.providers).is_none()
+    {
+        return Err(error(400, "invalid_effort"));
+    }
     // A saved level is a preference, so a model that lacks it uses its own default.
     let effort = effort
-        .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref()))
+        .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref(), &provider, snap.providers))
         .or_else(|| task_effort.map(|level| level.as_str().to_owned()))
-        .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()));
+        .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()))
+        .or_else(|| admitted_effort.map(|level| level.as_str().to_owned()));
     // Auto routing may select Helium after the initial request validation.
     if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
         && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
@@ -478,11 +528,10 @@ pub(super) fn select_provider(
         prompt_fast_path::default_effort(req.thread_id.as_deref(), &provider, resolved_model.as_deref())
             .map(str::to_owned)
     });
-    let effort = match resolved_model.as_deref() {
-        Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
-            fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),
-        _ => effort,
-    };
+    let tier = configured_rule.as_ref().map(|rule| rule.tier).unwrap_or_else(|| {
+        if cloud_risk == RiskLevel::High { TaskTier::Deep } else { TaskTier::Standard }
+    });
+    let effort = crate::dispatch_eval::effort_matrix::explicit_gemini_effort(resolved_model.as_deref(), effort, tier);
     Ok(SelectedProvider {
         target: PromptTarget {
             provider,

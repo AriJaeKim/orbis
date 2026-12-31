@@ -3,6 +3,7 @@
     try {
       // Shared monotonic epoch: any newer /v1/adhoc read or local create/dismiss supersedes this response.
       const adhocEpoch = (window.__fwAdhocFetchEpoch ??= 0);
+      const claim = window.fwDelegateEvents?.beginListRead?.();
       const [threadsRead, delegatesRead, adhocRead, t3Read] = await Promise.allSettled([
         fwPanelRead("/v1/threads?limit=20"),
         fwPanelRead(DELEGATE_LIST_URL),
@@ -10,9 +11,14 @@
         window.__fwReadT3Subs?.()
       ]);
       const data = threadsRead.value?.data;
-      const delData = delegatesRead.value?.data;
+      let delData = delegatesRead.value?.data;
       const adhocData = adhocRead.value;
       if (request !== stripRequest) return;
+      const rows = delData?.delegates ?? delData?.items ?? delData;
+      const valid = Array.isArray(rows) && rows.every(item => item && typeof item === "object");
+      const publish = valid && (!claim || claim());
+      if (!valid) delData = null;
+      else if (!publish) delData = window.__fwAllDelegates;
       const adhocStale = window.__fwAdhocFetchEpoch !== adhocEpoch || (adhocData && adhocSnapshot?.data !== adhocData);
       const errors = [];
       for (const [name, read, rows] of [
@@ -25,10 +31,11 @@
         errors.push(name + ": " + (read.status === "fulfilled" ? "invalid response" : /^HTTP \d+$/.test(why) ? why : "network error"));
       }
       const threads = data && Array.isArray(data.threads) ? data.threads : [];
-      const delList = delData
-        ? (Array.isArray(delData.delegates) ? delData.delegates : (Array.isArray(delData.items) ? delData.items : (Array.isArray(delData) ? delData : [])))
-        : (Array.isArray(window.__fwAllDelegates) ? window.__fwAllDelegates : []);
-      if (delData) window.__fwAllDelegates = delList;
+      const delList = publish ? rows : (Array.isArray(window.__fwAllDelegates) ? window.__fwAllDelegates : []);
+      if (publish) {
+        window.__fwAllDelegates = delList;
+        window.fwDelegateEvents?.onList?.(delList);
+      }
       const adhocFresh = !adhocStale && adhocData && Array.isArray(adhocData.threads);
       const adhocList = adhocFresh
         ? adhocData.threads

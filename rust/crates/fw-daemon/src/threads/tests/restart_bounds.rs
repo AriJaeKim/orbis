@@ -2,6 +2,29 @@
 use super::*;
 use crate::web_host_routes::durable_turn::Journal;
 
+#[test]
+fn unowned_starting_workers_fail_even_when_the_parent_is_settled_or_snoozed() {
+    for preferences in [
+        ThreadPreferences { settled_override: true, ..Default::default() },
+        ThreadPreferences { snoozed_until_ms: Some(i64::MAX), ..Default::default() },
+    ] {
+        let mut fixture = Fixture::new();
+        atomic(
+            &fixture.store.preferences_path(THREAD),
+            &serde_json::to_vec(&preferences).unwrap(),
+            None,
+        ).unwrap();
+        fixture.store.create_delegate(NewDelegate {
+            id: Some(CHILD.into()), parent_thread_id: THREAD.into(),
+            provider: "codex".into(), model: "gpt-5.3-codex".into(), worktree: None,
+        }, fixture.now).unwrap();
+        fixture.boot();
+        assert_eq!(fixture.store.get_delegate(CHILD).unwrap().state, DelegateState::Failed);
+        assert!(fixture.store.delegate_launch_status(CHILD).unwrap().1);
+        assert!(fixture.store.delivery_pending(CHILD).unwrap());
+    }
+}
+
 /// `(kind, payload)` of every lifecycle event recorded for the fixture thread.
 fn events(fixture: &Fixture) -> Vec<(String, serde_json::Value)> {
     let page = Journal::open(&fixture.root).unwrap().events(0, 500, Some(THREAD)).unwrap();

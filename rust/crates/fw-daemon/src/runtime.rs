@@ -51,6 +51,12 @@ use std::{
     time::Duration,
 };
 
+pub(crate) const HYGIENE_SIGNALS: crate::build_hygiene::StopSignals =
+    crate::build_hygiene::StopSignals {
+        estop: crate::estop::active,
+        shutdown: shutdown_requested,
+    };
+
 /// Process exit code when `--run` finds another live daemon holding `daemon.lock`
 /// (BSD `EX_TEMPFAIL`), so Task Scheduler and watchdogs can tell "already running"
 /// from a crash loop. Success stays 0 and every error stays 1.
@@ -182,6 +188,141 @@ pub fn run_with_options_and_runner(
     runner: Arc<dyn AgentRunner>,
 ) -> io::Result<RunOutcome> {
     run_loop(dir, interval, stop, || poll, options, Some(runner), None)
+}
+
+mod slot_refill_worker {
+    //! The heartbeat is the sole producer. The admission permit covers both
+    //! delivery and execution, so a busy tick cannot accumulate stale polls.
+    use super::admission::{AdmissionGate, Permit, WorkKind};
+    use serde_json::Value;
+    use std::{io, sync::mpsc, thread};
+
+    struct Poll {
+        status: Value,
+        observed: Option<f64>,
+        _permit: Permit,
+    }
+
+    pub(super) struct Worker {
+        gate: AdmissionGate,
+        sender: Option<mpsc::SyncSender<Poll>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Worker {
+        pub(super) fn start(
+            gate: AdmissionGate,
+            mut runtime: crate::slot_refill_publisher::live::SlotRefillRuntime,
+            web: Option<crate::web_host_routes::WebHostConfig>,
+            sessions: Option<std::sync::Arc<crate::runner::SessionService>>,
+        ) -> io::Result<Self> {
+            use crate::slot_refill_publisher::live;
+            Self::spawn(gate, move |status, observed| {
+                if let Err(e) = live::tick(
+                    &mut runtime,
+                    status,
+                    observed,
+                    || live::prompt_count(web.as_ref()),
+                    sessions.as_deref(),
+                    || crate::host::sample_memory().map(|m| m.used_percent),
+                ) {
+                    eprintln!("refill tick failed: {e}");
+                }
+            })
+        }
+
+        fn spawn(
+            gate: AdmissionGate,
+            mut tick: impl FnMut(&Value, Option<f64>) + Send + 'static,
+        ) -> io::Result<Self> {
+            let (sender, receiver) = mpsc::sync_channel::<Poll>(1);
+            let worker_gate = gate.clone();
+            let handle = thread::Builder::new()
+                .name("slot-refill".into())
+                .spawn(move || {
+                    for poll in receiver {
+                        if worker_gate.allows_refill() {
+                            tick(&poll.status, poll.observed);
+                        }
+                    }
+                })?;
+            Ok(Self {
+                gate,
+                sender: Some(sender),
+                handle: Some(handle),
+            })
+        }
+
+        pub(super) fn submit(&mut self, status: &Value, observed: Option<f64>) -> io::Result<()> {
+            if self.gate.held(WorkKind::Refill) == 0
+                && let Ok(permit) = self.gate.try_enter(WorkKind::Refill)
+            {
+                let poll = Poll {
+                    status: status.clone(),
+                    observed,
+                    _permit: permit,
+                };
+                self.sender
+                    .as_ref()
+                    .expect("active worker")
+                    .try_send(poll)
+                    .map_err(|_| io::Error::other("refill worker unavailable"))?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            drop(self.sender.take());
+            if let Some(handle) = self.handle.take()
+                && handle.join().is_err()
+            {
+                eprintln!("refill worker panicked");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn refill_is_nonblocking_single_flight_and_joined_on_stop() {
+            let gate = AdmissionGate::default();
+            let (tx, rx) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let mut worker = Worker::spawn(gate.clone(), move |status, at| {
+                tx.send((status.clone(), at)).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+            worker.submit(&Value::Bool(true), Some(17.)).unwrap();
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (Value::Bool(true), Some(17.))
+            );
+            worker.submit(&Value::Null, None).unwrap();
+            assert_eq!(gate.held(WorkKind::Refill), 1);
+            gate.close(Duration::ZERO);
+            release.send(()).unwrap();
+            drop(worker);
+            assert_eq!(gate.held(WorkKind::Refill), 0);
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn draining_refuses_new_ticks() {
+            let gate = AdmissionGate::default();
+            gate.close(Duration::ZERO);
+            let (tx, rx) = mpsc::channel();
+            let mut worker = Worker::spawn(gate, move |_, _| tx.send(()).unwrap()).unwrap();
+            worker.submit(&Value::Null, None).unwrap();
+            drop(worker);
+            assert!(rx.try_recv().is_err());
+        }
+    }
 }
 
 #[cfg(test)]

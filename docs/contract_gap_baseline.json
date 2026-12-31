@@ -50,7 +50,6 @@
     "GET /v1/reviews/{id}",
     "GET /v1/threads/{id}/tail",
     "GET /v1/wake/status",
-    "GET /v1/workspace/file",
     "GET /v1/workspace/git",
     "GET /v1/workspace/tree",
     "GET /v1/worktrees",

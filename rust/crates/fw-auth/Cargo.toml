@@ -1,0 +1,26 @@
+[package]
+name = "fw-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+fw-contract = { path = "../fw-contract" }
+fw-core = { path = "../fw-core", default-features = false, features = ["daemon-fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+ed25519-dalek.workspace = true
+getrandom = "=0.3.4"
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+fw-core = { path = "../fw-core", default-features = false, features = ["daemon-fs", "test-support"] }

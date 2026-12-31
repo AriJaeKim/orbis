@@ -406,17 +406,15 @@ fn schedule_busy_retry_expires_between_tick_and_dispatch() {
     let id = create_console(&store);
     let (_, run) = store.run_now(&id, 2).unwrap();
     let svc = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
-    svc.lock_retries()
-        .busy_since
-        .insert(run.occurrence_id.clone(), 2);
+    let clock = svc.test_admission_clock();
+    let since = svc.lock_retries().boot_ms();
+    svc.lock_retries().busy_since.insert(run.occurrence_id.clone(), since);
     let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT;
-    let started = std::time::Instant::now() - std::time::Duration::from_secs(2);
-    let report = svc.dispatch_runs(
-        vec![run],
-        2 + timeout.as_millis() as i64 - 1000,
-        started,
-        Default::default(),
-    );
+    clock.advance(timeout.as_millis() as u64 - 1);
+    assert!(!svc.lock_retries().admission_expired(&run.occurrence_id));
+    let started = std::time::Instant::now();
+    clock.advance(1);
+    let report = svc.dispatch_runs(vec![run], 2, started, Default::default());
     assert_eq!(
         (report.failed, report.succeeded, report.deferred_busy),
         (1, 0, 0)
@@ -453,17 +451,11 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
     run.core_id = Some("nonexistent-core-must-not-run".into());
     let calls = Arc::new(AtomicUsize::new(0));
     let svc = ScheduleService::new(store, Box::new(DurableCount(Arc::clone(&calls))));
-    svc.lock_retries()
-        .busy_since
-        .insert(run.occurrence_id.clone(), 2);
-    let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT;
-    let started = std::time::Instant::now() - std::time::Duration::from_secs(2);
-    let report = svc.dispatch_runs(
-        vec![run.clone()],
-        2 + timeout.as_millis() as i64 - 1000,
-        started,
-        Default::default(),
-    );
+    let clock = svc.test_admission_clock();
+    let since = svc.lock_retries().boot_ms();
+    svc.lock_retries().busy_since.insert(run.occurrence_id.clone(), since);
+    clock.advance(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+    let report = svc.dispatch_runs(vec![run.clone()], 2, std::time::Instant::now(), Default::default());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         (report.failed, report.succeeded, report.deferred_busy),
@@ -485,7 +477,7 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
         );
     }
     // Also exercise post-reservation ticket release directly via store.reserve_execution + receipts::settle.
-    let mut run2 = run.clone();
+    let mut run2 = run;
     run2.occurrence_id = "occ-expire-after-reserve".into();
     let ticket = svc
         .store()

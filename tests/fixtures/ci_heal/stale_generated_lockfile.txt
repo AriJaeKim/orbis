@@ -1,0 +1,4 @@
+2026-12-25T10:55:00.011Z ##[group]Run cargo check --manifest-path rust/Cargo.toml --locked
+2026-12-25T10:55:00.912Z error: the lock file /workspace/orbis/rust/Cargo.lock needs to be updated but --locked was passed to prevent this
+2026-12-25T10:55:00.915Z If you want to try to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.
+2026-12-25T10:55:00.920Z ##[error]Process completed with exit code 101.

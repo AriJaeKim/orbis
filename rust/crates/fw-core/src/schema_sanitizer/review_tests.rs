@@ -101,7 +101,7 @@ fn root_required_drops_keys_only_a_stripped_union_declared() {
         "anyOf": [{"properties": {"z": {}}}, {"properties": {"y": {}}}],
         "required": ["z"]
     }));
-    assert_eq!(out["required"], json!([]));
+    assert!(out.get("required").is_none(), "empty required must be omitted: {out}");
 }
 
 #[test]

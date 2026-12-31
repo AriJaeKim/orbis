@@ -30,6 +30,20 @@ impl fmt::Display for JsonError {
 }
 impl std::error::Error for JsonError {}
 
+/// Remove one UTF-8 BOM at byte zero of a user-editable file. Apply size limits
+/// to the original bytes. Wire data, signed documents and logs stay strict.
+pub fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// Strict JSON for user-editable configuration files, including a possible BOM.
+pub fn parse_config(bytes: &[u8], limits: Limits) -> Result<Value, JsonError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(JsonError::Size);
+    }
+    parse_strict(strip_utf8_bom(bytes), limits)
+}
+
 /// Parse scalar tokens with serde_json. Construct containers ourselves so duplicate
 /// keys (including escaped equivalents) and serde's private number tag stay unambiguous.
 pub fn parse_strict(bytes: &[u8], limits: Limits) -> Result<Value, JsonError> {
@@ -159,4 +173,51 @@ pub fn strip_jsonc_comments(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_config_accepts_one_leading_bom() {
+        let limits = Limits::default();
+        let bytes = "\u{feff}{\"name\":\"\u{feff}orbis\"}".as_bytes();
+        assert_eq!(
+            parse_config(bytes, limits).unwrap()["name"],
+            "\u{feff}orbis"
+        );
+        assert_eq!(parse_strict(bytes, limits), Err(JsonError::Syntax));
+        for invalid in ["\u{feff}", "\u{feff}\u{feff}{}", " \u{feff}{}"] {
+            assert_eq!(
+                parse_config(invalid.as_bytes(), limits),
+                Err(JsonError::Syntax)
+            );
+        }
+    }
+
+    #[test]
+    fn config_counts_the_bom_and_keeps_strict_validation() {
+        let bytes = b"\xef\xbb\xbf{}";
+        let mut limits = Limits {
+            max_bytes: bytes.len(),
+            max_depth: 1,
+        };
+        assert!(parse_config(bytes, limits).is_ok());
+        limits.max_bytes -= 1;
+        assert_eq!(parse_config(bytes, limits), Err(JsonError::Size));
+        limits.max_bytes = 64;
+        assert_eq!(
+            parse_config(b"\xef\xbb\xbf[[]]", limits),
+            Err(JsonError::Depth)
+        );
+        assert_eq!(
+            parse_config(b"\xef\xbb\xbf{\"x\":0,\"\\u0078\":1}", limits),
+            Err(JsonError::DuplicateKey)
+        );
+        assert_eq!(
+            parse_config(b"\xef\xbb\xbf\xff", limits),
+            Err(JsonError::Syntax)
+        );
+    }
 }

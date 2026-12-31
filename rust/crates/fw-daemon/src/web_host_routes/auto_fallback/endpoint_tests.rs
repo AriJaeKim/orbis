@@ -311,7 +311,8 @@ impl PromptExecutor for ScheduledRetry {
             }
             return Err(PromptError::Unavailable("cli_spawn_failed".into()));
         }
-        assert_eq!(req.provider, "codex");
+        assert!(matches!(req.provider.as_str(), "claude" | "codex"), "{}", req.provider);
+        assert!(req.provider != "claude" || req.model.as_deref() == Some("claude-opus-5-6"), "{:?}", req.model);
         if !self.succeed {
             return Err(PromptError::Unavailable("cli_spawn_failed".into()));
         }
@@ -341,7 +342,7 @@ fn pinned_quota_fallback_inherits_ml_before_first_selection_and_confirms_only_su
             "provider":"agy","model":"gemini-4-neon"});
         let response = respond_api_prompt(None, input.to_string().as_bytes(), &snap, Some(&cfg), fixed_now());
         let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(*exec.calls.lock().unwrap(), ["gemini", "codex"], "{body}");
+        assert_eq!(*exec.calls.lock().unwrap(), if succeed { vec!["gemini", "codex"] } else { vec!["gemini", "codex", "claude"] }, "{body}");
         assert_eq!(response.status == 200, succeed, "{body}");
         if succeed {
             assert_eq!(body["attempts"][0]["provider"], "codex", "{body}");
@@ -606,11 +607,12 @@ fn ordinary_auto_skips_undersized_cloud_peer_and_returns_413_if_neither_fits() {
         let dir = crate::storage::tests::TempDir::new("cloud-capacity");
         let mut ctx = context(true);
         ctx.providers["antigravity"]["enabled"] = json!(true);
-        let (first, model) = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
+        let route = select_cloud_candidate(&ctx.status, &ctx.providers, ctx.cloud_risk,
             Some(&ctx.policy), None, true, ctx.now).unwrap();
+        let first = route.provider.as_str().to_owned();
         let (mut source, _) = source(&dir, if fits { 32768 } else { 4096 });
         source.provider = "bonsai".into();
-        register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &model.unwrap(), 4096);
+        register(&source.store.lock().unwrap(), crate::model_registry::catalog_provider(&first), &route.model, 4096);
         ctx.restore = Some(source);
         let mut req = request();
         req.provider = "bonsai".into();
@@ -660,26 +662,29 @@ fn sticky_cloud_capacity_never_reopens_loopback_after_mixed_cloud_failures() {
             "antigravity": {"enabled": true},
             "claude": {"enabled": has_third}
         });
-        let (first, first_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &ctx.status, &ctx.providers, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
         ).unwrap();
+        let first = route.provider.as_str().to_owned();
+        let first_model = route.model;
         let mut after_first = ctx.providers.clone();
         disable_provider_in_map(&mut after_first, &first);
-        let (second, _) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &ctx.status, &after_first, ctx.cloud_risk, Some(&ctx.policy), None, true, ctx.now,
         ).unwrap();
+        let second = route.provider.as_str().to_owned();
         let (mut src, _) = source(&dir, 32768);
         src.provider = first.clone();
         register(
             &src.store.lock().unwrap(),
             crate::model_registry::catalog_provider(&first),
-            first_model.as_deref().unwrap(),
+            &first_model,
             4096,
         );
         ctx.restore = Some(src);
         let mut req = request();
         req.provider = first.clone();
-        req.model = first_model;
+        req.model = Some(first_model);
         req.history.push(ChatMessage { pinned: true, ..ChatMessage::user("p".repeat(3000)) });
 
         struct MixedCloud { second: String, err: PromptError }
@@ -732,16 +737,20 @@ fn auto_and_scheduled_auto_undersized_cloud_primary_fail_over_to_larger_peer() {
         let status = quota_status_with_meters(5., 5., 20., 20., 30., 30., json!({}));
         let policy = AutoRoutePolicy { is_high_risk: !scheduled, ..Default::default() };
         let risk = if scheduled { RiskLevel::Medium } else { RiskLevel::High };
-        let (first, first_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &status, &providers, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
+        let first = route.provider.as_str().to_owned();
+        let first_model = route.model;
         let mut rest = providers.clone();
         disable_provider_in_map(&mut rest, &first);
-        let (second, second_model) = select_cloud_candidate(
+        let route = select_cloud_candidate(
             &status, &rest, risk, Some(&policy), None, true, fixed_now(),
         ).unwrap();
-        register(&store, crate::model_registry::catalog_provider(&first), first_model.as_deref().unwrap(), 4096);
-        register(&store, crate::model_registry::catalog_provider(&second), second_model.as_deref().unwrap(), 32768);
+        let second = route.provider.as_str().to_owned();
+        let second_model = route.model;
+        register(&store, crate::model_registry::catalog_provider(&first), &first_model, 4096);
+        register(&store, crate::model_registry::catalog_provider(&second), &second_model, 32768);
         if scheduled {
             cfg.scheduled_turn = true;
             cfg.schedule_auto = true;

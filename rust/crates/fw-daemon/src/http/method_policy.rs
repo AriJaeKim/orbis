@@ -4,15 +4,21 @@ use super::*;
 
 pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
     match res {
-        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
+        Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
+        | Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => method == "POST",
         Resource::RuntimeRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
+        Resource::Traces => matches!(method, "GET" | "HEAD" | "DELETE"),
+        Resource::Trace(_) => matches!(method, "GET" | "HEAD"),
+        Resource::TracePolicy => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
         Resource::HooksHealth | Resource::EfficiencyStatus => matches!(method, "GET" | "HEAD"),
         Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => method == "POST",
         Resource::Peers => matches!(method, "GET" | "POST"),
+        Resource::PeerIdentity => method == "GET",
+        Resource::PeerEstop | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => method == "POST",
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -27,6 +33,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::SlotRefillPools
@@ -60,12 +67,12 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::LoopsCatalog
@@ -94,6 +101,9 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::CustomScriptsConfig => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::CustomScript(_) => matches!(method, "GET" | "HEAD" | "PUT" | "PATCH" | "DELETE"),
+        Resource::HygieneStatus => matches!(method, "GET" | "HEAD"),
+        Resource::HygieneRun => method == "POST",
+        Resource::HygieneConfig => method == "PATCH",
         Resource::WorktreePrune | Resource::CustomScriptRun(_) => method == "POST",
         Resource::CoreVerify => method == "POST",
         Resource::Cores => matches!(method, "GET" | "POST" | "PATCH" | "DELETE"),
@@ -136,7 +146,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
         | Resource::ThreadLifecycle(_)
-        | Resource::ThreadRestore(_)
+        | Resource::ThreadRestore(_) | Resource::ThreadContext(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
@@ -184,9 +194,12 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
-        | Resource::PreviewHtmlValidate => method == "POST",
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => method == "POST",
         Resource::ColabSettings => method == "PATCH",
         Resource::ModelDrift(route) => route.accepts(method),
+        Resource::Onboarding(route) => route.accepts(method),
         Resource::FeatureRequest(_) => matches!(method, "PATCH" | "DELETE"),
         Resource::Review(_) => method == "GET",
         Resource::Worktree(_) => method == "DELETE",
@@ -226,7 +239,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Deliveries(route) => route.accepts(method),
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
-        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild => {
             method == "POST"
         }
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => method == "DELETE",

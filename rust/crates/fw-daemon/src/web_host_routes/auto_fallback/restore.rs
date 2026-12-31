@@ -124,7 +124,7 @@ impl RestoreSource {
         let effective = effective_policy(&global, Some(&profile)).effective_policy;
         let models = store.registry.list().map_err(|_| unavailable())?;
         let (prefix, history) = crate::frozen_context::split_cli(&req.history);
-        let verified = verified.filter(|_| effective.auto_restore_enabled);
+        let verified = verified.filter(|v| effective.auto_restore_enabled && !v.is_context_reset());
         let fallback_window = unregistered_window(&effective);
         policy.unregistered_window = fallback_window;
         policy.loopback_history = if initial {

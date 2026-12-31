@@ -45,6 +45,9 @@ pub enum StreamRequestOutcome {
     Reject(Response),
 }
 
+/// Reconnect delay advertised to browsers on every accepted stream.
+const RETRY_FRAME: &[u8] = b"retry: 3000\n\n";
+
 /// Standard HTTP response headers for `GET /v1/events/stream`.
 pub fn sse_response_headers() -> Vec<(&'static str, String)> {
     vec![
@@ -136,10 +139,9 @@ fn stream_with_probe<W: Write>(
     shutdown: Option<&AtomicBool>,
     disconnected: impl Fn(&mut W) -> bool,
 ) -> StreamExit {
-    if writer
-        .write_all(&sse_handshake_response().to_bytes())
-        .is_err()
-        || writer.flush().is_err()
+    let mut hello = sse_handshake_response().to_bytes();
+    hello.extend_from_slice(RETRY_FRAME);
+    if writer.write_all(&hello).is_err() || writer.flush().is_err()
     {
         return StreamExit::IoError;
     }

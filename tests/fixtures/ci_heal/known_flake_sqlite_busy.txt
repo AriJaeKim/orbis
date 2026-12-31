@@ -1,0 +1,6 @@
+2026-12-25T10:31:02.001Z running 14 tests
+2026-12-25T10:31:04.222Z test rag_sqlite::tests::concurrent_write_index ... FAILED
+2026-12-25T10:31:04.225Z ---- rag_sqlite::tests::concurrent_write_index stdout ----
+2026-12-25T10:31:04.226Z thread 'rag_sqlite::tests::concurrent_write_index' panicked at rust/crates/fw-daemon/src/rag_sqlite.rs:212:14:
+2026-12-25T10:31:04.226Z called `Result::unwrap()` on an `Err` value: SqliteFailure(Error { code: DatabaseBusy, extended_code: 5 }, Some("SQLITE_BUSY: database is locked"))
+2026-12-25T10:31:04.230Z test result: FAILED. 13 passed; 1 failed; 0 ignored

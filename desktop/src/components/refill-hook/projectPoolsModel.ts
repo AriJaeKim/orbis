@@ -1,4 +1,4 @@
-import type { HostGuard, ProjectPool, ProjectPoolsResponse, ProjectPoolStatus } from "../../generated/v1-contract";
+import type { HostGuard, ProjectPool, ProjectPoolsResponse, ProjectPoolStatus, RefillMode } from "../../generated/v1-contract";
 
 /** Drafts, limits and wording for project pools and computer limits. No I/O, no React. */
 
@@ -18,6 +18,7 @@ export interface PoolDraft {
   weight: string;
   stretch: boolean;
   hosts: string;
+  refillMode: RefillMode;
 }
 
 export interface GuardDraft {
@@ -52,6 +53,7 @@ export function projectSlug(name: string): string {
 export function newPool(projectId: string, label = projectId): PoolDraft {
   return {
     key: key(), projectId, label, enabled: true, min: "0", max: "", weight: String(DEFAULT_WEIGHT), stretch: true, hosts: "",
+    refillMode: "always",
   };
 }
 
@@ -65,6 +67,7 @@ export function toDraft({ pools, guards }: PoolSettings): PoolsDraft {
       key: key(), projectId: pool.project_id, label: pool.label ?? "", enabled: pool.enabled ?? true,
       min: String(pool.min_workers ?? 0), max: text(pool.max_workers), weight: String(pool.priority_weight ?? DEFAULT_WEIGHT),
       stretch: pool.stretch_enabled ?? true, hosts: (pool.preferred_hosts ?? []).join(", "),
+      refillMode: pool.refill_mode ?? "always",
     })),
     guards: guards.map((guard) => ({
       key: key(), host: guard.host, cpu: text(guard.max_cpu_pct), ram: text(guard.max_ram_pct),
@@ -101,7 +104,7 @@ export function fromDraft(draft: PoolsDraft): PoolSettings {
     return {
       project_id: id, label, enabled: pool.enabled, min_workers: min, max_workers: max,
       priority_weight: whole(pool.weight, 1, MAX_WEIGHT, `${id}: priority`),
-      stretch_enabled: pool.stretch, preferred_hosts: hosts,
+      stretch_enabled: pool.stretch, preferred_hosts: hosts, refill_mode: pool.refillMode,
     };
   });
   const names = new Set<string>();
@@ -131,6 +134,7 @@ const REASONS: Record<ProjectPoolStatus["reason"], string> = {
   provider_held: "Waiting for provider quota",
   no_eligible_host: "No allowed computer can take work",
   no_launchable_work: "Queued work cannot start. Check its worktree",
+  empty_backlog_paused: "Paused (empty backlog)",
 };
 
 export function projectSummary(project: ProjectPoolStatus): string {

@@ -353,10 +353,7 @@
       if (pid === "colab" || pid === "colab-t4") {
         const serverCu = window.__fwColabRuntime?.daily_cu_cap;
         let curCu = Number.isFinite(serverCu) ? serverCu : "";
-        window.__fwRefreshColabStatus?.(true).then(status => {
-          if (Number.isFinite(status?.daily_cu_cap) && cuInput.value === String(curCu))
-            cuInput.value = String(curCu = status.daily_cu_cap);
-        });
+        let savedTimer;
         const cuCard = document.createElement("div");
         cuCard.className = "fw-ti-node";
         cuCard.style.cssText = "display:flex;flex-direction:column;gap:8px;";
@@ -395,41 +392,55 @@
         cuTop.append(cuLblWrap, cuInputWrap);
         const presetsRow = document.createElement("div");
         presetsRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+        const setConfirmedCap = cap => {
+          curCu = cap;
+          cuInput.value = String(cap);
+          presetsRow.querySelectorAll("button").forEach(b => b.classList.toggle("is-active", Number(b.dataset.cuVal) === cap));
+        };
+        let edits = 0;
+        cuInput.addEventListener("input", () => { edits++; });
+        const applyRefreshedCap = async request => {
+          const generation = window.__fwColabStatusGen, edit = edits, value = cuInput.value;
+          const status = await request;
+          if (generation !== window.__fwColabStatusGen || edits !== edit || cuInput.value !== value) return;
+          if (Number.isFinite(status?.daily_cu_cap)) setConfirmedCap(status.daily_cu_cap);
+        };
         const saveCuCap = async (val) => {
+          if (window.fwColabSettings.pending) return;
           const n = Number(val);
           if (!Number.isFinite(n) || n < 1 || n > 3000) {
             if (typeof showToast === "function") showToast("Enter a CU/day limit between 1 and 3000");
             return;
           }
-          curCu = Math.round(n);
-          cuInput.value = String(curCu);
-          cuSaveBtn.disabled = true;
+          const submitted = Math.round(n);
+          clearTimeout(savedTimer);
+          cuInput.value = String(submitted);
+          const controls = [cuInput, cuSaveBtn, ...presetsRow.querySelectorAll("button")];
+          controls.forEach(control => { control.disabled = true; });
           cuSaveBtn.textContent = "Saving…";
 
           let savedOk = false;
           let errMsg = "";
           try {
-            const r = await fetch("/v1/colab/settings", {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ daily_cu_cap: curCu })
-            });
-            const j = await r.json().catch(() => ({}));
-            if (r.ok && j.daily_cu_cap === curCu) {
+            const { res: r, data: j } = await window.fwColabSettings.patch({ daily_cu_cap: submitted });
+            if (r.ok && j?.daily_cu_cap === submitted) {
               savedOk = true;
               window.__fwColabRuntime = {...window.__fwColabRuntime, ...j};
-              presetsRow.querySelectorAll("button").forEach(b => b.classList.toggle("is-active", Number(b.dataset.cuVal) === curCu));
+              setConfirmedCap(submitted);
             } else {
               errMsg = window.__fwFormatColabErr?.(j, r.status) || String(r.status);
             }
           } catch (e) {
             errMsg = String(e && e.message || "network");
+            // Join the status read started when the save guard released its lock.
+            void applyRefreshedCap(window.__fwColabStatusPromise);
+          } finally {
+            controls.forEach(control => { control.disabled = false; });
           }
-          cuSaveBtn.disabled = false;
           cuSaveBtn.textContent = savedOk ? "Saved" : "Save";
           if (savedOk) {
-            setTimeout(() => { cuSaveBtn.textContent = "Save"; }, 1800);
-            if (typeof showToast === "function") showToast("Colab CU / day cap saved: " + curCu + " CU");
+            savedTimer = setTimeout(() => { cuSaveBtn.textContent = "Save"; }, 1800);
+            if (typeof showToast === "function") showToast("Colab CU / day cap saved: " + submitted + " CU");
           } else {
             if (typeof showToast === "function") showToast("Failed to save CU/day cap (" + errMsg + ")");
           }
@@ -447,6 +458,16 @@
         cuInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveCuCap(cuInput.value); } });
         cuCard.append(cuTop, presetsRow);
         puBody.appendChild(cuCard);
+        const refreshCap = async () => {
+          const pending = window.fwColabSettings.pending;
+          if (pending) {
+            const saved = await pending.catch(() => null);
+            if (cuInput.value !== String(curCu)) return;
+            if (saved?.res.ok && Number.isFinite(saved.data?.daily_cu_cap)) setConfirmedCap(saved.data.daily_cu_cap);
+          }
+          await applyRefreshedCap(window.__fwRefreshColabStatus?.(true));
+        };
+        void refreshCap();
       }
 
       // 2. Active Projects & Start Work launcher

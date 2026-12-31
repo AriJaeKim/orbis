@@ -21,7 +21,7 @@ fn matches_browser_turn(item: &Value, msg: &crate::threads::ThreadMessage) -> bo
 // Reserve the handoff first, then keep a contiguous suffix in chronological order.
 fn rebuild_browser_history(
     history: &mut Vec<Value>,
-    handoff: &ThreadMessage,
+    handoff: Option<&ThreadMessage>,
     after: &[&ThreadMessage],
 ) -> bool {
     history.clear();
@@ -38,7 +38,7 @@ fn rebuild_browser_history(
         history.push(item);
         true
     };
-    let retained = push(handoff);
+    let retained = handoff.is_some_and(&mut push);
     for message in after.iter().rev() {
         if !push(message) {
             break;
@@ -287,21 +287,27 @@ pub(super) fn admit_thread<'a>(
                     if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || state.is_some() {
                         policy.sync_ml_isolation(state.as_ref());
                     }
-                    schedule_runner::admission::admit_pin(
+                    match schedule_runner::admission::admit_pin(
                         &admit_snap,
                         provider,
                         req.model.as_deref(),
+                        req.effort.as_deref(),
                         &policy,
                         state.as_ref(),
                         toggle_unavailable,
-                        Default::default(),
+                        config.map(|cfg| cfg.schedule_context).unwrap_or_default(),
                         orchestrator,
                         is_local_provider(provider)
                             .then(crate::host::sample_memory)
                             .flatten(),
                         now,
-                    )
-                    .is_err()
+                    ) {
+                        Ok(model) => {
+                            req.model = model;
+                            false
+                        }
+                        Err(_) => true,
+                    }
                 } else {
                     (!orchestrator
                         && (toggle_unavailable
@@ -391,19 +397,17 @@ pub(super) fn admit_thread<'a>(
                         req.project = thread_project_id.clone();
                         normalize_request_project(&mut req.project);
                     }
-                    let (history, active) = if !thread.archived {
-                        thread
-                            .verified_history()
-                            .map_err(|_| error(409, "invalid_handoff"))?
-                    } else {
-                        (&[][..], false)
-                    };
-                    if !thread.archived
-                        && active
-                        && let Some(snap_msg) = history.first()
+                    // An archived transcript can still supply browser history to Orbit.
+                    let (history, active) = thread
+                        .verified_history()
+                        .map_err(|_| error(409, "invalid_handoff"))?;
+                    if !thread.clear_events.is_empty()
                         && let Some(client_history) = req.history.as_mut()
                     {
-                        let mut persisted_after: Vec<_> = history[1..]
+                        // A clean reset has no handoff to match. Rebuild solely
+                        // from persisted turns after the verified boundary.
+                        let snap_msg = history.first().filter(|_| active);
+                        let mut persisted_after: Vec<_> = history[usize::from(active)..]
                             .iter()
                             .filter(|m| {
                                 matches!(m.role.as_str(), "user" | "assistant")
@@ -415,8 +419,9 @@ pub(super) fn admit_thread<'a>(
                             && persisted_after.last().is_some_and(|m| {
                                 m.role == "user" && m.content.trim() == pending_prompt.trim()
                             });
-                        let generated = snap_msg.is_handoff_snapshot();
+                        let generated = snap_msg.is_some_and(ThreadMessage::is_handoff_snapshot);
                         let find_boundary = |expected: &[&crate::threads::ThreadMessage]| {
+                            let snap_msg = snap_msg?;
                             (0..client_history.len()).rfind(|&idx| {
                                 let tail = client_history.len() - (idx + 1);
                                 let tail_ok = if generated {
@@ -424,7 +429,10 @@ pub(super) fn admit_thread<'a>(
                                 } else {
                                     tail == expected.len()
                                 };
-                                matches_browser_turn(&client_history[idx], snap_msg)
+                                // A truncated prefix cannot authenticate a boundary.
+                                // Rebuild from disk before marking the snapshot verified.
+                                client_history[idx]["content"] == snap_msg.content
+                                    && client_history[idx]["role"] == snap_msg.role
                                     && tail_ok
                                     && expected.iter().enumerate().all(|(offset, msg)| {
                                         matches_browser_turn(&client_history[idx + 1 + offset], msg)
@@ -453,7 +461,7 @@ pub(super) fn admit_thread<'a>(
                             }
                             rebuild_browser_history(client_history, snap_msg, &persisted_after)
                         };
-                        if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, generated) {
+                        if snap_msg.is_some_and(|m| crate::dispatch_eval::ml_isolation::handoff_has_ml(&m.content, generated)) {
                             req.touches_ml = Some(true);
                         } else {
                             generated_snapshot = generated && retained;

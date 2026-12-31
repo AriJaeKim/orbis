@@ -10,7 +10,7 @@ use crate::threads::{
 };
 use fw_contract::thread_bookmark::{ThreadBookmarkResponse, ThreadBookmarkSaveResponse};
 
-fn parse_thread_key(raw: &str) -> Result<ThreadKey, Response> {
+pub(super) fn parse_thread_key(raw: &str) -> Result<ThreadKey, Response> {
     decode_query_component(raw)
         .ok()
         .and_then(|id| ThreadKey::parse(&id).ok())
@@ -114,13 +114,10 @@ pub(super) fn respond_restore(
     let Ok(store) = store.lock() else {
         return crate::http_guards::internal_error_response();
     };
-    let _restore_lock = match key.as_str().strip_prefix("orbis:") {
-        Some(id) => match store.try_lock_thread_restore(id) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => return error(409, "restore_already_in_flight"),
-            Err(err) => return map_service_error(err.into()),
-        },
-        None => None,
+    let _restore_lock = match store.try_lock_thread_restore(key.reservation_id()) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return error(409, "restore_already_in_flight"),
+        Err(err) => return map_service_error(err.into()),
     };
     match store.restore_bookmark(&key, request.expected_sha256.as_deref(), now) {
         Ok(bundle) => json_response(200, &json!(bundle)),

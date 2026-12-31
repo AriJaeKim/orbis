@@ -1,3 +1,6 @@
+import { LiveTarget } from "./ChatTarget";
+import { ChatPrompt, FollowUpActions } from "./ChatComposer";
+import { ThreadContextActions } from "../context-lifecycle/ThreadContextActions";
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
 import { TailList, useStickToBottom } from "../../chatViewport";
 import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type AttachmentStore } from "./LiveChatAttachments";
@@ -5,7 +8,7 @@ import { COMPOSER_FILE_ACCEPT } from "../../composerUploads";
 import { modelEffort } from "../../carbon";
 import type { SendMode } from "../../midTurn";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
-import { useId, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent } from "react";
 import "./live-chat.css";
 import { ActivityCard, ChatMessageContent } from "../ChatMessageContent";
 import "../orchestrator-page/orchestratorPage.css";
@@ -22,7 +25,6 @@ import {
   formatAutoDelegateLabel,
   formatBytes,
   formatContextMeter,
-  shouldSendOnKeyDown,
   type LiveChatAction,
 } from "./liveChatState";
 import { useLiveChatComposer, type LiveChatComposerPanelProps } from "./useLiveChatComposer";
@@ -134,19 +136,6 @@ export function LiveChatComposerView({
     else onSend();
   }
 
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    const native = e.nativeEvent as { isComposing?: boolean };
-    if (canSteer && e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !native.isComposing) {
-      e.preventDefault();
-      if (!e.repeat && !state.attachments.length) handleSend("steer");
-      return;
-    }
-    if (shouldSendOnKeyDown(e.key, e.shiftKey, native.isComposing === true)) {
-      e.preventDefault();
-      if (!e.repeat) handleSend();
-    }
-  }
-
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     if (e.target.files) attachFiles(e.target.files);
     e.target.value = "";
@@ -187,14 +176,17 @@ export function LiveChatComposerView({
           >
             {state.context.compacting ? "Compacting…" : "Compact Now"}
           </button>
-          <button
+          {recordedThread && state.threadId && onSend && !onClearWithHandoff
+            ? <ThreadContextActions key={state.threadId} threadId={state.threadId}
+                disabled={isStreaming || cancellingRun || state.context.compacting} />
+            : <button
             type="button"
             className="lc-btn"
             disabled={!onClearWithHandoff || isStreaming || cancellingRun || state.context.clearing || state.context.compacting}
             onClick={() => onClearWithHandoff?.()}
           >
             {state.context.clearing ? "Clearing…" : "Clear with Handoff"}
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -264,22 +256,15 @@ export function LiveChatComposerView({
             ))}
           </div>
         )}
-        <label htmlFor={`${baseId}-prompt`} className="sr-only">
-          Prompt
-        </label>
-        <textarea
-          ref={textareaRef}
-          id={`${baseId}-prompt`}
-          className="lc-textarea"
-          rows={2}
-          placeholder={`What should ${PUBLIC_BRAND_TITLE} build or check next?`}
-          value={state.draft}
-          onChange={(e) => {
-            dispatch({ type: "SET_DRAFT", draft: e.target.value });
-            autoResizeTextarea(e.target);
-          }}
-          onKeyDown={handleKeyDown}
-        />
+        <LiveTarget id={state.threadId} recorded={recordedThread}
+          route={lockedAuto || state.config.family === "auto" ? AUTOMATIC_ORCHESTRATOR_LABEL : [state.config.family, state.config.model,
+            modelEffort(state.config.model, state.config.effort)].join(" · ")} />
+        <ChatPrompt inputRef={textareaRef} id={baseId + "-prompt"} className="lc-textarea"
+          placeholder={"What should " + PUBLIC_BRAND_TITLE + " build or check next?"}
+          draft={state.draft} change={(draft, input) => {
+            dispatch({ type: "SET_DRAFT", draft });
+            autoResizeTextarea(input);
+          }} canSteer={canSteer} disabled={sendDisabled} hasFiles={state.attachments.length > 0} send={handleSend} />
 
         <div className="lc-controls">
           <div className="lc-composer-bar" data-testid="lc-composer-bar">
@@ -475,15 +460,8 @@ export function LiveChatComposerView({
                   {cancellingRun ? "Stopping…" : recordedThread ? "Stop waiting" : "Stop / Cancel Run"}
                 </button>
               )}
-              {canSteer && (
-                <>
-                  <button type="button" className="lc-btn" title="Send after the current turn"
-                    disabled={sendDisabled} onClick={() => handleSend("queue")}>Queue</button>
-                  <button type="button" className="lc-btn"
-                    title={state.attachments.length ? "Files cannot join a running turn. Queue them instead." : "Send to the running turn (Ctrl+Enter)"}
-                    disabled={sendDisabled || state.attachments.length > 0} onClick={() => handleSend("steer")}>Steer</button>
-                </>
-              )}
+              {canSteer && <FollowUpActions className="lc-btn" disabled={sendDisabled}
+                hasFiles={state.attachments.length > 0} send={handleSend} />}
               {(!isStreaming || onSend) && (
                 <button
                   type="button"

@@ -367,8 +367,7 @@
       const ovCount = (p.rules || []).filter((r) => r.enabled).length;
       byId("fwProjPrompterTarget").textContent = `→ ${p.orchestrator} · ${ovCount} active rule override(s)`;
     }
-    const pLog = byId("fwProjPrompterLog");
-    if (pLog) window.fwProjectOrchestrator?.preview(pLog, p.mainThreadId);
+    renderPrompter(p);
     renderVisualizer(p);
   }
 

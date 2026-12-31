@@ -94,12 +94,10 @@ HOOK_DOCTOR_TYPES = {
     "RepairChange", "RepairError", "RepairReport", "Scope", "Unrepairable",
 }
 
-
 POOL_TYPES = {
-    "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
-    "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "SlotRefill",
+    "ElasticPoolsReason", "EngineLimits", "EngineSettings", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
+    "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "RefillMode", "SlotRefill",
 }
-
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
@@ -108,7 +106,6 @@ DELEGATION_TYPES = {
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",
 }
-
 
 # Longer string unions are written one choice per line (file-size gate line limit).
 MAX_ENUM_LINE = 200
@@ -121,7 +118,7 @@ def contract_types(spec, routes):
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = lifecycle = pools = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = pools = peers = HEADER
     backlog = HEADER + 'import type { BacklogItem } from "./v1-work";\n'
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -136,6 +133,7 @@ def contract_types(spec, routes):
             module = "v1-approvals"
         elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing", "Efficiency", "Provider")) or name in {
             "AuthInitRequest", "AuthInitResponse", "AuthStatus", "LoginRequest", "PaceModel", "SessionResponse",
+            "HealthResponse", "ReadyResponse",
         }:
             onboarding += definition
             module = "v1-onboarding"
@@ -143,17 +141,20 @@ def contract_types(spec, routes):
             pools += definition
             module = "v1-pools"
         elif re.match(r"(Claim|ClaimNext|Complete|Heartbeat|Release)BacklogRequest$"
-                      r"|Backlog(Heartbeat|Lease)|SliceChild|SplitSlice", name):
+                      r"|Backlog(Heartbeat|Lease|Proposal|Promotion|Dismissal|ReviewResponse|MutationResponse)|SliceChild|SplitSlice", name):
             backlog += definition
             module = "v1-backlog"
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
+        elif name.startswith(("Onboarding", "Peer")):
+            peers += definition
+            module = "v1-peers"
         elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage",
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement")):
+        elif name.startswith(("ThreadLifecycle", "ThreadContext", "Turn", "Dependency", "Settlement", "Preview", "HtmlPreview", "MediaProbe", "MediaKind", "WorkspaceFile", "Trace")):
             lifecycle += definition
             module = "v1-lifecycle"
         elif name.startswith(("T3", "Bookmark", "ClearThread",
@@ -166,7 +167,8 @@ def contract_types(spec, routes):
             schedules += definition
             module = "v1-schedules"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
-            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
+            "ActionsMode", "BgeModelAvailability", "CloseBacklogRequest", "CloseStatus", "ExternalRagAdapter", "ExternalRagProbeResult",
+            "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"
@@ -183,18 +185,24 @@ def contract_types(spec, routes):
                 content = part["content"]
                 if "application/json" in content:
                     table[name] = ts_type(content["application/json"]["schema"])
+                    if table is responses and "text/csv" in content:
+                        table[name] += " | " + ts_type(content["text/csv"]["schema"])
+                elif table is responses and set(content) == {"text/markdown"}:
+                    table[name] = ts_type(content["text/markdown"]["schema"])
                 elif table is responses and content and all(
-                    mime.startswith("image/") and value["schema"].get("format") == "binary"
+                    (mime.startswith(("image/", "audio/", "video/")) or mime == "application/pdf")
+                    and value["schema"].get("format") == "binary"
                     for mime, value in content.items()
                 ):
                     table[name] = "Uint8Array"
                 else:
                     raise ValueError(f"Unsupported media for {name}: {list(content)}")
     for name, table in (("V1Requests", requests), ("V1Responses", responses)):
+        hygiene = [op for op in table if routes[op][1].startswith("/v1/hygiene/")]
+        onboarding += f"export type Hygiene{name} = {{\n" + "".join(f"  {op}: {table.pop(op)};\n" for op in hygiene) + "};\n"
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
-        output += "};\n"
-    # Re-export every public type name, but import only those used here.
+        output += f'}} & import("./v1-onboarding").Hygiene{name};\n'
     used = set(re.findall(r"\w+", output))
     declarations = []
     for module, names in sorted(exports.items()):
@@ -203,17 +211,14 @@ def contract_types(spec, routes):
                 members = textwrap.fill(", ".join(listed), width=100, initial_indent="  ",
                                         subsequent_indent="  ", break_long_words=False)
                 declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
-    output = HEADER + "".join(declarations) + output
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog
-
+    return HEADER + "".join(declarations) + output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog, peers
 
 QUERY_PATHS = {
-    ("GET", "/v1/messages"),
-    ("GET", "/v1/messages/deliveries"),
-    ("GET", "/v1/threads"),
-    ("GET", "/v1/threads/{id}"),
-    ("GET", "/v1/integrations/t3/threads"),
-    ("GET", "/v1/integrations/t3/threads/{id}"),
+    ("GET", "/v1/peers"), ("GET", "/v1/analytics/fleet-scorecard"),
+    ("GET", "/v1/analytics/export"), ("GET", "/v1/analytics/digest/weekly"),
+    ("GET", "/v1/messages"), ("GET", "/v1/messages/deliveries"),
+    ("GET", "/v1/threads"), ("GET", "/v1/threads/{id}"),
+    ("GET", "/v1/integrations/t3/threads"), ("GET", "/v1/integrations/t3/threads/{id}"),
     ("GET", "/v1/integrations/t3/outputs"),
     ("DELETE", "/v1/schedules/{id}/notepad"),
 }
@@ -260,21 +265,18 @@ def route_helpers(typescript):
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 """ + output_path + """ {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 """ + identifier + """ {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 """ + thread_key + """ {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
@@ -296,18 +298,18 @@ def pacing_modes(spec):
     return web, typescript
 
 
-def generate(root):
+def generate(root, *, check=False):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
-     schedules, pools, backlog) = contract_types(spec, routes)
+     schedules, pools, backlog, peers) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
     web = shared + "});\n" + route_helpers(False) + """
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter, required thread output ID or local media path
+ * @param {string} [id] First path parameter, required thread output ID or media or workspace file path
  * @param {string} [itemId] Optional second path parameter
  * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
@@ -315,13 +317,14 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal") {
-    if (!id) throw new Error("Missing media path");
-    return withQuery(path, { path: id });
+  if (operation === "getMediaLocal" || operation === "getMediaProbe" || operation === "getWorkspaceFile") {
+    if (!id) throw new Error(operation === "getWorkspaceFile" ? "Missing workspace path" : "Missing media path");
+    if (operation === "getWorkspaceFile") return withQuery(path, { path: id, root: query?.root });
+    return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
-      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate || path === V1_ROUTES.postThreadsIdContext)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
@@ -344,34 +347,33 @@ export function v1Route(operation, id, itemId, query) {
 }
 """
     client = HEADER + "".join(f'import {{ {name}Client }} from "./v1-{module}";\n' for name, module in (
-        ("onboarding", "onboarding"), ("authoring", "authoring"), ("backlog", "backlog"), ("schedule", "schedules")))
-    client += 'import { threadClient, withQuery } from "./v1-threads";\n'
+        ("onboarding", "onboarding"), ("backlog", "backlog"), ("schedule", "schedules")))
+    client += 'import { authoringClient, bind } from "./v1-authoring";\n'
+    client += 'import { threadClient, withQuery, type V1Queries } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
-
 // Callers own authentication, body encoding and runtime validation.
 export type { V1Requests, V1Responses, ErrorEnvelope } from "./v1-contract";
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-
-const bind = (path: string, id: string, project = false): string => {
+"""
+    authoring = HEADER + """export const bind = (path: string, id: string, project = false): string => {
   const valid = project ? /^[a-z0-9][a-z0-9_-]{0,63}$/ : /^[a-zA-Z0-9_-]+$/;
   if (!id || !valid.test(id)) throw new Error(project ? "Invalid project identifier" : "Invalid resource identifier");
   return path.replace(project ? "{project_id}" : "{id}", id);
 };
 """
-    threads += "\nexport type V1Queries = {\n" + "".join(
-        f"  {name}: {value};\n" for name, value in queries.items()
-    ) + "};\n"
-    threads += route_helpers(True) + """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
-  return {
+    query_fields = "".join(f"  {name}: {value};\n" for name, value in queries.items())
+    threads += "export type V1Queries = {\n" + query_fields + "};\n"
+    def client_header(name, params=""):
+        return f"""type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function {name}Client(V1_ROUTES: typeof import("./v1-client").V1_ROUTES{params}) {{
+  return {{
 """
-    onboarding += """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
-  return {
-"""
+    bind = ", bind: (path: string, id: string) => string"
+    threads += route_helpers(True) + client_header("thread", bind)
+    onboarding += "\n" + client_header("onboarding")
+    backlog += "\n" + client_header("backlog", bind)
+    authoring += client_header("authoring")
     schedules += """
 type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
@@ -382,21 +384,11 @@ export function scheduleClient(
 ) {
   return {
 """
-    authoring = HEADER + """type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
-  bind: (path: string, id: string, project?: boolean) => string) {
-  return {
-"""
-    backlog += """
-type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
-  return {
-"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
-  ...authoringClient(V1_ROUTES, bind),
+  ...authoringClient(V1_ROUTES),
   ...backlogClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
@@ -406,7 +398,7 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
         profile = path in {f"/v1/threads/{{id}}/{leaf}" for leaf in (
-            "profile", "health", "bookmark", "restore", "lifecycle/evaluate")}
+            "profile", "health", "bookmark", "restore", "context", "lifecycle/evaluate")}
         if "{id}" in path:
             if profile:
                 target += '.replace("{id}", threadKey(id))'
@@ -422,10 +414,18 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             target += '.replace("{message_id}", t3Id(messageId, true))'
             parameters += ", messageId: string"
         guard = ""
-        if name == "getMediaLocal":
+        if name in {"getMediaLocal", "getMediaProbe", "getWorkspaceFile"}:
             parameters += ", path: string"
             guard = '    if (!path) throw new Error("Missing media path");\n'
-            target = f"withQuery({target}, {{ path }})"
+            if name == "getWorkspaceFile":
+                guard = '    if (!path) throw new Error("Missing workspace path");\n'
+                parameters += ", root?: string"
+                target = f"withQuery({target}, {{ path, root }})"
+            elif name == "getMediaLocal":
+                parameters += ", download?: 1"
+                target = f"withQuery({target}, {{ path, download }})"
+            else:
+                target = f"withQuery({target}, {{ path }})"
         elif name == "getThreadOutput":
             parameters += ", id: string"
             target = f"threadOutputPath({target}, id)"
@@ -437,6 +437,9 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             f'  async {name}<T>(request: Request<"{verb}", {path_type}, T>{parameters}) {{\n'
             f'{guard}    return request("{verb}", {target}); }},\n'
         )
+        if path.startswith("/v1/analytics/"):
+            client += method
+            continue
         if name in queries and "{id}" not in path:
             # Keep callbacks constrained to the literal path usable for unpaged calls.
             method = (
@@ -449,17 +452,18 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
             schedules += "".join("  " + line for line in method.splitlines(keepends=True))
         elif (profile or name in queries or path.startswith(
                     ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
-                or name in {"getMediaLocal", "getThreadOutput"}):
+                or name in {"getMediaLocal", "getMediaProbe", "getWorkspaceFile", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
-                or path in {"/v1/doctor", "/v1/estop"}):
+        elif (path.startswith(("/v1/auth/", "/v1/hygiene/", "/v1/peers/identity", "/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
+                or path in {"/v1/cutover/readiness", "/v1/doctor", "/v1/estop", "/v1/peers/estop", "/v1/standalone/cutover"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         # Desktop calls the list, bookmark and release routes, so they stay in v1-client.ts for the caller scan.
         elif path.startswith("/v1/backlog") and name != "getBacklog" and not path.endswith(("/bookmarks", "/release")):
             backlog += "".join("  " + line for line in method.splitlines(keepends=True))
         # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
-        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests",
-                              "/v1/memory-files", "/v1/projects", "/v1/prompt", "/v1/skills")):
+        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests", "/v1/harnesses", "/v1/license",
+                              "/v1/local-llm", "/v1/memory-files", "/v1/merge-train",
+                              "/v1/preview/", "/v1/projects", "/v1/prompt", "/v1/prs", "/v1/ready", "/v1/skills", "/v1/traces", "/v1/x-watch")) or path.endswith(("/check", "/respond")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
@@ -468,32 +472,29 @@ export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
     modules = {
-        "pacing-modes": pacing_ts,
-        "v1-mailbox": mailbox,
-        "v1-threads": threads,
-        "v1-approvals": approvals,
-        "v1-onboarding": onboarding,
-        "v1-lifecycle": lifecycle,
-        "v1-schedules": schedules,
-        "v1-work": work,
-        "v1-delegation": delegation,
-        "v1-pools": pools,
-        "v1-project-memory": memory,
-        "v1-contract": payloads,
-        "v1-authoring": authoring,
-        "v1-backlog": backlog,
-        "v1-client": client,
+        "pacing-modes": pacing_ts, "v1-mailbox": mailbox, "v1-threads": threads,
+        "v1-approvals": approvals, "v1-onboarding": onboarding, "v1-lifecycle": lifecycle,
+        "v1-schedules": schedules, "v1-work": work, "v1-delegation": delegation,
+        "v1-pools": pools, "v1-project-memory": memory, "v1-contract": payloads,
+        "v1-authoring": authoring, "v1-backlog": backlog, "v1-peers": peers, "v1-client": client,
     }
     targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}
     targets["web/assets/generated/pacing-modes.js"] = pacing_web
     targets["web/assets/generated/v1-routes.js"] = web
     for target, content in targets.items():
         output = root / target
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(content.encode("utf-8"))
+        data = content.encode("utf-8")
+        if check:
+            if not output.is_file() or output.read_bytes() != data:
+                raise SystemExit(f"Generated client out of date: {target}")
+        else:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(data)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", type=Path, default=ROOT)
-    generate(parser.parse_args().output_root)
+    parser.add_argument("--check", action="store_true", help="Fail on missing or stale clients without writing files")
+    args = parser.parse_args()
+    generate(args.output_root, check=args.check)

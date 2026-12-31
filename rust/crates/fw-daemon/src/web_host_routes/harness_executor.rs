@@ -308,15 +308,27 @@ impl HarnessPromptExecutor {
         self.loopback_candidates(provider, model)
     }
 
+    /// Resolve against all configured endpoints before health or policy filtering.
+    /// An unavailable text target must stay pinned, while cloud targets leave text routing alone.
+    pub(crate) fn text_offload_target<'a>(&self, target: &'a str) -> Option<&'a str> {
+        if let Some(provider) = crate::runner::targets::built_in_text(&target.to_ascii_lowercase()) {
+            return Some(provider);
+        }
+        self.loopback_endpoints
+            .iter()
+            .any(|ep| ep.model.eq_ignore_ascii_case(target))
+            .then_some(target)
+    }
+
     /// Apply Auto policy before pinning a single healthy text endpoint.
     pub(crate) fn preferred_text_delegate(
         &self,
         policy: &AutoRoutePolicy,
-        eligible: impl Fn(&str) -> bool,
+        eligible: impl Fn(&str, &str) -> bool,
     ) -> Option<(&'static str, Self, String)> {
         self.ordered_loopback_candidates("auto", None, Some(policy))
             .into_iter()
-            .filter(|ep| eligible(&ep.provider))
+            .filter(|ep| eligible(&ep.provider, &ep.model))
             .find_map(|ep| {
                 let provider = match ep.provider.as_str() {
                     "qwen4" | "bonsai" if self.local_concurrency.is_available_with_limit(
@@ -330,9 +342,14 @@ impl HarnessPromptExecutor {
             })
     }
 
-    pub(crate) fn delegate_endpoint(&self, provider: &str) -> Option<(Self, String)> {
+    pub(crate) fn delegate_endpoint(
+        &self,
+        provider: &str,
+        requested: Option<&str>,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Option<(Self, String)> {
         self.loopback_endpoints.iter()
-            .filter(|ep| ep.provider == provider)
+            .filter(|ep| ep.provider == provider && requested.is_none_or(|id| id == ep.model) && allowed(&ep.model))
             .find_map(|ep| self.pin_delegate_endpoint(ep))
     }
 

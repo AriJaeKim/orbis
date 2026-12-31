@@ -33,13 +33,13 @@
     { key: "max_backlog_items", id: "fwxLimitBacklog", name: "Max Backlog Items", desc: "Queued backlog items kept ready for pickup" }
   ];
   const DEFAULT_RULES = [
-    { id: "review", enabled: true, name: "Code review", task_match: "review|audit|blind-review", primary: "claude-opus-5-5", fallbacks: ["claude-sonnet-5-5", "gpt-6-sol"], offload:
+    { id: "review", enabled: true, name: "Code review", task_match: "review|audit|blind-review", primary: "claude-opus-5-6", fallbacks: ["claude-sonnet-5-6", "gpt-6.2-sol"], offload:
       null, priority: 10 },
-    { id: "rust-core", enabled: true, name: "Rust core builds", task_match: "rust|cargo|core|daemon", primary: "gpt-6-sol", fallbacks: ["claude-opus-5-5"], offload: null, priority: 20 },
-    { id: "ui-polish", enabled: true, name: "UI polish", task_match: "ui|gui|css|dashboard|index.html", primary: "claude-sonnet-5-5", fallbacks: ["gpt-6-sol"], offload: null, priority: 30 },
-    { id: "heavy-verify", enabled: true, name: "Heavy verification", task_match: "verify|regression|gate|smoke", primary: "claude-opus-5-5", fallbacks: ["gpt-6-sol"], offload:
+    { id: "rust-core", enabled: true, name: "Rust core builds", task_match: "rust|cargo|core|daemon", primary: "gpt-6.2-sol", fallbacks: ["claude-opus-5-6"], offload: null, priority: 20 },
+    { id: "ui-polish", enabled: true, name: "UI polish", task_match: "ui|gui|css|dashboard|index.html", primary: "claude-sonnet-5-6", fallbacks: ["gpt-6.2-sol"], offload: null, priority: 30 },
+    { id: "heavy-verify", enabled: true, name: "Heavy verification", task_match: "verify|regression|gate|smoke", primary: "claude-opus-5-6", fallbacks: ["gpt-6.2-sol"], offload:
       "bonsai", priority: 40 },
-    { id: "docs", enabled: true, name: "Docs and onboarding", task_match: "docs|readme|onboarding", primary: "claude-haiku-5-5", fallbacks: ["claude-sonnet-5-5"], offload: "bonsai", priority: 50 }
+    { id: "docs", enabled: true, name: "Docs and onboarding", task_match: "docs|readme|onboarding", primary: "claude-haiku-5-5", fallbacks: ["claude-sonnet-5-6"], offload: "bonsai", priority: 50 }
   ];
   const DEFAULT_RULE_IDS = new Set(DEFAULT_RULES.map((r) => r.id));
   const FEATURE_GOALS = {

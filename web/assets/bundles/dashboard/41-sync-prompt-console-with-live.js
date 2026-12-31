@@ -125,6 +125,10 @@
   }
 
   function initPromptConsoleUi() {
+    $("orbitPromptInput")?.addEventListener("input", ({ currentTarget }) => {
+      currentTarget.fwRevision = (currentTarget.fwRevision || 0) + 1;
+      window.__fwSteerQueue?.render?.();
+    });
     const copyBtn = $("pcCopyBtn");
     if (copyBtn) {
       copyBtn.addEventListener("click", (e) => {
@@ -194,6 +198,13 @@
     const activePromptId = (submitOpts && submitOpts.promptId) || ("p_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8));
     const ta = $("composerTextarea");
     const fromOrbit = typeof promptOverride === "string";
+    // Project sends also pass a string override, but do not own the Orbit draft.
+    const orbitInput = fromOrbit && !submitOpts?.skipEnsureThread ? $("orbitPromptInput") : null;
+    const submittedRevision = orbitInput?.fwRevision;
+    const clearSubmittedOrbit = () => {
+      if (orbitInput && orbitInput === $("orbitPromptInput") && orbitInput.value === promptOverride
+          && submittedRevision === orbitInput.fwRevision) orbitInput.value = "";
+    };
     let prompt = (submitOpts?.livePrompt ?? submitOpts?.queuedPrompt ?? (fromOrbit ? promptOverride : ta.value)).trim();
     if (submitOpts?.sideChat && submitOpts.attachments?.length) {
       showToast("SideChat cannot send attachments. Send them from the main composer.");
@@ -211,8 +222,8 @@
       return { ok: false, error: "empty_prompt" };
     }
     if (t3) {
-      const input = fromOrbit ? $("orbitPromptInput") : ta;
-      const ok = await sendT3Draft(t3, prompt, sentAttachments, input ? [input] : []);
+      const ok = await sendT3Draft(t3, prompt, orbitInput ? [] : sentAttachments, !fromOrbit && ta ? [ta] : [],
+        undefined, orbitInput);
       return { ok, handled: true };
     }
     if (!prompt) prompt = "Review the attached files.";
@@ -220,7 +231,7 @@
       const routed = window.__fwHandleNlModelRoute(prompt);
       if (routed && routed.matched) {
         if (!routed.trailingPrompt) {
-          if (fromOrbit && $("orbitPromptInput")) $("orbitPromptInput").value = "";
+          if (fromOrbit) clearSubmittedOrbit();
           else if (ta) { ta.value = ""; updateGoalClarity(); }
           return { ok: true, handled: true, reply: routed.target.toastText, model: routed.target.model, provider: routed.target.apiProvider };
         }
@@ -232,7 +243,7 @@
       const result = await window.__fwOrchDispatchPrompt?.(prompt, {
         overview: true, fromOrbit, skipNlRoute: true, promptId: activePromptId, attachments: sentAttachments
       });
-      if (fromOrbit && result?.ok && $("orbitPromptInput")?.value.trim() === prompt) $("orbitPromptInput").value = "";
+      if (fromOrbit && result?.ok) clearSubmittedOrbit();
       return result;
     }
     let project = submitOpts?.project;
@@ -245,8 +256,8 @@
       try {
         const target = await window.__fwEnsureConversationThread(prompt, undefined, undefined, sentAttachments.length > 0);
         if (target?.routedToSideChat) {
-          const input = fromOrbit ? $("orbitPromptInput") : ta;
-          if (input?.value.trim() === prompt) input.value = "";
+          if (fromOrbit) clearSubmittedOrbit();
+          else if (ta?.value.trim() === prompt) ta.value = "";
           updateGoalClarity();
           return { ok: true, handled: true, ...target };
         }
@@ -305,7 +316,7 @@
         orbRecTxt.textContent = $("composerOutputMeta").textContent + " — " + $("composerOutputBody").textContent;
         orbRec.classList.add("is-open");
       }
-      if ($("orbitPromptInput")) $("orbitPromptInput").value = "";
+      clearSubmittedOrbit();
     } else if (!submitOpts?.livePrompt && !submitOpts?.queuedPrompt) {
       ta.value = "";
       updateGoalClarity();

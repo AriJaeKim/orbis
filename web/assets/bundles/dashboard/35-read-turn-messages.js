@@ -170,35 +170,34 @@
               try { es.close(); } catch (_) {}
               return;
             }
+            // Native connection errors also fire the named "error" listener, without message data.
+            if (!ev.data) return;
+            let payload;
+            try { payload = JSON.parse(ev.data); } catch (_) { return; }
+            if (!payload || typeof payload !== "object") return;
+            const list = Array.isArray(payload) ? payload : ("events" in payload ? payload.events : [payload]);
+            if (!Array.isArray(list) || list.some(item => !item || typeof item !== "object" || Array.isArray(item))) return;
+            const done = ev.type === "done" || payload.done === true;
+            if (!done && list.length === 0) return;
             sseSawEvent = true;
             if (cLiveStatus.textContent !== "Trace: Live SSE") cLiveStatus.textContent = "Trace: Live SSE";
-            let payload = null;
-            try { payload = JSON.parse(ev.data); } catch (_) {
-              if (ev.data && String(ev.data).trim()) {
-                payload = { kind: ev.type && ev.type !== "message" ? ev.type : "status", title: String(ev.data).trim(), detail: "", status: "ok" };
-              }
-            }
-            if (!payload) return;
-            if (payload && typeof payload === "object" && (payload.rag_trace || payload.rag) && latestWorkSnapshot) {
+            if ((payload.rag_trace || payload.rag) && latestWorkSnapshot) {
               latestWorkSnapshot.ragTrace = payload.rag_trace || payload.rag;
               if (payload.rag_context_preview) latestWorkSnapshot.ragContextPreview = payload.rag_context_preview;
             }
-            const list = Array.isArray(payload) ? payload : (Array.isArray(payload.events) ? payload.events : [payload]);
             list.forEach((item) => {
-              if (item && typeof item === "object") {
-                if (!item.kind && ev.type && ev.type !== "message") item.kind = ev.type;
-                if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
-                  latestWorkSnapshot.ragTrace = {
-                    engine: item.rag_engine,
-                    status: item.rag_status || item.status, reason: item.rag_reason,
-                    hits: item.rag_hits,
-                    latency_ms: item.rag_latency_ms
-                  };
-                }
-                acceptTrace(item, ev.type === "trace" ? Number(ev.lastEventId) : 0);
+              if (!item.kind && ev.type && ev.type !== "message") item.kind = ev.type;
+              if (String(item.kind || "").toLowerCase() === "rag" && latestWorkSnapshot && !latestWorkSnapshot.ragTrace) {
+                latestWorkSnapshot.ragTrace = {
+                  engine: item.rag_engine,
+                  status: item.rag_status || item.status, reason: item.rag_reason,
+                  hits: item.rag_hits,
+                  latency_ms: item.rag_latency_ms
+                };
               }
+              acceptTrace(item, ev.type === "trace" ? Number(String(ev.lastEventId).split("-").pop()) : 0);
             });
-            if (ev.type === "done" || payload.done === true) {
+            if (done) {
               window.fwChatViewport?.flush();
               traceDone = true;
               try { es.close(); } catch (_) {}
@@ -206,6 +205,10 @@
             }
           };
           es.onmessage = onTraceMsg;
+          // Replayed events after a restart or gap restart below the old cursor.
+          es.addEventListener("resnapshot_required", () => {
+            if (current() && turn.traceSource === es) traceCursor = 0;
+          });
           ["trace", "prompt_trace", "thinking", "tool_call", "tool_result", "delta", "status", "rag", "done", "error"].forEach((evName) => {
             es.addEventListener(evName, onTraceMsg);
           });
@@ -223,8 +226,11 @@
         } catch (_) {}
       }
 
+      let renderedTasks;
       function renderTasksList(tasks) {
         const list = Array.isArray(tasks) && tasks.length ? tasks : [];
+        const key = JSON.stringify(list);
+        if (key === renderedTasks) return;
         tasksList.replaceChildren();
         let activeCount = 0;
         let doneCount = 0;
@@ -258,6 +264,7 @@
         if (activeCount > 0) badgeParts.push(activeCount + " active");
         if (doneCount > 0) badgeParts.push(doneCount + " done");
         tasksBadge.textContent = badgeParts.join(" · ") || "0 steps";
+        renderedTasks = key;
       }
 
       renderTasksList(latestWorkSnapshot.tasks);

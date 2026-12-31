@@ -150,16 +150,24 @@ fn shared_state_serves_separate_bundles_and_shares_edits_without_dispatch() {
     let dev = Options::for_run(&dir, &args).unwrap();
     assert!(!dev.schedules.enabled);
     assert_eq!(dev.http.port, 0);
+    let full = vec![b'x'; 1024 * 1024];
+    for name in ["daemon.log", "daemon.staging.log"] {
+        fs::write(dir.join(name), &full).unwrap();
+    }
+    let check_launch = |stem: &str| {
+        let log = fs::read_to_string(dir.join(format!("{stem}.log"))).unwrap();
+        assert!(log.contains(&format!(" started pid={}\n", std::process::id())));
+        assert_eq!(fs::read(dir.join(format!("{stem}.1.log"))).unwrap(), full);
+    };
     with_live_daemon(&dir, primary, |prod, prod_token| {
+        check_launch("daemon");
         with_live_daemon(&dir, dev, |stage, stage_token| {
+            check_launch("daemon.staging");
             assert_ne!(prod, stage);
             assert_ne!(prod_token, stage_token);
             for name in ["daemon.lock", "daemon.staging.lock"] {
                 assert!(dir.join(name).is_file());
                 assert!(lock(&dir.join(name)).unwrap().is_none());
-            }
-            for name in ["daemon.log", "daemon.staging.log"] {
-                assert!(dir.join(name).is_file());
             }
             for (port, token, wrong, env, descriptor) in [
                 (

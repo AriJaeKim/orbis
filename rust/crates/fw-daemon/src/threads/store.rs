@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod context;
+
 use super::{
     model::{
         CLEAR_EVENTS_DIR, DELEGATES_DIR, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
@@ -31,6 +33,7 @@ use std::{
 pub struct ThreadStore {
     pub(crate) registry: crate::model_registry::ModelRegistry,
     pub(super) listing: std::sync::Arc<std::sync::Mutex<super::listing::ListingCache>>,
+    pub(super) snapshots: std::sync::Arc<super::listing::Snapshots>,
     pub(super) logs: super::verified_log::LogCache,
     pub(super) threads_dir: PathBuf,
     pub(super) delegate_cache: super::delegates::DelegateCache,
@@ -53,6 +56,7 @@ pub struct ThreadStore {
         std::sync::Mutex<Option<std::sync::Arc<crate::web_host_routes::durable_turn::Lineage>>>,
     >,
     pub(super) context_policy_path: PathBuf,
+    pub(crate) managed_policy_path: PathBuf,
 }
 
 impl ThreadStore {
@@ -76,6 +80,7 @@ impl ThreadStore {
         let store = Self {
             registry: crate::model_registry::ModelRegistry::new(state_dir),
             listing: Default::default(),
+            snapshots: Default::default(),
             logs: Default::default(),
             threads_dir,
             delegate_cache: Default::default(),
@@ -93,6 +98,9 @@ impl ThreadStore {
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
             context_policy_path: sessions.join("context-policy.json"),
+            managed_policy_path: fw_core::managed_policy::managed_policy_path(
+                fw_core::managed_policy::PolicyPlatform::current(),
+            ),
         };
         store.ensure_main_console()?;
         crate::t3_handoff::reconcile_profiles(state_dir, &store);
@@ -136,6 +144,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -148,15 +158,16 @@ impl ThreadStore {
     /// The effective global policy, and whether the saved one predates v3 or does not exist.
     /// Thread overrides saved before v3 are only upgraded while that is the case.
     pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
-        let bytes = match read(&self.context_policy_path, Self::MAX_CONTEXT_POLICY_BYTES) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok((ContextPolicy::default(), true));
-            }
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                return Err(StoreError::Corrupt(err.to_string()));
-            }
-            Err(err) => return Err(err.into()),
+        let local = self.local_context_policy()?;
+        let missing = local.is_none();
+        let (mut policy, legacy) = local.unwrap_or_else(|| (ContextPolicy::default(), true));
+        self.manage_context_flags(&mut policy, missing, false)?;
+        Ok((policy, legacy))
+    }
+
+    fn local_context_policy(&self) -> Result<Option<(ContextPolicy, bool)>, StoreError> {
+        let Some(bytes) = self.context_policy_bytes()? else {
+            return Ok(None);
         };
         let stored: StoredContextPolicy =
             parse_strict_record(&bytes, Self::MAX_CONTEXT_POLICY_BYTES)?;
@@ -176,7 +187,7 @@ impl ThreadStore {
         policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok((policy, legacy))
+        Ok(Some((policy, legacy)))
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
@@ -186,26 +197,41 @@ impl ThreadStore {
 
     pub fn set_context_policy_checked(
         &self,
-        mut policy: ContextPolicy,
+        policy: ContextPolicy,
         host_home: Option<&Path>,
         explicit_home: bool,
     ) -> Result<ContextPolicy, StoreError> {
+        self.commit_context_policy_checked(policy, host_home, explicit_home)
+            .map(|(saved, _)| saved)
+    }
+
+    /// Return both the effective policy and the exact local bytes for rollback.
+    pub(crate) fn commit_context_policy_checked(
+        &self,
+        mut policy: ContextPolicy,
+        host_home: Option<&Path>,
+        explicit_home: bool,
+    ) -> Result<(ContextPolicy, Vec<u8>), StoreError> {
+        self.manage_context_flags(&mut policy, false, true)?;
         crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
-        let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };
-        let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
-        if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
-            return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
-        }
         let _guard = self.thread_lock()?;
+        let (local, legacy) = match self.local_context_policy() {
+            Ok(Some(saved)) => saved,
+            Err(err) if policy.managed_auto_clear.is_some() || policy.managed_auto_restore.is_some() => {
+                return Err(err);
+            }
+            _ => (ContextPolicy::default(), true),
+        };
+        let bytes = Self::encoded_context_policy(&policy, &local)?;
         // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
         // a failure leaves the previous policy in place and the upgrade runs again next time.
-        if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
-            self.persist_legacy_override_migrations(&envelope.context_policy)?;
+        if legacy {
+            self.persist_legacy_override_migrations(&policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
-        Ok(envelope.context_policy)
+        Ok((policy, bytes))
     }
 
     pub fn threads_dir(&self) -> &Path {
@@ -521,6 +547,8 @@ impl ThreadStore {
             self.initialize_log(&record)?;
         }
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -583,6 +611,8 @@ impl ThreadStore {
         };
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
+        crate::trace_history::TraceHistory::shared(self.state_dir())
+            .clear_deleted_thread(&record.id);
         Ok(record)
     }
 
@@ -732,6 +762,10 @@ impl ThreadStore {
         if crate::storage::regular_exists_no_follow(&deleting)? {
             self.forget_log(id);
             self.remove_native_bookmarks(id)?;
+            // Before the marker goes, so a failed cleanup is retried.
+            crate::trace_history::TraceHistory::shared(self.state_dir())
+                .delete_thread(id)
+                .map_err(|e| StoreError::Io(io::Error::other(e.to_string())))?;
             for path in [
                 self.messages_path(id),
                 self.clear_events_path(id)?,

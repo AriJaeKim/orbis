@@ -1,5 +1,6 @@
 //! Read T3's v2 projections. Writes go through the installed T3 client or its local MCP API.
 use crate::harness_api::redact_secrets_only;
+use crate::t3_pending::{Interaction, interaction};
 use crate::{
     http::{Head, Response, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -13,6 +14,7 @@ use std::{path::Path, time::Duration};
 
 pub(crate) mod cache;
 mod cli;
+pub(crate) mod context;
 use cli::{client, run};
 pub(crate) mod history;
 mod journal;
@@ -30,11 +32,11 @@ pub(crate) use project::project_export;
 mod stuck_turn_watchdog;
 pub(crate) use stuck_turn_watchdog::StuckTurnWatchdog;
 pub(crate) mod transfer;
+pub(crate) mod ws;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 const MAX_TITLE_CHARS: i64 = 160;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const PAGE: usize = 100;
 const RECENT_OUTPUTS_PER_THREAD: i64 = 6;
 const OUTPUT_PREVIEW_CHARS: i64 = 1200;
@@ -46,6 +48,41 @@ const RUNTIME_BYTES: usize = 8192;
 pub(crate) const ACTIVE: &str = " FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL";
 
+/// Minimum accepted integer epoch-millisecond timestamp (`1e11` ms, ~1973-03-03).
+/// Rejects smaller integers (such as Unix seconds) fail-closed so seconds are
+/// never misread as milliseconds.
+const MIN_EPOCH_MS: i64 = 100_000_000_000;
+
+fn parse_json_timestamp_ms(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return epoch_ms(n);
+    }
+    parse_str_timestamp_ms(val.as_str()?.trim())
+}
+
+fn parse_sql_timestamp_ms(val: &rusqlite::types::Value) -> Option<i64> {
+    use rusqlite::types::Value as SqlValue;
+    match val {
+        SqlValue::Integer(n) => epoch_ms(*n),
+        SqlValue::Text(s) => parse_str_timestamp_ms(s.trim()),
+        _ => None,
+    }
+}
+
+fn parse_str_timestamp_ms(raw: &str) -> Option<i64> {
+    if raw.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|| raw.parse::<i64>().ok().and_then(epoch_ms))
+}
+
+fn epoch_ms(n: i64) -> Option<i64> {
+    (n >= MIN_EPOCH_MS).then_some(n)
+}
+
 pub(crate) fn valid(id: &str) -> bool {
     id.len() <= MAX_ID_BYTES
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
@@ -55,10 +92,22 @@ pub(crate) fn valid(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b":_-.".contains(&c))
 }
-pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
-    let db =
+mod connection {
+    use super::*;
+
+    /// No open transaction, so waiting between queries never holds back T3's WAL.
+    pub(super) fn open(dir: &Path) -> rusqlite::Result<Connection> {
+        let db =
         Connection::open_with_flags(dir.join("statev2.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        db.busy_timeout(crate::sqlite_pool::MIN_BUSY_TIMEOUT)?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        Ok(db)
+    }
+}
+/// One snapshot for several queries. T3 cannot reset its WAL until it is dropped, so
+/// drop it before any other work.
+pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
+    let db = connection::open(dir)?;
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
@@ -192,17 +241,15 @@ fn list_page(db: &Connection, page: &history::ListPage) -> rusqlite::Result<Valu
         "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
          WHERE rowid=?1",
     )?;
-    let mut binding_stmt = db.prepare(
-        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
-    )?;
+    let ids: Vec<_> = threads.iter().filter_map(|t| t["id"].as_str()).collect();
+    let bindings = binding::page_bindings(db, &ids)?;
     for thread in &mut threads {
         crate::host_label::stamp(thread);
         if let Some(id) = thread["id"].as_str()
-            && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
-            && let Some((provider, model)) = binding::binding(&raw)
+            && let Some(Some((provider, model))) = bindings.get(id)
         {
-            thread["provider"] = Value::String(provider);
-            thread["model"] = Value::String(model);
+            thread["provider"] = Value::String(provider.clone());
+            thread["model"] = Value::String(model.clone());
         }
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);
@@ -268,8 +315,9 @@ pub(crate) struct Delivery<'a> {
     mode: DeliveryMode,
     request_id: Option<&'a str>,
     retry_only: bool,
-    waiting: bool,
     recheck: Option<&'a dyn Fn(bool) -> bool>,
+    /// Set before a send falls back to `t3 thread send`, so `recheck` applies that path's rule.
+    via_cli: Option<&'a std::cell::Cell<bool>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -314,12 +362,13 @@ pub(crate) fn respond(
         return error(503, "t3_state_unavailable");
     };
     if head.method != "POST" {
-        return cache::read(dir, target.cache_key(head.query), || match active_db(dir, id) {
+        let snapshot = || active_db(open(dir), id);
+        return cache::read(dir, target.cache_key(head.query), || match snapshot() {
             Ok(db) => request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable")),
             Err(response) => response,
         });
     }
-    let db = match active_db(dir, id) {
+    let db = match active_db(connection::open(dir), id) {
         Ok(db) => db,
         Err(response) => return response,
     };
@@ -344,17 +393,6 @@ pub(crate) fn respond(
     {
         return error(400, "invalid_request_id");
     }
-    // Preserve the installed CLI's question-answer behavior. A plain
-    // t3_thread_send must not be mistaken for an answer to a pending question.
-    // A newer queued turn does not supersede an active question. Never guess
-    // whether the user's reply should answer a question after a failed read.
-    let waiting = match id {
-        Some(thread) => match active_question(&db, thread) {
-            Ok(waiting) => waiting,
-            Err(_) => return error(503, "t3_state_unavailable"),
-        },
-        None => false,
-    };
     let mode = push.mode.unwrap_or_default();
     let address = id.map(|v| format!("t3:{v}")).or_else(|| push.thread_id.clone());
     if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
@@ -423,19 +461,27 @@ pub(crate) fn respond(
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
     }
-    let eligible = || {
-        !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
-            (waiting || open(dir)
-                .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
-                && state.is_none_or(|root| sendable(root, thread))
-        })
-    };
+    // Only a confirmed owner may answer a T3 question. T3 holds a queued message until the
+    // waiting turn ends. Any other message could be taken as the answer. `t3 thread send` has no
+    // queue-only option and answers an open question, so it never runs while one is open.
+    let refused = std::cell::Cell::new(None);
+    let via_cli = std::cell::Cell::new(false);
+    let eligible = || id.is_none_or(|thread| {
+        refused.set(match connection::open(dir).and_then(|db| interaction(&db, thread)) {
+            Ok(Interaction::None) => None,
+            Ok(Interaction::Live) if mode == DeliveryMode::Queue && !via_cli.get() => None,
+            Ok(_) => Some((409, "t3_interaction_required")),
+            Err(_) => Some((503, "t3_state_unavailable")),
+        });
+        refused.get().is_none() && state.is_none_or(|root| sendable(root, thread))
+    });
     let recheck = |persist| {
+        refused.set(None);
         !state.is_some_and(crate::estop::active) && eligible() && allowed(persist)
     };
     let options = Delivery {
-        port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
-        recheck: Some(&recheck),
+        port: service.port, mode, request_id, retry_only: push.retry_only,
+        recheck: Some(&recheck), via_cli: Some(&via_cli),
     };
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
@@ -457,12 +503,16 @@ pub(crate) fn respond(
     });
     // T3's own commit already invalidates later reads. Also cover a lost reply.
     cache::forget(dir);
-    response
+    match refused.get() {
+        // The claim was released before anything was sent, so name the specific reason.
+        Some((status, code)) if response.status == 409 => error(status, code),
+        _ => response,
+    }
 }
 
-fn active_db(dir: &Path, id: Option<&str>) -> Result<Connection, Response> {
+fn active_db(db: rusqlite::Result<Connection>, id: Option<&str>) -> Result<Connection, Response> {
     let unavailable = || error(503, "t3_state_unavailable");
-    let db = open(dir).map_err(|_| unavailable())?;
+    let db = db.map_err(|_| unavailable())?;
     if let Some(id) = id
         && !db
             .prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
@@ -475,12 +525,12 @@ fn active_db(dir: &Path, id: Option<&str>) -> Result<Connection, Response> {
 }
 
 // Re-read local ownership and drain state at each transport boundary.
-fn sendable(root: &Path, id: &str) -> bool {
+pub(crate) fn sendable(root: &Path, id: &str) -> bool {
     crate::http::t3_thread_available(root, id)
         && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
 }
 
-fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+pub(crate) fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
          WHERE thread_id=?1 AND completed_at IS NULL AND status='waiting')",
@@ -494,7 +544,7 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 }
 
 /// Identifies one run of the local T3 server on this port. A restart rewrites the file.
-fn runtime_digest(dir: &Path, port: u16) -> Option<blake3::Hash> {
+pub(crate) fn runtime_digest(dir: &Path, port: u16) -> Option<blake3::Hash> {
     let bytes = VerifiedDir::strict(dir).ok()?.bounded_read("server-runtime.json", RUNTIME_BYTES).ok()?;
     let runtime: Value = serde_json::from_slice(&bytes).ok()?;
     (runtime["port"] == port && runtime["origin"] == format!("http://127.0.0.1:{port}"))
@@ -518,29 +568,22 @@ fn deliver_with<C>(
     prepare: impl FnOnce() -> Result<C, DeliveryError>,
     cli: impl FnOnce(C, Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
 ) -> Result<Value, DeliveryError> {
-    if options.waiting && options.mode == DeliveryMode::Steer {
-        return Err(DeliveryError::NotSendable);
-    }
-    if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
-        let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
-        match send(message) {
-            Ok(receipt) => return Ok(receipt),
-            // A structured runtime refusal precedes submission. Never downgrade
-            // steer, answer a pending question for Queue, or retry an ambiguous call.
-            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer && !options.waiting => {}
-            // A legacy sender has no retry identity. Use the previous queue-only
-            // path only if no tool call could have been sent. Never retry a send.
+    if verb == "send" {
+        match send(std::str::from_utf8(&input).map_err(std::io::Error::other)?) {
+            // T3's MCP tool refuses full-access threads before it submits anything, but its
+            // command line can queue for them. Never downgrade a steer or retry an unclear send.
+            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer => {}
+            // A sender with no request ID cannot retry later. No tool call was sent.
             Err(DeliveryError::Unavailable)
                 if options.mode == DeliveryMode::Auto && options.request_id.is_none() => {}
-            Err(failure) => return Err(failure),
+            result => return result,
         }
+        if let Some(flag) = options.via_cli { flag.set(true); }
     }
     if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
     let cmd = prepare()?;
     let stdout = cli(cmd, input)?;
-    if verb == "send" {
-        return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
-    }
+    if verb == "send" { return mcp::cli_receipt(&stdout, target).ok_or(DeliveryError::Unconfirmed); }
     let data: Value = fw_core::json::parse_strict(&stdout, fw_core::json::Limits { max_bytes: MAX_BODY, max_depth: 16 }).map_err(|_| DeliveryError::Unconfirmed)?;
     let created = started_thread(&data, target)?;
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))

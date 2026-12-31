@@ -8,7 +8,7 @@ import { imageGroups, threadImages } from '../src/api/threadImages';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from '../src/screens/threadPreviews';
 import { formatMemory, formatPercent, formatReset } from '../src/api/formatters';
 import { approvalDraft, editDraft } from '../src/screens/consoleDrafts';
-import { createConnectionStore } from '../src/storage/connectionStore';
+import { createLegacyConnectionStore } from '../src/storage/legacyConnection';
 
 const tailnetOrigin = 'https://' + 'orbis.synthetic.ts.net';
 const connection: Connection = {
@@ -507,7 +507,7 @@ test('timeout aborts transport even when a response body never finishes', async 
 
 test('secure connection record saves, loads, rejects invalid data, and clears atomically', async () => {
   const values = new Map<string, string>();
-  const store = createConnectionStore({
+  const store = createLegacyConnectionStore({
     getItemAsync: async key => values.get(key) ?? null,
     setItemAsync: async (key, value) => { values.set(key, value); },
     deleteItemAsync: async key => { values.delete(key); },
@@ -529,7 +529,7 @@ test('secure connection store forwards device-only keychain options and app conf
   const seen: Array<{ op: string; key: string; options: unknown }> = [];
   const values = new Map<string, string>();
   const opts = { keychainAccessible: 5 };
-  const store = createConnectionStore({
+  const store = createLegacyConnectionStore({
     getItemAsync: async (key, options) => { seen.push({ op: 'get', key, options }); return values.get(key) ?? null; },
     setItemAsync: async (key, value, options) => { seen.push({ op: 'set', key, options }); values.set(key, value); },
     deleteItemAsync: async (key, options) => { seen.push({ op: 'del', key, options }); values.delete(key); },
@@ -566,7 +566,7 @@ test('secure connection store migrates legacy v1 key to v2 with options and clea
   const values = new Map<string, string>([['orbis.connection.v1', JSON.stringify(connection)]]);
   const ops: Array<{ op: string; key: string; options: unknown }> = [];
   const opts = { keychainAccessible: 5 };
-  const store = createConnectionStore({
+  const store = createLegacyConnectionStore({
     getItemAsync: async (key, options) => { ops.push({ op: 'get', key, options }); return values.get(key) ?? null; },
     setItemAsync: async (key, value, options) => { ops.push({ op: 'set', key, options }); values.set(key, value); },
     deleteItemAsync: async (key, options) => { ops.push({ op: 'del', key, options }); values.delete(key); },

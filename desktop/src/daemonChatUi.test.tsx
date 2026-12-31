@@ -197,7 +197,7 @@ describe("prompterShell daemon helpers", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
     fireEvent.click(await screen.findByText(thread.title));
-    expect(await screen.findByText("Loaded history 48")).toBeTruthy();
+    expect(await screen.findByText("Loaded history 48", {}, { timeout: 4000 })).toBeTruthy();
     await waitFor(() => expect(resolvePoll).toBeTypeOf("function"));
     resolvePoll({ frames: [{ id: "evt-gap-ui", event: "message", data: JSON.stringify({ type: "thread_message_delta", thread_id: thread.id, message_id: "m-48", delta: "", done: true }) }], last_event_id: "evt-gap-ui", eof: false });
     expect(await screen.findByRole("button", { name: "Refresh thread history" })).toBeTruthy();
@@ -554,7 +554,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     });
     render(<App />);
     await waitFor(() => expect(pages).toEqual([host.id]));
-    fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
     expect(await screen.findByText("Latest text")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     expect(await screen.findByText("Earlier text")).toBeTruthy();
@@ -985,7 +985,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(await screen.findByText("Current page")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(rejectOlder).toBeTypeOf("function"));
-    fireEvent.click(screen.getByText("Error Race Thread"));
+    fireEvent.click(screen.getByText("Error Race Thread", { selector: ".threads-row-title" }));
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
     rejectOlder(new Error("cursor_expired"));
     await waitFor(() => expect(screen.getByRole("button", { name: "Load older messages" })).toBeTruthy());
@@ -1109,7 +1109,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     expect(await screen.findByText(queued)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Back$/ }));
     expect(screen.queryByRole("textbox", { name: "Prompt" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Prompter/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     expect(await screen.findByText(queued)).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Prompt" })).toBeTruthy();
     fireEvent.click(screen.getByText(other.title));

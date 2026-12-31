@@ -167,6 +167,22 @@ impl ThreadStore {
         Ok(page)
     }
 
+    /// Resolve the clear boundary before trimming when it predates this page.
+    pub(crate) fn peer_history(&self, id: &str, max_bytes: usize, max_rows: usize)
+        -> Result<ThreadTailPage, StoreError>
+    {
+        let mut page = self.read_tail_page(id, max_bytes, max_rows, None)?;
+        if !page.thread.clear_events.is_empty() {
+            if page.has_more && !page.thread.post_clear_messages().1 {
+                let mut full = self.get_thread(id)?;
+                full.messages = full.post_clear_messages().0.to_vec();
+                return Self::slice_messages_tail_page(full, max_bytes, max_rows, None, 0);
+            }
+            page.thread.messages = page.thread.post_clear_messages().0.to_vec();
+        }
+        Ok(page)
+    }
+
     fn read_tail_page(
         &self,
         id: &str,

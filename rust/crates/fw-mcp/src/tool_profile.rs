@@ -179,7 +179,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fw-mcp-profile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let listed = |profile: ToolProfile| {
-            let mut config = ServerConfig::new(dir.clone());
+            let mut config = ServerConfig::eager(dir.clone());
             config.tool_profile = profile;
             let mut server = McpServer::new(config);
             let frame = server

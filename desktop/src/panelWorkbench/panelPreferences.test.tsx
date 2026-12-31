@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
 import { writeView } from "../viewCache";
@@ -25,7 +25,7 @@ afterEach(() => {
   writeView(loadGuardrails, null);
 });
 
-const skill = { id: "skill-a", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
+const skill = { id: "skill-a", trustTier: "untrusted_external", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
 const skillsReply = { schema_version: 1, ok: true, configured: true, skills: [skill] };
 const airGap = { name: "Offline Air-Gap Mode" };
 
@@ -75,7 +75,11 @@ describe("Agent brain skill settings", () => {
     expect(apply.disabled).toBe(true);
   });
 
-  it.each([null, { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] }])("blocks apply after an unavailable or unsafe read", async (reply) => {
+  it.each([
+    null,
+    { ...skillsReply, skills: [{ ...skill, trustTier: "other" }] },
+    { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] },
+  ])("blocks apply after an unavailable or unsafe read", async (reply) => {
     const fetch = vi.spyOn(globalThis, "fetch");
     if (reply) fetch.mockResolvedValueOnce(Response.json(reply));
     else fetch.mockRejectedValueOnce(new Error("offline"));
@@ -149,6 +153,27 @@ const baseEngine = {
 };
 
 describe("P1-1: LiveFeed cached-to-live hydration and Refresh reset", () => {
+  it.each(["success", "failure"])("keeps the newer cached reading after an unmounted request's late %s", async (outcome) => {
+    let finishOld!: () => void;
+    const load = vi.fn<() => Promise<string>>()
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishOld = () => outcome === "success" ? resolve("old reading") : reject(new Error("offline"));
+      }))
+      .mockResolvedValueOnce("new reading")
+      .mockImplementation(() => new Promise(() => {}));
+    const feed = <LiveFeed source="Test" load={load} render={(data) => <p>{data}</p>} />;
+
+    render(feed).unmount();
+    const current = render(feed);
+    await screen.findByText("new reading");
+    await act(async () => finishOld());
+    current.unmount();
+
+    render(feed);
+    expect(screen.getByTestId("live-feed").dataset.feedState).toBe("cached");
+    expect(screen.getByText("new reading")).toBeTruthy();
+  });
+
   it("hydrates Editor from cached Setting to fresh live Setting so saving avoids CAS conflicts", async () => {
     let serverEngine = { ...baseEngine, disk_free_gb: 25 };
     const patches: Record<string, unknown>[] = [];

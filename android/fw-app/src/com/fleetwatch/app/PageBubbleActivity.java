@@ -1,8 +1,10 @@
 package com.fleetwatch.app;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -11,23 +13,29 @@ import android.webkit.WebViewClient;
 import java.io.ByteArrayInputStream;
 import java.util.Collections;
 
-public final class PageBubbleActivity extends Activity {
-    private WebView view;
+public final class PageBubbleActivity extends Activity implements SharedPreferences.OnSharedPreferenceChangeListener {
+    // shouldInterceptRequest also checks ownership from a WebView worker thread.
+    private volatile WebView view;
+    private SharedPreferences prefs;
+    private String server;
+    private String threadId;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         BubblePage page = BubblePage.find(getIntent().getStringExtra(PageBubbles.EXTRA_PAGE));
-        String threadId = getIntent().getStringExtra(MessageBubbles.EXTRA_THREAD_ID);
-        String server = MainActivity.savedUrl(this);
+        threadId = getIntent().getStringExtra(MessageBubbles.EXTRA_THREAD_ID);
+        server = MainActivity.savedUrl(this);
+        prefs = getSharedPreferences("fw_app_prefs", MODE_PRIVATE);
         String entry = BubblePage.entryUrl(server);
         if (page == null || entry == null || !transportAllowed(entry)
                 || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R
                 || !BubbleMessage.validTarget(page, entry, threadId, getIntent().getIdentifier())
-                || (threadId != null && !MainActivity.messageBubblesEnabled(this))) {
+                || !isCurrent()) {
             finish();
             return;
         }
+        prefs.registerOnSharedPreferenceChangeListener(this);
         setTitle(page.title);
         view = new WebView(this);
         WebSettings settings = view.getSettings();
@@ -43,9 +51,19 @@ public final class PageBubbleActivity extends Activity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         view.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView web, RenderProcessGoneDetail detail) {
+                if (web == view) {
+                    view = null;
+                    WebViewLifecycle.rendererGone(web);
+                    finish();
+                }
+                return true;
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView web, WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                return !BubblePage.isDocument(server, url) || !transportAllowed(url);
+                return web != view || !isCurrent() || !BubblePage.isDocument(server, url) || !transportAllowed(url);
             }
 
             @Override
@@ -55,14 +73,15 @@ public final class PageBubbleActivity extends Activity {
                         ? BubblePage.isDocument(server, url)
                         : (ApkUpdateVerifier.isSameOrigin(server, url)
                                 || BubblePage.isAllowedSubresource(server, url));
-                if (allowed && transportAllowed(url)) return null;
+                if (web == view && allowed && isCurrent() && transportAllowed(url)) return null;
                 return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", Collections.emptyMap(),
                         new ByteArrayInputStream(new byte[0]));
             }
 
             @Override
             public void onPageStarted(WebView web, String url, android.graphics.Bitmap icon) {
-                if (!BubblePage.isDocument(server, url) || !transportAllowed(url)) {
+                if (web != view) return;
+                if (!isCurrent() || !BubblePage.isDocument(server, url) || !transportAllowed(url)) {
                     web.stopLoading();
                     finish();
                 }
@@ -70,14 +89,24 @@ public final class PageBubbleActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView web, String url) {
-                if (!isFinishing() && BubblePage.isDocument(server, url) && transportAllowed(url)
-                        && server.equals(MainActivity.savedUrl(PageBubbleActivity.this))) {
+                if (web == view && !isFinishing() && isCurrent()
+                        && BubblePage.isDocument(server, url) && transportAllowed(url)) {
                     BubbleWebView.attach(web, server, page, threadId);
                 }
             }
         });
         setContentView(view);
         view.loadUrl(entry);
+    }
+
+    private boolean isCurrent() {
+        return BubblePage.isCurrent(server, MainActivity.savedUrl(this), threadId,
+                prefs.getBoolean(PageBubbles.PREF_ENABLED, false), MainActivity.messageBubblesEnabled(this));
+    }
+
+    @Override
+    public void onSharedPreferenceChanged(SharedPreferences preferences, String key) {
+        if (!isCurrent()) finish();
     }
 
     private boolean transportAllowed(String url) {
@@ -87,6 +116,10 @@ public final class PageBubbleActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (view != null && (!isCurrent() || !transportAllowed(server))) {
+            finish();
+            return;
+        }
         if (view != null) view.onResume();
     }
 
@@ -98,6 +131,7 @@ public final class PageBubbleActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        prefs.unregisterOnSharedPreferenceChangeListener(this);
         WebViewLifecycle.destroy(view);
         view = null;
         super.onDestroy();

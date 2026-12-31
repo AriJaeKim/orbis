@@ -12,7 +12,8 @@ use super::{
         toml_command_line, toml_table_sets_permission_env,
     },
 };
-use crate::{runner::PermissionMode, storage};
+use crate::storage;
+use fw_contract::work::PermissionMode;
 use std::{
     ffi::OsString,
     fs,
@@ -161,7 +162,11 @@ fn project_root<'a>(cwd: &'a Path, user: &DocumentMut) -> &'a Path {
 /// The path written in one of Git's one-line link files.
 fn read_git_link(file: &Path, prefix: &str) -> Option<PathBuf> {
     let bytes = storage::read_bounded(fs::File::open(file).ok()?, MAX_GIT_FILE_BYTES).ok()?;
-    let path = std::str::from_utf8(&bytes).ok()?.trim().strip_prefix(prefix)?.trim();
+    let path = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim()
+        .strip_prefix(prefix)?
+        .trim();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 

@@ -4,7 +4,8 @@
 //! or `<skill_dir>/config.json` (`lesson_prompt_inject.enabled: true` or
 //! `workflow_rules.coach.lesson_match.enabled: true` with `mode != "off"`).
 //!
-//! Strictly read-only and fail-closed:
+//! Fail-closed `UserPromptSubmit` hook (Coach lesson store is strictly read-only;
+//! bounded per-session dedup state persists under `<skill_dir>/daemon/lesson-inject-dedup.json`):
 //! - Matches only live verified lessons (`state == "active"` or legacy `"approved"`).
 //! - Rejects symlinks, Windows reparse points, parent traversal, and oversized files via
 //!   [`crate::core_compat::storage::read_bytes_bounded`].
@@ -14,15 +15,23 @@
 //!   context and never blocks a prompt.
 #![forbid(unsafe_code)]
 
+mod dedup;
+mod replay;
+use replay::replay_events_to_live;
+pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
+
 use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
-use crate::core_compat::storage::{abspath, read_bytes_bounded, ReadState};
+use crate::core_compat::storage::{abspath, lock_sidecar, read_bytes_bounded, ReadState};
+use dedup::{durable_dedup_paths, global_dedup, load_durable_dedup, save_durable_dedup};
+use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// Hook module name accepted by `fw-hook-shim --module lesson_prompt_inject`.
 pub const MODULE_NAME: &str = "lesson_prompt_inject";
@@ -61,6 +70,10 @@ pub const KEYWORD_MIN_CHARS: usize = 3;
 pub const KEYWORD_CLAIM_WEIGHT: usize = 1;
 /// Keyword weight for words in a lesson's scope (`category`, `op`, `nodes`).
 pub const KEYWORD_SCOPE_WEIGHT: usize = 2;
+/// Default minimum milli-BM25 score required before injecting a matched lesson (`1.500`).
+pub const DEFAULT_MIN_SCORE_MILLI: usize = 1_500;
+/// Minimum effective corpus size for BM25 IDF so 1–3 lesson stores remain discriminative.
+const MIN_IDF_CORPUS_SIZE: usize = 4;
 /// Maximum stdin payload bytes read from the host harness.
 pub const MAX_STDIN_BYTES: usize = 1 << 20;
 /// Maximum hooks-config / config.json file size accepted.
@@ -131,6 +144,7 @@ pub struct LessonInjectConfig {
     pub limit: usize,
     pub max_chars: usize,
     pub output_bytes: usize,
+    pub min_score_milli: usize,
 }
 
 impl Default for LessonInjectConfig {
@@ -142,6 +156,7 @@ impl Default for LessonInjectConfig {
             limit: DEFAULT_LIMIT,
             max_chars: DEFAULT_MAX_CHARS,
             output_bytes: DEFAULT_OUTPUT_BYTES,
+            min_score_milli: DEFAULT_MIN_SCORE_MILLI,
         }
     }
 }
@@ -395,6 +410,15 @@ pub fn parse_config_value(doc: &Value, cli_skill_dir: Option<&Path>) -> LessonIn
         {
             cfg.store_path = validate_safe_path(raw_store, cfg.skill_dir.as_deref());
         }
+        if let Some(ms) = opts.get("min_score_milli").and_then(Value::as_u64) {
+            if let Ok(v) = usize::try_from(ms) {
+                cfg.min_score_milli = v;
+            }
+        } else if let Some(ms_f) = opts.get("min_score").and_then(Value::as_f64) {
+            if ms_f.is_finite() && (0.0..=100.0).contains(&ms_f) {
+                cfg.min_score_milli = (ms_f * 1000.0).round() as usize;
+            }
+        }
     }
 
     cfg
@@ -443,13 +467,14 @@ pub fn load_config(config_path: Option<&Path>, skill_dir: Option<&Path>) -> Less
         .unwrap_or_default()
 }
 
-/// Extract deterministic, stopword-filtered lowercase keywords from `text`,
+/// Extract deterministic, stopword-filtered lowercase stemmed keywords from `text`,
 /// ordered by descending frequency with first-seen tie-break, capped at `KEYWORD_CAP`.
 pub fn extract_keywords(text: &str) -> Vec<String> {
-    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (pos, token) in tokenize(text).into_iter().enumerate() {
+        let stemmed = stem_english(&token).into_owned();
         counts
-            .entry(token)
+            .entry(stemmed)
             .and_modify(|(count, _)| *count += 1)
             .or_insert((1, pos));
     }
@@ -459,16 +484,10 @@ pub fn extract_keywords(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn lesson_keywords(lesson: &LiveLesson) -> HashMap<String, usize> {
-    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut order = 0usize;
-    for token in tokenize(&lesson.claim) {
-        counts
-            .entry(token)
-            .and_modify(|(count, _)| *count += KEYWORD_CLAIM_WEIGHT)
-            .or_insert((KEYWORD_CLAIM_WEIGHT, order));
-        order += 1;
-    }
+fn lesson_bm25_document(lesson: &LiveLesson) -> Bm25Document {
+    let body_terms = tokenize(&lesson.claim)
+        .into_iter()
+        .map(|t| stem_english(&t).into_owned());
     let mut scope_parts = Vec::with_capacity(2 + lesson.nodes.len());
     scope_parts.push(lesson.category.as_str());
     scope_parts.push(lesson.op.as_str());
@@ -476,22 +495,22 @@ fn lesson_keywords(lesson: &LiveLesson) -> HashMap<String, usize> {
         scope_parts.push(node.as_str());
     }
     let scope = scope_parts.join(" ");
-    for token in tokenize(&scope) {
-        counts
-            .entry(token)
-            .and_modify(|(count, _)| *count += KEYWORD_SCOPE_WEIGHT)
-            .or_insert((KEYWORD_SCOPE_WEIGHT, order));
-        order += 1;
-    }
-    top_keywords(counts, KEYWORD_CAP).into_iter().collect()
+    let boosted_terms = tokenize(&scope)
+        .into_iter()
+        .map(|t| stem_english(&t).into_owned());
+    Bm25Document::from_terms(body_terms, boosted_terms)
 }
 
-fn top_keywords(counts: HashMap<String, (usize, usize)>, cap: usize) -> Vec<(String, usize)> {
+fn top_keywords(counts: BTreeMap<String, (usize, usize)>, cap: usize) -> Vec<(String, usize)> {
     let mut items: Vec<(String, usize, usize)> = counts
         .into_iter()
         .map(|(word, (weight, first_pos))| (word, weight, first_pos))
         .collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    items.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     items
         .into_iter()
         .take(cap)
@@ -530,8 +549,30 @@ fn push_if_keyword(out: &mut Vec<String>, token: String) {
     out.push(token);
 }
 
-/// Match `prompt` against `lessons`, returning up to `limit` best-scoring matches.
+/// Match `prompt` against `lessons` using shared `fw_core::bm25`, default min-score threshold,
+/// and keyword coverage gating, returning up to `limit` best-scoring matches.
 pub fn match_lessons(prompt: &str, lessons: &[LiveLesson], limit: usize) -> Vec<MatchedLesson> {
+    match_lessons_with_threshold(prompt, lessons, limit, DEFAULT_MIN_SCORE_MILLI)
+}
+
+/// Match `prompt` against `lessons` with an explicit milli-BM25 score threshold.
+pub fn match_lessons_with_threshold(
+    prompt: &str,
+    lessons: &[LiveLesson],
+    limit: usize,
+    min_score_milli: usize,
+) -> Vec<MatchedLesson> {
+    match_lessons_filtered(prompt, lessons, limit, min_score_milli, None)
+}
+
+/// Match `prompt` against `lessons`, filtering out `exclude_ids` BEFORE applying top-N `limit`.
+pub fn match_lessons_filtered(
+    prompt: &str,
+    lessons: &[LiveLesson],
+    limit: usize,
+    min_score_milli: usize,
+    exclude_ids: Option<&BTreeSet<String>>,
+) -> Vec<MatchedLesson> {
     if limit == 0 || lessons.is_empty() {
         return Vec::new();
     }
@@ -541,25 +582,33 @@ pub fn match_lessons(prompt: &str, lessons: &[LiveLesson], limit: usize) -> Vec<
         return Vec::new();
     }
 
-    let mut ranked: Vec<MatchedLesson> = Vec::new();
-    for lesson in lessons {
-        let kw = lesson_keywords(lesson);
-        let mut score = 0usize;
-        let mut matched_keywords = Vec::new();
-        for word in &prompt_words {
-            if let Some(&weight) = kw.get(word) {
-                score = score.saturating_add(weight);
-                matched_keywords.push(word.clone());
+    let docs: Vec<Bm25Document> = lessons.iter().map(lesson_bm25_document).collect();
+    let index = Bm25Index::with_min_idf_corpus_size(docs, MIN_IDF_CORPUS_SIZE);
+    let hits = index.score_terms(
+        &prompt_words,
+        KEYWORD_CLAIM_WEIGHT as f64,
+        KEYWORD_SCOPE_WEIGHT as f64,
+    );
+
+    let mut ranked: Vec<MatchedLesson> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let lesson = &lessons[hit.doc_index];
+            if exclude_ids.is_some_and(|seen| seen.contains(&lesson.id)) {
+                return None;
             }
-        }
-        if score > 0 {
-            ranked.push(MatchedLesson {
+            let score = (hit.score * 1000.0).round() as usize;
+            // Require minimum BM25 score and either >= 2 matched terms or an explicit scope match.
+            if score < min_score_milli || (hit.matched_terms.len() < 2 && !hit.matched_boosted) {
+                return None;
+            }
+            Some(MatchedLesson {
                 lesson: lesson.clone(),
                 score,
-                matched_keywords,
-            });
-        }
-    }
+                matched_keywords: hit.matched_terms,
+            })
+        })
+        .collect();
 
     ranked.sort_by(|a, b| {
         b.score
@@ -575,6 +624,26 @@ pub fn match_lessons(prompt: &str, lessons: &[LiveLesson], limit: usize) -> Vec<
 /// Whole lesson lines only; if the very first lesson line exceeds `max_chars`, its claim is
 /// truncated with `...`. Returns `None` when no lesson fits.
 pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Option<String> {
+    render_injection_block_with_ids(matches, max_chars).map(|(block, _)| block)
+}
+
+fn lesson_prefix(m: &MatchedLesson) -> String {
+    let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
+    let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
+    let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
+    format!("- {id} ({category}/{op}): ")
+}
+
+/// The lesson as rendered when no budget cuts it.
+fn lesson_line(m: &MatchedLesson) -> String {
+    let claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
+    format!("{}{claim}", lesson_prefix(m))
+}
+
+fn render_injection_block_with_ids(
+    matches: &[MatchedLesson],
+    max_chars: usize,
+) -> Option<(String, Vec<String>)> {
     if matches.is_empty() {
         return None;
     }
@@ -584,18 +653,16 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         return None;
     }
     let mut lines = vec![head];
+    let mut emitted_ids = Vec::new();
     let mut used = head_chars;
-    let mut kept = 0usize;
 
     for m in matches {
         let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
-        let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
-        let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
         let mut claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
         if id.is_empty() || claim.is_empty() {
             continue;
         }
-        let prefix = format!("- {id} ({category}/{op}): ");
+        let prefix = lesson_prefix(m);
         let prefix_chars = prefix.chars().count();
         let line_overhead = 1usize.saturating_add(prefix_chars);
         if used.saturating_add(line_overhead) >= max_chars {
@@ -604,7 +671,7 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         let room = max_chars - used - line_overhead;
         let claim_chars = claim.chars().count();
         if claim_chars > room {
-            if kept > 0 || room <= SUMMARY_CUT.len() {
+            if !emitted_ids.is_empty() || room <= SUMMARY_CUT.len() {
                 break;
             }
             let mut cut: String = claim.chars().take(room - SUMMARY_CUT.len()).collect();
@@ -618,21 +685,21 @@ pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Op
         let line_chars = line.chars().count();
         used = used.saturating_add(1).saturating_add(line_chars);
         lines.push(line);
-        kept += 1;
+        emitted_ids.push(m.lesson.id.clone());
     }
 
-    if kept == 0 {
+    if emitted_ids.is_empty() {
         None
     } else {
-        Some(lines.join("\n"))
+        Some((lines.join("\n"), emitted_ids))
     }
 }
 
-fn fit_injection_block(
+fn fit_injection_block_with_ids(
     matches: &[MatchedLesson],
     event: &Map<String, Value>,
     cfg: &LessonInjectConfig,
-) -> Option<String> {
+) -> Option<(String, Vec<String>, usize)> {
     let mut max_chars = cfg.max_chars.clamp(MIN_MAX_CHARS, MAX_CHARS_CEILING);
     if let Some(host_chars) = event
         .get(HOST_CHARS_KEY)
@@ -668,14 +735,15 @@ fn fit_injection_block(
 
     let serialized_len = |text: &str| to_python_json_compact(&Value::String(text.to_owned())).len();
 
-    let initial = render_injection_block(matches, max_chars)?;
-    if serialized_len(&initial) <= byte_budget {
-        return Some(initial);
+    let initial = render_injection_block_with_ids(matches, max_chars)?;
+    if serialized_len(&initial.0) <= byte_budget {
+        return Some((initial.0, initial.1, byte_budget));
     }
 
-    let mut best: Option<String> = None;
+    let mut best: Option<(String, Vec<String>)> = None;
     let mut low = 1usize;
     let mut high = initial
+        .0
         .chars()
         .count()
         .saturating_sub(1)
@@ -683,10 +751,10 @@ fn fit_injection_block(
 
     while low <= high {
         let mid = low + (high - low) / 2;
-        match render_injection_block(matches, mid) {
+        match render_injection_block_with_ids(matches, mid) {
             None => low = mid.saturating_add(1),
             Some(candidate) => {
-                if serialized_len(&candidate) > byte_budget {
+                if serialized_len(&candidate.0) > byte_budget {
                     if mid == 0 {
                         break;
                     }
@@ -699,7 +767,7 @@ fn fit_injection_block(
         }
     }
 
-    best
+    best.map(|(block, ids)| (block, ids, byte_budget))
 }
 
 /// Load live (`active` / `approved`) Coach lessons from `cfg` in read-only, fail-closed mode.
@@ -829,8 +897,8 @@ fn parse_json_live_lessons(bytes: &[u8]) -> Option<Vec<LiveLesson>> {
                     return Some(Vec::new());
                 }
             }
-            if let Some(events) = map.get("events").and_then(Value::as_array) {
-                return replay_events_to_live(events);
+            if let Some(events) = map.get("events") {
+                return replay_events_to_live(events.as_array()?);
             }
             let items = map.get("lessons")?.as_array()?;
             parse_lesson_array(items)
@@ -882,6 +950,17 @@ fn parse_lesson_array(items: &[Value]) -> Option<Vec<LiveLesson>> {
         if !LIVE_STATES.contains(&state) {
             continue;
         }
+        // Legacy approval is an L2 decision. An active snapshot must retain L3 evidence.
+        let mut tiers = ["tier", "level"].into_iter().filter_map(|k| obj.get(k));
+        let eligible = if state == "approved" {
+            tiers.all(|v| v == "L2" || v.is_null())
+        } else {
+            tiers.clone().next().is_some() && tiers.all(|v| v == "L3")
+                && ["proposer_pinned", "verifier_pinned"].iter().all(|k| obj.get(*k) == Some(&Value::Bool(true)))
+        };
+        if !eligible {
+            continue;
+        }
         let claim = sanitize_single_line(raw_claim, MAX_CLAIM_CHARS);
         if claim.is_empty() {
             continue;
@@ -911,155 +990,6 @@ fn parse_lesson_array(items: &[Value]) -> Option<Vec<LiveLesson>> {
             op,
             nodes,
         });
-    }
-    Some(out)
-}
-
-struct EventState {
-    id: String,
-    claim: String,
-    category: String,
-    op: String,
-    nodes: Vec<String>,
-    state: String,
-    events: u64,
-}
-
-fn replay_events_to_live(events: &[Value]) -> Option<Vec<LiveLesson>> {
-    let mut lessons: BTreeMap<String, EventState> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-
-    for row in events {
-        let obj = row.as_object()?;
-        let lid = validate_id(obj.get("lesson_id")?.as_str()?)?;
-        let seq = obj.get("seq")?.as_u64()?;
-        let kind = obj.get("kind")?.as_str()?;
-        let payload_val = match obj.get("payload") {
-            None | Some(Value::Null) => Value::Object(Map::new()),
-            Some(Value::String(s)) => {
-                parse_strict(s.as_bytes(), strict_limits(MAX_STORE_BYTES)).ok()?
-            }
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => return None,
-        };
-        let payload = payload_val.as_object()?;
-
-        let expected_seq = lessons.get(&lid).map_or(INITIAL_EVENT_SEQ, |l| l.events + 1);
-        if seq != expected_seq {
-            return None;
-        }
-
-        match kind {
-            "proposed" => {
-                if lessons.contains_key(&lid) {
-                    return None;
-                }
-                let claim = sanitize_single_line(payload.get("claim")?.as_str()?, MAX_CLAIM_CHARS);
-                let category = payload
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .map(|s| sanitize_single_line(s, MAX_CATEGORY_CHARS))
-                    .unwrap_or_default();
-                let op = payload
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .map(|s| sanitize_single_line(s, MAX_OP_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| DEFAULT_LESSON_OP.to_owned());
-                let nodes = parse_nodes(payload)?;
-                order.push(lid.clone());
-                lessons.insert(
-                    lid.clone(),
-                    EventState {
-                        id: lid,
-                        claim,
-                        category,
-                        op,
-                        nodes,
-                        state: "proposed".to_owned(),
-                        events: INITIAL_EVENT_SEQ,
-                    },
-                );
-            }
-            "verified" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "proposed" {
-                    return None;
-                }
-                l.state = "verified".to_owned();
-                l.events += 1;
-            }
-            "classified" | "shadow_would_activate" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "verified" {
-                    return None;
-                }
-                l.events += 1;
-            }
-            "l2_pending" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "verified" {
-                    return None;
-                }
-                l.state = "l2_pending".to_owned();
-                l.events += 1;
-            }
-            "approved" => {
-                let l = lessons.get_mut(&lid)?;
-                if l.state != "l2_pending" {
-                    return None;
-                }
-                l.state = "approved".to_owned();
-                l.events += 1;
-            }
-            "active" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "verified" | "approved") {
-                    return None;
-                }
-                l.state = "active".to_owned();
-                l.events += 1;
-            }
-            "rejected" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "proposed" | "verified" | "l2_pending") {
-                    return None;
-                }
-                l.state = "rejected".to_owned();
-                l.events += 1;
-            }
-            "retired" | "rolled_back" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "active" | "approved") {
-                    return None;
-                }
-                l.state = kind.to_owned();
-                l.events += 1;
-            }
-            "hit" => {
-                let l = lessons.get_mut(&lid)?;
-                if !matches!(l.state.as_str(), "active" | "approved") {
-                    return None;
-                }
-                l.events += 1;
-            }
-            _ => return None,
-        }
-    }
-
-    let mut out = Vec::new();
-    for lid in order {
-        if let Some(l) = lessons.remove(&lid) {
-            if LIVE_STATES.contains(&l.state.as_str()) && !l.claim.is_empty() {
-                out.push(LiveLesson {
-                    id: l.id,
-                    claim: l.claim,
-                    category: l.category,
-                    op: l.op,
-                    nodes: l.nodes,
-                });
-            }
-        }
     }
     Some(out)
 }
@@ -1140,11 +1070,13 @@ fn build_hook_envelope(additional_context: String) -> Value {
     })
 }
 
-/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
-///
-/// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
-/// missing/corrupt/redirected store, or no matching live lessons.
-pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
+/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, using `dedup` to guarantee
+/// zero duplicate lesson re-injections within the same `session_id`.
+pub fn evaluate_event_with_dedup(
+    event: &Value,
+    cfg: &LessonInjectConfig,
+    dedup: Option<&mut SessionDedup>,
+) -> Option<Value> {
     if !cfg.enabled {
         return None;
     }
@@ -1154,20 +1086,84 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
     }
     let prompt = extract_prompt(obj)?;
     let lessons = load_live_lessons(cfg)?;
-    let matches = match_lessons(&prompt, &lessons, cfg.limit.clamp(MIN_LIMIT, MAX_LIMIT));
-    let block = fit_injection_block(&matches, obj, cfg)?;
-    if block.is_empty() {
+    let session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let seen_ids = session_id.and_then(|sid| dedup.as_deref().and_then(|s| s.seen_set(sid)));
+    let matches = match_lessons_filtered(
+        &prompt,
+        &lessons,
+        cfg.limit.clamp(MIN_LIMIT, MAX_LIMIT),
+        cfg.min_score_milli,
+        seen_ids,
+    );
+    let (block, emitted_ids, budget) = fit_injection_block_with_ids(&matches, obj, cfg)?;
+    if block.is_empty() || emitted_ids.is_empty() {
         return None;
     }
     let mut envelope = build_hook_envelope(block);
-    let session_id = obj.get("session_id").and_then(Value::as_str);
     crate::output_spill::spill_hook_envelope_context(
         &mut envelope,
         session_id,
         MODULE_NAME,
         cfg.skill_dir.as_deref(),
     );
+    crate::output_spill::fit_context(&mut envelope, budget)?;
+    if let (Some(sid), Some(state)) = (session_id, dedup) {
+        let shown = dedup::represented(&envelope, &matches, emitted_ids);
+        // An empty session would take a slot from one with real history.
+        if !shown.is_empty() {
+            state.record(sid, shown);
+        }
+    }
     Some(envelope)
+}
+
+/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
+///
+/// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
+/// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`
+/// durably across one-shot CLI invocations when `skill_dir` is configured.
+pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
+    // Short-circuit before touching the filesystem or creating a sidecar lock.
+    if !cfg.enabled {
+        return None;
+    }
+    let obj = event.as_object()?;
+    if obj.get("hook_event_name").and_then(Value::as_str) != Some(HOOK_EVENT_USER_PROMPT_SUBMIT) {
+        return None;
+    }
+    let _prompt = extract_prompt(obj)?;
+    let session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if session_id.is_some() {
+        if let Some(skill_dir) = cfg.skill_dir.as_deref() {
+            if let Some((root, store_path, lock_path)) = durable_dedup_paths(skill_dir) {
+                if let Ok(_lock) = lock_sidecar(
+                    &lock_path,
+                    Duration::from_millis(250),
+                    Duration::from_millis(10),
+                ) {
+                    let mut durable = load_durable_dedup(&root, &store_path);
+                    let result = evaluate_event_with_dedup(event, cfg, Some(&mut durable));
+                    if result.is_some() {
+                        save_durable_dedup(&store_path, &mut durable);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+    let mut guard = global_dedup()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    evaluate_event_with_dedup(event, cfg, Some(&mut guard))
 }
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to
@@ -1184,14 +1180,13 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    if !raw.iter().any(|b| !b.is_ascii_whitespace()) {
-        return;
-    }
-    let Ok(event) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)) else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
         return;
     };
-    if let Some(envelope) = evaluate_event(&event, &cfg) {
-        let encoded = to_python_json_compact(&envelope);
+    let skill = cfg.skill_dir.as_deref();
+    let evaluate = || evaluate_event(&event, &cfg);
+    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
+        let encoded = to_python_json_compact(&wire.reply(envelope));
         let _ = stdout.write_all(encoded.as_bytes());
         let _ = stdout.write_all(b"\n");
         let _ = stdout.flush();
@@ -1207,14 +1202,19 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
 }
 
 #[cfg(test)]
+#[path = "lesson_prompt_inject/tests.rs"]
+mod dedup_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::dedup::{DEDUP_LOCK_FILE, DEDUP_STORE_FILE};
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(prefix: &str) -> PathBuf {
+    pub(super) fn temp_dir(prefix: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir();
         #[cfg(target_os = "macos")]
@@ -1223,6 +1223,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn sqlite_rejects_redirected_store_and_sidecars() {
+        let dir = temp_dir("lesson-sidecar");
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = dir.join(format!("lessons{suffix}.db"));
+            let target = dir.join("redirect");
+            fs::create_dir_all(&target).unwrap();
+            let doc = json!({"generation":"test", "events":[], "rubric_holds":[]});
+            if !suffix.is_empty() {
+                fw_core::coach_sqlite::append(&path, MAX_STORE_BYTES, &doc, |_| true).unwrap();
+                assert_eq!(load_live_lessons_from_path(&path, Some(&dir)).unwrap().len(), 0);
+            }
+            let link = path.with_file_name(format!("lessons{suffix}.db{suffix}"));
+            if link.exists() {
+                fs::remove_file(&link).unwrap();
+            }
+            create_dir_redirect(&link, &target);
+            assert!(load_live_lessons_from_path(&path, Some(&dir)).is_none());
+            remove_dir_redirect(&link);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn create_dir_redirect(link: &Path, target: &Path) {
@@ -1287,33 +1310,42 @@ mod tests {
 
         let event = json!({
             "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-no-write",
             "prompt": "Please run cargo clippy on the daemon crate"
         });
 
-        // Disabled config -> None.
         let disabled_cfg = LessonInjectConfig {
             enabled: false,
             skill_dir: Some(root.clone()),
             ..LessonInjectConfig::default()
         };
         assert!(evaluate_event(&event, &disabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
+        assert!(!daemon.join(DEDUP_STORE_FILE).exists());
 
-        // Enabled config, but only proposed/rejected lessons exist -> None.
         let enabled_cfg = LessonInjectConfig {
             enabled: true,
             skill_dir: Some(root.clone()),
             ..LessonInjectConfig::default()
         };
-        assert!(evaluate_event(&event, &enabled_cfg).is_none());
-
-        // Wrong hook event -> None.
         let wrong_event = json!({
             "hook_event_name": "PreToolUse",
+            "session_id": "sess-no-write",
             "prompt": "Please run cargo clippy on the daemon crate"
         });
         assert!(evaluate_event(&wrong_event, &enabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
 
-        // Corrupt JSON store -> None (fail closed).
+        let empty_prompt = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-no-write",
+            "prompt": "   "
+        });
+        assert!(evaluate_event(&empty_prompt, &enabled_cfg).is_none());
+        assert!(!daemon.join(DEDUP_LOCK_FILE).exists());
+
+        assert!(evaluate_event(&event, &enabled_cfg).is_none());
+
         fs::write(&store, b"{not json").unwrap();
         assert!(evaluate_event(&event, &enabled_cfg).is_none());
 
@@ -1326,6 +1358,7 @@ mod tests {
         let daemon = root.join(DAEMON_DIR);
         fs::create_dir_all(&daemon).unwrap();
         let store = daemon.join("coach-lessons.json");
+        let synthetic_secret = format!("{}{}", "sk-ant-", "secret1234567890abcdef");
         fs::write(
             &store,
             serde_json::to_vec(&json!({
@@ -1334,10 +1367,10 @@ mod tests {
                 "lessons": [
                     {
                         "id": "L000001",
-                        "claim": "Run cargo clippy and scrub sk-ant-secret1234567890abcdef from output",
+                        "claim": format!("Run cargo clippy and scrub {synthetic_secret} from output"),
                         "category": "engineering",
                         "op": "add_check_step",
-                        "state": "active",
+                        "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                         "nodes": ["clippy-gate"]
                     },
                     {
@@ -1377,9 +1410,8 @@ mod tests {
         assert!(ctx.contains("L000001"));
         assert!(!ctx.contains("L000002"));
         assert!(!ctx.contains("L000003"));
-        assert!(!ctx.contains("sk-ant-secret1234567890abcdef"));
+        assert!(!ctx.contains(&synthetic_secret));
 
-        // Tight host character cap truncates the first claim with `...`.
         let tight_event = json!({
             "hook_event_name": "UserPromptSubmit",
             "prompt": "Can you run cargo clippy for the engineering PR?",
@@ -1392,7 +1424,6 @@ mod tests {
         assert!(tight_ctx.chars().count() <= 145);
         assert!(tight_ctx.ends_with(SUMMARY_CUT));
 
-        // Impossibly small host byte cap returns None (fail closed).
         let tiny_bytes_event = json!({
             "hook_event_name": "UserPromptSubmit",
             "prompt": "Can you run cargo clippy for the engineering PR?",
@@ -1410,10 +1441,13 @@ mod tests {
         fs::create_dir_all(&daemon).unwrap();
         let store = daemon.join("coach-lessons.jsonl");
         let lines = [
-            json!({"id": 1, "lesson_id": "L000010", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Verify rollback sha before headless install", "category": "ops", "op": "annotate", "node_ids": ["install"]}}).to_string(),
-            json!({"id": 2, "lesson_id": "L000010", "seq": 2, "kind": "verified", "actor": "M", "payload": {}}).to_string(),
-            json!({"id": 3, "lesson_id": "L000010", "seq": 3, "kind": "active", "actor": "coach", "payload": {}}).to_string(),
-            json!({"id": 4, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
+            json!({"id": 1, "lesson_id": "L000010", "seq": 1, "kind": "proposed", "actor": "N",
+                "payload": {"pinned":true, "claim": "Verify rollback sha before headless install", "category": "ops", "op": "annotate", "node_ids": ["install"]}}).to_string(),
+            json!({"id": 2, "lesson_id": "L000010", "seq": 2, "kind": "verified", "actor": "M", "payload": {"pinned":true}}).to_string(),
+            json!({"id": 3, "lesson_id": "L000010", "seq": 3, "kind": "classified", "actor":"coach","payload":{"level":"L3"}}).to_string(),
+            json!({"id": 4, "lesson_id": "L000010", "seq": 4, "kind": "active", "actor": "coach", "payload": {}}).to_string(),
+            json!({"id": 5, "lesson_id": "L000011", "seq": 1, "kind": "proposed", "actor": "N",
+                "payload": {"claim": "Unverified headless install note", "category": "ops", "node_ids": ["install"]}}).to_string(),
         ];
         fs::write(&store, lines.join("\n")).unwrap();
 
@@ -1449,12 +1483,10 @@ mod tests {
         assert!(ctx.contains("L000010"));
         assert!(!ctx.contains("L000011"));
 
-        // Malformed stdin emits zero bytes.
         let mut bad_out = Vec::new();
         run_io(Some(&hooks_cfg), None, b"{bad".as_slice(), &mut bad_out);
         assert!(bad_out.is_empty());
 
-        // Parent traversal store_path is rejected fail-closed.
         let traversal_doc = json!({
             "enabled": true,
             "modules": {
@@ -1484,7 +1516,7 @@ mod tests {
                 "id": "L000099",
                 "claim": "Never follow redirected ancestor directories",
                 "category": "security",
-                "state": "active",
+                "state": "active", "tier":"L3", "proposer_pinned":true, "verifier_pinned":true,
                 "nodes": ["symlink-check"]
             }]
         }))
@@ -1502,11 +1534,9 @@ mod tests {
         .unwrap();
         fs::write(real_skill.join(SKILL_CONFIG_FILE), &enabled_cfg_bytes).unwrap();
 
-        // Create a directory symlink/junction pointing to `real_skill`.
         let link_skill = root.join("link_skill");
         create_dir_redirect(&link_skill, &real_skill);
 
-        // 1) Redirected `skill_dir` (or ancestor of `skill_dir`) fails closed for load_config and load_live_lessons.
         assert!(!load_config(None, Some(&link_skill)).enabled);
         let linked_cfg = LessonInjectConfig {
             enabled: true,
@@ -1515,7 +1545,6 @@ mod tests {
         };
         assert!(load_live_lessons(&linked_cfg).is_none());
 
-        // 2) Explicit `store_path` through an ancestor symlink/junction fails closed.
         let linked_store = link_skill.join(DAEMON_DIR).join("coach-lessons.json");
         assert!(load_live_lessons_from_path(&linked_store, None).is_none());
         let linked_store_cfg = LessonInjectConfig {
@@ -1525,11 +1554,9 @@ mod tests {
         };
         assert!(load_live_lessons(&linked_store_cfg).is_none());
 
-        // 3) Explicit `--config` through an ancestor symlink/junction fails closed.
         let linked_cfg_file = link_skill.join(SKILL_CONFIG_FILE);
         assert!(!load_config(Some(&linked_cfg_file), None).enabled);
 
-        // 4) Redirected `hooks-config.json` in real_skill fails closed and does NOT fall back to `config.json`.
         let dummy_target = root.join("dummy_target");
         fs::create_dir_all(&dummy_target).unwrap();
         let hooks_cfg_link = real_skill.join(HOOKS_CONFIG_FILE);
@@ -1537,7 +1564,6 @@ mod tests {
         assert!(!load_config(None, Some(&real_skill)).enabled);
         remove_dir_redirect(&hooks_cfg_link);
 
-        // Once the redirect is removed, real_skill loads cleanly.
         assert!(load_config(None, Some(&real_skill)).enabled);
 
         remove_dir_redirect(&link_skill);

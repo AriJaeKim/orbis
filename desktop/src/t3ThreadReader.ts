@@ -1,6 +1,7 @@
 import type { T3ThreadResponse } from "./generated/v1-threads";
 
-export type T3Message = Pick<T3ThreadResponse["messages"][number], "message_id" | "role" | "content" | "truncated">;
+export type T3Message = Pick<T3ThreadResponse["messages"][number], "message_id" | "role" | "content" | "truncated">
+  & Partial<Pick<T3ThreadResponse["messages"][number], "attachments" | "image_refs">>;
 export interface T3ThreadPage {
   messages: T3Message[];
   /** Pass this to load the page before `messages`. */
@@ -31,13 +32,21 @@ export function mergeTail(loaded: T3ThreadPage | undefined, tail: T3ThreadPage):
 /**
  * Shows one T3 thread at a time. A thread seen before appears at once and is then refreshed.
  * Selecting another thread cancels the read in progress, and a late answer is ignored.
+ * Each open transcript needs its own reader. `recent` only carries pages from one reader to the next:
+ * it is copied here and written after a read, so readers never change each other's state.
  */
 export class T3ThreadReader {
-  private readonly cache = new Map<string, T3ThreadPage>();
+  private readonly cache: Map<string, T3ThreadPage>;
   private request: AbortController | null = null;
   private selected: string | null = null;
 
-  constructor(private readonly fetchPage: FetchT3Page, private readonly limit = T3_THREAD_CACHE_LIMIT) {}
+  constructor(
+    private readonly fetchPage: FetchT3Page,
+    private readonly limit = T3_THREAD_CACHE_LIMIT,
+    private readonly recent?: Map<string, T3ThreadPage>,
+  ) {
+    this.cache = new Map(recent);
+  }
 
   open(id: string, show: (view: T3ThreadView) => void): Promise<void> {
     this.selected = id;
@@ -93,11 +102,13 @@ export class T3ThreadReader {
   }
 
   private remember(id: string, page: T3ThreadPage): void {
-    this.cache.delete(id);
-    this.cache.set(id, page);
-    if (this.cache.size > this.limit) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+    for (const pages of this.recent ? [this.cache, this.recent] : [this.cache]) {
+      pages.delete(id);
+      pages.set(id, page);
+      if (pages.size > this.limit) {
+        const oldest = pages.keys().next().value;
+        if (oldest !== undefined) pages.delete(oldest);
+      }
     }
   }
 }

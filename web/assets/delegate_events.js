@@ -9,7 +9,7 @@
   // Bursts (a batch spawn, a cancel cascade) collapse into one refresh.
   const COALESCE_MS = 250;
   // Every sequenced event moves the cursor, also those nothing here reacts to.
-  const CURSOR_ONLY = ["thread_message_delta",
+  const CURSOR_ONLY = ["thread_message_delta", "model_catalog_drift",
     "harness_prompt_started", "harness_prompt_finished"];
   const RETRY_MIN_MS = 5000;
   const RETRY_MAX_MS = 60000;
@@ -38,13 +38,29 @@
     }
   }
 
+  // The inspector and console read the same list. A newer successful publication
+  // supersedes older responses, even when a slow sibling request held one up.
+  let issued = 0, published = 0;
+  function beginListRead() {
+    const ticket = ++issued;
+    return () => {
+      if (ticket <= published) return false;
+      published = ticket;
+      return true;
+    };
+  }
+
   // onChange receives the changed delegates since the last flush, newest state per ID.
+  // onGap invalidates outstanding reads before the coalescing delay.
   // onResync re-reads canonical state after a gap and rejects when it could not.
   // onOpenRequests receives the references of all open approvals and secret prompts.
   function connect(options) {
     const EventSource = options.EventSource ?? root.EventSource;
     const setTimer = options.setTimeout ?? root.setTimeout;
     const clearTimer = options.clearTimeout ?? root.clearTimeout;
+    const random = options.random ?? Math.random;
+    // Full jitter, so many tabs do not reconnect in the same instant.
+    const jitter = (cap) => Math.round(random() * cap);
     if (typeof EventSource !== "function" || typeof options.onChange !== "function" || !options.url) return null;
     let source = null, flushTimer = null, retryTimer = null, retryMs = RETRY_MIN_MS, closed = false;
     let pending = new Map();
@@ -95,7 +111,7 @@
       if (closed) return;
       if (resyncAgain) return scheduleResync(COALESCE_MS);
       if (!done) {
-        scheduleResync(resyncMs);
+        scheduleResync(jitter(resyncMs));
         resyncMs = Math.min(resyncMs * 2, RETRY_MAX_MS);
         return;
       }
@@ -107,22 +123,31 @@
     // A reset arrives as two or three events and needs one resync.
     const onGap = () => {
       gap = true;
+      published = ++issued;
+      // Retire pre-gap reads immediately, even during the resync debounce.
+      try { options.onGap?.(); } catch (_) {}
       if (resyncing) resyncAgain = true;
       else scheduleResync(COALESCE_MS);
     };
     const open = () => {
       retryTimer = null;
       if (closed) return;
-      source = new EventSource(cursor.urlFor());
+      source = root.FW_MULTITAB_SSE_MUX?.connect({
+        url: options.url, urlFor: cursor.urlFor, EventSource,
+        BroadcastChannel: options.BroadcastChannel, locks: options.locks,
+        enabled: options.mux, snapshot: "open_requests", onJoin: onGap,
+      }) ?? new EventSource(cursor.urlFor());
       source.addEventListener(EVENT_NAME, onEvent);
       for (const name of CURSOR_ONLY) source.addEventListener(name, fresh);
-      source.addEventListener("local_reading_updated", message => {
+      const onReading = message => {
         if (!fresh(message)) return;
         const payload = parseObject(message.data);
         if (payload && typeof options.onLocalReading === "function") {
           try { options.onLocalReading(payload); } catch (_) {}
         }
-      });
+      };
+      source.addEventListener("local_reading_updated", onReading);
+      source.addEventListener("estop_changed", onReading);
       // An idle keepalive has no ID of its own, so the browser repeats the last one it
       // saw. After a reset that ID is stale. Only a sequenced payload names its cursor.
       source.addEventListener("heartbeat", message => {
@@ -168,14 +193,37 @@
         // failure, subscriber cap) needs a new connection, with backoff.
         if (closed || source.readyState !== EventSource.CLOSED) return;
         source.close();
-        retryTimer = setTimer(open, retryMs);
+        retryTimer = setTimer(open, jitter(retryMs));
         retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
       };
     };
+    // A tab that wakes or regains the network retries now, not after its backoff.
+    let suspended = false;
+    const suspend = () => {
+      if (!root.FW_MULTITAB_SSE_MUX) return;
+      suspended = true;
+      if (retryTimer != null) clearTimer(retryTimer);
+      retryTimer = null;
+      source?.close();
+    };
+    const wake = (event) => {
+      if (suspended && event?.type === "pageshow") {
+        suspended = false;
+        return open();
+      }
+      if (closed || retryTimer == null || root.document?.visibilityState === "hidden") return;
+      clearTimer(retryTimer);
+      open();
+    };
+    const wakeOn = [[root, "online"], [root, "pageshow"], [root.document, "visibilitychange"]];
+    root.addEventListener?.("pagehide", suspend);
+    for (const [target, name] of wakeOn) target?.addEventListener?.(name, wake);
     open();
     return {
       close() {
         closed = true;
+        root.removeEventListener?.("pagehide", suspend);
+        for (const [target, name] of wakeOn) target?.removeEventListener?.(name, wake);
         if (flushTimer != null) clearTimer(flushTimer);
         if (retryTimer != null) clearTimer(retryTimer);
         if (resyncTimer != null) clearTimer(resyncTimer);
@@ -184,5 +232,5 @@
     };
   }
 
-  root.fwDelegateEvents = { connect, parse, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
+  root.fwDelegateEvents = { connect, parse, beginListRead, EVENT_NAME, COALESCE_MS, RETRY_MIN_MS, RETRY_MAX_MS };
 })(globalThis);

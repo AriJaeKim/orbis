@@ -11,10 +11,10 @@
   --fw-set-radius-card: 16px;
   --fw-set-radius-row: 12px;
   --fw-set-radius-pill: 999px;
-  --fw-set-gap-section: 24px;
-  --fw-set-gap-card: 16px;
-  --fw-set-gap-row: 16px;
-  --fw-set-pad-card: 18px 20px;
+  --fw-set-gap-section: var(--fw-space-6);
+  --fw-set-gap-card: var(--fw-space-4);
+  --fw-set-gap-row: var(--fw-space-4);
+  --fw-set-pad-card: var(--fw-space-4);
   --fw-set-control-min: 36px;
 }
 
@@ -64,7 +64,7 @@
 }
 .fw-settings-advanced-toggle {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
-  padding: 14px 18px; border: 0; background: transparent; color: var(--text); font: inherit;
+  padding: var(--fw-space-3) var(--fw-space-4); border: 0; background: transparent; color: var(--text); font: inherit;
   text-align: left; cursor: pointer; min-width: 0;
 }
 .fw-settings-advanced-toggle:hover { background: var(--panel-2); }

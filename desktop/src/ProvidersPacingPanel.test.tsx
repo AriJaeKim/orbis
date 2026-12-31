@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }
 import type { LoadState } from "./App";
 import { OFFLINE } from "./api";
 import { DEMO_PROVIDERS_PACING, DEMO_REGISTRY, DEMO_SNAPSHOT } from "./demo";
-import { applyPacingLocal, PACING_MODES } from "./providersPacing";
+import { applyPacingLocal, changePacing, PACING_MODES } from "./providersPacing";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import type { MeterRow, ProvidersPacingView } from "./types";
 
@@ -133,9 +133,10 @@ describe("ProvidersPacing panel", () => {
     expect(none).toContain("Could not load provider registry.");
   });
 
-  it("shows a refused pacing change", () => {
-    const html = render(demo, { actionError: "That provider is not in the provider registry." });
-    expect(html).toContain("Pacing not changed.");
+  it("shows a refused pacing change", async () => {
+    const { actionError } = await changePacing(demo, "unknown", "hold", true);
+    const html = render(demo, { actionError });
+    expect(html).toContain("Pacing not changed. That provider is not in the provider registry.");
   });
 
   it("uses the demo snapshot meters type-compatibly", () => {

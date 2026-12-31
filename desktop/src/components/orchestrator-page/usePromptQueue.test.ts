@@ -54,6 +54,22 @@ it("waits for the local ID while another turn is busy, then holds dependents on 
   expect(sent()).toEqual(["parent", "correction", "last"]);
 });
 
+it("does not steer or restore a confirmed turn while history is still loading", async () => {
+  const { submit, parent, handler, identify, sent, result } = setup();
+  act(() => {
+    identify();
+    handler.mock.calls[0][0].onRecorded!();
+  });
+  submit("Next");
+  act(() => result.current.onDraftChange("Keep typing"));
+  expect(midTurn.steerThread).not.toHaveBeenCalled();
+  await act(async () => parent.resolve({ accepted: false, error: "History unavailable" }));
+  expect(sent()).toEqual(["parent", "Next"]);
+  expect(result.current.draft).toBe("Keep typing");
+  expect(result.current.failure).toBeUndefined();
+  expect(result.current.error).toBeUndefined();
+});
+
 it("does not steer without a recorded ID, even on a busy thread", async () => {
   const { submit, parent, sent } = setup();
   submit("short");

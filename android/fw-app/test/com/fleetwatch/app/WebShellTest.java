@@ -116,6 +116,7 @@ public final class WebShellTest {
         failedHeadDoesNotWaitForTheManifest();
         failoverChecksTheNewServer();
         slowOrReplacedNavigationIsIgnored();
+        disposedShellCannotOverwriteReplacementCookies();
         unsafeManifestsAreRejected();
         transportSendsPlainRequests();
         System.out.println("OK");
@@ -326,6 +327,35 @@ public final class WebShellTest {
         equal(Collections.singletonList(null), first);
         equal("js", body(world.fetch(DEV, JS)));
         equal(2, world.stored.size());
+    }
+
+    private static void disposedShellCannotOverwriteReplacementCookies() throws Exception {
+        World old = new World(SYNC_MS);
+        World next = new World(SYNC_MS);
+        next.replies.get("HEAD " + PROD + "/").headers.put("set-cookie", Collections.singletonList("fw_token=new"));
+        // Both views use the same cookie jar, but the replacement can finish its requests first.
+        WebShell replacement = new WebShell(next, old, next, SYNC_MS);
+        old.gate = new CountDownLatch(1);
+        old.gated = "HEAD";
+        List<WebShell.Served> result = new ArrayList<>();
+        Thread loading = new Thread(() -> result.add(old.load(PROD)));
+        loading.start();
+        try {
+            equal(true, old.reached.await(SYNC_MS, TimeUnit.MILLISECONDS));
+            old.shell.dispose();
+            equal(PAGE, body(replacement.intercept(PROD, page(PROD + "/"))));
+        } finally {
+            old.gate.countDown();
+            loading.join(SYNC_MS);
+        }
+        equal(Collections.singletonList(null), result);
+        equal(Collections.singletonList(PROD + "/ fw_token=new"), old.stored);
+        equal(null, old.fetch(PROD, JS));
+        equal(null, old.load(PROD));
+        equal(2, old.sent.size());
+        equal("js", body(replacement.intercept(PROD, request("GET", PROD + JS))));
+        replacement.dispose();
+        equal(null, replacement.intercept(PROD, request("GET", PROD + JS)));
     }
 
     private static void unsafeManifestsAreRejected() {

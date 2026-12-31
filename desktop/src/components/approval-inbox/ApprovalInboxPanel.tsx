@@ -22,16 +22,21 @@ import {
   type ApprovalDecision,
   type ApprovalFilter,
   type ApprovalRequest,
+  type CancelState,
   type DecisionController,
   type DecisionControllerSnapshot,
   type ItemDecisionState,
   type ReconcileDecisionHandler,
   type SubmitDecisionHandler,
 } from "./approvalInboxModel";
+import { isLiveTauri } from "../../api";
+import { noticeFor, secretInteraction, t3Interaction } from "./approvalInteractionModel";
+import { InteractionCard, SignInForm } from "./InteractionCard";
+import { interactionStore, ownerPendingLabel, useInteractions, type InteractionStore } from "./useInteractions";
 import "./approvalInbox.css";
 
-/// Per-request cancel progress. A failed cancel leaves the request open.
-export type CancelState = "working" | "failed" | "cancelled";
+export type { CancelState } from "./approvalInboxModel";
+
 const CANCEL_LABELS: Record<CancelState | "idle", string> = {
   idle: "Cancel request",
   working: "Cancelling…",
@@ -142,13 +147,15 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
                 : rawExplicitState;
             const resolvedState: ItemDecisionState | undefined = explicitState;
             const busy = pendingIds.has(item.id);
+            const cancel = cancelStates?.get(item.id);
+            const actionLocked = busy || cancel === "working" || cancel === "cancelled";
             const isStaleSameRevision =
               resolvedState?.status === "stale" &&
               isValidRevision(resolvedState.revision) &&
               hasValidRevision &&
               resolvedState.revision === item.revision;
             const locked =
-              !canDecide || !hasValidRevision || busy || resolvedState?.status === "confirmed" || isStaleSameRevision;
+              !canDecide || !hasValidRevision || actionLocked || resolvedState?.status === "confirmed" || isStaleSameRevision;
             return (
               <li
                 key={item.id}
@@ -218,29 +225,26 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
                         aria-busy={busy}
                         aria-label={`${DECISION_LABELS[decision]}: ${item.title}`}
                         onClick={() => {
-                          if (!hasValidRevision) return;
+                          if (locked) return;
                           onDecide(item.id, decision, item.revision);
                         }}
                       >
                         {busy ? "Working…" : DECISION_LABELS[decision]}
                       </button>
                     ))}
-                    {onCancel && (() => {
-                      const cancel = cancelStates?.get(item.id);
-                      return (
-                        <button
-                          type="button"
-                          className="ai-action"
-                          data-action="cancel"
-                          disabled={busy || cancel === "working" || cancel === "cancelled"}
-                          aria-busy={cancel === "working"}
-                          aria-label={`${CANCEL_LABELS.idle}: ${item.title}`}
-                          onClick={() => onCancel(item.id)}
-                        >
-                          {CANCEL_LABELS[cancel ?? "idle"]}
-                        </button>
-                      );
-                    })()}
+                    {onCancel && (
+                      <button
+                        type="button"
+                        className="ai-action"
+                        data-action="cancel"
+                        disabled={actionLocked}
+                        aria-busy={cancel === "working"}
+                        aria-label={`${CANCEL_LABELS.idle}: ${item.title}`}
+                        onClick={() => onCancel(item.id)}
+                      >
+                        {CANCEL_LABELS[cancel ?? "idle"]}
+                      </button>
+                    )}
                   </div>
                 )}
               </li>
@@ -248,6 +252,55 @@ export function ApprovalInboxPanelView(props: ApprovalInboxPanelViewProps) {
           })}
         </ul>
       )}
+    </section>
+  );
+}
+
+/// T3 requests and native secret prompts. Both need the owner's session, unlike the approvals above.
+export function OwnerRequests({ store = interactionStore }: { store?: InteractionStore }) {
+  const view = useInteractions(store);
+  const { cards, secrets, t3Problem, secretsProblem } = view;
+  const problems = new Set([view.stopped ? "replies_stopped" : null, t3Problem, secretsProblem].filter(code => code !== null));
+  const signedIn = cards !== null || secrets !== null;
+  return (
+    <section className="ai-panel" aria-label="Owner requests" data-state={signedIn ? "ready" : "unavailable"}>
+      <header className="ai-head">
+        <h2 className="ai-title">T3 Approvals &amp; Questions</h2>
+        <span className="ai-count" data-count="t3">
+          {ownerPendingLabel(view)} pending{view.truncated && cards ? " · More requests in T3" : ""}
+        </span>
+      </header>
+      {[...problems].map(code => (
+        <p key={code} className="ai-notice ai-notice-stale" role="alert" data-code={code}>{noticeFor(code)}</p>
+      ))}
+      {t3Problem === "owner_enrollment_required" && <p className="ai-sub">Settings → Enable Login</p>}
+      {view.signInNeeded && <SignInForm store={store} />}
+      {cards && cards.length > 0 && (
+        <ul className="ai-list" aria-label="T3 requests">
+          {cards.map(card => (
+            <InteractionCard key={card.id} item={t3Interaction(card)} store={store}
+              readOnly={view.stopped || t3Problem !== null} />
+          ))}
+        </ul>
+      )}
+      {cards?.length === 0 && t3Problem === null && !view.truncated && <p className="ai-empty">No open T3 requests.</p>}
+      <h2 className="ai-title">Owner Secrets</h2>
+      {secrets === null ? <p className="ai-empty">Unknown</p> : secrets.length === 0 ? (
+        <p className="ai-empty">No secrets requested.</p>
+      ) : (
+        <ul className="ai-list" aria-label="Secret requests">
+          {secrets.map(secret => (
+            <InteractionCard key={secret.request_id} item={secretInteraction(secret)} store={store}
+              readOnly={view.stopped || secretsProblem !== null} />
+          ))}
+        </ul>
+      )}
+      <div className="ai-actions">
+        <button type="button" className="ai-action" disabled={view.loading} onClick={() => void store.refresh()}>Refresh</button>
+        {isLiveTauri() && signedIn && !view.signInNeeded && (
+          <button type="button" className="ai-action" onClick={() => void store.signOut()}>Sign out</button>
+        )}
+      </div>
     </section>
   );
 }
@@ -276,16 +329,6 @@ export function ApprovalInboxPanel({
 }: ApprovalInboxPanelProps) {
   const items = useMemo(() => normalizeApprovalRequests(requests), [requests]);
   const [filter, setFilter] = useState<ApprovalFilter>("all");
-  const [cancelStates, setCancelStates] = useState<ReadonlyMap<string, CancelState>>(new Map());
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  const handleCancel = useCallback((id: string) => {
-    const handler = onCancelRef.current;
-    if (!handler) return;
-    const mark = (state: CancelState) => setCancelStates((prev) => new Map(prev).set(id, state));
-    mark("working");
-    handler(id).then(() => mark("cancelled"), () => mark("failed"));
-  }, []);
 
   const onDecisionRef = useRef(onDecision);
   onDecisionRef.current = onDecision;
@@ -357,18 +400,21 @@ export function ApprovalInboxPanel({
   }, []);
 
   return (
-    <ApprovalInboxPanelView
-      items={items}
-      filter={filter}
-      pendingIds={snapshot.pendingIds}
-      itemStates={snapshot.states}
-      canDecide={onDecision !== undefined}
-      canReconcile={reconcileDecision !== undefined}
-      onFilterChange={(value) => setFilter(isApprovalFilter(value) ? value : "all")}
-      onDecide={handleDecide}
-      onReconcile={handleReconcile}
-      onCancel={onCancel ? handleCancel : undefined}
-      cancelStates={cancelStates}
-    />
+    <>
+      <ApprovalInboxPanelView
+        items={items}
+        filter={filter}
+        pendingIds={snapshot.pendingIds}
+        itemStates={snapshot.states}
+        canDecide={onDecision !== undefined}
+        canReconcile={reconcileDecision !== undefined}
+        onFilterChange={(value) => setFilter(isApprovalFilter(value) ? value : "all")}
+        onDecide={handleDecide}
+        onReconcile={handleReconcile}
+        onCancel={onCancel ? id => void activeControllerRef.current.cancel(id, onCancel) : undefined}
+        cancelStates={snapshot.cancelStates}
+      />
+      <OwnerRequests />
+    </>
   );
 }

@@ -200,30 +200,41 @@ impl PromptExecutorScheduleDispatcher {
         let policy = schedule_runner::admission::schedule_policy(req, state.as_ref());
         let mut last = None;
         // A Settings default is preferred only while eligible. Explicit pins bypass Auto.
-        let preferred = (req.provider != "auto").then(|| (req.provider.clone(), req.model.clone()));
-        let mut preferred = preferred.filter(|(provider, model)| {
-            let admitted = schedule_runner::admission::admit_pin(
+        let mut preferred = None;
+        if req.provider != "auto" {
+            match schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
-                provider, model.as_deref(), &policy, state.as_ref(), toggle_unavailable,
-                Default::default(), is_orchestrator, memory, (self.now_fn)(),
-            ).is_ok();
-            if !admitted {
-                disable_provider_in_map(&mut providers, provider);
+                &req.provider, req.model.as_deref(), req.effort.as_deref(), &policy,
+                state.as_ref(), toggle_unavailable, Default::default(), is_orchestrator,
+                memory, (self.now_fn)(),
+            ) {
+                Ok(model) => preferred = Some(ResolvedPromptRequest { model, ..req.clone() }),
+                Err(_) => disable_provider_in_map(&mut providers, &req.provider),
             }
-            admitted
-        });
+        }
         let attempts = SCHEDULE_TOOL_CAPABLE_PROVIDERS.len() + usize::from(preferred.is_some());
-        for _ in 0..attempts {
-            let Some((provider, model)) = preferred.take().or_else(|| {
-                schedule_runner::admission::auto_cli(
+        for attempt in 0..attempts {
+            let cloud_req = if let Some(preferred) = preferred.take() {
+                preferred
+            } else {
+                let Some(route) = schedule_runner::admission::auto_cli(
                     &status, &providers, state.as_ref(), toggle_unavailable,
                     memory, is_orchestrator, (self.now_fn)(), &policy,
-                )
-            }) else { break };
-            let cloud_req = ResolvedPromptRequest {
-                provider: provider.clone(),
-                model,
-                ..req.clone()
+                ) else { break };
+                let provider = route.provider.as_str();
+                // Retries use their own admitted effort, including quota failover.
+                let requested = req.effort.as_deref().filter(|level| {
+                    attempt == 0 && exclude_provider.is_none() && *level != "auto"
+                });
+                let effort = prompt_provider_selection::supported_thread_effort(
+                    requested, Some(&route.model), provider, &providers,
+                );
+                ResolvedPromptRequest {
+                    provider: provider.into(),
+                    model: Some(route.model),
+                    effort: Some(effort.unwrap_or_else(|| route.effort.as_str().into())),
+                    ..req.clone()
+                }
             };
             let result = evidence.execute(&self.executor, &cloud_req).and_then(|out| {
                 if out.reply.trim().is_empty() {
@@ -239,7 +250,7 @@ impl PromptExecutorScheduleDispatcher {
             if !matches!(&err, PromptError::Unavailable(m) if m == "cli_not_found") {
                 last = Some(err);
             }
-            disable_provider_in_map(&mut providers, &provider);
+            disable_provider_in_map(&mut providers, &cloud_req.provider);
         }
         Err(last.unwrap_or_else(no_provider))
     }
@@ -273,11 +284,16 @@ pub(crate) fn schedule_can_fail_over(err: &PromptError) -> bool {
     }
 }
 
-/// Marks `provider` (and its aliases) disabled in a providers map so re-selection skips it.
+/// Marks `provider` (and its aliases) disabled for this request so re-selection skips it.
+/// An operator disable stays an operator disable.
 pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
     if !providers.is_object() {
         *providers = Value::Object(Map::new());
     }
+    let for_request = !ProviderKind::ALL.into_iter().any(|kind| {
+        provider_aliases(kind).contains(&provider)
+            && crate::dispatch_eval::provider_is_disabled_by_operator(providers, kind)
+    });
     let Some(map) = providers.as_object_mut() else {
         return;
     };
@@ -293,15 +309,7 @@ pub(crate) fn disable_provider_in_map(providers: &mut Value, provider: &str) {
         }
     }
     for name in names {
-        let entry = map
-            .entry(name.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-        } else {
-            let mut obj = Map::new();
-            obj.insert("enabled".to_owned(), Value::Bool(false));
-            *entry = Value::Object(obj);
-        }
+        let entry = map.entry(name.to_owned()).or_insert(Value::Null);
+        crate::dispatch_eval::disable_provider_entry(entry, for_request);
     }
 }

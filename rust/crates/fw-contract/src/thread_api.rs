@@ -14,6 +14,7 @@ pub const T3_SEND: &str = "/v1/integrations/t3/threads/{id}/send";
 pub const T3_MESSAGE: &str = "/v1/integrations/t3/threads/{id}/messages/{message_id}";
 pub const T3_OUTPUTS: &str = "/v1/integrations/t3/outputs";
 pub const INTERRUPT: &str = "/v1/threads/{id}/interrupt";
+pub const CONTEXT: &str = "/v1/threads/{id}/context";
 pub const CLEAR: &str = "/v1/threads/{id}/clear";
 pub const MESSAGES: &str = "/v1/threads/{id}/messages";
 pub const THREAD_OUTPUT: &str = "/v1/thread-output";
@@ -54,6 +55,32 @@ pub struct ThreadInterruptResponse {
 pub struct ClearThreadBody {
     pub expected_last_message_id: String,
     pub handoff_summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadContextAction {
+    ClearAndRestore,
+    ClearContext,
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadContextRequest {
+    pub action: ThreadContextAction,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+pub struct ThreadContextResponse {
+    pub schema_version: u8,
+    pub thread_key: String,
+    pub action: ThreadContextAction,
+    /// The newly verified handoff. Absent for a clean context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark_sha256: Option<String>,
+    /// Accepted fresh turn on T3. Native context changes do not start a turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -692,6 +719,10 @@ pub fn describe(
             Some(content::<ThreadInterruptRequest>(schemas)),
             content::<ThreadInterruptResponse>(schemas),
         ),
+        ("POST", CONTEXT) => (
+            Some(content::<ThreadContextRequest>(schemas)),
+            content::<ThreadContextResponse>(schemas),
+        ),
         ("POST", CLEAR) => (
             Some(content::<ClearThreadBody>(schemas)),
             content::<ThreadClearResponse>(schemas),
@@ -721,7 +752,7 @@ pub fn describe(
         }
         _ => return,
     };
-    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE | EVALUATE) {
+    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE | CONTEXT | EVALUATE) {
         operation.insert("description", "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.".into());
     }
     if route.method == "GET" || route.path == T3_SEND {

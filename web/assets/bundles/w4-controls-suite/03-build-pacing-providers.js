@@ -139,6 +139,11 @@
       c.modeLabel.textContent = "Pace Mode" +
         (c.modeBtns[state[id].mode] ? "" : ": " + state[id].mode + " (not supported here)");
     }
+    function paintReserveHint(c) {
+      var free = parseFloat(c.reserve.value);
+      c.reserveHint.textContent = free > RESERVE_WARN_PCT && free <= 100
+        ? "Keeps " + free + "% of the 5h window free. Workers stop at " + (100 - free) + "% used." : "";
+    }
     function buildCard(id, label) {
       var st = state[id];
       var uid = "fw4-pc-" + id + "-" + hashBase36(String(Math.random()));
@@ -154,6 +159,10 @@
           props: { value: String(st[field]) }, on: { input: function () { schedule(id, field); } } });
       }
       c.reserve = percentage("-r", "reserve_5h_pct");
+      c.reserveHint = h("div", { class: "fw4-status fw4-bad", id: uid + "-rh", role: "status" });
+      c.reserve.setAttribute("aria-describedby", uid + "-rh");
+      c.reserve.addEventListener("input", function () { paintReserveHint(c); });
+      paintReserveHint(c);
       c.cap = percentage("-c", "hard_cap_pct");
       c.unlimited = h("input", { type: "checkbox", id: uid + "-u", props: { checked: st.max_streams === null }, on: { change: function () {
         if (!c.unlimited.checked && c.streams.value.trim() === "") c.streams.value = String(STREAMS_DEFAULT);
@@ -172,9 +181,10 @@
         h("strong", { text: label }),
         c.modeLabel, seg,
         h("div", { class: "fw4-row" }, [
-          h("label", { for: uid + "-r", class: "fw4-label", text: "5h Reserve %" }), c.reserve,
+          h("label", { for: uid + "-r", class: "fw4-label", text: "Keep free (5h) %" }), c.reserve,
           h("label", { for: uid + "-c", class: "fw4-label", text: "Weekly Hard Cap %" }), c.cap
         ]),
+        c.reserveHint,
         h("div", { class: "fw4-row" }, [
           h("span", { class: "fw4-label", text: "Max Parallel Streams" }),
           h("label", { class: "fw4-row", for: uid + "-u" }, [c.unlimited, "∞ Unlimited"]),
@@ -205,7 +215,7 @@
         });
         providers.forEach(function (p) {
           var id = p[0]; var st = coercePacing(next[id]); state[id] = st; base[id] = Object.assign({}, next[id]); var c = cards[id];
-          c.reserve.value = String(st.reserve_5h_pct); c.cap.value = String(st.hard_cap_pct);
+          c.reserve.value = String(st.reserve_5h_pct); paintReserveHint(c); c.cap.value = String(st.hard_cap_pct);
           c.unlimited.checked = st.max_streams === null; c.streams.disabled = st.max_streams === null;
           c.streams.value = st.max_streams === null ? "" : String(st.max_streams);
           clear(c.errors); paintMode(id);
@@ -223,12 +233,22 @@
       "curl -fsSL https://raw.githubusercontent.com/AriJaeKim/orbis/main/install.sh | sh", needs: null, verify: "fleet-watch --version" },
     claude: { name: "Claude Code", ps: "if (Get-Command claude -ErrorAction SilentlyContinue) { claude update } else { irm https://claude.ai/install.ps1 | iex }", sh:
       "if command -v claude >/dev/null 2>&1; then claude update; else curl -fsSL https://claude.ai/install.sh | bash; fi", needs: null, verify: "claude --version" },
-    codex: { name: "Codex", ps: "npm install -g @openai/codex@latest", sh: "npm install -g @openai/codex@latest", needs: "npm", verify: "codex --version" },
-    gemini: { name: "Gemini CLI", ps: "npm install -g @google/gemini-cli@latest", sh: "npm install -g @google/gemini-cli@latest", needs: "npm", verify: "gemini --version" },
+    codex: { name: "Codex", ps: "npm.cmd install -g @openai/codex@latest", sh: "npm install -g @openai/codex@latest",
+      needsPs: "npm.cmd", needs: "npm", verifyPs: "codex.cmd --version", verify: "codex --version" },
+    gemini: { name: "Gemini CLI", ps: "npm.cmd install -g @google/gemini-cli@latest", sh: "npm install -g @google/gemini-cli@latest",
+      needsPs: "npm.cmd", needs: "npm", verifyPs: "gemini.cmd --version", verify: "gemini --version" },
     bonsai: { name: "Bonsai (local model)", ps: "ollama pull bonsai", sh: "ollama pull bonsai", needs: "ollama", verify: "ollama list", note:
       "Requires Ollama first; confirm the model tag with your Bonsai source before running." },
     ollama: { name: "Ollama", ps: "irm https://ollama.com/install.ps1 | iex", sh: "curl -fsSL https://ollama.com/install.sh | sh", needs: null, verify: "ollama --version" }
   };
+
+  function scriptFilename(providerId, platform) {
+    return "update-or-install-" + providerId + (platform === "ps" ? ".ps1" : ".sh");
+  }
+
+  function powershellRunHint(providerId) {
+    return "After review, run from the download folder: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\" + scriptFilename(providerId, "ps");
+  }
 
   function buildScript(providerId, platform) {
     var def = INSTALL[providerId];
@@ -239,13 +259,25 @@
         "# Fleet Watch — update or install " + def.name + " (PowerShell)",
         "# Updates " + def.name + " if it is already installed, otherwise installs it.",
         "# Generated for review. Nothing runs until you execute this file yourself.",
+        "# " + powershellRunHint(providerId),
         "$ErrorActionPreference = 'Stop'",
         "Write-Host 'Updating or installing " + def.name + "...'"
       ];
-      if (def.needs) {
-        lines.push("if (-not (Get-Command " + def.needs + " -ErrorAction SilentlyContinue)) { throw '" + def.needs + " is required first.' }");
+      var needs = def.needsPs || def.needs;
+      if (needs) {
+        lines.push("if (-not (Get-Command " + needs + " -ErrorAction SilentlyContinue)) { throw '" + needs + " is required first.' }");
       }
-      lines.push(def.ps, "Write-Host 'Verifying " + def.name + "...'", def.verify, "Write-Host 'Done.'");
+      // A PowerShell wrapper may leave a stale native code or mask a failure in $?.
+      lines.push(
+        "$global:LASTEXITCODE = 0",
+        def.ps,
+        'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Install failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Verifying " + def.name + "...'",
+        "$global:LASTEXITCODE = 0",
+        def.verifyPs || def.verify,
+        'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Verification failed (exit $LASTEXITCODE)." }',
+        "Write-Host 'Done.'"
+      );
     } else {
       lines = [
         "#!/usr/bin/env bash",
@@ -287,9 +319,10 @@
     var copyBtn = h("button", { type: "button", class: "fw4-btn", text: "Copy Script" });
     var closeBtn = h("button", { type: "button", class: "fw4-btn", text: "Close" });
 
-    function filename() { return "update-or-install-" + providerId + (plat === "ps" ? ".ps1" : ".sh"); }
+    function filename() { return scriptFilename(providerId, plat); }
     function render() {
       var lines = buildScript(providerId, plat);
+      statusEl.textContent = "";
       clear(listEl);
       lines.forEach(function (ln, i) {
         listEl.appendChild(h("div", { class: "fw4-line" }, [h("span", { class: "fw4-ln", text: String(i + 1) }), h("span", { class: "fw4-lt", text: ln })]));
@@ -320,12 +353,14 @@
     dlBtn.addEventListener("click", function () {
       downloadScript(filename(), buildScript(providerId, plat).join("\n") + "\n");
       statusEl.className = "fw4-status fw4-ok";
-      statusEl.textContent = "Downloaded " + filename() + ". Nothing was run — review it, then run it yourself.";
+      statusEl.textContent = "Downloaded " + filename() + ". Nothing was run. " +
+        (plat === "ps" ? powershellRunHint(providerId) : "Review it, then run it yourself.");
     });
     aiInstallBtn.addEventListener("click", async function () {
       var cmd = plat === "ps" ? def.ps : def.sh;
+      var verify = plat === "ps" && def.verifyPs ? def.verifyPs : def.verify;
       var osLabel = plat === "ps" ? "Windows PowerShell" : "macOS/Linux";
-      var aiPrompt = "Update or install " + def.name + " for " + osLabel + " using the official command (" + cmd + "), verify with `" + def.verify +
+      var aiPrompt = "Update or install " + def.name + " for " + osLabel + " using the official command (" + cmd + "), verify with `" + verify +
         "`, and report the installed version. Ask before changing shell profiles or persistent services.";
       var draftEl = root.document.getElementById("orchDraft");
       if (draftEl && !draftEl.value && !root.__fwHasComposerAttachments?.()) {

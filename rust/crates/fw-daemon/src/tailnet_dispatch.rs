@@ -1,6 +1,12 @@
 //! Authenticated delegation calls to a configured Tailscale Serve peer.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod config_sync_tests;
+mod keepalive;
+pub(crate) mod telemetry;
+mod transport;
+
 use crate::{
     http::{BearerToken, Response, SCHEMA_VERSION, json_response},
     workload_balancer::{Capacity, PeerEndpoint, valid_capabilities},
@@ -9,18 +15,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    time::{Duration, Instant},
+    net::SocketAddr,
 };
 
-const PEER_PROBE_TIMEOUT_SECS: u64 = 3;
-const PEER_DISPATCH_TIMEOUT_SECS: u64 = 10;
 const HTTPS_OK: u16 = 200;
 const HTTPS_CREATED: u16 = 201;
+const HTTPS_NOT_MODIFIED: u16 = 304;
 const CREDENTIAL_ENV_PREFIX: &str = "FW_DELEGATION_PEER_TOKEN_";
 const MAX_PEER_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
+
+/// Conditional `GET /v1/peers?scope=config_sync` outcome supporting `ETag` / `304 Not Modified`.
+pub(crate) enum ConfigSyncFetch {
+    Body { body: Vec<u8>, etag: Option<String> },
+    NotModified { etag: Option<String> },
+}
 
 /// Why a peer gave no usable reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +38,17 @@ pub(crate) enum Failure {
     Unreachable,
     /// The peer declined or its reply is invalid. A local fault counts as this too.
     Refused,
+    /// The redial after a suspend failed, so no request byte reached the peer.
+    /// `unreachable` keeps which of the two causes above it was.
+    NotWritten { unreachable: bool },
+}
+
+impl Failure {
+    fn not_written(self) -> Self {
+        Self::NotWritten {
+            unreachable: matches!(self, Self::Unreachable | Self::NotWritten { unreachable: true }),
+        }
+    }
 }
 
 impl From<std::io::Error> for Failure {
@@ -84,7 +104,7 @@ pub(crate) fn dispatch(
     lookup: impl FnOnce() -> Response,
     input: &crate::http::peer_export::Export,
     schedule: bool,
-    before_send: impl FnOnce() -> Result<(), Response>,
+    mut before_send: impl FnMut() -> Result<(), Response>,
 ) -> Attempt {
     let mut admission = None;
     let path = if input.handoff() {
@@ -93,14 +113,29 @@ pub(crate) fn dispatch(
     } else if schedule {
         "/v1/peers?scope=schedule"
     } else { "/v1/delegates" };
-    let result = request(store, endpoint, path, Some(input), || {
+    let result = try_request(store, endpoint, path, Some(input), || {
         admission = Some(before_send());
         admission.as_ref()?.as_ref().ok().copied()
     });
+    attempt(admission, result, endpoint, id, lookup)
+}
+
+fn attempt(
+    admission: Option<Result<(), Response>>,
+    result: Result<(u16, Vec<u8>), Failure>,
+    endpoint: &PeerEndpoint,
+    id: &str,
+    lookup: impl FnOnce() -> Response,
+) -> Attempt {
+    let not_written = || Attempt::BeforeWrite(dispatch_error(503, "peer_dispatch_unavailable", endpoint, id));
+    // Admission can pass before a redial that then fails.
+    let unwritten = matches!(result, Err(Failure::NotWritten { .. }));
+    let result = result.ok();
     match admission {
-        None if result.is_none() => Attempt::BeforeWrite(dispatch_error(503, "peer_dispatch_unavailable", endpoint, id)),
+        None if result.is_none() => not_written(),
         None => Attempt::Final(map_dispatch_response(result, endpoint, id)),
         Some(Err(response)) => Attempt::Final(response),
+        Some(Ok(())) if unwritten => not_written(),
         Some(Ok(())) => dispatch_outcome(result, endpoint, id, lookup),
     }
 }
@@ -113,9 +148,19 @@ pub(crate) fn dispatch_outcome(
     // Only the peer's explicit pre-launch denials release a bound claim.
     if let Some((503, bytes)) = &result {
         let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
-        if matches!(body["error"]["code"].as_str(), Some("delegation_saturated"
-            | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
-            | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining")) {
+        if matches!(body["error"]["code"].as_str(), Some("delegation_saturated" | "runner_at_capacity"
+            | "hard_cap" | "provider_pacing_denied" | "engine_count_unavailable" | "engine_settings_unavailable"
+            | "ram_guard" | "cpu_guard" | "handlers_busy" | "too_many_connections"
+            | "execution_journal_full" | "idempotency_receipts_full"
+            | "pacing_settings_unavailable" | "delegate_program_disabled"
+            | "sessions_unavailable" | "store_unavailable" | "threads_unavailable" | "estop_unavailable"
+            | "balance_policy_unavailable" | "balance_claims_unavailable" | "balance_claims_at_capacity"
+            | "projects_unavailable" | "invalid_project_store" | "unsafe_project_store"
+            | "invalid_project_provider" | "project_provider_unavailable" | "auto_routing_unavailable"
+            | "toggle_store_unavailable" | "completion_outbox_unavailable" | crate::managed::UNAVAILABLE
+            | "worktree_isolation_unavailable" | "delegate_provider_unavailable"
+            | "balance_unavailable" | "peer_dispatch_unavailable"
+            | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining" | crate::estop::BLOCKED)) {
             return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
         }
         return Attempt::Final(lookup());
@@ -221,7 +266,7 @@ pub(crate) fn request<T: serde::Serialize>(
     endpoint: &PeerEndpoint,
     path: &str,
     payload: Option<&T>,
-    before_send: impl FnOnce() -> Option<()>,
+    before_send: impl FnMut() -> Option<()>,
 ) -> Option<(u16, Vec<u8>)> {
     try_request(store, endpoint, path, payload, before_send).ok()
 }
@@ -231,29 +276,46 @@ fn try_request<T: serde::Serialize>(
     endpoint: &PeerEndpoint,
     path: &str,
     payload: Option<&T>,
-    before_send: impl FnOnce() -> Option<()>,
+    before_send: impl FnMut() -> Option<()>,
 ) -> Result<(u16, Vec<u8>), Failure> {
+    let reply = try_request_full(store, endpoint, path, payload, None, before_send)?;
+    Ok((reply.status, reply.body))
+}
+
+fn try_request_full<T: serde::Serialize>(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    path: &str,
+    payload: Option<&T>,
+    if_none_match: Option<&str>,
+    before_send: impl FnMut() -> Option<()>,
+) -> Result<keepalive::HttpReply, Failure> {
+    let payload = payload.map(serde_json::to_vec).transpose().map_err(|_| Failure::Refused)?;
     if let Some(token) = &endpoint.session {
         if path != "/v1/auth/logout" && !crate::toggles::FleetSharingConfig::from_store(Some(store))
             .effective(&[&endpoint.name], crate::toggles::FleetCapability::Services) {
-            return Ok((403, Vec::new()));
+            return Ok(keepalive::HttpReply {
+                status: 403, body: Vec::new(), head: Vec::new(), etag: None, reusable: false,
+            });
         }
         let path = if path == "/v1/delegates" { "/v1/peers?scope=delegate" } else { path };
-        return exchange(store, endpoint, path, payload, before_send, Some(("Peer", token)));
+        return exchange(store, endpoint, path, payload, if_none_match, before_send, Some(("Peer", token)));
     }
     let token = std::env::var(credential_env(&endpoint.name, endpoint.config.port))
         .ok()
         .and_then(|token| BearerToken::new(&token).ok())
         .ok_or(Failure::Refused)?;
-    exchange(store, endpoint, path, payload, before_send, Some(("Bearer", &token)))
+    exchange(store, endpoint, path, payload, if_none_match, before_send, Some(("Bearer", &token)))
 }
 
 pub(crate) fn login(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: &Value,
 ) -> Result<BearerToken, Response> {
     let unavailable = || crate::http::error(502, "peer_login_unavailable");
-    let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(payload), || Some(()), None)
+    let body = serde_json::to_vec(payload).map_err(|_| unavailable())?;
+    let reply = exchange(store, endpoint, "/v1/auth/login", Some(body), None, || Some(()), None)
         .map_err(|_| unavailable())?;
+    let (status, body) = (reply.status, reply.body);
     match status {
         200 => {
             let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
@@ -278,32 +340,159 @@ pub(crate) fn result(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoin
     request::<()>(store, endpoint, &format!("/v1/peers?scope=result&id={id}"), None, || Some(()))
 }
 
-pub(crate) fn report(store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint) -> Option<(u16, Vec<u8>)> {
-    request::<()>(store, endpoint, "/v1/peers?scope=local", None, || Some(()))
+pub(crate) fn report(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    agents_tag: Option<&str>,
+) -> Option<(u16, Vec<u8>)> {
+    let reply = try_request_full::<()>(
+        store, endpoint, "/v1/peers?scope=local", None, agents_tag, || Some(()),
+    ).ok()?;
+    Some((reply.status, reply.body))
+}
+
+/// Only an owner-selected, authenticated link can receive a remote stop.
+pub(crate) fn estop(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    reason: Option<String>,
+) -> Result<fw_contract::operations::EstopStatus, Response> {
+    use crate::http::error;
+    endpoint.session.as_ref().ok_or_else(|| error(403, "peer_session_required"))?;
+    let body = json!({"reason": reason});
+    let unavailable = || error(502, "peer_estop_unconfirmed");
+    let (status, bytes) = request(store, endpoint, "/v1/peers/estop", Some(&body), || Some(()))
+        .ok_or_else(unavailable)?;
+    if matches!(status, 401 | 403) {
+        return Err(error(403, "peer_estop_denied"));
+    }
+    if status != HTTPS_OK { return Err(unavailable()); }
+    let receipt: fw_contract::operations::EstopStatus =
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if !receipt.active || receipt.corrupt || receipt.scope != "global"
+        || receipt.activated_by.as_deref().is_none_or(str::is_empty)
+        || receipt.activated_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).is_none()
+    {
+        return Err(unavailable());
+    }
+    Ok(receipt)
+}
+
+/// Ask a linked computer to check one handoff. It launches nothing.
+pub(crate) fn handoff_preflight(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint,
+    input: &crate::http::peer_export::Export,
+) -> Option<(u16, Vec<u8>)> {
+    endpoint.session.as_ref()?;
+    request(store, endpoint, "/v1/peers?scope=handoff_preflight", Some(input), || Some(()))
 }
 
 pub(crate) fn lease(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::failover_leases::Lease>,
+    mut before_write: impl FnMut(),
 ) -> Option<(u16, Vec<u8>)> {
     endpoint.session.as_ref()?;
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.failover_peer(&endpoint.name, &endpoint.ip) { return Some((403, Vec::new())); }
     let scope = if payload.is_some() { "lease_handoff" } else { "lease" };
-    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
+    request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || {
+        before_write();
+        Some(())
+    })
 }
 
-/// The body of a successful reply. Only [`Failure::Unreachable`] may start a fallback.
-pub(crate) fn config_sync(
-    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::config_sync::Snapshot>,
-) -> Result<Vec<u8>, Failure> {
+fn peer_verify_requires_signature(store: &crate::toggles::ToggleStore) -> Result<bool, Failure> {
+    Ok(store.load().map_err(|_| Failure::Refused)?.peer_verify_mode
+        == fw_contract::peer_identity::PeerVerifyMode::Require)
+}
+
+fn effective_config_sync_inm<'a>(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    if_none_match: Option<&'a str>,
+) -> Result<Option<&'a str>, Failure> {
+    if has_payload || peer_verify_requires_signature(store)? {
+        Ok(None)
+    } else {
+        Ok(if_none_match)
+    }
+}
+
+fn classify_config_sync_fetch(
+    store: &crate::toggles::ToggleStore,
+    has_payload: bool,
+    status: u16,
+    body: Vec<u8>,
+    etag: Option<String>,
+) -> Result<ConfigSyncFetch, Failure> {
+    if !has_payload && status == HTTPS_NOT_MODIFIED {
+        // Unsigned 304 replies must never keep an older cached copy alive in Require mode.
+        if peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
+        return Ok(ConfigSyncFetch::NotModified { etag });
+    }
+    let body = config_sync_reply(status, body)?;
+    Ok(ConfigSyncFetch::Body { body, etag })
+}
+
+fn config_sync_path(conditional: Option<&str>, require: bool) -> std::borrow::Cow<'static, str> {
+    let target = crate::peer_identity::config::TARGET;
+    if require && let Some((_, suffix)) = conditional.and_then(|tag| tag.rsplit_once(", W/\"ref_prefix="))
+        && let Some(hash) = suffix.strip_suffix('"')
+        && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("{target}&ref_prefix={hash}").into();
+    }
+    target.into()
+}
+
+fn is_config_sync(path: &str) -> bool {
+    path == crate::peer_identity::config::TARGET
+        || path.strip_prefix("/v1/peers?").and_then(crate::config_sync::ref_prefix).is_some()
+}
+
+fn config_sync_headers(request: &mut String, path: &str, get: bool) {
+    if get && is_config_sync(path) {
+        request.push_str("Accept-Encoding: zstd\r\n");
+    }
+}
+
+/// Conditional config-sync exchange supporting `If-None-Match` / `ETag` / `304 Not Modified`.
+/// Only [`Failure::Unreachable`] may start a backup fallback.
+pub(crate) fn config_sync_conditional(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    payload: Option<&crate::config_sync::Snapshot>,
+    if_none_match: Option<&str>,
+) -> Result<ConfigSyncFetch, Failure> {
     if endpoint.session.is_none() { return Err(Failure::Refused); }
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.effective(&[&endpoint.name, &endpoint.ip], crate::toggles::FleetCapability::Services) {
         return Err(Failure::Refused);
     }
-    let (status, body) =
-        try_request(store, endpoint, "/v1/peers?scope=config_sync", payload, || Some(()))?;
-    config_sync_reply(status, body)
+    let inm = effective_config_sync_inm(store, payload.is_some(), if_none_match)?;
+    config_sync_request(if_none_match, payload.is_none() && inm.is_none(), |path| {
+        let reply = try_request_full(store, endpoint, path, payload, inm, || Some(()))?;
+        classify_config_sync_fetch(store, payload.is_some(), reply.status, reply.body, reply.etag)
+    })
+}
+
+fn config_sync_request(
+    conditional: Option<&str>,
+    require_get: bool,
+    mut request: impl FnMut(&str) -> Result<ConfigSyncFetch, Failure>,
+) -> Result<ConfigSyncFetch, Failure> {
+    let path = config_sync_path(conditional, require_get);
+    let plain = crate::peer_identity::config::TARGET;
+    match request(&path) {
+        // Older peers only accept the exact target. Re-sign the plain GET once.
+        // A retry timeout must not turn an explicit refusal into failover.
+        Err(Failure::Refused | Failure::NotWritten { unreachable: false }) if path != plain => {
+            request(plain).map_err(|_| Failure::Refused)
+        }
+        result => result,
+    }
 }
 
 /// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
@@ -320,289 +509,171 @@ fn config_sync_reply(status: u16, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
     }
 }
 
-fn exchange<T: serde::Serialize>(
-    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
-    before_send: impl FnOnce() -> Option<()>, authorization: Option<(&str, &BearerToken)>,
-) -> Result<(u16, Vec<u8>), Failure> {
+// Trust a test listener for one exchange on the test thread only.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CLIENT: std::cell::Cell<Option<std::sync::Arc<rustls::ClientConfig>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Binary frames stay below the wire budget. Require a linked session and
+/// signed traffic in both directions even when other scopes only observe.
+pub(crate) fn reconcile(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, body: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let token = endpoint.session.as_ref()?;
+    let reply = exchange(store, endpoint, crate::peer_identity::config::RECONCILE, Some(body),
+        None, || Some(()), Some(("Peer", token))).ok()?;
+    (reply.status == HTTPS_OK).then_some(reply.body)
+}
+
+fn exchange(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<Vec<u8>>,
+    if_none_match: Option<&str>, before_send: impl FnMut() -> Option<()>,
+    authorization: Option<(&str, &BearerToken)>,
+) -> Result<keepalive::HttpReply, Failure> {
     let mode = store.load().map_err(|_| Failure::Refused)?.pq_tls;
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = mode.client(roots).map_err(|_| Failure::Refused)?;
-    let name = rustls::pki_types::ServerName::try_from(endpoint.name.clone())
-        .map_err(|_| Failure::Refused)?;
-    let conn = rustls::ClientConnection::new(config.into(), name).map_err(|_| Failure::Refused)?;
+    let config = mode.cached_client().map_err(|_| Failure::Refused)?;
+    #[cfg(test)]
+    let config = TEST_CLIENT.take().unwrap_or(config);
     let port = endpoint.config.port;
     let addr = SocketAddr::new(endpoint.ip.parse().map_err(|_| Failure::Refused)?, port);
-    let timeout = Duration::from_secs(if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
-        1
-    } else if payload.is_some() {
-        PEER_DISPATCH_TIMEOUT_SECS
-    } else {
-        PEER_PROBE_TIMEOUT_SECS
-    });
-    let until = Instant::now() + timeout;
-    let socket = TcpStream::connect_timeout(&addr, timeout)?;
-    let mut stream = rustls::StreamOwned::new(conn, Deadline { socket, until });
-    // HTTP/1.0 requests a close-delimited or fixed-length reply without chunking.
-    // No redirects, proxy lookup, DNS re-resolution or retry of a dispatch.
+    let is_derp = crate::live_routes::TailscalePeersBackend::is_peer_derp_relayed(&endpoint.name);
+    let timeout = keepalive::adaptive_timeout(path, payload.is_some(), is_derp);
+    let keep_alive = keepalive::keepalive_enabled();
+    let has_payload = payload.is_some();
     let (method, body) = match payload {
-        Some(value) => ("POST", serde_json::to_vec(value).map_err(|_| Failure::Refused)?),
+        Some(value) => ("POST", value),
         None => ("GET", Vec::new()),
     };
+    let (version, conn_hdr) = if keep_alive { ("HTTP/1.1", "keep-alive") } else { ("HTTP/1.0", "close") };
     let mut request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nConnection: close\r\n",
+        "{method} {path} {version}\r\nHost: {}:{port}\r\nConnection: {conn_hdr}\r\n",
         endpoint.name,
     );
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Peer);
+    trace.set_success(false);
+    request.push_str(&trace.context().headers());
+    config_sync_headers(&mut request, path, !has_payload);
+    if let Some(tag) = if_none_match.filter(|t| !t.is_empty() && !t.contains(['\r', '\n'])) {
+        request.push_str(&format!("If-None-Match: {tag}\r\n"));
+    }
     if let Some((scheme, token)) = authorization {
         request.push_str(&format!("Authorization: {scheme} {}\r\n", token.raw_token()));
     }
-    if payload.is_some() {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        ));
+    if has_payload {
+        let mime = if path == crate::peer_identity::config::RECONCILE {
+            "application/octet-stream"
+        } else {
+            "application/json"
+        };
+        request.push_str(&format!("Content-Type: {mime}\r\nContent-Length: {}\r\n", body.len()));
     }
-    request.push_str("\r\n");
-    // Finish TLS before binding a claim. No application data has been submitted yet.
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
+    let signer = authorization.map(|_| (store.state_dir(), endpoint.name.as_str()));
+    let signed = fw_core::peer_envelope::CanonicalRequest { method, path, raw_body: &body };
+    let key = keepalive::PoolKey { host: endpoint.name.clone(), ip: endpoint.ip.clone(), port, mode };
+    let rpc = transport::Rpc { key, config, addr, timeout, keep_alive };
+    let reply = peer_request(&rpc, &request, signer, signed, before_send)?;
+    if path == crate::peer_identity::config::RECONCILE && reply.status == HTTPS_OK {
+        crate::peer_identity::config::verify_for(
+            crate::peer_identity::config::RECONCILE, store.state_dir(), &endpoint.name,
+            &reply.head, &reply.body, chrono::Utc::now().timestamp().max(0) as u64,
+        ).map_err(|_| Failure::Refused)?;
     }
-    before_send().ok_or(Failure::Refused)?;
-    stream.write_all(request.as_bytes())?;
-    stream.write_all(&body)?;
-    stream.flush()?;
-    read_response(stream)
+    if is_config_sync(path) {
+        if reply.status == HTTPS_OK {
+            check_config_reply(store, &endpoint.name, &reply.head, &reply.body)?;
+        } else if reply.status == HTTPS_NOT_MODIFIED && peer_verify_requires_signature(store)? {
+            return Err(Failure::Refused);
+        }
+    }
+    if path.starts_with("/v1/peers?scope=") && endpoint.session.is_some() {
+        crate::peer_identity::session::learn(store.state_dir(), &endpoint.name, reply.status, &reply.head);
+    }
+    trace.set_success(reply.status < 400);
+    Ok(reply)
 }
 
-struct Deadline {
-    socket: TcpStream,
-    until: Instant,
-}
-impl Read for Deadline {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
-        self.socket.read(buf)
-    }
-}
-impl Write for Deadline {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(self.until.saturating_duration_since(Instant::now())))?;
-        self.socket.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.socket.flush()
-    }
-}
-
-fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>), Failure> {
-    let mut bytes = Vec::new();
-    stream
-        .take((MAX_HEAD + MAX_PEER_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Err(Failure::Unreachable);
-    }
-    parse_response(&bytes).ok_or(Failure::Refused)
-}
-
-fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut res = httparse::Response::new(&mut headers);
-    let httparse::Status::Complete(offset) = res.parse(bytes).ok()? else {
-        return None;
+/// A receiver restart can erase RAM grants. Only the pre-handler rejection of
+/// the actual SVID sent permits one fresh host-signed write. Never retry an
+/// ambiguous transport error, invalid signature, replay or policy refusal.
+fn peer_request(
+    rpc: &transport::Rpc,
+    base: &str,
+    signer: Option<(&std::path::Path, &str)>,
+    request: fw_core::peer_envelope::CanonicalRequest<'_>,
+    mut before_send: impl FnMut() -> Option<()>,
+) -> Result<keepalive::HttpReply, Failure> {
+    use crate::peer_identity::{headers, session};
+    let body = request.raw_body;
+    let host_send = |guard: &mut dyn FnMut() -> Option<()>| {
+        let (root, peer) = signer.ok_or(Failure::Refused)?;
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let envelope = headers::sign_with_session(root, peer, request, now, false)
+            .ok_or(Failure::Refused)?;
+        rpc.send(|| transport::signed_head(base, &envelope), body, false, guard)
     };
-    let body = &bytes[offset..];
-    if offset > MAX_HEAD || body.len() > MAX_PEER_RESPONSE_BYTES {
-        return None;
+    if matches!(request.path, "/v1/peers/estop" | crate::peer_identity::config::RECONCILE) {
+        return host_send(&mut before_send);
     }
-    let mut saw_length = false;
-    for header in res.headers.iter() {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
-            return None;
-        }
-        if header.name.eq_ignore_ascii_case("content-length") {
-            if saw_length
-                || std::str::from_utf8(header.value)
-                    .ok()?
-                    .parse::<usize>()
-                    .ok()?
-                    != body.len()
-            {
-                return None;
-            }
-            saw_length = true;
+    let sent = std::cell::Cell::new(None);
+    let head = || {
+        let (head, id) = transport::request_head(base, signer, request.method, request.path, body);
+        sent.set(id);
+        head
+    };
+    let reply = rpc.send(head, body, request.method == "GET", &mut before_send)?;
+    if reply.status == 403 && let (Some(id), Some((root, peer))) = (sent.take(), signer)
+        && serde_json::from_slice::<serde_json::Value>(&reply.body)
+            .is_ok_and(|v| v["error"]["code"] == "session_unknown")
+    {
+        session::forget(root, peer, &id);
+        return host_send(&mut before_send);
+    }
+    Ok(reply)
+}
+
+/// A config snapshot is applied to this computer, so `require` refuses an unsigned one.
+fn check_config_reply(
+    store: &crate::toggles::ToggleStore, sender: &str, head: &[u8], body: &[u8],
+) -> Result<(), Failure> {
+    let root = store.state_dir();
+    let mode = store.load().map_err(|_| Failure::Refused)?.peer_verify_mode;
+    let require = mode == fw_contract::peer_identity::PeerVerifyMode::Require;
+    // Without an identity nothing can be verified. Skip the noise unless it is required.
+    if !require && crate::peer_identity::keys::HostKeyStore::load_public_view_cached(root).is_none() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    match crate::peer_identity::config::verify_reply(root, sender, head, body, now) {
+        Ok(_) => Ok(()),
+        Err(reason) => {
+            let code = match reason.as_str() {
+                "this computer has no signing identity" => "peer_identity_missing",
+                "reply is unsigned" => "peer_signature_missing",
+                "reply was signed by a different computer" => "peer_sender_mismatch",
+                _ => "peer_reply_signature_invalid",
+            };
+            crate::http::peer_verify::record_external_failure(
+                root,
+                now,
+                code,
+                format!("config reply from {sender}: {reason}"),
+                "REPLY",
+                crate::peer_identity::config::TARGET,
+                mode,
+            );
+            if require { Err(Failure::Refused) } else { Ok(()) }
         }
     }
-    Some((res.code?, body.to_vec()))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::workload_balancer::PeerConfig;
-
-    fn test_endpoint() -> PeerEndpoint {
-        PeerEndpoint {
-            session: None,
-            name: "mac-mini.tail1234.ts.net".into(),
-            ip: "100.64.0.12".into(),
-            config: PeerConfig { port: 8444 },
-        }
-    }
-
-    #[test]
-    fn ambiguous_502_reconciles_only_the_same_worker_and_parent() {
-        let endpoint = test_endpoint();
-        let reads = std::cell::Cell::new(0);
-        let lookup = |parent| {
-            reads.set(reads.get()+1);
-            let data = json!({"schema_version":SCHEMA_VERSION,
-                "delegate":{"id":"child","parent_thread_id":"parent"}});
-            lookup_response(Some((200,data.to_string().into_bytes())),&endpoint,"child",parent)
-        };
-        let response = reconcile_dispatch(Some((502,vec![])), &endpoint,"child",||lookup("parent"));
-        assert_eq!(response.status,200);
-        assert_eq!(reads.get(),1);
-        assert_eq!(reconcile_dispatch(None,&endpoint,"child",||lookup("wrong")).status,502);
-        assert_eq!(reconcile_dispatch(Some((403,vec![])),&endpoint,"child",||panic!()).status,403);
-    }
-
-    #[test]
-    fn response_framing_and_bounds() {
-        let read = |bytes: &[u8]| read_response(bytes);
-        assert_eq!(
-            read(b"HTTP/1.0 201 Created\r\nContent-Length: 2\r\n\r\n{}"),
-            Ok((201, b"{}".to_vec()))
-        );
-        let oversized = [
-            b"HTTP/1.0 200 OK\r\n\r\n".as_slice(),
-            &vec![0; MAX_PEER_RESPONSE_BYTES + 1],
-        ]
-        .concat();
-        for invalid in [
-            b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n{}".as_slice(),
-            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
-            b"HTTP/1.0 200",
-            b"not http\r\n\r\n",
-            &oversized,
-        ] {
-            assert_eq!(read(invalid), Err(Failure::Refused));
-        }
-    }
-
-    #[test]
-    fn only_a_missing_peer_counts_as_unreachable() {
-        use std::io::{Error, ErrorKind};
-        struct Broken(ErrorKind);
-        impl Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(self.0.into())
-            }
-        }
-        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::ConnectionReset] {
-            assert_eq!(read_response(Broken(kind)), Err(Failure::Unreachable));
-        }
-        assert_eq!(read_response(b"".as_slice()), Err(Failure::Unreachable));
-        assert_eq!(Failure::from(Error::from(ErrorKind::InvalidData)), Failure::Refused);
-        assert_eq!(Failure::from(Error::from(ErrorKind::ConnectionRefused)), Failure::Unreachable);
-
-        let own = crate::http::error(502, "upstream_failed").body;
-        for status in [502, 504] {
-            for gateway in [&b""[..], b"Bad Gateway", b"{}", br#"{"error":"bad gateway"}"#] {
-                assert_eq!(config_sync_reply(status, gateway.to_vec()), Err(Failure::Unreachable));
-            }
-            assert_eq!(config_sync_reply(status, own.clone()), Err(Failure::Refused));
-        }
-        for status in [301, 401, 403, 404, 409, 500, 503] {
-            assert_eq!(config_sync_reply(status, Vec::new()), Err(Failure::Refused));
-        }
-        assert_eq!(config_sync_reply(200, b"{}".to_vec()), Ok(b"{}".to_vec()));
-    }
-
-    #[test]
-    fn parse_probe_response_validates_status_schema_and_capabilities() {
-        let valid = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "capacity": {
-                "ram_pct": 42.5,
-                "cpu_pct": 18.0,
-                "active_heavy_jobs": 1,
-                "capabilities": ["provider:claude", "os:macos"]
-            }
-        }))
-        .expect("serialize");
-        let cap = parse_probe_response(200, &valid).expect("valid capacity");
-        assert_eq!(cap.active_heavy_jobs, Some(1));
-        assert!(parse_probe_response(503, &valid).is_none());
-
-        let wrong_schema = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION + 1,
-            "capacity": {
-                "ram_pct": 42.5,
-                "cpu_pct": 18.0,
-                "active_heavy_jobs": 1,
-                "capabilities": ["provider:claude"]
-            }
-        }))
-        .expect("serialize");
-        assert!(parse_probe_response(200, &wrong_schema).is_none());
-
-        let bad_cap = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "capacity": {
-                "ram_pct": 42.5,
-                "cpu_pct": 18.0,
-                "active_heavy_jobs": 1,
-                "capabilities": ["bad cap with spaces"]
-            }
-        }))
-        .expect("serialize");
-        assert!(parse_probe_response(200, &bad_cap).is_none());
-    }
-
-    #[test]
-    fn map_dispatch_response_handles_created_rejected_and_ambiguous_outcomes() {
-        let endpoint = test_endpoint();
-        let created_body = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "delegate": { "id": "del-123" }
-        }))
-        .expect("serialize");
-        let ok = map_dispatch_response(Some((201, created_body)), &endpoint, "del-123");
-        assert_eq!(ok.status, 201);
-        let ok_json: Value = serde_json::from_slice(&ok.body).expect("json");
-        assert_eq!(ok_json["target_node"], endpoint.name);
-        assert_eq!(ok_json["delegate"]["host_name"], endpoint.name.split('.').next().unwrap());
-        assert_eq!(ok_json["routing_reason"], "prefer_mesh_peer");
-
-        let mismatched_id = serde_json::to_vec(&json!({
-            "schema_version": SCHEMA_VERSION,
-            "delegate": { "id": "del-other" }
-        }))
-        .expect("serialize");
-        let mismatch = map_dispatch_response(Some((201, mismatched_id)), &endpoint, "del-123");
-        assert_eq!(mismatch.status, 502);
-        let mismatch_json: Value = serde_json::from_slice(&mismatch.body).expect("json");
-        assert_eq!(
-            mismatch_json["error"]["code"],
-            "peer_dispatch_outcome_unknown"
-        );
-
-        let rejected = map_dispatch_response(Some((409, b"{}".to_vec())), &endpoint, "del-123");
-        assert_eq!(rejected.status, 409);
-        let rejected_json: Value = serde_json::from_slice(&rejected.body).expect("json");
-        assert_eq!(rejected_json["error"]["code"], "peer_dispatch_rejected");
-
-        let unknown = map_dispatch_response(Some((500, b"boom".to_vec())), &endpoint, "del-123");
-        assert_eq!(unknown.status, 502);
-        let unknown_json: Value = serde_json::from_slice(&unknown.body).expect("json");
-        assert_eq!(
-            unknown_json["error"]["code"],
-            "peer_dispatch_outcome_unknown"
-        );
-
-        let transport_err = map_dispatch_response(None, &endpoint, "del-123");
-        assert_eq!(transport_err.status, 502);
-    }
+fn read_response(mut stream: impl std::io::Read) -> Result<(u16, Vec<u8>, Vec<u8>), Failure> {
+    let reply = keepalive::read_http_response(&mut stream, false)?;
+    Ok((reply.status, reply.body, reply.head))
 }
+
+#[cfg(test)]
+mod tests;

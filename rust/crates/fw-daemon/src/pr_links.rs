@@ -5,7 +5,14 @@
 //! the link and its last observed state, so the thread still shows the PR.
 #![forbid(unsafe_code)]
 
-use crate::pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatchError};
+use crate::{
+    analytics_sqlite::{
+        AnalyticsEmitter, AnalyticsEvent, AnalyticsWorker,
+        PrOutcomeFact, PrOutcomeKind, try_emit_global,
+    },
+    pr_watch::{PrLifecycle, PrRef, PrSnapshot, PrTransition, PrWatch, PrWatchError},
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -81,8 +88,20 @@ pub(crate) fn upsert(
     snapshot: Option<&PrSnapshot>,
     event: Option<PrTransition>,
 ) -> Result<bool, PrWatchError> {
+    upsert_with_analytics(links, pr, thread_id, now, snapshot, event, None)
+}
+
+pub(crate) fn upsert_with_analytics(
+    links: &mut Vec<PrLink>,
+    pr: &PrRef,
+    thread_id: &str,
+    now: &str,
+    snapshot: Option<&PrSnapshot>,
+    event: Option<PrTransition>,
+    analytics: Option<&AnalyticsEmitter>,
+) -> Result<bool, PrWatchError> {
     if let Some(link) = links.iter_mut().find(|l| l.matches(pr, thread_id)) {
-        apply(link, now, snapshot, event);
+        apply_and_emit(link, now, snapshot, event, analytics);
         return Ok(false);
     }
     if links.len() >= MAX_LINKS {
@@ -102,26 +121,40 @@ pub(crate) fn upsert(
         last_event: None,
         updated_at: None,
     };
-    apply(&mut link, now, snapshot, event);
+    apply_and_emit(&mut link, now, snapshot, event, analytics);
     links.push(link);
     Ok(true)
 }
 
-/// Record a poll result on an existing link. Missing links stay missing.
+/// Keep thread links optional. The store deduplicates outcomes by repository and PR.
 pub(crate) fn observe(
     links: &mut [PrLink],
-    pr: &PrRef,
-    thread_id: &str,
+    watch: &PrWatch,
     now: &str,
     snapshot: &PrSnapshot,
-    event: Option<PrTransition>,
+    transitions: &[PrTransition],
+    worker: Option<&AnalyticsWorker>,
 ) {
-    if let Some(link) = links.iter_mut().find(|l| l.matches(pr, thread_id)) {
-        apply(link, now, Some(snapshot), event);
+    let tx = worker.map(AnalyticsWorker::emitter);
+    let event = transitions.last().copied();
+    if let Some(thread) = watch.thread_id.as_deref()
+        && let Some(link) = links.iter_mut().find(|link| link.matches(&watch.pr, thread))
+    {
+        apply_and_emit(link, now, Some(snapshot), event, tx.as_ref());
+    } else {
+        emit_outcome(&watch.pr, now, Some(snapshot), Some(snapshot.state), event, tx.as_ref());
     }
 }
 
-fn apply(link: &mut PrLink, now: &str, snapshot: Option<&PrSnapshot>, event: Option<PrTransition>) {
+fn apply_and_emit(
+    link: &mut PrLink,
+    now: &str,
+    snapshot: Option<&PrSnapshot>,
+    event: Option<PrTransition>,
+    analytics: Option<&AnalyticsEmitter>,
+) {
+    let was_terminal = matches!(link.state, Some(PrLifecycle::Merged | PrLifecycle::Closed))
+        || matches!(link.last_event, Some(PrTransition::Merged | PrTransition::Closed));
     if let Some(snapshot) = snapshot {
         link.title = Some(snapshot.title.clone()).filter(|t| !t.is_empty());
         link.state = Some(snapshot.state);
@@ -130,6 +163,80 @@ fn apply(link: &mut PrLink, now: &str, snapshot: Option<&PrSnapshot>, event: Opt
     if event.is_some() {
         link.last_event = event;
     }
+    if was_terminal {
+        return;
+    }
+    emit_outcome(&link.pr, now, snapshot, link.state, event, analytics);
+}
+
+fn emit_outcome(
+    pr: &PrRef,
+    now: &str,
+    snapshot: Option<&PrSnapshot>,
+    state: Option<PrLifecycle>,
+    event: Option<PrTransition>,
+    analytics: Option<&AnalyticsEmitter>,
+) {
+    let outcome = match (state, event) {
+        (Some(PrLifecycle::Merged), _) | (_, Some(PrTransition::Merged)) => {
+            Some(PrOutcomeKind::Merged)
+        }
+        (Some(PrLifecycle::Closed), _) | (_, Some(PrTransition::Closed)) => {
+            Some(PrOutcomeKind::ClosedUnmerged)
+        }
+        _ => None,
+    };
+    let Some(outcome) = outcome else {
+        return;
+    };
+    // Observation time can date an undated outcome, but cannot measure its cycle.
+    let terminal_ms = snapshot.and_then(|s| {
+        let merged = if outcome == PrOutcomeKind::Merged {
+            s.merged_at.as_deref().and_then(parse_ts_ms)
+        } else { None };
+        merged.or_else(|| s.closed_at.as_deref().and_then(parse_ts_ms))
+    });
+    let closed_ms = terminal_ms.or_else(|| parse_ts_ms(now))
+        .unwrap_or_else(|| Utc::now().timestamp_millis().max(0));
+    let opened_ms = terminal_ms.and_then(|end| {
+        snapshot?.created_at.as_deref().and_then(parse_ts_ms).filter(|start| *start <= end)
+    });
+    let ci_runs_total = snapshot.map_or(0, |s| s.checks.total);
+    let fact = PrOutcomeFact {
+        repo: format!("{}/{}", pr.owner, pr.repo),
+        pr_number: pr.number,
+        wave: "untagged".to_owned(),
+        author_provider: "unknown".to_owned(),
+        author_model: "unknown".to_owned(),
+        task_class: "pr".to_owned(),
+        outcome,
+        opened_ms,
+        ready_ms: None,
+        first_review_ms: None,
+        closed_ms,
+        review_rounds: snapshot.map_or(0, |s| s.reviews.len() as u32),
+        first_pass_accept: false,
+        rework_commits_72h: None,
+        ci_runs_total,
+        ci_reruns_passed: None,
+        ci_flake_delay_ms: None,
+        repair_attempts: 0,
+        tokens_processed: 0,
+        cost_micro_usd: 0,
+        cost_complete: false,
+    };
+    let ev = AnalyticsEvent::PrOutcome(fact);
+    if let Some(tx) = analytics {
+        tx.emit(ev);
+    } else {
+        try_emit_global(ev);
+    }
+}
+
+pub(crate) fn parse_ts_ms(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis()).filter(|ms| *ms >= 0)
 }
 
 #[cfg(test)]
@@ -170,5 +277,72 @@ mod tests {
         links[0].id = link_id(&links[0].pr, "../x");
         links[0].thread_id = "../x".into();
         assert!(!valid(&links));
+    }
+
+    #[test]
+    fn terminal_pr_transitions_emit_once_and_fail_open() {
+        use crate::analytics_sqlite::{AnalyticsStore, AnalyticsWorker, GroupBy, ScorecardQuery};
+        use crate::storage::tests::TempDir;
+
+        let state = TempDir::new("fw-pr-links-analytics");
+        let worker = AnalyticsWorker::spawn(state.path().to_path_buf());
+        let tx = worker.emitter();
+        let mut links = Vec::new();
+        upsert_with_analytics(
+            &mut links,
+            &pr(42),
+            "thr_a",
+            "2026-12-25T01:00:00Z",
+            None,
+            None,
+            Some(&tx),
+        )
+        .unwrap();
+        upsert_with_analytics(
+            &mut links,
+            &pr(42),
+            "thr_a",
+            "2026-12-25T02:00:00Z",
+            None,
+            Some(PrTransition::Merged),
+            Some(&tx),
+        )
+        .unwrap();
+        // Repeated terminal update must not double-count.
+        upsert_with_analytics(
+            &mut links,
+            &pr(42),
+            "thr_a",
+            "2026-12-25T02:05:00Z",
+            None,
+            Some(PrTransition::Merged),
+            Some(&tx),
+        )
+        .unwrap();
+        // Disconnected emitter fails open without erroring PR link tracking.
+        let dead = AnalyticsEmitter::disconnected_for_test();
+        upsert_with_analytics(
+            &mut links,
+            &pr(43),
+            "thr_a",
+            "2026-12-25T03:00:00Z",
+            None,
+            Some(PrTransition::Closed),
+            Some(&dead),
+        )
+        .unwrap();
+        tx.flush_for_test();
+
+        let sc = AnalyticsStore::for_state_dir(state.path())
+            .query_scorecard(&ScorecardQuery {
+                window_label: "7d".into(),
+                start_day: 20261220,
+                end_day: 20261225,
+                repo: Some("o/r".into()),
+                group_by: GroupBy::None,
+            })
+            .unwrap();
+        assert_eq!(sc.data_completeness.merged_prs, 1);
+        assert_eq!(sc.cycle_time_minutes.sample_count, 0);
     }
 }

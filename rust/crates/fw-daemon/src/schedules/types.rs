@@ -7,7 +7,7 @@ use std::io;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleError {
     RequestConflict,
-    InvalidInput(String),
+    InvalidInput(ScheduleInputError),
     PinnedBonsaiQwen,
     NotFound(String),
     CapacityExceeded,
@@ -20,11 +20,45 @@ pub enum ScheduleError {
     Io(String),
 }
 
+/// Keep the existing HTTP error category while preserving structured fence
+/// failures for lease-aware callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScheduleInputError {
+    Message(String),
+    StaleFenceEpoch(crate::backlog::StaleFenceEpoch),
+}
+
+impl From<&str> for ScheduleInputError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl ScheduleError {
+    pub(super) fn invalid_input(message: String) -> Self {
+        Self::InvalidInput(ScheduleInputError::Message(message))
+    }
+
+    pub(super) fn stale_epoch(epoch: crate::backlog::StaleFenceEpoch) -> Self {
+        Self::InvalidInput(ScheduleInputError::StaleFenceEpoch(epoch))
+    }
+
+    pub fn stale_fence_epoch(&self) -> Option<crate::backlog::StaleFenceEpoch> {
+        match self {
+            Self::InvalidInput(ScheduleInputError::StaleFenceEpoch(epoch)) => Some(*epoch),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for ScheduleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RequestConflict => write!(f, "client request ID conflict"),
-            Self::InvalidInput(msg) => write!(f, "invalid schedule input: {msg}"),
+            Self::InvalidInput(ScheduleInputError::Message(msg)) => write!(f, "invalid schedule input: {msg}"),
+            Self::InvalidInput(ScheduleInputError::StaleFenceEpoch(epoch)) => write!(
+                f, "stale schedule fence epoch {} (current {})", epoch.incoming, epoch.current
+            ),
             Self::PinnedBonsaiQwen => write!(f, "Bonsai cannot be pinned to a Qwen model"),
             Self::NotFound(id) => write!(f, "schedule not found: {id}"),
             Self::CapacityExceeded => write!(f, "schedule limit ({MAX_SCHEDULES}) reached"),
@@ -490,6 +524,9 @@ pub struct DueScheduleRun {
 /// Routing carried from a [`ScheduleRecord`] onto each [`DueScheduleRun`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScheduleRouting {
+    /// Captured at admission, never taken from a request or hashed into a receipt.
+    #[serde(skip)]
+    pub(crate) fence_epoch: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,6 +553,7 @@ impl ScheduleRouting {
     #[must_use]
     pub fn of(record: &ScheduleRecord) -> Self {
         Self {
+            fence_epoch: 0,
             read_only: record.read_only,
             target_node: record.target_node.clone(),
             route: record.route,

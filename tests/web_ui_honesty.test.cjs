@@ -229,7 +229,7 @@ test("/v1/live schema: fwNormalizeCollab and swimlanes fall back to gate_queue a
     generated_at: "2026-12-25T01:00:00Z",
     gate_queue: {
       available: true,
-      running: [{ id: "r1", pr: 661, head_short: "abc1234", runner_host: "Ariels-PC", elapsed_s: 120 }],
+      running: [{ id: "r1", pr: 661, head_short: "abc1234", runner_host: "peer-alpha", elapsed_s: 120 }],
       queued: [{ id: "q1", pr: 662, head_short: "def5678", slot: "core" }]
     },
     collab: {
@@ -333,7 +333,7 @@ test("applyLiveToOrbit normalizes data.collab and reports missing audit_log as U
 
 test("Add Provider form validates prefixed env vars, uses skip + slug model fallback, and surfaces daemon errors", async () => {
   const dashSrc = read("web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js");
-  const wireFormSrc = between(dashSrc, "    function wireAddProviderForm(", '\n    wireAddProviderForm("addProviderToggleBtn"');
+  const wireFormSrc = read("web/assets/bundles/dashboard/61-custom-provider-sync.js") + between(dashSrc, "    // \"+ Add Provider\" form", '\n    wireAddProviderForm("addProviderToggleBtn"');
   const pr4Src = read("web/assets/bundles/auto-mode-pr4-ui.js");
   const wireEvalSrc = between(pr4Src, "  function wireAddProviderEval(", "\n  // 2. Engineer / Complex Auto Mode Policy Panel");
 
@@ -376,6 +376,7 @@ test("Add Provider form validates prefixed env vars, uses skip + slug model fall
 
   const ctx = vm.createContext({
     window: { fwCustomProvidersPath: "/v1/providers/custom", fwDemoActive: () => false },
+    PROVIDER_STATUS_UNKNOWN: "Status not reported",
     document: doc,
     $: (id) => fields[id] || null,
     state,

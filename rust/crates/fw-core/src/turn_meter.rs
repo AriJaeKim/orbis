@@ -140,8 +140,10 @@ pub fn compute_snapshot(input: &TurnMeterInput) -> TurnMeterSnapshot {
         _ => None,
     };
 
-    let cache_hit_pct =
-        compute_clamped_pct(input.session_cached_tokens, input.session_input_tokens);
+    let cache_hit_pct = input
+        .session_cached_tokens
+        .zip(input.session_input_tokens)
+        .and_then(|(cached, total)| crate::usage_pricing::cache_hit_pct(cached, total));
     let session_cost_usd = sanitize_non_negative_f64(input.session_cost_usd);
     let quota_used_pct =
         sanitize_non_negative_f64(input.quota_used_pct).map(|q| q.clamp(0.0, 100.0));

@@ -16,7 +16,6 @@ export interface RuleEntry {
 
 export type PersonaPreset = "direct_peer" | "concise_executive" | "guided_mentor" | "custom";
 export type ReplyVerbosity = "1-3_lines" | "balanced" | "detailed";
-
 export interface PersonalityConfig {
   persona: PersonaPreset;
   verbosity: ReplyVerbosity;
@@ -26,7 +25,6 @@ export interface PersonalityConfig {
 }
 
 export type WorkspaceMode = "inherit" | "worktree" | "isolated";
-
 export interface AgentFileEntry {
   id: string;
   name: string;
@@ -39,11 +37,15 @@ export interface AgentFileEntry {
 }
 
 export interface SkillEntry {
+  trustTier?: "builtin" | "trusted_local" | "untrusted_external";
   id: string;
   name: string;
   path: string;
   triggerDescription: string;
   enabled: boolean;
+}
+export function isSkillTrustTier(value: unknown): value is SkillEntry["trustTier"] {
+  return value === undefined || value === "builtin" || value === "trusted_local" || value === "untrusted_external";
 }
 
 export interface MemoryNote {
@@ -717,8 +719,9 @@ export function loadAgentBrainState(storage: StorageLike | null = getBrowserStor
       skills: readRecords(parsed.skills, defaults.skills, (value) => {
         if (!isObject(value) || !textRecord(value, ["id", "name", "path", "triggerDescription"]) ||
           typeof value.enabled !== "boolean") return null;
-        const { id, name, path, triggerDescription, enabled } = value;
-        return { id, name, path, triggerDescription, enabled };
+        const { id, name, path, triggerDescription, enabled, trustTier } = value;
+        if (!isSkillTrustTier(trustTier)) return null;
+        return { id, name, path, triggerDescription, enabled, ...(trustTier === undefined ? {} : { trustTier }) };
       }),
       memoryNotes: readRecords(parsed.memoryNotes, defaults.memoryNotes, (value) => {
         if (!textRecord(value, ["id", "title", "updatedAt", "content"])) return null;

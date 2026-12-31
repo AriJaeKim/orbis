@@ -1,8 +1,11 @@
 //! Private scheduler admission. Only the scheduler supplies the role. A pacing
 //! exemption never manufactures a healthy meter or an enabled endpoint.
 use super::*;
-use crate::dispatch_eval::{self, ModelTier};
+use crate::dispatch_eval;
+use crate::auto_task_routing::{AutoRoutingRule, TaskTier};
+use crate::dispatch_eval::DispatchDecision;
 use crate::host::{MemoryPressure, MemorySnapshot};
+use crate::slot_refill_publisher::live::step_down as ladder;
 use fw_core::policy_eval::compute::{ComputeContext, LOCAL_RAM_CEILING_PCT};
 
 // Scheduled Claude uses dontAsk even when no permission mode was requested.
@@ -81,7 +84,7 @@ pub(super) fn scheduled_available(
     orchestrator: bool,
 ) -> bool {
     (!toggle_unavailable || orchestrator)
-        && crate::managed::load(None).is_ok_and(|policy| {
+        && fw_core::managed_policy::read_system_managed_policy().is_ok_and(|policy| {
             scheduled_allowed(name, policy.as_ref())
                 && endpoint_available(status, providers, toggle_state, name, orchestrator)
         })
@@ -167,7 +170,7 @@ pub(super) fn safe_memory(
     Ok(memory)
 }
 
-pub(super) fn request(context: ComputeContext, reviewer: ProviderKind) -> DispatchEvalRequest {
+pub(in crate::web_host_routes) fn request(context: ComputeContext, reviewer: ProviderKind) -> DispatchEvalRequest {
     DispatchEvalRequest {
         task_kind: if context.blind_review {
             TaskKind::BlindReview
@@ -194,11 +197,125 @@ pub(in crate::web_host_routes) fn schedule_policy(
     policy
 }
 
+/// The rule matching [`request`]'s tier. `pin` names a model the ladder must keep.
+fn ladder_rule(pin: Option<&str>) -> Option<AutoRoutingRule> {
+    let mut rule = crate::auto_task_routing::default_rules()
+        .into_iter()
+        .find(|rule| rule.tier == TaskTier::Standard)?;
+    if let Some(model) = pin {
+        rule.model = model.to_owned();
+    }
+    Some(rule)
+}
+
+fn log_step_down(decision: &DispatchDecision) {
+    if decision.reason.starts_with("step_down_") {
+        eprintln!(
+            "[schedule_admission] {}: provider={} model={} effort={}",
+            decision.reason,
+            decision.provider.map_or("none", ProviderKind::as_str),
+            decision.model.as_deref().unwrap_or("none"),
+            decision.effort.map_or("none", EffortLevel::as_str),
+        );
+    }
+}
+
+/// Apply the step-down ladder to an Auto decision, as `/v1/dispatch/evaluate` does. The
+/// ladder's reason replaces the decision's. Orchestrators are exempt.
+pub(in crate::web_host_routes) fn step_down_auto(
+    decision: &mut DispatchDecision,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    policy: &AutoRoutePolicy,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) {
+    if let Some(toggles) = toggle_state.filter(|_| !is_orchestrator)
+        && let Some(rule) = ladder_rule(None)
+    {
+        ladder::apply(decision, toggles, snap, &rule, policy, now);
+        log_step_down(decision);
+    }
+}
+
+/// Apply the ladder to a route whose provider is fixed. `None` means the ladder holds that
+/// provider, or that an `escalated` route's model does not offer the lower effort it needs.
+/// `model_pinned` keeps the model, and `critical` work keeps model and effort.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::web_host_routes) fn step_down_route(
+    route: dispatch_eval::FallbackRoute,
+    model_pinned: bool,
+    critical: bool,
+    escalated: bool,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    policy: &AutoRoutePolicy,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) -> Option<dispatch_eval::FallbackRoute> {
+    let rule = ladder_rule(model_pinned.then_some(route.model.as_str()));
+    let (Some(toggles), Some(rule)) = (toggle_state.filter(|_| !is_orchestrator), rule) else {
+        return Some(route);
+    };
+    let risk = if critical { RiskLevel::High } else { RiskLevel::Medium };
+    let decision = ladder::apply_to_route(route, escalated, risk, toggles, snap, &rule, policy, now);
+    log_step_down(&decision);
+    Some(dispatch_eval::FallbackRoute {
+        provider: decision.provider?,
+        model: decision.model?,
+        effort: decision.effort?,
+    })
+}
+
+/// A scheduled target is already chosen. A different model's eligibility says
+/// nothing about this pin, even when it uses the same quota meter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_cloud_pin(
+    snap: &Snapshot<'_>,
+    kind: ProviderKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+    policy: &AutoRoutePolicy,
+    context: ComputeContext,
+    is_orchestrator: bool,
+    now: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    if context.blind_review {
+        let author = context.author_provider.ok_or("missing_author_provider")?;
+        if author == kind {
+            return Err("blind_review_same_provider");
+        }
+    }
+    let name = kind.as_str();
+    if dispatch_eval::provider_is_disabled(snap.providers, kind)
+        || !crate::managed::allows(policy.managed.as_ref(), name)
+    {
+        return Err("provider_disabled");
+    }
+    if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto")) {
+        let base = if kind == ProviderKind::Antigravity {
+            crate::web_host_routes::agy_cli_target(id, effort).0
+        } else {
+            id
+        };
+        let score_id = dispatch_eval::capability_id(policy, name, id, dispatch_eval::canonical_id(base));
+        if !dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
+            || !policy.is_candidate_capable(name, score_id)
+        {
+            return Err("scheduled_model_unavailable");
+        }
+    }
+    let reading = dispatch_eval::read_cloud_meter(snap.status, kind, now);
+    let worker_status = (!is_orchestrator).then_some(snap.status);
+    dispatch_eval::check_cloud_quota(snap.providers, kind, &reading, worker_status)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_pin(
     snap: &Snapshot<'_>,
     name: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     policy: &AutoRoutePolicy,
     toggle_state: Option<&ToggleState>,
     toggle_unavailable: bool,
@@ -206,7 +323,7 @@ pub(crate) fn admit_pin(
     is_orchestrator: bool,
     live: Option<MemorySnapshot>,
     now: DateTime<Utc>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let pacing_status = overlay_pacing_status(snap.status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(snap.status);
     let memory = safe_memory(status, snap.providers, live)?;
@@ -233,27 +350,43 @@ pub(crate) fn admit_pin(
     ) {
         return Err("scheduled_thread_provider_unavailable".into());
     }
-    if let Some(kind) = cloud_kind(name) {
-        let decision = evaluate_for_tier(
-            &request(context, kind),
-            status,
-            snap.providers,
-            memory,
-            now,
-            TierSelection {
-                is_orchestrator,
-                tier: Some(ModelTier::MidWeight),
-                rule: None,
-                policy: Some(policy),
+    let kind = cloud_kind(name);
+    let mut model = model.filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("auto")).map(str::to_owned);
+    if let Some(kind) = kind {
+        let snap = &Snapshot { status, providers: snap.providers };
+        let model_pinned = model.is_some();
+        if model.is_none() {
+            model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, effort, false)?;
+        }
+        let check = |model: Option<&str>| {
+            check_cloud_pin(snap, kind, model, effort, policy, context, is_orchestrator, now)
+        };
+        // Runs before the quota check, so a reading over the cap also enters the held band.
+        let stepped = step_down_route(
+            dispatch_eval::FallbackRoute {
+                provider: kind,
+                // Empty is the CLI's own default, which the ladder may still replace.
+                model: model.clone().unwrap_or_default(),
+                effort: effort.and_then(EffortLevel::parse).unwrap_or(EffortLevel::Medium),
             },
-            |candidate| candidate == kind,
+            model_pinned,
+            context.high_risk || context.blind_review || policy.is_high_risk,
+            false,
+            snap,
+            toggle_state,
+            policy,
+            is_orchestrator,
+            now,
         );
-        if !decision.allowed || decision.provider != Some(kind) {
-            return Err(decision
-                .considered_providers
-                .iter()
-                .find(|c| c.provider == kind)
-                .map_or(decision.reason, |c| c.reason.clone()));
+        check(model.as_deref())?;
+        // The ladder holds until usage falls clear of the hard cap. Callers already move a
+        // `hard_cap` pin to Auto.
+        let stepped = stepped.ok_or("hard_cap")?;
+        // This returns only a model, so the caller's effort must also suit the lighter one.
+        if model.as_deref().unwrap_or_default() != stepped.model
+            && check(Some(&stepped.model)).is_ok()
+        {
+            model = Some(stepped.model);
         }
     } else {
         // An unclassified endpoint cannot establish independent authorship.
@@ -261,6 +394,15 @@ pub(crate) fn admit_pin(
             return Err("blind_review_provider_unverified".into());
         }
         let id = crate::threads::project_assignment::canonical(name)?;
+        if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id) {
+            if let Some(pin) = model.as_deref() {
+                if !dispatch_eval::catalog_allows(snap.providers, kind, pin, None) {
+                    return Err("scheduled_model_unavailable".into());
+                }
+            } else {
+                model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, None, false)?;
+            }
+        }
         if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
             && snap.providers[name]["available"] != true
         {
@@ -272,7 +414,7 @@ pub(crate) fn admit_pin(
             return Err("local_memory_unavailable".into());
         }
     }
-    Ok(())
+    Ok(model)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,14 +427,14 @@ pub(in crate::web_host_routes) fn auto_cli(
     is_orchestrator: bool,
     now: DateTime<Utc>,
     policy: &AutoRoutePolicy,
-) -> Option<(String, Option<String>)> {
+) -> Option<dispatch_eval::FallbackRoute> {
     if toggle_unavailable && !is_orchestrator {
         return None;
     }
     let pacing_status = overlay_pacing_status(status, toggle_state, toggle_unavailable);
     let status = pacing_status.as_ref().unwrap_or(status);
     let memory = safe_memory(status, providers, memory).ok()?;
-    let decision = evaluate_for_tier(
+    let mut decision = evaluate_for_tier(
         &request(ComputeContext::default(), ProviderKind::Codex),
         status,
         providers,
@@ -315,8 +457,20 @@ pub(in crate::web_host_routes) fn auto_cli(
                 )
         },
     );
+    step_down_auto(
+        &mut decision,
+        &Snapshot { status, providers },
+        toggle_state,
+        policy,
+        is_orchestrator,
+        now,
+    );
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
         return None;
     }
-    Some((decision.provider?.as_str().into(), decision.model))
+    Some(dispatch_eval::FallbackRoute {
+        provider: decision.provider?,
+        model: decision.model?,
+        effort: decision.effort?,
+    })
 }

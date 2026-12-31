@@ -45,6 +45,9 @@ pub struct LaunchGuard {
     pub(crate) live: Option<crate::storage::FileLock>,
 }
 
+/// The last step before a worker process starts. See [`AgentRunner::start_committed`].
+pub type LaunchCommit<'a> = &'a mut dyn FnMut() -> Result<(), RunnerError>;
+
 /// Receiver for delegate output and completion events.
 pub trait CompletionSink: Send + Sync {
     fn emit(&self, event: CompletionEvent);
@@ -178,7 +181,27 @@ pub enum RunnerError {
     NotFound(String),
     AlreadyTerminal(DelegateState),
     AtCapacity { limit: usize },
+    /// A policy guard stopped this attempt before the OS was asked to spawn.
+    LaunchRefused(&'static str),
+    /// Startup failed before the worker could execute. Generic errors carry no such proof.
+    StartRejected(String),
     ExecutionFailed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchDisposition {
+    Rejected,
+    Uncertain,
+}
+
+impl RunnerError {
+    pub(crate) fn launch_disposition(&self) -> LaunchDisposition {
+        match self {
+            Self::StartRejected(_) | Self::LaunchRefused(_) | Self::CliNotFound
+            | Self::InvalidInput(_) | Self::AtCapacity { .. } => LaunchDisposition::Rejected,
+            _ => LaunchDisposition::Uncertain,
+        }
+    }
 }
 
 impl fmt::Display for RunnerError {
@@ -191,7 +214,8 @@ impl fmt::Display for RunnerError {
                 write!(f, "delegate run is already terminal ({state})")
             }
             Self::AtCapacity { limit } => write!(f, "subprocess runner capacity reached ({limit})"),
-            Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
+            Self::LaunchRefused(code) => f.write_str(code),
+            Self::StartRejected(msg) | Self::ExecutionFailed(msg) => write!(f, "runner execution failed: {msg}"),
         }
     }
 }
@@ -271,6 +295,11 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Runners without mode information conservatively count every live slot.
+    fn active_write_count(&self) -> Option<usize> {
+        self.active_delegate_count()
+    }
+
     /// Gap between launches that share a provider route, in milliseconds. `0` is off.
     fn prefix_stagger_ms(&self) -> u64 {
         0
@@ -338,6 +367,23 @@ pub trait AgentRunner: Send + Sync {
     ) -> Result<RunHandle, RunnerError> {
         drop(permit);
         self.start(request, plan, sink)
+    }
+
+    /// Like [`AgentRunner::start_reserved`], for a launch with a step that cannot be undone.
+    ///
+    /// `commit` runs at most once, after every check that can refuse the run and before the
+    /// worker process starts. Its error stops the launch. A runner with checks of its own must
+    /// override this, because the default calls `commit` first.
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        commit()?;
+        self.start_reserved(request, plan, sink, permit)
     }
 
     /// Wall-clock limit of one run. `None` means unlimited.

@@ -11,15 +11,17 @@
 
 use crate::{
     auto_policy::AutoPolicyStore,
-    http::Snapshot,
+    http::PromptDelegation,
     provider_eval::ProviderEvalStore,
     threads::{StoreError, ThreadStore},
     wake_inbox::{PendingAccountThread, WakeInbox},
     web_host_routes::{
-        WebHostConfig, persisted_applied_wake_sequences, respond_api_prompt_with_lock,
+        MAX_QUEUED_WAKE_NOTICES_PER_PROMPT, WebHostConfig, persisted_applied_wake_sequences,
+        respond_api_prompt_with_lock,
     },
 };
 use chrono::{DateTime, Utc};
+use fw_http_proto::Snapshot;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -31,8 +33,6 @@ use std::{
 
 /// How often the primary daemon loop checks `WakeInbox` for pending account watch wakes.
 pub(crate) const DRAIN_TICK_INTERVAL: Duration = Duration::from_secs(15);
-/// Matches `web_host_routes::MAX_QUEUED_WAKE_NOTICES_PER_PROMPT` for accurate prompt headers.
-const DRAIN_BATCH_SIZE_HINT: usize = 16;
 /// Strictly greater than `DRAIN_TICK_INTERVAL` so a busy head-of-line thread is skipped on
 /// the next tick and idle threads behind it can drain without starvation.
 const BUSY_BACKOFF_SECS: u64 = 30;
@@ -73,9 +73,17 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Keep the daemon's session and admission services alive for the background turn.
+pub(crate) struct DrainDelegation {
+    pub sessions: Arc<crate::runner::SessionService>,
+    pub live: Option<crate::live_routes::LiveServices>,
+    pub telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
+}
+
 /// Runtime snapshot and stores passed to a spawned background drain turn.
 pub(crate) struct DrainContext {
     pub web: WebHostConfig,
+    pub delegation: Option<DrainDelegation>,
     /// Holds the watch config. The thread store may live in another directory.
     pub fw_dir: Option<PathBuf>,
     pub auto_policy: Option<AutoPolicyStore>,
@@ -156,8 +164,7 @@ impl AccountWatchDrainer {
         // BEFORE acquiring `self.state`, keeping `drainer.state` a strict leaf lock so no
         // lock-order cycle can form with `held_prompts` or `ThreadStore`.
         let pending = inbox.pending_account_watch_threads();
-        let active_threads: HashSet<String> =
-            pending.iter().map(|t| t.thread_id.clone()).collect();
+        let active_threads: HashSet<String> = pending.iter().map(|t| t.thread_id.clone()).collect();
         let candidates: Vec<PendingAccountThread> = pending
             .into_iter()
             .filter(|entry| eligible(&entry.thread_id))
@@ -194,7 +201,9 @@ impl AccountWatchDrainer {
             })?;
         state.last_claimed_seq = state.last_claimed_seq.saturating_add(1);
         let claim_seq = state.last_claimed_seq;
-        state.last_claimed.insert(chosen.thread_id.clone(), claim_seq);
+        state
+            .last_claimed
+            .insert(chosen.thread_id.clone(), claim_seq);
         state.in_flight.insert(chosen.thread_id.clone());
         let guard = InFlightGuard {
             drainer: Arc::clone(self),
@@ -251,7 +260,9 @@ impl AccountWatchDrainer {
     }
 
     fn estopped(store: &Mutex<ThreadStore>) -> bool {
-        store.lock().map_or(true, |guard| crate::estop::active(guard.state_dir()))
+        store
+            .lock()
+            .map_or(true, |guard| crate::estop::active(guard.state_dir()))
     }
 
     /// Acquire the thread's `.prompt.lock`, re-read pending `account_watch_item` wakes
@@ -339,7 +350,10 @@ impl AccountWatchDrainer {
                         };
                     }
                 };
-                if pending.iter().any(|ev| already_consumed.contains(&ev.sequence)) {
+                if pending
+                    .iter()
+                    .any(|ev| already_consumed.contains(&ev.sequence))
+                {
                     self.record_backoff(thread_id, now_instant, TRANSIENT_BASE_BACKOFF_SECS, true);
                     return DrainOutcome::Failed {
                         status: 500,
@@ -352,12 +366,18 @@ impl AccountWatchDrainer {
                 }
             }
         }
-        let batch_len = pending.len().min(DRAIN_BATCH_SIZE_HINT);
+        // Held threads still need the reply reconciliation above if an interactive
+        // turn saved its receipt but could not acknowledge the sidecar.
+        if inbox.account_dispatch(&pending[0]) == Some(crate::wake_inbox::AccountDispatch::AwaitingConfirmation) {
+            self.record_backoff(thread_id, now_instant, BLOCKED_BASE_BACKOFF_SECS, true);
+            return DrainOutcome::Blocked("auto_delegate_requires_confirmation".into());
+        }
+        let batch_len = pending.len().min(MAX_QUEUED_WAKE_NOTICES_PER_PROMPT);
         let first_seq = pending[0].sequence;
         let batch_last_seq = pending[batch_len - 1].sequence;
         let rules = super::triage::wake_rules(ctx.fw_dir.as_deref());
         let prompt = format!(
-            "[Account watch wake] Triage {batch_len} queued update(s) from watched accounts (sequences {first_seq}..={batch_last_seq}).\n{rules}"
+            "[Account watch wake] Triage {batch_len} queued post(s) from watched accounts (sequences {first_seq}..={batch_last_seq}).\n{rules}"
         );
         // Omit `provider` and `model` so `admit_thread` strictly inherits the thread's
         // persisted provider/model pin and enforces ML isolation before any write.
@@ -376,27 +396,30 @@ impl AccountWatchDrainer {
         if Self::estopped(store) {
             return DrainOutcome::Blocked(crate::estop::BLOCKED.into());
         }
+        let delegation = ctx.delegation.as_ref().map(|host| PromptDelegation {
+            sessions: &host.sessions,
+            live: host.live.as_ref(),
+            telemetry: host.telemetry.as_deref(),
+            // A watch is not an authenticated request to export work to a peer.
+            balancer: None,
+        });
         let response = respond_api_prompt_with_lock(
-            None,
             body.to_string().as_bytes(),
             &snap,
             Some(&ctx.web),
             ctx.auto_policy.as_ref(),
             ctx.provider_eval.as_ref(),
             ctx.now,
-            Some(prompt_lock),
+            prompt_lock,
+            &pending[..batch_len],
+            delegation,
         );
         let completed_at = now_instant.max(Instant::now());
         if response.status == 200 {
             let after = match inbox.pending_account_watch_for_thread_fresh(thread_id) {
                 Ok(events) => events,
                 Err(_) => {
-                    self.record_backoff(
-                        thread_id,
-                        completed_at,
-                        TRANSIENT_BASE_BACKOFF_SECS,
-                        true,
-                    );
+                    self.record_backoff(thread_id, completed_at, TRANSIENT_BASE_BACKOFF_SECS, true);
                     return DrainOutcome::Failed {
                         status: 503,
                         code: "account_wake_refresh_failed".into(),
@@ -430,7 +453,11 @@ impl AccountWatchDrainer {
             (404, "thread_not_found")
                 | (
                     409,
-                    "thread_archived" | "crash_loop_halted" | "claude_ml_context_excluded" | "ml_provider_excluded"
+                    "thread_archived"
+                        | "crash_loop_halted"
+                        | "auto_delegate_requires_confirmation"
+                        | "claude_ml_context_excluded"
+                        | "ml_provider_excluded"
                 )
         ) {
             self.record_backoff(thread_id, completed_at, BLOCKED_BASE_BACKOFF_SECS, true);

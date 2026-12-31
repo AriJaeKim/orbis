@@ -31,7 +31,7 @@ pub(super) fn route_full(
             root,
             if head.path == AUTH_INIT { "unverified" } else { &source },
             seconds,
-            false,
+            &auth::Local { transport: &transport::VerifiedTransport::unverified(), gate: None },
             environment,
             token,
         );
@@ -39,7 +39,7 @@ pub(super) fn route_full(
     if pairing_routes::is_route(&head) {
         let cookie_ui = services.web_host.is_some_and(WebHostConfig::has_web_ui);
         let caller = pairing_routes::Caller { root, source: &source, now: seconds, tls: false, token, cookie_ui };
-        return pairing_routes::respond(raw, &caller);
+        return peer_verify::respond_pairing(services.toggles, raw, source == "loopback", &caller);
     }
     let env_token = token.filter(|t| t.environment != environment).map(|t| BearerToken {
         environment,
@@ -62,6 +62,22 @@ pub(super) fn route_full(
         .web_host
         .and_then(|cfg| cfg.ui_dir.as_ref())
         .is_some();
+    let remote_or_forwarded = peer_verify::is_remote_or_forwarded(source == "loopback", &head, raw);
+    let mut verified = None;
+    #[cfg(test)]
+    let (owner_side, ungated) = (services.owner, services.ungated_secrets && resource(head.path).is_some_and(is_secrets_prompt_resource));
+    #[cfg(not(test))]
+    let (owner_side, ungated) = (None::<(&transport::VerifiedTransport, &crate::t3_pending::T3Pending)>, false);
+    let unverified = transport::VerifiedTransport::unverified();
+    let caller = approval_routes::Caller {
+        head: &head, head_bytes: &raw[..head.body_start], token, auth_root: root, environment,
+        transport: owner_side.map_or(&unverified, |(transport, _)| transport),
+        cookie_ui: web_host_cookie_auth, now_s: &|| seconds,
+    };
+    let owner_services = approval_routes::Services {
+        state_dir: panels::state_dir(None, services.live_services, services.modular_choices, services.rag_policy),
+        live: services.live_services, pending: owner_side.map(|(_, pending)| pending), halted: &|| false,
+    };
     let mut response = match preflight_head(
         &head,
         token,
@@ -77,12 +93,21 @@ pub(super) fn route_full(
                 && head.body.len() as u64 != n
             {
                 error(400, "malformed_request")
-            } else if let Some(response) = res.estop_response(
+            } else if let (false, Err(refused)) = (ungated, caller.admit(res)) {
+                refused
+            } else if let Err(response) =
+                peer_verify::guard(services.toggles, Some(res), &head, raw, remote_or_forwarded, token)
+                    .map(|peer| verified = peer)
+            {
+                response
+            } else if let (false, Some(response)) = (ungated, res.estop_response(
                 &head,
                 estop_store,
                 None,
                 now,
-            ) {
+                || peer_verify::estop_signer(verified.as_ref(), token, services.workload_balancer,
+                    services.toggles, services.live_services),
+            )) {
                 response
             } else if matches!(
                 res,
@@ -94,7 +119,12 @@ pub(super) fn route_full(
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, services.hook_timers, now)
             } else if is_secrets_prompt_resource(res) {
-                respond_secrets_prompt(res, &head, services.secrets_prompt, None, now)
+                respond_secrets_prompt(
+                    res, &head, services.secrets_prompt, None, now,
+                    &|| ungated || caller.is_owner(), &|| !ungated && approval_routes::stopped(estop_store),
+                )
+            } else if let Some(answered) = approval_routes::dispatch(res, &caller, &owner_services) {
+                answered
             } else {
                 respond_preflighted(
                     res,
@@ -140,12 +170,17 @@ pub(super) fn route_full(
                     services.host_memory,
                     services.resource_telemetry,
                     services.workload_balancer,
+                    verified.as_ref(),
+                    services.event_bus,
                 )
             }
         }
         Err(r) => preflight::browser_rejection(r, &head, token, web_host_cookie_auth),
     };
-    encode_api_json(&head, &mut response);
+    if !resource(head.path).is_some_and(|res| approval_routes::is_private(res, token)) {
+        encode_api_json(&head, &mut response);
+    }
+    peer_verify::seal_reply(services.toggles, verified.as_ref(), &head, &mut response);
     api_sunset::annotate(&mut response, head.path);
     // HEAD never carries a body, errors included; Content-Length still describes GET.
     if head.method == "HEAD" {

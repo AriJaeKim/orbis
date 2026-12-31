@@ -1,5 +1,5 @@
 #[test]
-fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path() {
+fn ml_dispatch_allows_current_models_and_rejects_legacy_claude() {
     let (root, svc, stub) = session_harness();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let request = |path, task: &Value| {
@@ -22,9 +22,11 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
     };
     let assert_ml_plan = |plan: &Value| {
         let allowed = |route: &Value| {
-            route["provider"] != "claude"
-                && matches!(route["model"].as_str(), Some("gpt-6.3-astra" | "gemini-4-neon"))
+            crate::runner::targets::ml_target(
+                route["provider"].as_str().unwrap(), route["model"].as_str().unwrap(),
+            )
         };
+        assert_eq!(plan["model"], "gpt-6.3-astra");
         assert!(allowed(plan), "{plan}");
         assert!(plan["eligible_fallbacks"].as_array().unwrap().iter().all(allowed), "{plan}");
     };

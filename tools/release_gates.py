@@ -35,8 +35,11 @@ DEFAULT_BRANCH_REFS = ('origin/main', 'main', 'origin/master', 'master')
 # no base commit holds a registry. Do not change it to admit a new route.
 INITIAL_SHA256 = '3cf20208b601e73662fd0564440b9e0e88f28fa202719c6aaf07b1ef2df5ed32'
 # String literals in daemon source that start with /api but are not daemon routes:
-# the namespace test in the web UI fallback and the Ollama model list endpoint.
-NON_ROUTE_LITERALS = frozenset(('/api', '/api/', '/api/tags'))
+# the namespace test in the web UI fallback, the Ollama model list endpoint and the T3
+# server's WebSocket ticket endpoints, which `t3_chat/ws/client.rs` calls.
+NON_ROUTE_LITERALS = frozenset((
+    '/api', '/api/', '/api/tags',
+    '/api/auth/websocket-ticket', '/api/auth/websocket-ticket/rpc'))
 # How a sub-action is written when one path segment (an id) precedes its suffix.
 ID_SEGMENT = '{id}'
 

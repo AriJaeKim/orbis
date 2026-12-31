@@ -17,6 +17,7 @@ mod dispatch;
 mod durable;
 mod editing;
 mod execution;
+mod fencing;
 mod incidents;
 mod monitor;
 mod notepad;

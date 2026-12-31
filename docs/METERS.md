@@ -312,6 +312,11 @@ ledger's own fallback when Python has no tz database. They are the same zone tha
   its duration stays in **`advertised_min`** (a list, one entry per advertised window, `null` when the duration
   is unparseable). A window that is advertised but has no figure is unknown, not absent: only a meter whose
   `advertised_min` and windows show no 5-hour window at all is a weekly-only plan.
+- For fresh Codex readings with `five_hour_applicable: false` and no conflicting 5-hour data,
+  the CLI shows `n/a` and the saved usage view reports `not_applicable`. The weekly percentage
+  and reset remain available. A pool that explicitly requires the 5-hour meter still holds.
+  The `pace` command requires all fixed windows for the reported plan, even when the producer
+  marks the scope complete. Missing, duplicate or unsupported windows leave pace unknown.
 - Claude freshness depends on activity. With no Claude response for 30 minutes, the Claude meter goes stale even
   though usage has not changed on this machine. That is the intended, conservative behavior.
 
@@ -624,6 +629,8 @@ With the loopback HTTP API enabled, authenticated requests to
 `GET /v1/telemetry/resources` return up to one hour of daemon process CPU and
 resident-memory samples, oldest first. Sampling runs every five seconds on a
 background worker. The response can have an empty `samples` array at startup.
+Append `?view=latest` for only `schema_version`, the newest retained `sample`
+and its `age_ms`. Both sample and age are null until a reading is available.
 
 `GET /v1/token-economics` uses existing charges from the configured token
 summary. To estimate costs for buckets with token counts but no charge, set

@@ -175,8 +175,10 @@ pub(super) fn event_name(event: &Map<String, Value>) -> &str {
 }
 
 /// True for work inside a subagent, which shares the parent's session and handoff.
-fn is_subagent(event: &Map<String, Value>) -> bool {
-    event.get("subagent").and_then(Value::as_bool) == Some(true)
+pub(super) fn is_subagent(event: &Map<String, Value>) -> bool {
+    event.get("root_conversation_id").filter(|root| !root.is_null()).is_some_and(|root| {
+        root.as_str().is_none_or(|id| id.is_empty() || event.get("conversation_id") != Some(root))
+    }) || event.get("subagent").and_then(Value::as_bool) == Some(true)
         || event
             .get("agent_id")
             .and_then(Value::as_str)
@@ -200,6 +202,32 @@ pub(super) fn dispatch(ctx: &Context<'_>) -> Reply {
     handled.unwrap_or_else(|| Reply::idle(name))
 }
 
+/// A native tool loop must not move the start past a manual handoff.
+pub(super) fn record_turn_start(
+    event: &Map<String, Value>,
+    config: &HandoffSnapshotConfig,
+    now: f64,
+) -> io::Result<()> {
+    use crate::event::PROMPT_DIGEST;
+
+    let mut state = SessionState::load(config, event, super::STATE_PREFIX)?;
+    if let Some(digest) = event.get(PROMPT_DIGEST) {
+        // Missing text is not evidence that the user started a new turn.
+        if (digest.is_null() || state.data.get(PROMPT_DIGEST) == Some(digest))
+            && state.data.get("turn_started_at").is_some_and(Value::is_number)
+        {
+            return Ok(());
+        }
+        if digest.is_string() {
+            state.data.insert(PROMPT_DIGEST.into(), digest.clone());
+        }
+    } else {
+        state.data.shift_remove(PROMPT_DIGEST);
+    }
+    state.data.insert("turn_started_at".into(), json!(now));
+    state.save()
+}
+
 /// Per-session lifecycle state, locked for as long as it is held.
 pub(super) struct SessionState {
     path: PathBuf,
@@ -212,18 +240,28 @@ impl SessionState {
     /// Lock and load the state. An unreadable file is an error: a rate limit or a spent
     /// block that cannot be read must never look unused.
     pub(super) fn open(ctx: &Context<'_>) -> io::Result<Self> {
+        Self::load(ctx.config, ctx.event, STATE_PREFIX)
+    }
+
+    fn load(
+        config: &HandoffSnapshotConfig,
+        event: &Map<String, Value>,
+        prefix: &str,
+    ) -> io::Result<Self> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
-        let root = ensure_state_root_safe(&ctx.config.options.state_root)?;
-        let key = session_key(STATE_PREFIX, ctx.event).ok_or_else(|| invalid("no session"))?;
+        let root = ensure_state_root_safe(&config.options.state_root)?;
+        let key = session_key(prefix, event).ok_or_else(|| invalid("no session"))?;
         let path = root.join(format!("{key}.json"));
         let lock = lock_sidecar(&root.join(format!("{key}.lock")), LOCK_WAIT, LOCK_POLL)
             .map_err(|_| invalid("state lock unavailable"))?;
-        let max_bytes = ctx.config.limits.state_bytes;
+        let max_bytes = config.limits.state_bytes;
         let data = match read_bytes_bounded(&path, Some(&root), max_bytes) {
             (_, ReadState::Missing) => Map::new(),
             (Some(bytes), ReadState::Ok) => {
                 match parse_strict(&bytes, JsonLimits::strict(max_bytes, MAX_JSON_DEPTH)) {
                     Ok(Value::Object(map)) => map,
+                    // Turn stamps can be reconstructed. Spent blocks and cooldowns cannot.
+                    _ if prefix == super::STATE_PREFIX => Map::new(),
                     _ => return Err(invalid("malformed state")),
                 }
             }
@@ -277,6 +315,20 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_root_conversation_is_not_a_subagent() {
+        for (root, expected) in [
+            (json!(null), false),
+            (json!("main"), false),
+            (json!("other"), true),
+            (json!(""), true),
+            (json!(7), true),
+        ] {
+            let event = json!({"conversation_id":"main", "root_conversation_id":root});
+            assert_eq!(is_subagent(event.as_object().unwrap()), expected, "{event}");
+        }
+    }
 
     #[test]
     fn options_default_to_snapshot_only_and_reject_out_of_range_values() {

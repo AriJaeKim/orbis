@@ -8,6 +8,38 @@ const KEEP_COUNT: usize = 8;
 const KEEP_AGE: Duration = Duration::from_secs(30 * 86400);
 const GAP: &str = "\n... [middle omitted: artifact size limit]\n";
 
+pub(super) fn sanitize_full(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len().min(LIMIT));
+    for ch in raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+    {
+        if text.len() + ch.len_utf8() > LIMIT {
+            while text.len() > LIMIT - MARKER.len() {
+                text.pop();
+            }
+            text.push_str(MARKER);
+            break;
+        }
+        text.push(ch);
+    }
+    text
+}
+
+// Canonical occurrence tokens contain colons, illegal in Windows file names.
+// The monotonic run number is unique within a schedule.
+pub(in crate::schedules) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathBuf> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid schedule output id");
+    crate::threads::validate_id(id).map_err(|_| invalid())?;
+    let (_, number) = parse_occurrence_id(occ)
+        .filter(|(owner, _)| *owner == id)
+        .ok_or_else(invalid)?;
+    Ok(store
+        .with_file_name("schedule-outputs")
+        .join(id)
+        .join(format!("{number}.txt")))
+}
+
 // `str::floor_char_boundary`/`ceil_char_boundary` need Rust 1.91; MSRV is 1.89.
 fn floor_boundary(s: &str, index: usize) -> usize {
     let mut index = index.min(s.len());
@@ -27,6 +59,7 @@ fn ceil_boundary(s: &str, index: usize) -> usize {
 
 #[derive(Clone, Debug)]
 pub(in crate::schedules) struct Output {
+    pub(super) fence_epoch: u64,
     original_bytes: usize,
     inline: String,
     artifact: Option<String>,
@@ -48,6 +81,7 @@ impl Output {
             (clean.len() > LIMIT).then_some(clean)
         };
         Self {
+            fence_epoch: 0,
             original_bytes: raw.len(),
             inline,
             artifact,
@@ -89,10 +123,7 @@ fn prune(dir: &Path, current: &Path, now: SystemTime, reserve: bool) -> io::Resu
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(number) = stem.parse::<u64>() else {
-            continue;
-        };
-        if number == 0 || number.to_string() != stem {
+        if !crate::schedules::occurrence::valid_artifact_stem(stem) {
             continue;
         }
         if path.extension().and_then(|s| s.to_str()) != Some("full")

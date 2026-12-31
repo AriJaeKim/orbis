@@ -50,7 +50,12 @@ impl Poller {
         }
     }
 
-    pub(crate) fn tick(&mut self) -> io::Result<()> {
+    /// `stage_home` points the probe at the provider's own login. What it returns is kept until
+    /// the probe has ended.
+    pub(crate) fn tick<Home>(
+        &mut self,
+        stage_home: impl FnOnce(&mut Command, Option<&crate::t3_quota::T3QuotaConfig>) -> io::Result<Home>,
+    ) -> io::Result<()> {
         let claude = self.claude.clone();
         let skill = self.dir.parent().map(Path::to_path_buf);
         self.refresh(epoch_now(), Instant::now(), || {
@@ -58,7 +63,7 @@ impl Poller {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Claude CLI unavailable"))?;
             let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Claude);
             let quota = skill.as_deref().and_then(|dir| crate::t3_quota::T3QuotaConfig::load(dir).ok());
-            let _home = crate::t3_provider::configure(&mut command, "claude", quota.as_ref())?;
+            let _home = stage_home(&mut command, quota.as_ref())?;
             let dir = env::temp_dir().join(format!("fw-meter-probe-{}", storage::nonce()?));
             let builder = fs::DirBuilder::new();
             #[cfg(unix)]

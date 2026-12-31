@@ -283,8 +283,9 @@ test("Overview Maximize Token removes simulated telemetry and reports unknown wh
   assert.match(copy.liveText, /unknown/i);
 });
 
-test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unknown", () => {
+test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unknown", async () => {
   const toasts = [];
+  let saved = true;
   const ctx = vm.createContext({
     state: {
       providers: [],
@@ -292,7 +293,8 @@ test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unk
     },
     liveData: null,
     MAX_USAGE_LEVERS: [{ key: "kickoff", gain: 16 }],
-    persistMaximizeUsage() {},
+    maxUsageLive: () => true, maxUsagePhase: "confirmed",
+    persistMaximizeUsage: async () => saved,
     renderMaximizeUsage() {},
     renderOverviewStatus() {},
     showToast: (msg) => toasts.push(msg),
@@ -300,17 +302,24 @@ test("setMaxUsageEnabled toast reports HOLD · UNKNOWN when all telemetry is unk
   });
   vm.runInContext(
     section("function fmtPctOrUnknown(", "function buildLiveProviders(") +
+    section("function maxUsageEditable(", "function maxUsageScope(") +
     section("function cloudQuota(", "function toggleMaxUsageModule("),
     ctx
   );
 
   ctx.setMaxUsageEnabled(true, false);
   ctx.setMaxUsageEnabled(false, false);
+  assert.equal(toasts.length, 0, "nothing is reported before the save settles");
+  await new Promise(setImmediate);
   assert.equal(toasts.length, 2);
   assert.match(toasts[0], /ON \(HOLD · UNKNOWN\)/);
   assert.match(toasts[1], /OFF \(HOLD · UNKNOWN\)/);
   assert.doesNotMatch(toasts[0], /%/);
   assert.doesNotMatch(toasts[1], /40%|%/);
+  saved = false;
+  ctx.setMaxUsageEnabled(true, false);
+  await new Promise(setImmediate);
+  assert.match(toasts[2], /not saved/);
 });
 
 test("CORE Gate renders unavailable/unknown when available is false", () => {

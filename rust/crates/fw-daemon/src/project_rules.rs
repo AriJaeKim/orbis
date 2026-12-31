@@ -1,4 +1,7 @@
-use crate::{http::projects, storage, workspace_routes::WorkspaceRoots};
+use crate::{
+    ports::projects::{self, WorkspaceRoots},
+    storage,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

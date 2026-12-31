@@ -1,4 +1,12 @@
 use super::*;
+use fw_meters::ChildGuard;
+
+const STDERR_READ_CHUNK_BYTES: usize = 4096;
+const STDERR_TAIL_WAIT_SECS: u64 = 1;
+const STARTUP_POLL_INTERVAL_MS: u64 = 500;
+const PROCESS_POLL_INTERVAL_MS: u64 = 25;
+// Two 15-second provider calls plus interpreter and pilot startup.
+const IDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(40);
 
 fn is_allowed_colab_profile(profile: &str) -> bool {
     COLAB_PROFILE_SPECS
@@ -109,7 +117,8 @@ impl StdColabProcessRunner {
             ColabError::Unavailable("colab warm-server script unavailable or redirected".into())
         })?;
 
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         cmd.args(&spec.args);
         match (spec.action, expected_daily_cap) {
             (ColabAction::Start, Some(cap)) if validate_local_daily_cu_cap(cap) => {
@@ -130,7 +139,76 @@ impl StdColabProcessRunner {
     }
 }
 
+fn probe_idle_balance(mut cmd: Command, timeout: Duration) -> Option<f64> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null()); // Discard diagnostics without allocating a second pipe.
+    let deadline = Instant::now() + timeout;
+    let mut child = ChildGuard::spawn_in_tree(&mut cmd).ok()?;
+    let Some(stdout) = child.child_mut().stdout.take() else {
+        child.kill_and_report();
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        // Never parse a truncated numeric prefix as an authoritative balance.
+        let mut buf = String::new();
+        let mut reader = stdout.take(COLAB_OUTPUT_CAPTURE_LIMIT as u64 + 1);
+        if let Ok(n) = reader.read_to_string(&mut buf)
+            && n <= COLAB_OUTPUT_CAPTURE_LIMIT
+        {
+            let _ = tx.send(buf);
+        }
+    });
+    if !idle_probe_succeeded(&mut child, deadline) {
+        return None;
+    }
+    drop(child);
+    // Even a descendant retaining stdout cannot extend the probe deadline.
+    let output = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    output.trim().parse().ok()
+}
+
+fn idle_probe_succeeded(child: &mut ChildGuard, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        match crate::runtime::interrupt::try_wait_exited(child) {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => thread::sleep(
+                Duration::from_millis(PROCESS_POLL_INTERVAL_MS)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            ),
+            Err(_) => break,
+        }
+    }
+    // Arm bounded Drop even if termination stalls while Clear Lock holds service locks.
+    child.kill_and_report();
+    false
+}
+
 impl ColabProcessRunner for StdColabProcessRunner {
+    fn idle_balance(&self, python: &str) -> Option<f64> {
+        if !is_allowed_python_program(python) {
+            return None;
+        }
+        let tools = PathBuf::from(std::env::var_os(fw_core::skill_dir::HOME_ENV)?)
+            .join(".fleet-watch/tools");
+        verify_file_no_reparse(&tools.join("qwen4_colab_warm_server.py")).ok()?;
+        let mut cmd = fw_core::child_env::command(python, fw_core::child_env::Child::ModelRuntime);
+        cmd.args([
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            include_str!("pool.py"),
+            "check-sessions",
+        ])
+        .current_dir(tools);
+        probe_idle_balance(cmd, IDLE_PROBE_TIMEOUT)
+    }
+
     fn first_start_cap(&self, fw_dir: &Path) -> Option<f64> {
         let home = std::env::var_os(fw_core::skill_dir::HOME_ENV)?;
         status::warm_runner_cap(Path::new(&home), fw_dir)
@@ -155,6 +233,7 @@ impl ColabProcessRunner for StdColabProcessRunner {
         spec: &ColabCommandSpec,
         cap: f64,
         limit: u8,
+        runtime_cap: f64,
         label: Option<&str>,
     ) -> Result<ColabCommandOutput, ColabError> {
         let home = std::env::var_os(fw_core::skill_dir::HOME_ENV).map(PathBuf::from);
@@ -171,7 +250,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             (spec.action == ColabAction::Start).then_some(cap),
             home.as_deref(),
         )?;
-        let mut cmd = fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
+        let mut cmd =
+            fw_core::child_env::command(&spec.program, fw_core::child_env::Child::ModelRuntime);
         // Only the validated warm-server tools directory is added to isolated Python's imports.
         cmd.current_dir(
             Path::new(&spec.args[3])
@@ -191,6 +271,8 @@ impl ColabProcessRunner for StdColabProcessRunner {
             &cap.to_string(),
             &limit.to_string(),
             label.unwrap_or(""),
+            &runtime_cap.to_string(),
+            &spec.tier.runtime_cap().to_string(),
         ]);
         if spec.action == ColabAction::Stop {
             return Self::execute(spec, cmd);
@@ -212,17 +294,44 @@ impl StdColabProcessRunner {
     fn serve(mut cmd: Command, dir: &Path) -> Result<ColabCommandOutput, ColabError> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let unavailable = || ColabError::Unavailable("managed Colab startup unverified".into());
-        let mut child = cmd.spawn().map_err(|_| unavailable())?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ColabError::Unavailable(format!("Colab spawn failed: {e}")))?;
+        let mut stderr = child.stderr.take().ok_or_else(unavailable)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut tail = Vec::new();
+            let mut chunk = [0; STDERR_READ_CHUNK_BYTES];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                tail.drain(..tail.len().saturating_sub(COLAB_OUTPUT_CAPTURE_LIMIT));
+            }
+            let _ = tx.send(tail);
+        });
         let deadline = Instant::now() + COLAB_PROCESS_TIMEOUT;
         while Instant::now() < deadline {
             if child.try_wait().map_err(|_| unavailable())?.is_some() {
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_secs(STDERR_TAIL_WAIT_SECS))
+                    && let Some(line) = String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .rev()
+                        .find(|s| !s.trim().is_empty())
+                    && let Some(reason) = sanitize_colab_error_detail(line)
+                {
+                    return Err(ColabError::Unavailable(format!(
+                        "Colab startup failed: {reason}"
+                    )));
+                }
                 return Err(unavailable());
             }
             if let Ok(Some((doc, _))) = read_strict_json_object(&dir.join("status.json"))
@@ -234,7 +343,7 @@ impl StdColabProcessRunner {
                 });
                 return Ok(ColabCommandOutput::default());
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(STARTUP_POLL_INTERVAL_MS));
         }
         thread::spawn(move || {
             let _ = child.wait();
@@ -283,7 +392,7 @@ impl StdColabProcessRunner {
                         }
                         return Err(ColabError::Unavailable("colab runner timed out".into()));
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(PROCESS_POLL_INTERVAL_MS));
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -383,4 +492,82 @@ pub(in crate::colab_routes) fn runner_failure_message(
             format!("colab {action} failed (exit {code}); see ~/.fleet-watch/{dir}/last-error.txt")
         }
     }
+}
+
+#[test]
+fn idle_probe_times_out_and_terminates_hung_child() {
+    let dir = crate::storage::tests::TempDir::new("colab-hung-probe");
+    let pid = dir.path().join("pid");
+    let mut cmd = test_python_command(
+        "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); print(42, flush=True); time.sleep(60)",
+    );
+    cmd.arg(&pid);
+    let start = Instant::now();
+    let timeout = Duration::from_secs(2);
+    assert_eq!(probe_idle_balance(cmd, timeout), None);
+    assert!((timeout..Duration::from_secs(10)).contains(&start.elapsed()));
+    let pid = fs::read_to_string(pid).unwrap().parse().unwrap();
+    assert!(!crate::launcher_watch::is_process_alive(pid));
+}
+
+#[test]
+fn idle_probe_cleans_up_before_drop_on_timeout_and_restart() {
+    for interrupted in [false, true] {
+        let gate = crate::runtime::admission::AdmissionGate::default();
+        let _installed = crate::runtime::interrupt::install_scoped(&gate);
+        let mut cmd = test_python_command("import time; time.sleep(60)");
+        let mut child = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
+        let start = Instant::now();
+        let deadline = if interrupted {
+            gate.interrupt();
+            start + IDLE_PROBE_TIMEOUT
+        } else {
+            start
+        };
+        assert!(!idle_probe_succeeded(&mut child, deadline));
+        // Assert cleanup while the guard is still alive, so Drop cannot mask a missed kill.
+        assert!(child.child_mut().try_wait().unwrap().is_some());
+        drop(child);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn idle_probe_requires_success_and_complete_output() {
+    for (script, expected) in [
+        (
+            "import sys; sys.stderr.write('x' * 100000); print(42.5)",
+            Some(42.5),
+        ),
+        ("import sys; print(42); sys.exit(1)", None),
+        ("print('42' + ' ' * 100000 + 'unexpected')", None),
+    ] {
+        assert_eq!(
+            probe_idle_balance(test_python_command(script), IDLE_PROBE_TIMEOUT),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+fn test_python_command(script: &str) -> Command {
+    let mut cmd = fw_core::child_env::command(
+        if cfg!(windows) { "python" } else { "python3" },
+        fw_core::child_env::Child::ModelRuntime,
+    );
+    cmd.args(["-I", "-c", script]);
+    cmd
+}
+
+#[test]
+fn colab_early_exit_carries_scrubbed_stderr() {
+    let dir = crate::storage::tests::TempDir::new("colab-early-exit");
+    let cmd = test_python_command("import sys; sys.exit('ValueError: roster failed token=SECRET')");
+    let Err(ColabError::Unavailable(detail)) = StdColabProcessRunner::serve(cmd, dir.path()) else {
+        panic!("expected failed startup")
+    };
+    assert!(
+        detail.contains("roster failed") && !detail.contains("SECRET"),
+        "{detail}"
+    );
 }

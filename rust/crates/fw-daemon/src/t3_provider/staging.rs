@@ -219,3 +219,9 @@ pub(super) fn agy_settings(home: &Path, dir: &Path) -> io::Result<()> {
     }
     storage::atomic_private_local(&dir.join("settings.json"), settings.to_string().as_bytes())
 }
+
+impl AsRef<std::path::Path> for PrivateHome {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path()
+    }
+}

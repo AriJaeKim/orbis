@@ -531,7 +531,7 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     };
 
     // 1. Overview turns on Burn for claude (sets provider_pacing + legacy burn_mode alias)
-    //    with a 99% hard_cap_pct so Burn raises the effective cap above 85%.
+    //    with a 99% hard_cap_pct. Neither raises the 85% worker cap.
     post(
         "/v1/toggles",
         &json!({
@@ -542,10 +542,12 @@ fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() 
     let (toggles, modes) = load_effective();
     assert!(toggles.providers["claude"].burn_mode);
     assert!(burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
-    assert_eq!(
-        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
-        ProviderGateDecision::Allow
-    );
+    for (used, expected) in [(84.9, ProviderGateDecision::Allow), (85.0, ProviderGateDecision::Hold)] {
+        assert_eq!(
+            pacing_gate_with_toggles(&over_pace_status(used), &modes, Some(&toggles), "claude"),
+            expected
+        );
+    }
     assert_eq!(
         stream_concurrency(
             &over_pace_status(30.0),

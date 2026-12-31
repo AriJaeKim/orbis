@@ -2,6 +2,9 @@ use super::*;
 use crate::storage::tests::temp_root;
 use PeerRole::{Backup, Main, Worker};
 
+mod balancing;
+mod transfers;
+
 const MAIN: &str = "main.example.org";
 const BACKUP: &str = "backup.example.org";
 const WORKER: &str = "worker.example.org";
@@ -149,6 +152,68 @@ fn config_sync_main_updates_backup_and_worker() {
     // Unchanged settings keep their revision.
     c[MAIN].sync_config();
     assert_eq!(snapshot(&c[MAIN]), ours);
+}
+
+#[test]
+fn rejected_config_push_skips_unchanged_payload_until_retry_or_change() {
+    let c = Cluster::new();
+    let main = &c[MAIN];
+    let worker = &c[WORKER];
+    let sync = &main.config_sync;
+    worker.set_sync_role(Some(MAIN), Worker).unwrap();
+    main.sync_config();
+    let first = locked(&sync.live).rejected_pushes[WORKER].retry_at;
+    assert_eq!(snapshot(&c[BACKUP]), snapshot(main));
+
+    // Choosing Main is private. The GET still looks identical, but a repeated
+    // POST would now succeed and install the snapshot.
+    worker.set_sync_role(Some(MAIN), Main).unwrap();
+    main.sync_config();
+    assert!(worker.serve_config().unwrap().snapshot.is_none());
+    assert_eq!(locked(&sync.live).peers[WORKER].status, "refused");
+    assert_eq!(locked(&sync.live).rejected_pushes[WORKER].retry_at, first);
+
+    locked(&sync.live).rejected_pushes.get_mut(WORKER).unwrap().retry_at = Instant::now();
+    main.sync_config();
+    assert_eq!(snapshot(worker), snapshot(main));
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
+
+    worker.set_sync_role(Some(MAIN), Worker).unwrap();
+    set_model(main, "org-rejected");
+    main.sync_config();
+    assert!(!has_model(worker, "org-rejected"));
+    worker.set_sync_role(Some(MAIN), Main).unwrap();
+    set_model(main, "org-changed");
+    main.sync_config();
+    assert!(has_model(worker, "org-changed"));
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
+}
+
+#[test]
+fn rejected_large_config_uses_digest_and_observes_remote_changes() {
+    let c = Cluster::new();
+    let main = &c[MAIN];
+    let sync = &main.config_sync;
+    let peer = &main.sync_links().unwrap()[WORKER];
+    let wire = c[WORKER].serve_config().unwrap();
+    let large = Snapshot::seal(
+        json!({"unsupported": "x".repeat(64 * 1024)}),
+        2,
+        1,
+        &snapshot(main).source_node_id,
+    ).unwrap();
+    let epoch = locked(&sync.live).epoch;
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
+    // A real second send would now return offline.
+    sync.simulate_offline();
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
+    assert_eq!(sync.push_if_needed(epoch, peer, &snapshot(main), &wire), "offline");
+    c.online(&[MAIN, WORKER]);
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &wire), "refused");
+    sync.simulate_offline();
+    let changed = Wire { role: Backup, ..wire };
+    assert_eq!(sync.push_if_needed(epoch, peer, &large, &changed), "offline");
+    assert!(!locked(&sync.live).rejected_pushes.contains_key(WORKER));
 }
 
 #[test]
@@ -439,4 +504,39 @@ fn config_sync_status_shows_a_same_size_role_change_within_one_clock_tick() {
     let after = std::fs::metadata(&path).unwrap();
     assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
     assert_eq!(status(&node)["local_role"], "worker");
+}
+
+#[test]
+fn config_sync_failed_state_write_leaves_toggles_untouched() {
+    let c = Cluster::new();
+    let backup = &c[BACKUP];
+    set_model(&c[MAIN], "org-model");
+    c[MAIN].config_sync.publish(None).unwrap();
+    let next = snapshot(&c[MAIN]);
+    let path = backup.config_sync.root.join(FILE);
+    let before = backup.config_sync.toggles().load().unwrap();
+    let result = backup.config_sync.accept(next, |_| {
+        // Runs after the state is read. A directory here makes the save fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        true
+    });
+    assert_eq!(result, Err(UNAVAILABLE));
+    assert_eq!(backup.config_sync.toggles().load().unwrap(), before);
+}
+
+#[test]
+fn config_sync_failed_apply_restores_the_saved_state() {
+    let c = Cluster::new();
+    let backup = &c[BACKUP];
+    let saved = backup.config_sync.read().unwrap();
+    set_model(&c[MAIN], "org-model");
+    c[MAIN].config_sync.publish(None).unwrap();
+    let next = snapshot(&c[MAIN]);
+    let toggles = backup.config_sync.toggles().path();
+    std::fs::write(&toggles, b"{damaged").unwrap();
+    assert_eq!(backup.receive_config(MAIN, next).map(drop), Err("store_unavailable"));
+    assert_eq!(backup.config_sync.read().unwrap(), saved);
+    assert!(locked(&backup.config_sync.live).bases.is_empty());
+    assert_eq!(std::fs::read(&toggles).unwrap(), b"{damaged");
 }

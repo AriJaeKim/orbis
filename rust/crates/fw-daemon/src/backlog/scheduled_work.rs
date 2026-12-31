@@ -86,7 +86,7 @@ impl Ledger {
             let found: Option<(String, Option<String>)> = tx
                 .query_row(
                     "SELECT id,source FROM backlog_items
-                     WHERE terminal_receipt_json IS NULL AND repo=?1
+                     WHERE terminal_receipt_json IS NULL AND status!='proposed' AND repo=?1
                        AND (source=?2 OR (title=?3 AND substr(notes, 1, length(?4)) = ?4))
                      ORDER BY source IS ?2 DESC, seq DESC LIMIT 1",
                     params![repo, source, title, fingerprint_line],
@@ -145,11 +145,12 @@ pub fn enqueue_scheduled(
         .backlog_repo
         .as_deref()
         .ok_or("backlog_repo_missing")?;
-    let done = Ledger::open(dir)
+    let done = Ledger::open_fenced(dir, run.routing.fence_epoch)
         .and_then(|mut ledger| ledger.schedule_item(repo, run))
         .map_err(|err| match err {
             Error::Invalid => "backlog_invalid",
             Error::Conflict => "backlog_conflict",
+            Error::StaleFenceEpoch(_) => "stale_fence_epoch",
             Error::Missing | Error::Unavailable => "backlog_unavailable",
         })?;
     Ok(if done.refreshed {
@@ -171,6 +172,7 @@ pub(super) mod tests {
             execution_mode: ExecutionMode::Console,
             use_schedule_provider: false,
             routing: ScheduleRouting {
+                fence_epoch: 0,
                 read_only: false, target_node: None,
                 route: RunRoute::Backlog,
                 actions_mode: Default::default(),
@@ -210,6 +212,24 @@ pub(super) mod tests {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
+    }
+
+    #[test]
+    fn matching_proposal_does_not_suppress_scheduled_work() {
+        let dir = crate::storage::tests::TempDir::new("scheduled-intake");
+        let mut db = Ledger::open(dir.path()).unwrap();
+        let run = run("sched-1", "Audit deps", "o1");
+        let proposal = serde_json::json!({
+            "source": "manual", "title": schedule_title(&run.name, &run.prompt),
+            "description": format!("{}\n", prompt_fingerprint(&run.prompt))
+        });
+        db.propose(serde_json::from_value(proposal).unwrap()).unwrap();
+        let created = db.schedule_item("orbis", &run).unwrap();
+        assert!(!created.refreshed);
+        assert_eq!(created.id, "BL-0002");
+        assert!(db.schedule_item("orbis", &run).unwrap().refreshed);
+        assert_eq!(db.0.query_row("SELECT status FROM backlog_items WHERE id='BL-0002'",
+            [], |r| r.get::<_, String>(0)).unwrap(), "todo");
     }
 
     #[test]

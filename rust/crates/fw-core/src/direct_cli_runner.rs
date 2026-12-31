@@ -27,7 +27,13 @@ pub enum Provider {
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
 mod bonsai;
+mod catalog_efforts;
+mod efforts;
 pub use bonsai::DEFAULT_BONSAI_BASE_URL;
+pub use efforts::{
+    MAX_EFFORT_SLUG_BYTES, agy_effort, effort_allowed_with_catalog, is_valid_effort_slug,
+    validate_model_and_effort_with_catalog,
+};
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -161,6 +167,7 @@ fn json_string(text: &str) -> String {
 
 pub const CARBON_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const CARBON_DEFAULT: &str = "high";
+pub const HELIUM_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
     id.rsplit_once('-')
@@ -185,28 +192,6 @@ pub fn is_helium(model: &str) -> bool {
 
 pub fn is_carbon(model: &str) -> bool {
     carbon_parts(model).0.eq_ignore_ascii_case("gemini-4-carbon")
-}
-
-pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
-    let (base, suffix) = carbon_parts(model);
-    if base.eq_ignore_ascii_case("gemini-helium") {
-        return Some(match effort {
-            Some("low") => "low",
-            Some("medium") => "medium",
-            Some("xhigh" | "max") => "xhigh",
-            _ => "high",
-        });
-    }
-    if base.eq_ignore_ascii_case("gemini-4-carbon") {
-        let candidate = effort.or(suffix);
-        Some(
-            candidate
-                .and_then(|e| CARBON_EFFORTS.iter().copied().find(|c| e.eq_ignore_ascii_case(c)))
-                .unwrap_or(CARBON_DEFAULT),
-        )
-    } else {
-        effort
-    }
 }
 
 const EFFORTS: [&str; 8] = [
@@ -245,42 +230,9 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-fn effort_allowed_for_model(model: &str, effort: &str) -> bool {
-    if !EFFORTS.contains(&effort) {
-        return false;
-    }
-    let lower = model.to_ascii_lowercase();
-    match effort {
-        "ultra" => matches!(
-            lower.as_str(),
-            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
-        ),
-        "persistent" => lower == "gpt-6.3-astra",
-        "ultrathink" => matches!(
-            lower.as_str(),
-            "claude-opus-5-5"
-                | "claude-sonnet-5-5"
-                | "claude-haiku-5-5"
-                | "claude-fable-5-2"
-        ),
-        _ => true,
-    }
-}
-
+#[cfg(test)]
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
-    if model.is_empty()
-        || model.len() > MAX_MODEL_BYTES
-        || !model.as_bytes()[0].is_ascii_alphanumeric()
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-    {
-        return Err(invalid("invalid provider model identifier"));
-    }
-    if effort.is_some_and(|level| !effort_allowed_for_model(model, level)) {
-        return Err(invalid("unsupported reasoning effort"));
-    }
-    Ok(())
+    efforts::validate_model_and_effort_with_catalog(model, effort, &[])
 }
 
 fn prepare_cli_command(
@@ -351,6 +303,32 @@ pub fn build_request(
     build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
 }
 
+/// Build a headless invocation admitting live catalog-reported effort slugs
+/// while enforcing explicit legacy model caps and strict slug validation.
+pub fn build_request_with_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+) -> io::Result<DirectRequest> {
+    build_authorized_request(provider, model, effort, catalog_efforts, prompt, None)
+}
+
+/// Authorization must come from trusted policy evidence, never from provider catalog data.
+pub fn build_authorized_request(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
+) -> io::Result<DirectRequest> {
+    build_request_with_env_and_catalog(
+        provider, model, effort, catalog_efforts, prompt, authorization, |key| env::var_os(key),
+    )
+}
+
 fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> String {
     use crate::family_adapter::{Effort, ModelFamily, WorkerPacket};
     let family = match provider {
@@ -374,7 +352,28 @@ fn build_request_with_env(
     prompt: &str,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(provider, model, effort, &env_lookup);
+    build_request_with_env_and_catalog(provider, model, effort, &discovered, prompt, None, env_lookup)
+}
+
+fn build_request_with_env_and_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<DirectRequest> {
+    efforts::validate_model_and_effort_with_catalog(model, effort, catalog_efforts)?;
+    let (base, suffix_effort) = split_effort_suffix(model);
+    let requested = if provider == Provider::Agy {
+        effort.or(suffix_effort)
+    } else {
+        effort
+    };
+    crate::quant_risk::guard_effort(provider, model, requested, authorization)?;
     if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
         return Err(invalid("invalid prompt"));
     }
@@ -405,9 +404,8 @@ fn build_request_with_env(
             });
         }
     };
-    let (base, suffix_effort) = split_effort_suffix(model);
     let effort = if matches!(provider, Provider::Agy) {
-        agy_effort(base, effort.or(suffix_effort))
+        agy_effort(base, requested)
     } else {
         effort
     };
@@ -497,7 +495,10 @@ fn build_claude_resume_request_with_env(
     prompt: Option<&str>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(Provider::Claude, model, effort, &env_lookup);
+    efforts::validate_model_and_effort_with_catalog(model, effort, &discovered)?;
+    crate::quant_risk::guard_effort(Provider::Claude, model, effort, None)?;
     if let Some(id) = session_id
         && (id.is_empty()
             || id.len() > MAX_SESSION_ID_BYTES
@@ -852,8 +853,10 @@ mod tests {
             (Provider::Codex, "gpt-6.3-astra", "persistent"),
             (Provider::Claude, "claude-opus-5-5", "ultrathink"),
         ] {
+            let authorization = (provider == Provider::Codex)
+                .then_some(crate::quant_risk::EffortAuthorization::FounderOverride);
             let DirectRequest::Cli { command, .. } =
-                build_request(provider, model, Some(effort), PROMPT).unwrap()
+                build_authorized_request(provider, model, Some(effort), &[], PROMPT, authorization).unwrap()
             else {
                 panic!("expected CLI")
             };

@@ -193,7 +193,7 @@ impl Options {
         let mut config = if let Some(path) = &args.config {
             let limits = fw_core::json::Limits::default();
             let bytes = read(path, limits.max_bytes)?;
-            let value = fw_core::json::parse_strict(&bytes, limits)
+            let value = fw_core::json::parse_config(&bytes, limits)
                 .map_err(|e| invalid(format!("--config: {e}")))?;
             if !value.is_object() {
                 return Err(invalid("--config must contain a JSON object"));
@@ -425,10 +425,40 @@ impl Options {
     pub fn enable_demo_mode(&mut self) {
         *self = Self {
             demo_mode: true,
-            http: HttpConfig { enabled: true, port: self.http.port },
+            http: HttpConfig {
+                enabled: true,
+                port: self.http.port,
+            },
             environment: self.environment,
             providers: crate::demo::synthetic_providers(),
             ..Self::default()
         };
+    }
+}
+
+impl crate::runtime_capabilities::CapabilityOptions for Options {
+    fn http_enabled(&self) -> bool {
+        self.http.enabled
+    }
+    fn harness_enabled(&self) -> bool {
+        self.harness.enabled
+    }
+    fn harness_targets_is_empty(&self) -> bool {
+        self.harness.targets.is_empty()
+    }
+    fn delegate_runner_enabled(&self) -> bool {
+        self.delegate_runner.enabled
+    }
+    fn pr_watch_enabled(&self) -> bool {
+        self.pr_watch_enabled
+    }
+    fn shared_state(&self) -> bool {
+        self.shared_state
+    }
+    fn hook_timers_enabled(&self) -> bool {
+        self.hook_timers.enabled
+    }
+    fn schedules_enabled(&self) -> bool {
+        self.schedules.enabled
     }
 }

@@ -4,15 +4,21 @@ use super::*;
 
 pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
     match res {
-        Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
+        Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
+        | Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
         Resource::RuntimeRequests => "GET, HEAD, POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::UiTheme => "GET, HEAD, PATCH",
+        Resource::Traces => "GET, HEAD, DELETE",
+        Resource::Trace(_) => "GET, HEAD",
+        Resource::TracePolicy => "GET, HEAD, PUT",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
         Resource::HooksHealth | Resource::EfficiencyStatus => ALLOW,
         Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => "POST",
         Resource::Peers => "GET, POST",
+        Resource::PeerIdentity => "GET",
+        Resource::PeerEstop | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => "POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
         | Resource::Capabilities
@@ -27,6 +33,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RegressionSummary
         | Resource::ColabStatus
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
         | Resource::DelegationBalance
         | Resource::SlotRefillPools
@@ -60,12 +67,12 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
-        | Resource::LocalMedia
+        | Resource::LocalMedia | Resource::MediaProbe
         | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
         | Resource::RagContents
         | Resource::RagProbe
         | Resource::LoopsCatalog
@@ -83,6 +90,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagRebuild
         | Resource::RagSync
         | Resource::Worktrees => "GET, HEAD, POST",
+        Resource::HygieneStatus => ALLOW,
+        Resource::HygieneRun => "POST",
+        Resource::HygieneConfig => "PATCH",
         Resource::WorktreePrune => "POST",
         Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
@@ -133,7 +143,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
         | Resource::ThreadLifecycle(_)
-        | Resource::ThreadRestore(_)
+        | Resource::ThreadRestore(_) | Resource::ThreadContext(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
@@ -181,9 +191,12 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::DeviceAction(_)
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
-        | Resource::PreviewHtmlValidate => "POST",
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => "POST",
         Resource::ColabSettings => "PATCH",
         Resource::ModelDrift(route) => route.allow(),
+        Resource::Onboarding(route) => route.allow(),
         Resource::FeatureRequest(_) => "PATCH, DELETE",
         Resource::Review(_) => "GET",
         Resource::Worktree(_) => "DELETE",
@@ -219,7 +232,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Deliveries(route) => route.allow(),
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
-        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
+        Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild => "POST",
         Resource::PrUnwatch(_) | Resource::PrUnlink(_) => "DELETE",
     }
 }
@@ -233,23 +247,27 @@ pub(super) fn method_carries_body(method: &str) -> bool {
 pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> usize {
     match res {
         Resource::ApprovalDecide(_) => crate::approval_inbox::MAX_APPROVAL_DECIDE_BODY_BYTES,
+        Resource::ApprovalRespond(_) => approval_routes::MAX_RESPOND_BODY_BYTES,
+        Resource::ApprovalCheck(_) => approval_routes::MAX_CHECK_BODY_BYTES,
         Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) => {
             crate::approval_inbox::MAX_RUNTIME_REQUEST_BODY_BYTES
         }
         Resource::TeamInvite | Resource::TeamRole => crate::team_collab::MAX_BODY_BYTES,
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,
+        Resource::TracePolicy => trace_history_routes::MAX_POLICY_BODY_BYTES,
         Resource::Peers => MAX_BODY_BYTES,
+        Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => 4096,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
-        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) | Resource::ThreadLifecycle(_) => {
+        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) | Resource::ThreadContext(_) | Resource::ThreadLifecycle(_) => {
             MAX_THREAD_PATCH_BODY_BYTES
         }
         Resource::ThreadBookmark(_) => crate::threads::bookmark::MAX_JSON_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
-        Resource::Estop => crate::estop::MAX_REQUEST_BYTES,
+        Resource::Estop | Resource::PeerEstop => crate::estop::MAX_REQUEST_BYTES,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
         Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleBlueprints => MAX_SCHEDULE_WRITE_BODY_BYTES,
@@ -298,7 +316,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         // A photo is base64 JSON far above the plain prompt cap. Without an uploads
         // directory the route answers 503 uploads_unavailable, never a false 413.
-        Resource::Attachments => MAX_PROMPT_WITH_IMAGES_BODY_BYTES,
+        Resource::Attachments => crate::uploads::media_magic::VIDEO_LIMIT,
         Resource::Transcribe => {
             if web_host_uploads {
                 MAX_PROMPT_WITH_IMAGES_BODY_BYTES
@@ -351,13 +369,19 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::CustomScriptRun(_) => MAX_SCRIPT_RUN_BODY_BYTES,
         Resource::ProviderEval => MAX_EVAL_BODY_BYTES,
         Resource::ProviderOutcome => MAX_OUTCOME_BODY_BYTES,
+        Resource::HygieneRun | Resource::HygieneConfig => crate::build_hygiene::LIMIT,
         Resource::ModelDrift(route) => route.max_body_bytes(),
+        Resource::Onboarding(route) => route.max_body_bytes(),
         Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) => workspace_routes::MEMORY_BODY_BYTES,
         Resource::Projects | Resource::Project(_) => projects::LIMIT,
         Resource::ProjectDesignDoc(_) => MAX_DESIGN_DOC_BODY_BYTES,
         Resource::MemoryFile(_) => MAX_MEMORY_FILE_BODY_BYTES,
         Resource::DeviceScreenshot(_) | Resource::DeviceAction(_) => MAX_DEVICE_BODY_BYTES,
-        Resource::PreviewOpen | Resource::PreviewScreenshot => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewOpen
+        | Resource::PreviewScreenshot
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch => MAX_PREVIEW_BODY_BYTES,
+        Resource::PreviewHtmlPrepare => crate::preview_routes::html_prepare::MAX_BODY,
         Resource::PreviewHtmlValidate => crate::html_render_safety::MAX_PAGE_BYTES as usize,
         Resource::PrWatchSettings
         | Resource::PrWatchCreate
@@ -383,7 +407,7 @@ mod tests {
     fn request_policy_attachment_cap_fits_a_photo_with_or_without_an_uploads_dir() {
         for uploads in [true, false] {
             let cap = max_body_bytes_for(Resource::Attachments, uploads);
-            assert_eq!(cap, MAX_PROMPT_WITH_IMAGES_BODY_BYTES);
+            assert_eq!(cap, 64 * 1024 * 1024);
             assert!(cap > PHOTO_UPLOAD_BODY_BYTES);
         }
     }

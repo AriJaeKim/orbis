@@ -235,6 +235,10 @@ fn list_emits_verified_provider_only_for_verified_non_claude_t3_threads() {
             r#"{"modelSelection":{"provider":"claudeAgent","model":"claude-opus-5-5"}}"#,
         ),
         (
+            "t3-duplicate",
+            r#"{"modelSelection":{"provider":"codex","provider":"codex","model":"gpt-6.3-astra"}}"#,
+        ),
+        (
             "t3-conflict",
             r#"{"providerInstanceId":"claudeAgent","modelSelection":{"provider":"codex","model":"gpt-6.3-astra"}}"#,
         ),
@@ -261,5 +265,32 @@ fn list_emits_verified_provider_only_for_verified_non_claude_t3_threads() {
     assert_eq!(neon["model"], "gemini-4-neon");
     assert!(by_id("t3-claude").get("provider").is_none());
     assert!(by_id("t3-conflict").get("provider").is_none());
+    assert!(by_id("t3-duplicate").get("provider").is_none());
     assert!(by_id("mcp:launch:2").get("provider").is_none());
+}
+
+#[test]
+fn full_page_reads_listing_and_bindings_in_two_statements() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let mut db = list_fixture();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+         INSERT INTO orchestration_v2_projection_threads
+         SELECT 't-'||i,'T','p','2026-12-16T00:00:00Z',
+         '{\"modelSelection\":{\"provider\":\"codex\",\"model\":\"gpt-6.3-astra\"}}',
+         NULL,NULL FROM n;
+         BEGIN",
+    ).unwrap();
+    let statements = Arc::new(AtomicUsize::new(0));
+    let count = statements.clone();
+    db.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |_: TraceEvent<'_>| {
+        count.fetch_add(1, Ordering::Relaxed);
+    })).unwrap();
+    let page = list(&db, 0).unwrap();
+    let threads = page["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 100);
+    assert!(threads.iter().all(|t| t["provider"] == "codex"));
+    assert_eq!(statements.load(Ordering::Relaxed), 2);
 }

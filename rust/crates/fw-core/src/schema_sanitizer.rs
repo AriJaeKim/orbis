@@ -90,24 +90,42 @@ fn enforce_object_root(top: &mut Map<String, Value>) {
     if !top.get("properties").is_some_and(Value::is_object) {
         top.insert("properties".to_owned(), Value::Object(Map::new()));
     }
-    if !top.get("required").is_some_and(Value::is_array) {
-        top.insert("required".to_owned(), Value::Array(Vec::new()));
+    if top
+        .get("required")
+        .is_some_and(|v| v.as_array().is_none_or(Vec::is_empty))
+    {
+        top.remove("required");
     }
 }
 
 /// Sanitize one OpenAI-format tool declaration (`{"function":{"parameters":...}}`);
 /// values without a `function` object are returned unchanged.
+///
+/// OpenAI strict-mode object nodes retain `"required": []` for wire parity with
+/// `fw-daemon`'s OpenAI payload contract, while [`sanitize_parameter_schema`] and
+/// [`sanitize_mcp_tool_descriptor`] omit empty `"required": []` arrays.
 fn sanitize_openai_tool(tool: &Value) -> Value {
     let mut out = tool.clone();
     let Some(fn_obj) = out.get_mut("function").and_then(Value::as_object_mut) else {
         return out;
     };
-    let sanitized = match fn_obj.get("parameters") {
+    let mut sanitized = match fn_obj.get("parameters") {
         Some(params) if params.is_object() => sanitize_parameter_schema(params),
         _ => empty_object_schema(),
     };
+    ensure_openai_required_arrays(&mut sanitized);
     fn_obj.insert("parameters".to_owned(), sanitized);
     out
+}
+
+fn ensure_openai_required_arrays(schema: &mut Value) {
+    walk_schemas_mut(schema, 0, &mut |node, _| {
+        if node.get("type").and_then(Value::as_str) == Some("object")
+            && !node.get("required").is_some_and(Value::is_array)
+        {
+            node.insert("required".to_owned(), Value::Array(Vec::new()));
+        }
+    });
 }
 
 /// Sanitize a slice of OpenAI-format tool declarations without mutating the input.
@@ -144,8 +162,7 @@ pub fn sanitize_mcp_tool_descriptors(mut tools: Vec<Value>) -> Vec<Value> {
 fn empty_object_schema() -> Value {
     json!({
         "type": "object",
-        "properties": {},
-        "required": []
+        "properties": {}
     })
 }
 

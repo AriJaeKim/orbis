@@ -169,6 +169,17 @@ class ApiFreezeTests(TempDirTest):
         with self.assertRaisesRegex(release.Stop, r"frozen.*/api/after/, /api/brand-new$"):
             gates.check_sunset(registry(entry()), "0.1.0", gates.legacy_routes(self.root))
 
+    def test_t3_ticket_client_paths_do_not_exempt_other_auth_routes(self):
+        self.write("t3_chat/ws/client.rs", (
+            'const TICKET_PATHS: [&str; 2] =\n'
+            '    ["/api/auth/websocket-ticket/rpc", "/api/auth/websocket-ticket"];\n'))
+        self.assertEqual(gates.legacy_routes(self.root), [])
+        self.write("t3_chat/ws/route.rs", (
+            'const NEW: [&str; 3] =\n'
+            '    ["/api/auth/login", "/api/auth/websocket-ticket/", "/api/auth/websocket-ticket/new"];\n'))
+        self.assertEqual(gates.legacy_routes(self.root), [
+            "/api/auth/login", "/api/auth/websocket-ticket/", "/api/auth/websocket-ticket/new"])
+
 
 class DeprecationHeaderTests(unittest.TestCase):
     def test_deprecation_header_is_an_rfc9745_date_before_every_sunset(self):

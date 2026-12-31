@@ -1,12 +1,19 @@
-import { Component, Suspense, useCallback, useContext, useMemo, useState, type ErrorInfo, type ReactNode, type SyntheticEvent } from "react";
+import { Component, Suspense, useCallback, useContext, useMemo, useState, type ReactNode, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatContext";
 import type { DataSourceKind } from "../daemonApi";
+import { retryFailedPanels } from "../lazyPanels";
 import {
   findWorkbenchPanel, WorkbenchPanelHost, WORKBENCH_CONSOLIDATED, WORKBENCH_GROUPS, WORKBENCH_PANELS,
   type WorkbenchPanelDef,
 } from "./panelRegistry";
+import { useLocalEstop } from "../components/settings-shell/LocalEstop";
 import "./panelWorkbench.css";
+
+export interface PanelNavRequest {
+  id?: string;
+  seq: number;
+}
 
 export interface PanelWorkbenchProps {
   /// Where the dashboard data came from; `null` while the first load is in flight or after it failed.
@@ -17,12 +24,14 @@ export interface PanelWorkbenchProps {
   /// Keep pending chat work attached to the shell while other tabs are active.
   visible?: boolean;
   initialPanelId?: string;
+  /// External navigation request; incrementing `seq` switches panels without remounting the workbench.
+  requestedPanel?: PanelNavRequest;
 }
 
 /// Fixed, user-facing text per connection state. Never a token, path or raw error.
 export function workbenchConnectionText(sourceKind: DataSourceKind | null, live = true): string {
   if (sourceKind === "live" && !live) return "The daemon connection is not live; showing the last data received. No host action can be confirmed until it reconnects.";
-  if (sourceKind === "live") return "Daemon connected. Panels still run without host callbacks until each one is wired to a host source.";
+  if (sourceKind === "live") return "Daemon connected. Device preferences stay on this computer.";
   if (sourceKind === "snapshot") return "Showing a saved snapshot. The daemon is not reachable, so no host action can be confirmed.";
   if (sourceKind === "demo") return "Demo mode. No daemon is connected, so no host action can be confirmed.";
   return "Connecting to the daemon. Panels work as local drafts until a host confirms changes.";
@@ -34,14 +43,26 @@ interface BoundaryState { failed: boolean }
 class PanelBoundary extends Component<{ label: string; active?: boolean; children: ReactNode }, BoundaryState> {
   state: BoundaryState = { failed: false };
   static getDerivedStateFromError(): BoundaryState { return { failed: true }; }
-  componentDidCatch(_error: Error, _info: ErrorInfo) { /* Raw errors are never shown to the user. */ }
+  private retry = () => {
+    retryFailedPanels();
+    this.setState({ failed: false });
+  };
+  componentWillUnmount() {
+    // Ordinary panels get a new boundary on return, so clear their rejected imports before leaving.
+    if (this.state.failed) retryFailedPanels();
+  }
   componentDidUpdate(previous: Readonly<{ active?: boolean }>) {
     // A retained panel doesn't remount on reselect. Retry only a failed view.
-    if (this.state.failed && previous.active === false && this.props.active) this.setState({ failed: false });
+    if (this.state.failed && previous.active === false && this.props.active) this.retry();
   }
   render() {
     if (this.state.failed) {
-      return <p className="banner" role="alert" data-testid="workbench-panel-error">{this.props.label} could not be displayed. Pick another panel or reopen this view.</p>;
+      return (
+        <p className="banner" role="alert" data-testid="workbench-panel-error">
+          {this.props.label} could not be displayed.{" "}
+          <button type="button" className="btn" onClick={this.retry}>Retry</button>
+        </p>
+      );
     }
     return this.props.children;
   }
@@ -77,10 +98,18 @@ function RetainedChat({ connected, panel }: { connected: boolean; panel: Workben
   ), [panel, thread, writable]);
 }
 
-export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId }: PanelWorkbenchProps) {
-  const [selectedId, setSelectedId] = useState<string>(
-    () => (initialPanelId && findWorkbenchPanel(initialPanelId) ? initialPanelId : WORKBENCH_PANELS[0].id),
-  );
+export function PanelWorkbench({ sourceKind, live = true, visible = true, initialPanelId, requestedPanel }: PanelWorkbenchProps) {
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    const candidate = requestedPanel && requestedPanel.seq > 0 ? requestedPanel.id : initialPanelId;
+    return candidate && findWorkbenchPanel(candidate) ? candidate : WORKBENCH_PANELS[0].id;
+  });
+  const [appliedPanelSeq, setAppliedPanelSeq] = useState<number>(requestedPanel?.seq ?? 0);
+  if (requestedPanel && requestedPanel.seq > 0 && requestedPanel.seq !== appliedPanelSeq) {
+    setAppliedPanelSeq(requestedPanel.seq);
+    if (requestedPanel.id && findWorkbenchPanel(requestedPanel.id)) {
+      setSelectedId(requestedPanel.id);
+    }
+  }
   const selected = findWorkbenchPanel(selectedId) ?? WORKBENCH_PANELS[0];
   // Create the portal target only when the chat slot first enters the document.
   // Reattach the same target on return, preserving React state and pending receipts.
@@ -90,21 +119,45 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
     else if (chatTarget) slot.appendChild(chatTarget);
     else setChatTarget(slot.appendChild(document.createElement("div")));
   }, [chatTarget]);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const terms = query.trim().toLowerCase().split(/\s+/);
+  const matches = WORKBENCH_PANELS.filter(panel => {
+    if (category && category !== panel.group) return false;
+    const group = WORKBENCH_GROUPS.find(g => g.id === panel.group);
+    const text = [group?.label, panel.label, panel.summary, panel.notice, panel.id].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
+  const estop = useLocalEstop(sourceKind === "live" && live, visible);
   const workbench = visible && (
     <div className="workbench" data-testid="panel-workbench">
       <header className="workbench-head">
-        <h1>Panels</h1>
+        <h1>Settings</h1>
+        {estop}
         <p className="muted small" role="status" data-testid="workbench-connection" data-source={sourceKind === "live" && !live ? "stale" : sourceKind ?? "pending"}>
           {workbenchConnectionText(sourceKind, live)}
         </p>
       </header>
       <div className="workbench-body">
         <nav className="workbench-nav" aria-label="Panel directory">
-          {WORKBENCH_GROUPS.map((group) => (
+          <input type="search" aria-label="Search settings" placeholder="Search settings" value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Escape" && query) {
+                event.stopPropagation();
+                setQuery("");
+              }
+            }} />
+          <select aria-label="Settings category" value={category} onChange={event => setCategory(event.target.value)}>
+            <option value="">All categories</option>
+            {WORKBENCH_GROUPS.map(group => <option key={group.id} value={group.id}>{group.label}</option>)}
+          </select>
+          {!matches.length && <p role="status">No matching settings.</p>}
+          {WORKBENCH_GROUPS.filter(group => matches.some(panel => panel.group === group.id)).map((group) => (
             <section key={group.id} aria-label={group.label}>
               <h2 className="workbench-group">{group.label}</h2>
               <ul>
-                {WORKBENCH_PANELS.filter((panel) => panel.group === group.id).map((panel) => (
+                {matches.filter((panel) => panel.group === group.id).map((panel) => (
                   <li key={panel.id}>
                     <button
                       type="button"
@@ -122,7 +175,7 @@ export function PanelWorkbench({ sourceKind, live = true, visible = true, initia
               </ul>
             </section>
           ))}
-          <p className="muted small workbench-consolidated">
+          <p hidden={Boolean(query || category)} className="muted small workbench-consolidated">
             {WORKBENCH_CONSOLIDATED.map((c) => `${c.component} is shown inside ${findWorkbenchPanel(c.reachableVia)?.label ?? c.reachableVia}.`).join(" ")}
           </p>
         </nav>

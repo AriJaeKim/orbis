@@ -1,6 +1,9 @@
 //! Profile reads never create state. All edits share the existing sessions writer lock.
 #![forbid(unsafe_code)]
 
+mod pending_t3;
+
+pub(crate) use pending_t3::PendingT3Context;
 use super::{StoreError, ThreadKey, ThreadStore, model::SESSIONS_DIR, parse_strict_record};
 use crate::{context_policy::ContextPolicy, storage};
 use chrono::{DateTime, Utc};
@@ -8,6 +11,7 @@ pub use fw_contract::thread_profile::{
     ThreadBindings, ThreadOverrides, ThreadProfilePatch, TokenSource,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -42,6 +46,11 @@ pub struct ThreadProfile {
     pub bindings: ThreadBindings,
     pub runtime: ThreadRuntime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_t3_context: Option<PendingT3Context>,
+    /// Run that began the current clean T3 context. Later replies are exportable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) t3_reset_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) projection: Option<Projection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     projection_user: Option<String>,
@@ -57,9 +66,19 @@ impl ThreadProfile {
             overrides: ThreadOverrides::default(),
             bindings: ThreadBindings::default(),
             runtime: ThreadRuntime::default(),
+            pending_t3_context: None,
+            t3_reset_run: None,
             projection: None,
             projection_user: None,
         }
+    }
+
+    /// The context saved in this bookmark may already have been cleared.
+    pub(crate) fn may_have_reset(&self, sha: Option<&str>) -> bool {
+        self.pending_t3_context.as_ref().is_some_and(|p| {
+            (p.bookmark_sha256.is_none() || p.deferred_summary.is_some())
+                && p.prior_bookmark_sha256.as_deref() == sha
+        })
     }
 
     fn has_threshold_overrides(&self) -> bool {
@@ -141,6 +160,16 @@ pub fn effective_policy(
             auto_restore_enabled,
             custom_bookmark_md_path
         );
+        // Saved overrides survive temporary locks, but cannot change the
+        // effective value or appear as active overrides while locked.
+        if let Some(value) = global.managed_auto_clear {
+            effective_policy.auto_clear_enabled = value;
+            overridden_fields.retain(|name| *name != "auto_clear_enabled");
+        }
+        if let Some(value) = global.managed_auto_restore {
+            effective_policy.auto_restore_enabled = value;
+            overridden_fields.retain(|name| *name != "auto_restore_enabled");
+        }
         // A narrower thread override may invalidate inherited watermarks. Never
         // repair conflicting values explicitly supplied by the thread itself.
         let o = &profile.overrides;
@@ -167,6 +196,55 @@ pub fn effective_policy(
     }
 }
 
+// Lowercase ASCII SHA-256 digests of blocked private path components so runtime
+// blocking is preserved without keeping plaintext folder names in OSS source.
+const BLOCKED_COMPONENT_SHA256: [[u8; 32]; 4] = [
+    [
+        0xbe, 0x06, 0x06, 0xd0, 0x50, 0x71, 0x8e, 0x22, 0xda, 0x60, 0x0d, 0x5e, 0xbd, 0x66,
+        0x7f, 0x76, 0x3d, 0xfa, 0xda, 0x02, 0xdb, 0x28, 0x7c, 0xd2, 0x63, 0xea, 0x2c, 0x87,
+        0xee, 0x94, 0xfd, 0x89,
+    ],
+    [
+        0x17, 0xd2, 0x20, 0x7f, 0x77, 0xce, 0x8b, 0x88, 0x24, 0xce, 0xff, 0xe5, 0x68, 0xe3,
+        0x49, 0x48, 0xd6, 0xfc, 0xc0, 0xf0, 0x8d, 0xcc, 0x73, 0xa7, 0x9b, 0x29, 0xa4, 0x08,
+        0x28, 0xad, 0xbf, 0xdd,
+    ],
+    [
+        0xf0, 0xe4, 0xc2, 0xf7, 0x6c, 0x58, 0x91, 0x6e, 0xc2, 0x58, 0xf2, 0x46, 0x85, 0x1b,
+        0xea, 0x09, 0x1d, 0x14, 0xd4, 0x24, 0x7a, 0x2f, 0xc3, 0xe1, 0x86, 0x94, 0x46, 0x1b,
+        0x18, 0x16, 0xe1, 0x3b,
+    ],
+    [
+        0xd9, 0x29, 0x8a, 0x10, 0xd1, 0xb0, 0x73, 0x58, 0x37, 0xdc, 0x4b, 0xd8, 0x5d, 0xac,
+        0x64, 0x1b, 0x0f, 0x3c, 0xef, 0x27, 0xa4, 0x7e, 0x5d, 0x53, 0xa5, 0x4f, 0x2f, 0x3f,
+        0x5b, 0x2f, 0xcf, 0xfa,
+    ],
+];
+
+fn component_sha256_ascii_lower(name: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64];
+    let bytes = name.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let chunk_len = (bytes.len() - offset).min(buf.len());
+        for i in 0..chunk_len {
+            buf[i] = bytes[offset + i].to_ascii_lowercase();
+        }
+        hasher.update(&buf[..chunk_len]);
+        offset += chunk_len;
+    }
+    hasher.finalize().into()
+}
+
+fn is_blocked_component_in(name: &str, blocked_digests: &[[u8; 32]]) -> bool {
+    blocked_digests.contains(&component_sha256_ascii_lower(name))
+}
+
+fn is_blocked_path_component(name: &str) -> bool {
+    is_blocked_component_in(name, &BLOCKED_COMPONENT_SHA256)
+}
+
 // Check the full spelling before any filesystem probe. Reject device namespaces,
 // alternate streams, DOS short-name aliases and ambiguous trailing separators.
 pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
@@ -188,9 +266,7 @@ pub(super) fn validate_local_path(raw: &str) -> Result<(), &'static str> {
                 let base = name.split('.').next().unwrap_or_default().trim_end();
                 if name.ends_with([' ', '.'])
                     || name.contains([':', '~'])
-                    || ["ariex", "heavyplaytoys", "asdf", "other"]
-                        .iter()
-                        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+                    || is_blocked_path_component(name)
                     || super::model::WINDOWS_RESERVED_NAMES
                         .iter()
                         .any(|reserved| base.eq_ignore_ascii_case(reserved))
@@ -374,8 +450,19 @@ impl ThreadStore {
             return Err(invalid("empty profile patch"));
         }
         self.edit_profile(key, now, |profile| {
+            let global = self.context_policy()?;
             match patch.overrides {
                 Some(Some(fields)) => {
+                    for (requested, locked) in [
+                        (fields.auto_clear_enabled, global.managed_auto_clear),
+                        (fields.auto_restore_enabled, global.managed_auto_restore),
+                    ] {
+                        if let (Some(Some(value)), Some(required)) = (requested, locked)
+                            && value != required
+                        {
+                            return Err(invalid("managed_setting_locked"));
+                        }
+                    }
                     if let Some(Some(path)) = &fields.custom_bookmark_md_path {
                         validate_bookmark_path(path).map_err(invalid)?;
                     }
@@ -389,7 +476,7 @@ impl ThreadStore {
                 Some(None) => profile.bindings = ThreadBindings::default(),
                 None => (),
             }
-            effective_policy(&self.context_policy()?, Some(profile))
+            effective_policy(&global, Some(profile))
                 .effective_policy
                 .validate_persisted()
                 .map_err(invalid)
@@ -491,16 +578,20 @@ impl ThreadStore {
                     return None;
                 }
                 let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
-                (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
+                (on_disk.bookmark.content_sha256 == sha && !on_disk.is_context_reset())
+                    .then(|| (bm_at, sha.to_owned()))
             });
             if reused_snapshot.is_none() {
-                // A saved or clear-produced bookmark outranks a generated snapshot, which
-                // never replaces it. Its read-back at this time is the compaction receipt.
+                // Preserve a real handoff even outside the reuse window. A clean
+                // boundary contains no context and cannot serve as a snapshot.
                 reused_snapshot = self
                     .load_bookmark_locked(&key)
                     .ok()
                     .flatten()
-                    .filter(|v| v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact)
+                    .filter(|v| {
+                        v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact
+                            && !v.is_context_reset()
+                    })
                     .map(|v| (now, v.bookmark.content_sha256));
             }
             if reused_snapshot.is_none() {
@@ -683,3 +774,13 @@ impl ThreadStore {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn blocked_path_component_digest_matches_case_insensitively() {
+    let synthetic_digest: [u8; 32] = Sha256::digest(b"synth-blocked-folder").into();
+    assert!(is_blocked_component_in("synth-blocked-folder", &[synthetic_digest]));
+    assert!(is_blocked_component_in("SYNTH-BLOCKED-FOLDER", &[synthetic_digest]));
+    assert!(!is_blocked_component_in("safe-folder", &[synthetic_digest]));
+    assert!(!is_blocked_path_component("workspace"));
+}

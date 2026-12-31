@@ -63,13 +63,16 @@
           '<span class="fwx-routing-summary-left">' +
             '<span class="setting-group-label" style="margin:0;">Pro Routing Rules</span>' +
             '<span class="tag mono" id="fwxRoutingCount"></span>' +
-            '<span class="tag amber">Inactive &middot; saved only</span>' +
+            '<span class="tag">Used by Auto dispatch</span>' +
           '</span>' +
           '<span class="fwx-routing-chev" aria-hidden="true">▾</span>' +
         '</summary>' +
         '<div class="fwx-routing-body">' +
-          '<div class="setting-desc">Match a task, pick its primary model, the fallback chain to try next, and an optional offload target. ' +
-            'Apply saves these rules to the daemon. Automatic dispatch keeps using the Auto Routing tiers until it supports Pro rules.</div>' +
+          '<div class="setting-desc">Match a task, then pick its primary model and the fallbacks to try next. ' +
+            'Apply saves these rules to the daemon. For a matching task, Auto dispatch tries the models in order ' +
+            'and skips any the provider does not serve. If none are served, it uses the Auto Routing tiers. ' +
+            'For eligible tasks below high risk, Auto tries cloud offload after fallbacks. ' +
+            'A text offload target selects that endpoint for text-only delegation.</div>' +
           '<div id="fwxRoutingList"></div>' +
           '<button class="keycap-btn fwx-rule-add" type="button" id="fwxRoutingAdd">+ Add Rule</button>' +
         '</div>' +

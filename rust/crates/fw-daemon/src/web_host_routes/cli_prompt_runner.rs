@@ -7,6 +7,15 @@ mod pipes;
 pub(crate) mod warm;
 use pipes::{NonWsTracker, confirm_input, pump_stdout_pipe, record_cli_stream_outcome, write_input};
 
+fn cold_launch_trace(cmd: &mut Command) -> fw_core::trace_context::Span {
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Delegate);
+    trace.set_success(false);
+    cmd.env("TRACEPARENT", trace.context().traceparent())
+        .env("TRACESTATE", trace.context().tracestate());
+    trace
+}
+
 impl StdCliPromptRunner {
     /// Environment used to find the provider's own config files.
     fn config_env(&self, key: &str) -> Option<OsString> {
@@ -145,7 +154,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 resolved_model_override = cli_request.model.clone();
             }
             let (provider_program, mut args, prompt) =
-                build_cli_stdin_command_spec_for_mode(&cli_request, stream_json)?;
+                build_cli_stdin_command_spec_for_runner(self, &cli_request, stream_json)?;
             program = provider_program;
             // Keep the prompt on stdin, including for native executables. It must
             // never be parsed as an override of the endpoint or auth mode.
@@ -200,7 +209,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 (cmd, None)
             } else {
                 let (provider_program, direct_args) =
-                    build_cli_command_spec_for_mode(request, stream_json)?;
+                    build_cli_command_spec_for_runner(self, request, stream_json)?;
                 program = provider_program;
                 let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                     return Err(PromptError::Unavailable("cli_not_found".into()));
@@ -220,7 +229,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     #[cfg(windows)]
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
-                            build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                            build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
                         let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                         cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
@@ -228,7 +237,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             }
         } else {
-            let (provider_program, mut direct_args) = build_cli_command_spec_for_mode(request, stream_json)?;
+            let (provider_program, mut direct_args) = build_cli_command_spec_for_runner(self, request, stream_json)?;
             program = provider_program;
             auth = self.provider_auth(program)?;
             if live.is_some() {
@@ -268,7 +277,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 #[cfg(windows)]
                 ResolvedCliTarget::CmdShim(cmd_path) => {
                     let (_, mut stdin_args, stdin_prompt) =
-                        build_cli_stdin_command_spec_for_mode(request, stream_json)?;
+                        build_cli_stdin_command_spec_for_runner(self, request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
                     } else if !codex_mcp_args.is_empty() {
@@ -358,6 +367,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         let outputs = generated_media::Outputs::new(
             program, image_base, private_home.as_ref().map(|h| h.path()),
         );
+        // Per-turn IDs must never enter the reusable warm session key.
+        let mut launch_trace = cold_launch_trace(&mut cmd);
         let mut child = match ChildGuard::spawn_in_tree(&mut cmd) {
             Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -442,14 +453,14 @@ impl CliPromptRunner for StdCliPromptRunner {
         // open can never stall the caller past the deadline (no unbounded `join`).
         let saw_stdout_non_ws = Arc::new(AtomicBool::new(false));
         let saw_stderr_auth = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::channel::<StdoutMsg>();
+        let (out_tx, out_rx) = pipes::stdout_channel();
         let out_activity = Arc::clone(&last_activity_ms);
         let out_non_ws = Arc::clone(&saw_stdout_non_ws);
         thread::spawn(move || {
             let reader = NonWsTracker { inner: stdout, flag: out_non_ws };
             pump_stdout_pipe(reader, max_out, stream_json, streaming, started, &out_activity, &out_tx);
         });
-        let (err_tx, err_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>();
+        let (err_tx, err_rx) = mpsc::sync_channel::<(Vec<u8>, bool, bool)>(1);
         // Background server diagnostics do not constitute interactive Gemini progress.
         let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
         let err_activity = if interactive_gemini {
@@ -743,6 +754,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         if let Some(plan) = &warm {
             plan.remember_cold(request, &raw_out, &reply);
         }
+        launch_trace.set_success(true);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),

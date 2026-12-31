@@ -6,6 +6,77 @@ use crate::toggles::ToggleStore;
 use chrono::Utc;
 use std::sync::Arc;
 
+fn place_with_saved_pacing(provider: &str, pacing: Value, now: DateTime<Utc>) -> (u16, Value) {
+    let dir = TempDir::new("delegate-saved-pacing");
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(dir.path()).unwrap(), stub.clone());
+    let toggles = ToggleStore::new(dir.path());
+    if pacing.is_null() {
+        std::fs::write(dir.path().join("toggles.json"), b"{broken").unwrap();
+    } else {
+        toggles.apply_patch(&serde_json::from_value(json!({
+            "provider_pacing": {"claude": pacing}
+        })).unwrap(), 1).unwrap();
+    }
+    let status = crate::dispatch_eval::usage::catch_up_burn_tests::raw_snapshot(now, 49.0);
+    let mut input = json!({
+        "parent_thread_id": "main-console", "provider": provider, "prompt": "Adjust the palette"
+    });
+    if provider != "auto" {
+        input["model"] = json!("claude-sonnet-5-6");
+    }
+    let response = match place_delegate(
+        &serde_json::to_vec(&input).unwrap(),
+        &svc,
+        &Snapshot { status: &status, providers: &json!({}) },
+        Some(&toggles),
+        Some(&AutoPolicyStore::new(dir.path())),
+        BalanceContext { live: Some(&delegate_guards::healthy()), ..Default::default() },
+        now,
+    ) {
+        Ok(DelegatePlacement::Local(response)) | Err(response) => response,
+        Ok(DelegatePlacement::Remote { .. }) => panic!("unexpected peer"),
+    };
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    if let Some(id) = body["delegate"]["id"].as_str() {
+        stub.finish_success(id, "done").unwrap();
+    }
+    (response.status, body)
+}
+
+#[test]
+fn catch_up_burn_live_delegate_denies_sixty_percent_at_saved_fifty_percent_cap() {
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let (status, body) = place_with_saved_pacing("claude", json!({"hard_cap_pct":50}), now);
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "hard_cap");
+    let (status, body) = place_with_saved_pacing("claude", json!({"hard_cap_pct":61}), now);
+    assert_eq!(status, 201, "{body}");
+}
+
+#[test]
+fn catch_up_burn_live_delegate_fails_closed_on_unreadable_settings() {
+    for (provider, code) in [
+        ("claude", "engine_settings_unavailable"),
+        ("auto", "auto_routing_unavailable"),
+    ] {
+        let (status, body) = place_with_saved_pacing(provider, Value::Null, Utc::now());
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"]["code"], code);
+    }
+}
+
+#[test]
+fn catch_up_burn_auto_delegate_preserves_settled_latch() {
+    use crate::dispatch_eval::usage::catch_up_burn_tests::{active, snapshot};
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    assert!(!active(&snapshot(now, 50.0), None, now));
+    let (status, body) = place_with_saved_pacing("auto", json!({"mode":"catch_up"}), now);
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["delegate"]["provider"], "codex");
+    assert!(!active(&snapshot(now, 49.0), None, now));
+}
+
 #[test]
 fn delegate_placement_allows_gemini_helium_and_honors_ml_isolation_toggle() {
     let dir = TempDir::new("delegate-ml-toggle");
@@ -165,7 +236,7 @@ fn auto_delegate_placement_honors_disabled_ml_isolation_even_without_toggle_arg(
     }))
     .unwrap();
     let live = crate::http::delegate_guards::healthy();
-    // Pass toggles = None to verify route_policy.claude_ml_context_isolation uses svc.ml_isolation_enabled().
+    // Without an injected store, placement reads settings from the session directory.
     let placed = place_delegate(
         &raw,
         &svc,

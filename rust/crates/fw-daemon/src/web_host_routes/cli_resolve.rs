@@ -321,6 +321,21 @@ pub(super) fn normalize_agy_effort(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Admission and launch must agree on suffixes and explicit effort precedence.
+pub(crate) fn agy_cli_target<'a>(
+    model: &'a str,
+    effort: Option<&str>,
+) -> (&'a str, Option<&'static str>) {
+    let model = model.trim();
+    let (base, suffix) = model
+        .rsplit_once('-')
+        .filter(|(base, _)| !base.is_empty())
+        .and_then(|(base, level)| normalize_agy_effort(Some(level)).map(|e| (base, Some(e))))
+        .unwrap_or((model, None));
+    let effort = normalize_agy_effort(effort).or(suffix);
+    (base, fw_core::direct_cli_runner::agy_effort(base, effort))
+}
+
 #[cfg(test)]
 pub(crate) fn build_agy_command_args(
     request: &ResolvedPromptRequest,
@@ -335,27 +350,11 @@ pub(crate) fn build_agy_command_args_for_mode(
     stream_json: bool,
 ) -> Result<(Vec<String>, String), PromptError> {
     let validated_model = validate_cli_prompt_and_model(request)?;
-    let mut model = validated_model.unwrap_or_else(|| AGY_DEFAULT_MODEL.to_owned());
-    let mut effort = normalize_agy_effort(request.effort.as_deref());
-
-    let lower = model.to_ascii_lowercase();
-    for (suffix, eff) in [
-        ("-xhigh", "xhigh"),
-        ("-max", "xhigh"),
-        ("-medium", "medium"),
-        ("-high", "high"),
-        ("-low", "low"),
-    ] {
-        if lower.ends_with(suffix) && model.len() > suffix.len() {
-            model.truncate(model.len() - suffix.len());
-            if effort.is_none() {
-                effort = Some(eff);
-            }
-            break;
-        }
-    }
-
-    let effort = fw_core::direct_cli_runner::agy_effort(&model, effort);
+    let (model, effort) = agy_cli_target(
+        validated_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
+        request.effort.as_deref(),
+    );
+    let model = model.to_owned();
     let agy_ceiling = cli_activity_hard_ceiling(timeout);
     let print_timeout_s = if timeout.is_zero() { 0 } else {
         agy_ceiling

@@ -19,86 +19,10 @@ finally:
 
 COMMAND = ["cargo", "run", "--locked", "--quiet", "--manifest-path", "rust/Cargo.toml",
            "-p", "fw-contract", "--example", "openapi"]
-
-
-LOGOUT = "/v1/auth/logout"
-SESSION_SCHEMES = {"sessionCookie": "fw_session", "stagingSessionCookie": "fw_session_staging"}
-
-
-# Pin the daemon surface independently of the generated OpenAPI and clients.
-T3 = "/v1/integrations/t3"
-MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
-THREAD_READ = {
-    "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
-    "/v1/threads": {
-        "get": ("Ui", None, "ThreadListResponse"),
-        "post": ("Ui", "ThreadCreateRequest", "ThreadClearResponse"),
-    },
-    "/v1/threads/{id}/profile": {
-        "get": ("Ui", None, "ThreadProfileResponse"),
-        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
-    },
-    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
-    "/v1/threads/{id}/bookmark": {
-        "get": ("Ui", None, "ThreadBookmarkResponse"),
-        "post": ("Ui", "ThreadBookmarkSaveRequest", "ThreadBookmarkSaveResponse"),
-    },
-    "/v1/threads/{id}/lifecycle/evaluate": {
-        "post": ("Ui", "ThreadLifecycleObservation", "ThreadLifecycleEvaluation"),
-    },
-    "/v1/threads/{id}/restore": {
-        "post": ("Ui", "ThreadBookmarkRestoreRequest", "BookmarkRestoreBundle"),
-    },
-    "/v1/threads/{id}/clear": {"post": ("Ui", "ClearThreadBody", "ThreadClearResponse")},
-    "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
-    "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
-    T3 + "/threads": {
-        "get": ("Ui", None, "T3ThreadsResponse"),
-        "post": ("Ui", "T3CreateRequest", "T3Accepted"),
-    },
-    T3 + "/threads/{id}": {"get": ("Ui", None, "T3ThreadResponse")},
-    T3 + "/threads/{id}/send": {"post": ("Ui", "T3SendRequest", "T3Accepted")},
-    T3 + "/threads/{id}/messages/{message_id}": {"get": ("Ui", None, "T3Message")},
-    T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
-}
-SESSION_OR_BEARER = {
-    "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},
-    "/v1/backlog/claim-next": {"post": ("Operator", "ClaimNextBacklogRequest", "BacklogLeaseResponse")},
-    "/v1/backlog/{id}/claim": {"post": ("Operator", "ClaimBacklogRequest", "BacklogLeaseResponse")},
-    "/v1/backlog/{id}/heartbeat": {"post": ("Operator", "HeartbeatBacklogRequest", "BacklogHeartbeatResponse")},
-    "/v1/backlog/{id}/release": {"post": ("Operator", "ReleaseBacklogRequest", "BacklogLeaseEnded")},
-    "/v1/backlog/{id}/complete": {"post": ("Operator", "CompleteBacklogRequest", "BacklogLeaseEnded")},
-    "/v1/threads/{id}/profile": {
-        "get": ("Ui", None, "ThreadProfileResponse"),
-        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
-    },
-    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
-    "/v1/rag/threads/search": {
-        "get": ("Ui", None, "ThreadRagSearchResult"),
-        "post": ("Ui", "ThreadRagQuery", "ThreadRagSearchResult"),
-    },
-    "/v1/rag/engine": {
-        "get": ("Ui", None, "RagEngineResponse"),
-        "post": ("Operator", "RagEngineUpdate", "RagEngineUpdated"),
-    },
-    "/v1/prompt": {"post": ("Ui", "PromptRequest", "PromptResponse")},
-    "/v1/threads/{id}": {
-        "get": ("Ui", None, "ThreadResponse"),
-        "patch": ("Ui", "ThreadPatch", "ThreadPatched"),
-        "delete": ("Ui", None, "ThreadDeleted"),
-    },
-    "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
-    "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
-    "/v1/schedules/{id}/notepad": {
-        "get": ("Ui", None, "ScheduleNotepadResponse"),
-        "put": ("Ui", "SetScheduleNote", "ScheduleNotepadResponse"),
-        "delete": ("Ui", None, "ScheduleNotepadResponse"),
-    },
-    "/v1/schedules/incidents": {"get": ("Ui", None, "ScheduleIncidentsResponse")},
-    "/v1/schedules/incidents/{id}": {
-        "patch": ("Ui", "UpdateScheduleIncident", "ScheduleIncidentResponse"),
-    },
-}
+if __package__:
+    from .openapi_surface import APPROVALS, LOGOUT, MEDIA, OWNER_ONLY, SESSION_OR_BEARER, SESSION_SCHEMES, T3, THREAD_READ
+else:
+    from openapi_surface import APPROVALS, LOGOUT, MEDIA, OWNER_ONLY, SESSION_OR_BEARER, SESSION_SCHEMES, T3, THREAD_READ
 
 
 class NestedRouteTests(unittest.TestCase):
@@ -151,6 +75,21 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(request["properties"]["apply"]["default"])
         self.assertIn("errors", self.schemas["RepairReport"]["required"])
 
+    def test_owner_replies_are_typed_and_closed(self):
+        for name in ("ApprovalRespondInput", "ApprovalCheckInput", "ApprovalSecretSubmit",
+                     "ApprovalSecretCancel", "ApprovalCard", "ApprovalReceipt"):
+            self.assertIs(self.schemas[name]["additionalProperties"], False, name)
+        for name, kinds in (("ApprovalReply", ["approval", "question"]),
+                            ("ApprovalAnswer", ["single", "multiple", "text"]),
+                            ("ApprovalBody", ["approval", "question", "secret"])):
+            variants = self.schemas[name]["oneOf"]
+            self.assertEqual([v["properties"]["kind"]["const"] for v in variants], kinds)
+            self.assertTrue(all(v["additionalProperties"] is False for v in variants), name)
+        self.assertEqual(self.schemas["ApprovalChoice"]["enum"], ["accept", "decline", "cancel"])
+        self.assertIs(self.schemas["AuthInitRequest"]["properties"]["confirmation_code"]["writeOnly"], True)
+        self.assertIs(self.schemas["ApprovalSecretSubmit"]["properties"]["value"]["writeOnly"], True)
+        self.assertNotIn("t3", self.schemas["ApprovalsResponse"]["required"])
+
     def test_operation_metadata(self):
         for path, operations in self.paths.items():
             for verb, operation in operations.items():
@@ -159,9 +98,16 @@ class ContractTests(unittest.TestCase):
                     # A pairing request only opens a pending grant. Approval needs daemon auth.
                     public = ("/v1/health", "/v1/auth/status", "/v1/auth/login", "/v1/pairing/begin")
                     security = [] if path in public else [{"bearerAuth": []}]
-                    if path == "/v1/peers/pairing-code":
+                    if path == "/v1/peers/estop":
+                        security = [{"peerSession": [], "peerSignature": []}]
+                        self.assertEqual(self.schemes["peerSession"]["name"], "Authorization")
+                        self.assertEqual(self.schemes["peerSignature"]["name"], "x-orbis-peer-signature")
+                        self.assertEqual(verb, "post")
+                    if path == "/v1/auth/init":
+                        security = [{"localBootstrapCookie": []}]
+                    if path in OWNER_ONLY:
                         security = [{name: []} for name in SESSION_SCHEMES]
-                    if path in SESSION_OR_BEARER or path in MEDIA or verb in THREAD_READ.get(path, {}):
+                    if path in SESSION_OR_BEARER or path in MEDIA or path == "/v1/approvals" or verb in THREAD_READ.get(path, {}):
                         security.extend({name: []} for name in SESSION_SCHEMES)
                     if path == LOGOUT:
                         security = [{name: []} for name in SESSION_SCHEMES] + [{}]
@@ -187,7 +133,7 @@ class ContractTests(unittest.TestCase):
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
                         self.assertEqual(op["requestBody"]["required"],
-                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
+                                         request not in ("BacklogPromotion", "RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]
@@ -257,6 +203,12 @@ class ContractTests(unittest.TestCase):
         codes = self.paths["/v1/threads/{id}/interrupt"]["post"]["responses"]
         self.assertEqual(codes["202"]["content"], codes["2XX"]["content"])
         self.assertEqual(codes["409"]["content"], codes["default"]["content"])
+
+    def test_peer_readiness_is_the_only_explicit_view(self):
+        params = self.paths["/v1/peers"]["get"]["parameters"]
+        view = next(p["schema"] for p in params if p["name"] == "view")
+        self.assertEqual(view["enum"], ["readiness"])
+        self.assertNotIn("default", view)
 
     def test_thread_views_and_delivery(self):
         def query(path):
@@ -334,15 +286,21 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(self.schemas["ThreadReceipt"]["required"]), {"thread_id", "updated_at", "message_count"})
         for path in MEDIA:
             content = self.paths[path]["get"]["responses"]["2XX"]["content"]
-            self.assertEqual(set(content), {"image/png", "image/jpeg", "image/gif", "image/webp"})
+            expected = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+            if path == "/v1/media/local":
+                expected.update({"image/svg+xml", "video/mp4", "video/webm", "video/quicktime",
+                                 "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "application/pdf"})
+            self.assertEqual(set(content), expected)
             self.assertTrue(all(part["schema"]["format"] == "binary" for part in content.values()))
 
     def test_core_payload_references(self):
         # A regeneration must not silently drop a request, response or nested definition.
         reads = ("health", "ready", "status", "auth/status", "schedules", "loops/catalog",
-                 "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals")
+                 "backlog", "delegates", "providers", "providers/auth", "toggles", "approvals",
+                 "secrets/pending")
         writes = ("auth/login", "schedules", "loops/toggle", "backlog", "delegates",
-                  "toggles", "approvals/{id}/decide")
+                  "toggles", "approvals/{id}/decide", "approvals/{id}/respond", "approvals/{id}/check",
+                  "secrets/{id}/submit", "secrets/{id}/cancel", "auth/init")
         methods = [("get", path) for path in reads] + [("post", path) for path in writes]
         for verb, path in [*methods, ("patch", "toggles"), ("post", "auth/logout")]:
             with self.subTest(verb=verb, path=path):
@@ -389,13 +347,13 @@ class ContractTests(unittest.TestCase):
             ("PromptRequest", fields("web_host_routes/prompt_contract.rs", "PromptRequest")),
             ("ThreadPatch", fields("threads/model.rs", "ThreadPatch")),
             ("ThreadRagQuery", fields("thread_rag.rs", "ThreadRagQuery")),
-            ("RagEngineUpdate", fields("modular_choices/rag.rs", "RagEngineUpdate")),
+            ("RagEngineUpdate", fields("rag_config.rs", "RagEngineUpdate")),
             ("TogglePatch", fields("toggles/state.rs", "TogglePatch")),
             ("EngineSettings", fields("toggles/state.rs", "EngineSettings")),
             ("ProviderSettings", fields("toggles/providers.rs", "ProviderTogglePatch")),
             ("CreateScheduleRequest", wrapper | fields(schedules, "CreateScheduleRequest")),
             ("DelegateRequest", fields("http/bodies.rs", "CreateDelegateBody")),
-            ("LoopEdit", fields("modular_choices.rs", "LoopToggleRequest")),
+            ("LoopEdit", fields("modular_choices/resolution.rs", "LoopToggleRequest")),
         ):
             with self.subTest(schema=schema):
                 self.assertEqual(set(self.schemas[schema]["properties"]), expected)

@@ -110,6 +110,12 @@ impl AdmissionGate {
         self.state().closed_until.is_none()
     }
 
+    /// A tick's permit does not authorize new claims once draining starts.
+    pub(crate) fn allows_refill(&self) -> bool {
+        let state = self.state();
+        state.closed_until.is_none() && !state.interrupted
+    }
+
     pub(crate) fn close(&self, remaining: Duration) {
         self.state().closed_until = Some(Instant::now() + remaining);
     }

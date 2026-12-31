@@ -9,7 +9,8 @@
     const groupContent = document.getElementById("peerPairingTemplate")?.content;
     if (groupContent) group.append(groupContent.cloneNode(true));
     settings.append(group);
-    const button = group.querySelector("button");
+    const generate = group.querySelector("button");
+    group.append(button("Set up this computer", () => window.fwOnboardingCards?.openSetup()));
     const output = group.querySelector("output");
     const backdrop = document.getElementById("settingsBackdrop");
     let timer;
@@ -19,10 +20,10 @@
       window.clearTimeout(timer);
       output.textContent = "";
     }
-    button.onclick = async () => {
+    generate.onclick = async () => {
       clearCode();
       const current = version;
-      button.disabled = true;
+      generate.disabled = true;
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
         const result = await request(V1_ROUTES.postPeersPairingCode, {});
@@ -31,7 +32,7 @@
         timer = window.setTimeout(clearCode, result.expires_in_s * 1000);
       } catch {
         if (current === version) output.textContent = "Sign in to Orbis and try again.";
-      } finally { button.disabled = false; }
+      } finally { generate.disabled = false; }
     };
     if (backdrop) {
       new MutationObserver(() => {
@@ -58,9 +59,11 @@
   const output = section.querySelector("[data-output]");
   const routes = () => import("./generated/v1-routes.js");
   const intervalMs = 10000;
+  import("./peer_security.js").then(() => window.fwPeerSecurity.attach(section, routes)).catch(() => section.append("Peer security unavailable."));
   let busy = false;
-  let generation = 0;
-
+  // Each refresh owns its controller until completion or invalidation.
+  let peerRequest = null;
+  function cancelRefresh() { peerRequest?.abort(); peerRequest = null; }
   function element(tag, text, className) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -73,7 +76,6 @@
     node.onclick = handler;
     return node;
   }
-
   let viewing = 0;
   async function viewResult(peer, agent) {
     const current = ++viewing;
@@ -93,7 +95,6 @@
       if (current === viewing) output.textContent = "Result unavailable. Check the link and sign-in.";
     }
   }
-
   function addProjects(row, peer) {
     if (!peer.projects?.length) return;
     const task = document.createElement("textarea");
@@ -121,7 +122,7 @@
         const prompt = task.value.trim();
         if (!prompt) { task.focus(); return; }
         busy = true;
-        generation++;
+        cancelRefresh();
         const parent_thread_id = window.__fwActiveChatThreadId || "main-console";
         status.textContent = "Sending read-only task…";
         try {
@@ -141,35 +142,36 @@
       }));
     }
   }
-
-  async function transfer(scope, body) {
+  async function transfer(scope, body, submittedInput) {
     if (busy) return;
+    const submitted = submittedInput?.value;
     busy = true;
-    generation++;
+    cancelRefresh();
     status.textContent = "Updating T3 transfer...";
     try {
       const { V1_ROUTES } = await routes();
       const {result} = await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
+      if (submittedInput && submittedInput.value === submitted) submittedInput.value = "";
+      else submittedInput = null;
       if (scope === "forget") {
-        status.textContent = result?.peer_notified === false ?
-          "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
+        status.textContent = result?.peer_notified === false ? "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
       } else {
         status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
       }
-    } catch {
-      status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
+    } catch (error) {
+      const wait = {t3_cancel_pending: "An earlier cancellation has not reached that computer.", t3_publication_pending: "The other computer has not confirmed this mirror yet."}[error?.code];
+      status.textContent = wait ? wait + " Try again after it reconnects." : "Transfer unconfirmed. Check the peer link, T3 and local project before retrying."; submittedInput = null;
     } finally {
       busy = false;
-      await refresh(true);
+      await refresh(true, submittedInput);
     }
   }
-
   function threads(t3, peers) {
     if (!t3) return;
     const area = element("div", "", "stack");
     area.append(element("strong", "T3 threads", "panel-title"));
     const known = new Set();
-    for (const {checkpoint: c, standby, stopping, pending_project} of t3.checkpoints) {
+    for (const {checkpoint: c, standby, stopping, pending_project, acknowledged} of t3.checkpoints) {
       const {source_node, source_thread_id, epoch} = c;
       const body = {source_node, source_thread_id, epoch};
       const here = source_node === t3.local_node;
@@ -197,7 +199,8 @@
         row.append(label);
         if (here) {
           const drain = button("Stop and transfer to " + standby, () => transfer("drain", body));
-          drain.disabled = target?.status !== "online";
+          drain.disabled = acknowledged === false || target?.status !== "online";
+          if (acknowledged === false) row.append(element("span", "Waiting for " + standby + " to confirm the mirror", "lane-sub"));
           row.append(button("Cancel mirror", () => transfer("forget", body)), drain);
         } else if (standby === t3.local_node) {
           const released = c.tombstone_target_node === standby;
@@ -212,7 +215,7 @@
           if (released && !pending_project) row.append(project);
           const resume = button("Resume in T3 here", () => {
             const project_id = project.value?.trim();
-            return transfer("resume", project_id ? {...body, project_id} : body);
+            return transfer("resume", project_id ? {...body, project_id} : body, project);
           });
           resume.disabled = !released || !source || source.status === "login_required";
           if (pending_project) row.append(element("span", "Launch unconfirmed. Retry uses the same request.", "lane-sub"));
@@ -238,7 +241,6 @@
     }
     list.append(area);
   }
-
   const roleNames = {main: "Main", backup: "Backup", worker: "Worker"};
   const syncNames = {in_sync: "In Sync", fallback_active: "Fallback Active", stale: "Stale",
     unconfigured: "Not set up", unknown: "Not checked", offline: "Offline", refused: "Refused"};
@@ -289,9 +291,11 @@
     for (const peer of peers) if (peer.role) line(peer.node_id, peer.role, peer.sync_status, peer.node_id);
     configArea.append(button("Sync Now", () => change({action: "sync_config"})));
   }
-
-  function render(peers, t3, config) {
+  let renderedPeers;
+  function render(peers, t3, config, force = true) {
+    const key = JSON.stringify([peers, t3, config]);
     window.fwPairing?.failover?.remember(peers);
+    if (!force && key === renderedPeers) return;
     renderConfig(config, peers);
     list.replaceChildren();
     if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
@@ -299,47 +303,51 @@
       const row = document.createElement("div");
       row.className = "stack";
       const c = peer.capacity;
+      if (c && !Array.isArray(c.capabilities)) throw Error("Invalid peer capacity");
       const ram = Number.isFinite(c?.ram_pct) ? Math.round(c.ram_pct) + "%" : "unknown";
       const state = peer.status === "login_required" ? "Sign in again" : peer.status;
       row.append(element("strong", peer.node_id + " · " + state, "lane-title"));
-      if (c) {
-        row.append(element("div", "RAM " + ram + " · Active jobs " + (c.active_heavy_jobs ?? "unknown"), "mono"));
-        for (const key of c.capabilities.filter(k => k.startsWith("provider:"))) {
-          const provider = key.slice(9);
-          const models = peer.models?.[provider]?.join(", ") || "models unknown";
-          row.append(element("div", provider + " · " + models, "lane-sub"));
-        }
+      if (c) row.append(element("div", "RAM " + ram + " · Active jobs " + (c.active_heavy_jobs ?? "unknown"), "mono"));
+      row.append(element("strong", "Available runners", "lane-title"));
+      for (const runner of peer.runners || []) {
+        row.append(element("div", [runner.provider, ...runner.models].join(" · "), "lane-sub"));
       }
-      for (const agent of peer.agents || []) {
+      row.append(element("strong", "Recent workers", "lane-title"));
+      for (const agent of peer.runs || []) {
         row.append(element("div", [agent.id, agent.model, agent.state].join(" · "), "lane-sub mono"));
         if (peer.results) row.append(button("View result", () => viewResult(peer, agent)));
       }
       addProjects(row, peer);
-      const login = element("button", "Sign in again", "mini-btn");
-      login.type = "button";
-      login.onclick = () => {
+      row.append(button("Sign in again", () => {
         form.elements.url.value = "https://" + peer.node_id + ":" + peer.port;
         form.elements.username.focus();
-      };
-      const remove = element("button", "Unlink", "mini-btn");
-      remove.type = "button";
-      remove.onclick = () => change({action: "unlink", node_id: peer.node_id});
-      row.append(login, remove);
+      }), button("Unlink", () => change({action: "unlink", node_id: peer.node_id})));
       list.append(row);
     }
     threads(t3, peers);
+    renderedPeers = key;
   }
-  async function request(url, body, method = "POST") {
-    const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
+  async function request(url, body, method = "POST", signal) {
+    const options = {credentials: "same-origin", cache: "no-store", redirect: "error", signal};
     if (body) Object.assign(options, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const response = await fetch(url, options);
-    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (!response.ok) throw Object.assign(new Error("HTTP " + response.status), {code: (await response.json?.().catch(() => null))?.error?.code});
     return response.json();
+  }
+  async function loadReadiness(result, V1_ROUTES, signal) {
+    if (result.peers.length) {
+      const view = await request(V1_ROUTES.getPeers + "?view=readiness", null, "GET", signal);
+      for (const peer of result.peers) {
+        const ready = view.peers.find(item => item.node_id === peer.node_id);
+        peer.runners = ready?.agents || [];
+        peer.runs = ready?.runs || [];
+      }
+    }
   }
   async function change(body) {
     if (busy) return;
     busy = true;
-    generation++;
+    cancelRefresh();
     viewing++;
     if (output) { output.hidden = true; output.textContent = ""; }
     const configChange = body.action === "set_role" || body.action === "sync_config";
@@ -347,6 +355,7 @@
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.postPeers, body);
+      await loadReadiness(result, V1_ROUTES, AbortSignal.timeout(intervalMs)).catch(() => {});
       render(result.peers, result.t3, result.config_sync);
       if (configChange) status.textContent = result.config_sync?.error ? "Config sync needs attention." :
         body.action === "set_role" ? "Computer role saved." : "Config sync checked.";
@@ -370,16 +379,37 @@
     password.value = "";
     return change(body);
   };
-  async function refresh(force = false) {
-    if (busy || !section.open || document.hidden || (!force && (list.contains?.(document.activeElement) || configArea?.contains?.(document.activeElement)))
-        || (!force && Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value))) return;
-    const current = ++generation;
+  function canRefresh(force, ignore) {
+    if (busy || !section.open || document.hidden) return false;
+    const focused = document.activeElement;
+    if (configArea?.contains?.(focused)) return false;
+    if (focused !== ignore && list.contains?.(focused) && !(force && focused.matches?.("button, input[type=checkbox]"))) return false;
+    return !Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value);
+  }
+  async function refresh(force = false, submittedInput) {
+    if (peerRequest || !canRefresh(force, submittedInput)) return;
+    const controller = new AbortController();
+    peerRequest = controller;
+    const current = () => peerRequest === controller && canRefresh(force, submittedInput);
+    const timer = window.setTimeout(() => {
+      if (peerRequest === controller) cancelRefresh();
+    }, intervalMs);
     try {
-      const { V1_ROUTES } = await import("./generated/v1-routes.js");
-      const result = await request(V1_ROUTES.getPeers);
-      if (current === generation) render(result.peers, result.t3, result.config_sync);
+      const { V1_ROUTES } = await routes();
+      if (!current()) return;
+      const result = await request(V1_ROUTES.getPeers, null, "GET", controller.signal);
+      if (!current()) return;
+      await loadReadiness(result, V1_ROUTES, controller.signal);
+      if (current()) render(result.peers, result.t3, result.config_sync, force);
     } catch {
-      if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
+      if (current()) {
+        renderedPeers = null;
+        const message = "Peer status unavailable.";
+        if (list.children.length !== 1 || list.children[0].textContent !== message) list.replaceChildren(element("p", message, "lane-sub"));
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (peerRequest === controller) peerRequest = null;
     }
   }
   share.onsubmit = async event => {
@@ -425,48 +455,21 @@
       save.disabled = false;
     } catch { options.textContent = "Project sharing unavailable."; }
   }
-  const startVisibleInterval = typeof window.fwVisibleInterval === "function"
-    ? window.fwVisibleInterval
-    : (typeof fwVisibleInterval === "function" ? fwVisibleInterval : null); // eslint-disable-line no-undef
-  const stopVisibleInterval = typeof window.fwStopInterval === "function"
-    ? window.fwStopInterval
-    : (typeof fwStopInterval === "function" ? fwStopInterval : null); // eslint-disable-line no-undef
-  let polling = false;
-  let pollHandle = null;
-  let pollUsesVisible = false;
+  const startVisibleInterval = window.fwVisibleInterval ?? (typeof fwVisibleInterval === "function" && fwVisibleInterval);
+  const stopVisibleInterval = window.fwStopInterval ?? (typeof fwStopInterval === "function" && fwStopInterval);
+  let stopInterval = null;
   function stopPolling() {
-    if (!polling) return;
-    polling = false;
-    const handle = pollHandle;
-    pollHandle = null;
-    if (pollUsesVisible && stopVisibleInterval) {
-      stopVisibleInterval(handle);
-    } else if (handle != null && typeof window.clearInterval === "function") {
-      window.clearInterval(handle);
-    }
-    pollUsesVisible = false;
+    cancelRefresh();
+    stopInterval?.();
+    stopInterval = null;
   }
   function syncPolling() {
-    if (!section.open || document.hidden) {
-      stopPolling();
-      return;
-    }
-    if (polling) return;
-    polling = true;
-    const tick = () => {
-      if (!section.open || document.hidden) {
-        stopPolling();
-        return;
-      }
-      return refresh();
-    };
-    if (startVisibleInterval) {
-      pollUsesVisible = true;
-      pollHandle = startVisibleInterval(tick, intervalMs);
-    } else {
-      pollUsesVisible = false;
-      pollHandle = window.setInterval(tick, intervalMs);
-    }
+    if (!section.open || document.hidden) return stopPolling();
+    if (stopInterval) return;
+    const tick = () => !section.open || document.hidden ? stopPolling() : refresh();
+    const paced = startVisibleInterval && stopVisibleInterval;
+    const handle = paced ? startVisibleInterval(tick, intervalMs) : window.setInterval(tick, intervalMs);
+    stopInterval = paced ? () => stopVisibleInterval(handle) : () => window.clearInterval?.(handle);
   }
   section.ontoggle = async () => {
     if (!section.open) {
@@ -488,6 +491,7 @@
       save.disabled = false;
     } catch { status.textContent = "Shared provider settings unavailable."; }
   };
+  window.addEventListener?.("fw:peer-setup-applied", () => { if (section.open) section.ontoggle(); });
   document.addEventListener?.("visibilitychange", syncPolling);
   window.addEventListener?.("pagehide", stopPolling);
   syncPolling();

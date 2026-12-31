@@ -53,7 +53,7 @@ mod schedule_admission_tests {
         let calls = exec.recorded.lock().unwrap();
         assert_eq!(calls.len(), 3);
         for call in &calls[..2] {
-            assert_ne!(call.provider, "claude");
+            if call.provider == "claude" { assert_eq!(call.model.as_deref(), Some("claude-opus-5-6")); }
             assert!(crate::runner::targets::ml_target(
                 &call.provider,
                 call.model.as_deref().unwrap_or_default()
@@ -120,7 +120,7 @@ mod schedule_admission_tests {
             for (name, model) in [("antigravity_claude", "claude-opus-5-5"),
                 ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
                 let result = schedule_runner::admission::admit_pin(
-                    &Snapshot { status: &status, providers: &providers }, name, Some(model),
+                    &Snapshot { status: &status, providers: &providers }, name, Some(model), None,
                     &policy, store.load().ok().as_ref(), phase == "corrupt", ComputeContext::default(), false, None, fixed_now());
                 if phase == "off" {
                     result.unwrap();
@@ -158,7 +158,7 @@ mod schedule_admission_tests {
     #[test]
     fn pacing_exemption_cannot_revive_an_unusable_provider() {
         for case in [
-            "hold", "reserve", "cap", "stale", "unknown", "disabled", "auth", "missing", "critical",
+            "hold", "saved_cap", "reserve", "cap", "stale", "unknown", "disabled", "auth", "missing", "critical",
         ] {
             let exec = Arc::new(StubPromptExecutor::new("ok"));
             let (mut status, mut providers) = cloud_snapshot_for_test()().unwrap();
@@ -166,6 +166,7 @@ mod schedule_admission_tests {
             providers["claude"]["enabled"] = json!(false);
             providers["antigravity"] = json!({ "enabled": false });
             match case {
+                "saved_cap" => status["provider_worker_caps"]["codex"] = json!([5.0, 5.0]),
                 "reserve" => status["meters"]["codex"]["five_hour"]["pct"] = json!(90),
                 "cap" => status["meters"]["codex"]["weekly"]["pct"] = json!(100),
                 _ => status["provider_pacing_modes"]["openai"] = json!("hold"),
@@ -179,11 +180,12 @@ mod schedule_admission_tests {
                 "critical" => status["ram_used_pct"] = json!(99),
                 _ => {}
             }
-            // The orchestrator exemption skips pacing holds only.
-            let allowed = case == "hold";
+            // Orchestrators bypass holds and saved caps, but still need usable quota.
+            let allowed = matches!(case, "hold" | "saved_cap");
             let pin = schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
+                None,
                 None,
                 &AutoRoutePolicy::default(),
                 None,
@@ -212,11 +214,34 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn scheduled_pin_checks_discovery_even_when_configured() {
+        use crate::dispatch_eval::{ASTRA_MODEL, effort_matrix::with_low_only_offer};
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["codex"]["models"] = json!([ASTRA_MODEL]);
+        providers["antigravity"] = json!({"enabled":true});
+        let admit = |provider, model, level| schedule_runner::admission::admit_pin(
+            &Snapshot { status: &status, providers: &providers },
+            provider, Some(model), level, &AutoRoutePolicy::default(), None, false,
+            ComputeContext::default(), false, None, fixed_now(),
+        );
+        with_low_only_offer(ProviderKind::Codex, ASTRA_MODEL, || {
+            assert_eq!(admit("codex", ASTRA_MODEL, Some("high")).unwrap_err(), "scheduled_model_unavailable");
+            assert_eq!(admit("codex", ASTRA_MODEL, Some("low")).unwrap().as_deref(), Some(ASTRA_MODEL));
+        });
+        with_low_only_offer(ProviderKind::Antigravity, "gemini-4-neon", || {
+            let pin = "gemini-4-neon-xhigh";
+            assert_eq!(admit("agy", pin, None).unwrap_err(), "scheduled_model_unavailable");
+            assert!(admit("agy", pin, Some("low")).is_ok());
+            assert!(admit("agy", "gemini-4-neon-LOW", None).is_ok());
+        });
+    }
+
+    #[test]
     fn blind_pin_uses_the_selected_reviewer_family() {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let admit = |author| schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
-            "claude", None, &AutoRoutePolicy::default(), None, false,
+            "claude", None, None, &AutoRoutePolicy::default(), None, false,
             ComputeContext { blind_review: true, author_provider: Some(author), ..Default::default() },
             false, None, fixed_now(),
         );
@@ -352,6 +377,7 @@ mod schedule_admission_tests {
                 1_000,
             )
             .unwrap();
+        let clock = svc1.test_admission_clock();
         svc1.request_run(&sched1.id, 1_000).unwrap();
         let t1 = svc1.tick(1_000);
         assert_eq!(t1.deferred_busy, 1);
@@ -362,11 +388,13 @@ mod schedule_admission_tests {
             OccurrenceStatus::Pending
         );
         // Before 15s backoff elapses, still deferred (not retried yet).
-        let t2 = svc1.tick(5_000);
+        clock.advance(14_999);
+        let t2 = svc1.tick(700_000);
         assert_eq!(t2.succeeded, 0);
         assert_eq!(t2.failed, 0);
         // After 15s backoff, retries and succeeds.
-        let t3 = svc1.tick(17_000);
+        clock.advance(1);
+        let t3 = svc1.tick(1_001);
         assert_eq!(t3.succeeded, 1);
         assert_eq!(t3.failed, 0);
         let done = svc1.store().get(&sched1.id).unwrap().unwrap();
@@ -393,10 +421,11 @@ mod schedule_admission_tests {
                 1_000,
             )
             .unwrap();
+        let clock = svc2.test_admission_clock();
         svc2.request_run(&sched2.id, 1_000).unwrap();
         assert_eq!(svc2.tick(1_000).deferred_busy, 1);
-        let expired_ms = 1_000 + (SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64) + 1_000;
-        let t_fail = svc2.tick(expired_ms);
+        clock.advance(SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as u64);
+        let t_fail = svc2.tick(1_000);
         assert_eq!(t_fail.failed, 1);
         assert_eq!(
             svc2.store().get(&sched2.id).unwrap().unwrap().run_history[0].status,
@@ -427,6 +456,7 @@ mod schedule_admission_tests {
             schedule_runner::admission::admit_pin(
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
+                None,
                 None,
                 &AutoRoutePolicy::default(),
                 Some(&state),
@@ -482,6 +512,7 @@ mod schedule_admission_tests {
             &Snapshot { status: &stale_held, providers: &providers },
             "codex",
             None,
+            None,
             &AutoRoutePolicy::default(),
             Some(&burn_state),
             false,
@@ -515,7 +546,7 @@ mod schedule_admission_tests {
             &AutoRoutePolicy::default(),
         );
         assert_ne!(
-            without_window.as_ref().map(|(p, _)| p.as_str()),
+            without_window.as_ref().map(|route| route.provider.as_str()),
             Some("codex"),
             "without pre-reset burn window, healthier peer should outrank 80% codex"
         );
@@ -540,7 +571,7 @@ mod schedule_admission_tests {
             &AutoRoutePolicy::default(),
         );
         assert_eq!(
-            with_window.as_ref().map(|(p, _)| p.as_str()),
+            with_window.as_ref().map(|route| route.provider.as_str()),
             Some("codex"),
             "pre-reset burn window toggle must prioritize codex identically to /v1/prompt"
         );
@@ -656,6 +687,7 @@ mod schedule_admission_tests {
                 &Snapshot { status: &status, providers: &providers },
                 "codex",
                 None,
+                None,
                 &AutoRoutePolicy::default(),
                 None,
                 true,
@@ -670,6 +702,7 @@ mod schedule_admission_tests {
         schedule_runner::admission::admit_pin(
             &Snapshot { status: &status, providers: &providers },
             "codex",
+            None,
             None,
             &AutoRoutePolicy::default(),
             None,

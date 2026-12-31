@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn<() => boolean>(() => false),
@@ -15,6 +15,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { App } from "./App";
 import type { DaemonDelegateRun, DaemonLiveView, DaemonThreadRecord } from "./daemonApi";
 import { DEMO_PROVIDERS_PACING } from "./demo";
+import { preloadPrompter, preloadSubagents } from "./lazyPanels";
 import { ONBOARDING_STORAGE_KEY } from "./shellState";
 import type { ProviderConfig } from "./types";
 
@@ -112,6 +113,17 @@ const SAMPLE_DELEGATES: DaemonDelegateRun[] = [
   },
 ];
 
+/// Upper bound for one UI wait on a loaded runner; a passing run never sleeps this long.
+const UI_WAIT_MS = 15_000;
+const TEST_TIMEOUT_MS = 60_000;
+
+// The drawer and prompter are lazy chunks. Their first transform can outlast a findBy wait, so load them up front.
+beforeAll(async () => {
+  preloadSubagents();
+  preloadPrompter();
+  await vi.dynamicImportSettled();
+}, TEST_TIMEOUT_MS);
+
 beforeEach(() => {
   localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ completed: true }));
   tauriMocks.isTauri.mockReset();
@@ -134,7 +146,7 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(await screen.findByRole("complementary", { name: "Agents" })).toBeTruthy();
+    expect(await screen.findByRole("complementary", { name: "Agents" }, { timeout: UI_WAIT_MS })).toBeTruthy();
     expect(screen.getByText("No agent runs yet.")).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "Escape" });
@@ -145,6 +157,8 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
   });
 
   it("displays live & completed subagent tree, redacted logs, and SideChatsStrip in live mode", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    let rejectStop!: () => void;
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
@@ -157,6 +171,8 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
         case "daemon_list_thread_summaries":
           return { schema_version: 1, has_more: false, next_cursor: null,
             threads: SAMPLE_THREADS.map(({ messages, ...thread }) => ({ ...thread, message_count: messages.length })) };
+        case "daemon_cancel_delegate":
+          return new Promise((_, reject) => { rejectStop = reject; });
         case "daemon_list_delegates":
           return SAMPLE_DELEGATES;
         case "daemon_get_thread_page": {
@@ -165,7 +181,9 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
           return { thread: found, older_cursor: null, has_more: false };
         }
         case "daemon_poll_events":
-          return { events: [], last_event_id: null };
+          // A long poll with nothing to report. A malformed reply would start backoff retries and resnapshots,
+          // and an immediate empty one would spin the pump loop.
+          return new Promise(() => {});
         default:
           return null;
       }
@@ -173,15 +191,15 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
 
     render(<App />);
 
-    const toggle = await screen.findByRole("button", { name: "Show subagent inspector" });
+    const toggle = await screen.findByRole("button", { name: "Show subagent inspector" }, { timeout: UI_WAIT_MS });
     await waitFor(() => {
       expect(toggle.textContent).toContain("3");
       expect(toggle.textContent).toContain("2 live");
-    });
+    }, { timeout: UI_WAIT_MS });
 
     // Open SubagentInspectorDrawer and verify live + completed nodes & secret redaction.
     fireEvent.click(toggle);
-    const drawer = await screen.findByRole("complementary", { name: "Agents" });
+    const drawer = await screen.findByRole("complementary", { name: "Agents" }, { timeout: UI_WAIT_MS });
     expect(drawer).toBeTruthy();
 
     const workingNode = screen.getByRole("button", { name: /Inspect Sub · a1b2/ });
@@ -197,6 +215,20 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
     expect(logs.textContent).toContain("Bearer [REDACTED]");
     expect(logs.textContent).not.toContain("secret-token-999");
 
+    const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: /Stop Sub · a1b2/ });
+    fireEvent.click(stop());
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(stop().disabled).toBe(true);
+    fireEvent.click(stop());
+    expect(tauriMocks.invoke.mock.calls.filter(([cmd]) => cmd === "daemon_cancel_delegate")).toHaveLength(1);
+    fireEvent.click(toggle);
+    await act(async () => rejectStop());
+    fireEvent.click(toggle);
+    expect(screen.getByText(/Could not stop Sub · a1b2/)).toBeTruthy();
+    expect(stop().disabled).toBe(false);
+    confirm.mockRestore();
+
     // Close drawer via close button.
     fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));
     await waitFor(() => {
@@ -204,11 +236,11 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
     });
 
     // Open Prompter and verify SideChatsStrip appears above the composer and clicking a subagent opens the inspector.
-    fireEvent.click(screen.getByRole("button", { name: "Prompter" }));
-    const strip = await screen.findByTestId("side-chats-strip");
+    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
+    const strip = await screen.findByTestId("side-chats-strip", undefined, { timeout: UI_WAIT_MS });
     expect(strip).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Sub · a1b2/ }));
-    expect(await screen.findByRole("complementary", { name: "Agents" })).toBeTruthy();
-  });
+    expect(await screen.findByRole("complementary", { name: "Agents" }, { timeout: UI_WAIT_MS })).toBeTruthy();
+  }, TEST_TIMEOUT_MS);
 });

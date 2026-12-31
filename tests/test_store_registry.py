@@ -29,7 +29,7 @@ METHODS = {
     "std::fs::write", "std::fs::copy", "std::fs::rename",
     "std::fs::File::create", "std::fs::File::create_new", "std::fs::OpenOptions::open",
     "rusqlite::Connection::open", "rusqlite::Connection::open_with_flags",
-    "fw_daemon::storage::atomic",
+    "fw_core::daemon_fs::atomic",
 }
 RAW = re.compile(
     r"\b(?:fs\s*::\s*(?:write|copy|rename)|File\s*::\s*create(?:_new)?"
@@ -47,8 +47,9 @@ def owners():
     paths = set()
     for _, _, _, module in stores():
         # Explicitly crate-qualified owners also cover stores written outside the daemon.
-        if module.startswith("fw_hooks::"):
-            base = (RUST / "crates/fw-hooks/src").joinpath(*module.split("::")[1:])
+        if module.startswith(("fw_hooks::", "fw_core::")):
+            crate, *parts = module.split("::")
+            base = (RUST / "crates" / crate.replace("_", "-") / "src").joinpath(*parts)
         else:
             base = DAEMON.joinpath(*module.split("::"))
         source = base.with_suffix(".rs")
@@ -97,6 +98,103 @@ def fixture_lines(name):
             for line in range(code.count("\n", 0, start) + 1, code.count("\n", 0, end) + 2)}
 
 
+# The workspace split relocated existing functions. Move only their exact
+# fingerprints from the historical inventory, consuming the source count.
+# Never apply these moves to a working copy or to a post-split baseline.
+BEFORE_SPLIT = "115cbcef2481327abc0b25ada9ae763a743bb6a4b05e99ac9c0c71327549be46"
+RELOCATIONS = {
+    "crates/fw-auth/src/auth_store.rs": (
+        "crates/fw-daemon/src/auth_store.rs",
+        ["aacbb36c4a37c46e862d", "8096c91fe5be7495f52c", "9c3af916d6984e69a433"],
+    ),
+    "crates/fw-core/src/daemon_fs/atomic.rs": (
+        "crates/fw-daemon/src/storage.rs",
+        ["9adcb200a29bd3ee97f5", "14c870bcea4a1877c9f8", "8cf9cccbdf50fd8925ef"],
+    ),
+    "crates/fw-core/src/daemon_fs/files.rs": (
+        "crates/fw-daemon/src/storage.rs",
+        ["07a9f6c883cb793856ce"],
+    ),
+    "crates/fw-core/src/daemon_fs/private_file.rs": (
+        "crates/fw-daemon/src/storage/private_file.rs",
+        ["6b9a21cf39d1ecee8656"],
+    ),
+    "crates/fw-daemon/src/ad_hoc/store.rs": (
+        "crates/fw-daemon/src/ad_hoc.rs",
+        ["33866d3973fe3a68f21f"],
+    ),
+    "crates/fw-daemon/src/auto_policy/policy.rs": (
+        "crates/fw-daemon/src/auto_policy.rs",
+        ["04ff38d5a8efcbb349d5"],
+    ),
+    "crates/fw-daemon/src/custom_scripts/execution.rs": (
+        "crates/fw-daemon/src/custom_scripts.rs",
+        ["45ab02c09a9e8cedce71"],
+    ),
+    "crates/fw-daemon/src/local_llm/lifecycle.rs": (
+        "crates/fw-daemon/src/local_llm.rs",
+        ["ab878de65fb36726a429"],
+    ),
+    "crates/fw-daemon/src/memory_files/store.rs": (
+        "crates/fw-daemon/src/memory_files.rs",
+        ["bc1b98d86242100aeca0", "93d4eb11d1fa109f97bc"],
+    ),
+    "crates/fw-daemon/src/phone_pwa/attachments.rs": (
+        "crates/fw-daemon/src/phone_pwa.rs",
+        ["1e2fde8f55c321cee513"],
+    ),
+    "crates/fw-daemon/src/preview_routes/capture.rs": (
+        "crates/fw-daemon/src/preview_routes.rs",
+        ["f2fb2b0fa27872363a16"],
+    ),
+    "crates/fw-daemon/src/provider_eval/store.rs": (
+        "crates/fw-daemon/src/provider_eval.rs",
+        ["fa1fbf22e497fbfdcb1c"],
+    ),
+    "crates/fw-daemon/src/rag_collections/requests.rs": (
+        "crates/fw-daemon/src/rag_collections.rs",
+        ["4b728a668073f85e256b"],
+    ),
+    "crates/fw-daemon/src/repo_updater/store.rs": (
+        "crates/fw-daemon/src/repo_updater.rs",
+        ["1dc507e2f65abf012d6d", "c40b1aaab9b5c1b4baaa"],
+    ),
+    "crates/fw-daemon/src/threads/log_io/persistence.rs": (
+        "crates/fw-daemon/src/threads/log_io.rs",
+        ["700ff7d976d32a8e365e", "74e490ba20fdd160d1da"],
+    ),
+    "crates/fw-daemon/src/updater/trial.rs": (
+        "crates/fw-daemon/src/updater.rs",
+        ["7f71bd4603b284672751", "7f71bd4603b284672751"],
+    ),
+    "crates/fw-daemon/src/uploads.rs": (
+        "crates/fw-daemon/src/web_host_routes/attachments.rs",
+        ["b4db51ae90b19b0a2846"],
+    ),
+    "crates/fw-daemon/src/worktrees/cleanup/pruning.rs": (
+        "crates/fw-daemon/src/worktrees/cleanup.rs",
+        ["a171a6e98f7702f0c411"],
+    ),
+}
+
+
+def relocate_historical_sites(previous):
+    if inventory_digest(previous) != BEFORE_SPLIT:
+        return previous
+    return relocate_sites(previous, RELOCATIONS)
+
+
+def relocate_sites(previous, moves):
+    updated = {name: keys.copy() for name, keys in previous.items()}
+    for destination, (source, keys) in moves.items():
+        if destination in updated:
+            raise AssertionError(f"Unexpected existing destination {destination}")
+        for key in keys:
+            updated[source].remove(key)
+        updated[destination] = keys.copy()
+    return updated
+
+
 def base_inventory():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=ROOT, encoding="utf-8").strip()
@@ -113,7 +211,7 @@ def base_inventory():
         base = git("merge-base", "HEAD", ref)
     path = LEGACY.relative_to(ROOT).as_posix()
     if git("ls-tree", base, "--", path):
-        return json.loads(git("show", f"{base}:{path}"))
+        return relocate_historical_sites(json.loads(git("show", f"{base}:{path}")))
     # A rollup may adopt and shrink the inventory in the same PR.
     for commit in git("log", "--format=%H", "HEAD", "--", path).splitlines():
         if git("ls-tree", commit, "--", path):
@@ -150,6 +248,16 @@ class StoreRegistry(unittest.TestCase):
         # The account watch never creates its config; a PATCH from the operator does.
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
+            # Opt-in cleanup state and transient renames outside the daemon directory.
+            ("build_hygiene", "build_hygiene.json", "CanonicalJson", "build_hygiene"),
+            ("build_hygiene_report", "build_hygiene_report.json", "CanonicalJson", "build_hygiene"),
+            ("build_hygiene_lock", "build_hygiene.lock", "LockOrLog", "build_hygiene"),
+            ("target_retirement", "<pool>/<checkout>/<cargo-root>/.orbis-retiring-*",
+             "ExternalDirectory", "fw_core::build_hygiene::rust_targets"),
+            ("worktree_probe", "<pool>/.orbis-probe-*", "ExternalDirectory", "fw_core::build_hygiene::worktrees"),
+            # Written only once a token summary source is configured.
+            ("token_cost_ledger", "token-cost-ledger.jsonl", "LockOrLog", "token_economics::cost_ledger"),
+            ("token_cost_ledger_lock", "token-cost-ledger.lock", "LockOrLog", "token_economics::cost_ledger"),
             ("estop", "ESTOP", "CanonicalJson", "estop"),
             ("estop_audit", "estop-audit.jsonl", "LockOrLog", "estop"),
             # Outside the state directory, where the seam run does not look.
@@ -157,6 +265,9 @@ class StoreRegistry(unittest.TestCase):
             ("estop_gen", "<parent>/.<state_dir>.estop-gen", "CanonicalJson", "estop"),
             ("estop_lock", "<parent>/.<state_dir>.estop-lock", "LockOrLog", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
+            # A blank profile has never received a keyed mutation.
+            ("idempotency_receipts", "idempotency-receipts.sqlite3", "CanonicalSqlite", "idempotency_receipts"),
+            ("idempotency_receipts_lock", "idempotency-receipts.lock", "LockOrLog", "idempotency_receipts"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
             ("delegate_structured", "sessions/delegates/*.structured",
              "CanonicalJson", "threads::structured_output"),
@@ -170,17 +281,25 @@ class StoreRegistry(unittest.TestCase):
             ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
             ("t3_handoff", "t3-handoff-checkpoints.json", "CanonicalJson", "t3_handoff"),
             ("t3_handoff_lock", "t3-handoff-checkpoints.lock", "LockOrLog", "t3_handoff"),
+            ("t3_handoff_delivery", "t3-handoff-delivery.json", "CanonicalJson", "t3_handoff::sidecar"),
+            ("t3_handoff_cancels", "t3-handoff-cancels.json", "CanonicalJson", "t3_handoff::runtime::outbox"),
+            ("t3_cancel_delivery_lock", "t3-cancel-delivery.lock", "LockOrLog", "t3_handoff::runtime::outbox"),
+            ("t3_handoff_cancel_watermarks", "t3-handoff-cancel-watermarks.json", "CanonicalJson", "t3_handoff::watermark"),
             ("stuck_turn_watchdog", "stuck-turn-watchdog.json", "CanonicalJson", "t3_chat::stuck_turn_watchdog::ledger"),
             ("stuck_turn_watchdog_lock", "stuck-turn-watchdog.lock", "LockOrLog", "t3_chat::stuck_turn_watchdog::ledger"),
             ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_images", "t3-images-*.bin", "StagedMedia", "http::thread_ownership"),
+            # Created by the first recorded tool call or subagent trace only.
+            ("trace_history", "trace-history.sqlite3", "CanonicalSqlite", "trace_history::store"),
             ("projects", "projects.json", "CanonicalJson", "http::projects"),
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),
             ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
             # The daemon seam does not run hooks with oversized context.
             ("hook_outputs", "<spill-dir>/<session>/*.txt", "ExternalText", "fw_hooks::output_spill"),
+            ("secret_pending", "<secret-spool>/fw-secret-*.pending", "ExternalText", "secrets_prompt::spool"),
+            ("secret_claimed", "<secret-spool>/fw-secret-*.tmp", "ExternalText", "secrets_prompt::spool"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
@@ -196,6 +315,19 @@ class StoreRegistry(unittest.TestCase):
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
+            # Written on first host key, pin, or replay record only.
+            ("peer_identity_host_key", "peer_identity/host_key.json", "CanonicalJson", "peer_identity::keys"),
+            ("peer_identity_host_key_lock", "peer_identity/host_key.json.lock", "LockOrLog", "peer_identity::keys"),
+            ("peer_identity_trust_store", "peer_identity/trust_store.json", "CanonicalJson", "peer_identity::trust"),
+            ("peer_identity_trust_store_lock", "peer_identity/trust_store.json.lock", "LockOrLog", "peer_identity::trust"),
+            ("peer_identity_replay_cache", "peer_identity/replay_cache.json", "CanonicalJson", "peer_identity::replay"),
+            ("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", "LockOrLog", "peer_identity::replay"),
+            # Written on the first applied onboarding plan only.
+            ("onboarding_policy", "onboarding/policy.json", "CanonicalJson", "http::onboarding::policy"),
+            ("onboarding_lock", "onboarding.lock", "LockOrLog", "http::onboarding::apply"),
+            # Written on first observed PR head or CI heal budget mutation only.
+            ("ci_heal_budget", "ci_heal_budget.json", "CanonicalJson", "ci_heal::budget"),
+            ("ci_heal_budget_lock", "ci_heal_budget.lock", "LockOrLog", "ci_heal::budget"),
             # Written on the first accepted steer only.
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
@@ -207,6 +339,8 @@ class StoreRegistry(unittest.TestCase):
             ("delivery_obligations_lock", "delivery-obligations.lock",
              "LockOrLog", "delivery_ledger::schema"),
             # Created only when a failover group is configured.
+            ("catalog_drift_state", "catalog_drift_state.json", "CanonicalJson", "model_drift::catalog_store"),
+            ("catalog_drift_state_lock", "catalog_drift_state.json.lock", "LockOrLog", "model_drift::catalog_store"),
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first replayed provider outage or held prompt only.
@@ -221,13 +355,27 @@ class StoreRegistry(unittest.TestCase):
             ("config_sync_lock", "config-sync.json.lock", "LockOrLog", "config_sync"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written on the first PUT /v1/skills save only.
+            ("skills_provenance", "skills_provenance.json", "CanonicalJson", "shared_skills"),
             # Written by a requested restart only.
             ("restart_intent", "restart-intent.json",
              "LockOrLog", "service::relaunch"),
             ("restart_result", "restart-result.json",
              "LockOrLog", "service::relaunch"),
+            # Written by `fw-daemon --supervise` only.
+            ("supervisor_lock", "supervisor.lock",
+             "LockOrLog", "service::supervisor"),
+            # Written by `fw-daemon --apply-slot` and the trial that follows only.
+            ("active_slot", "active-slot.json", "CanonicalJson", "service::slots"),
+            ("program_slots", "slots/slot-*/*", "StagedMedia", "service::slots"),
+            # Written when a bundle with TUF metadata is verified only.
+            ("tuf_trust", "tuf-trust.json", "CanonicalJson", "ports::tuf_trust"),
             # Written only when a version 1 capability store is upgraded.
             ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
+            # Created only for an explicitly shared peer project.
+            ("peer_reconciliation", "reconcile.sqlite3", "CanonicalSqlite", "http::peer_reconciliation"),
+            # Written when 1-Bit Binary Compact RAG indexes or queries symbols.
+            ("rag_binary_compact", "index/binary_compact.sqlite3", "CanonicalSqlite", "rag_binary_compact"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])
@@ -238,7 +386,8 @@ class StoreRegistry(unittest.TestCase):
                       "sessions/threads/main-console.messages.jsonl",
                       "sessions/permission-ceilings/main-console.json",
                       "schedules.json.lock", "schedules.worker.lock"})
-        for database in ("backlog.sqlite3", "index/docs.sqlite3", "prompt-turns.sqlite3"):
+        self.assertIn(("analytics", "analytics.sqlite3", "CanonicalSqlite", "analytics_sqlite"), stores())
+        for database in ("analytics.sqlite3", "backlog.sqlite3", "index/docs.sqlite3", "prompt-turns.sqlite3"):
             paths.update(database + suffix for suffix in ("-wal", "-shm", "-journal"))
         self.assertEqual(paths, expected)
 
@@ -311,6 +460,17 @@ class StoreRegistry(unittest.TestCase):
                 check_shrink_only(changed, previous)
         with self.assertRaises(AssertionError):
             check_shrink_only(previous, None)
+
+    def test_relocations_consume_only_existing_fingerprints_once(self):
+        previous = {"a.rs": ["old", "keep"]}
+        self.assertIs(relocate_historical_sites(previous), previous)
+        moved = relocate_sites(previous, {"b.rs": ("a.rs", ["old"])})
+        self.assertEqual(moved, {"a.rs": ["keep"], "b.rs": ["old"]})
+        for invalid in (["new"], ["old", "old"]):
+            with self.assertRaises(ValueError):
+                relocate_sites(previous, {"b.rs": ("a.rs", invalid)})
+        with self.assertRaises(AssertionError):
+            relocate_sites(moved, {"b.rs": ("a.rs", ["keep"])})
 
     def test_raw_paths_and_method_syntax(self):
         for method in sorted(METHODS | {"options.open", "atomic"}):

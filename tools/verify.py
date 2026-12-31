@@ -14,8 +14,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 _sibling_imports = run_path(str(ROOT / "tools" / "checkout_imports.py"))["sibling_imports"]
-with _sibling_imports(globals(), "verify_suites", "signed_junit_receipt", "protected_path_overlay"):
+with _sibling_imports(globals(), "verify_suites", "verify_rust", "signed_junit_receipt", "protected_path_overlay",
+                      "receipt_scope", "receipt_input"):
+    from . import verify_rust
     from . import protected_path_overlay as overlay_guard
+    from .receipt_scope import guardrail_report_contradicts_pass
     from . import signed_junit_receipt as junit_receipt
     from . import verify_suites as suites
     from .verify_suites import bytecode_snapshot, web_node_tests
@@ -30,8 +33,6 @@ DEFAULT_SIGNING_KEY_ENV = "ORBIS_SIGNED_JUNIT_KEY"
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
-_BAD_TOOL_STATUSES = frozenset({"INVALID", "BLOCKED", "FAIL", "FAILED", "ERROR", "NO_CHANGE",
-                                "MUTANT_SURVIVED", "BEFORE_DID_NOT_FAIL", "AFTER_FAILED"})
 
 
 def git(*args):
@@ -160,24 +161,9 @@ def _run_json_tool(name, argv, cwd, *, env=None, expect_enabled=True, expected_s
         return dict(name=name, argv=argv, returncode=1, seconds=round(time.monotonic() - start, 3),
                     ran=1, skipped=0, failed=1, status="error", error=str(error))
     ok_flag, disabled_mismatch = parsed.get("ok") is True, expect_enabled and parsed.get("enabled") is not True
-    raw_status = parsed.get("status")
-    norm_status = raw_status.strip().upper() if isinstance(raw_status, str) else None
-    want_status = "MUTANT_KILLED" if expected_status is None and name == "mutation_spot_check" else expected_status
-    bad_status = (want_status is not None and norm_status != want_status) or (raw_status is not None and (
-        norm_status is None or norm_status in _BAD_TOOL_STATUSES or (expect_enabled and norm_status == "DISABLED")))
-    bad_exit = "exit_code" in parsed and (type(parsed["exit_code"]) is not int or parsed["exit_code"] != 0)
-    bad_diff = parsed.get("violations", []) != []
-    if name == "sabotage_diff_gate":
-        commits = (parsed.get("base_sha"), parsed.get("head_sha"))
-        bad_diff = (parsed.get("violations") != [] or commits != expected_diff
-                    or not all(isinstance(s, str) and overlay_guard.inputs.FULL_SHA.fullmatch(s) for s in commits))
-    is_mut = (want_status == "MUTANT_KILLED" or norm_status == "MUTANT_KILLED"
-              or any(k in parsed for k in ("mutant_exit_code", "baseline_exit_code", "mutation")))
-    exits = {"exit_code": 0, "mutant_exit_code": 1, "baseline_exit_code": 0}
-    bad_mut = is_mut and (norm_status != "MUTANT_KILLED" or any(
-        type(parsed.get(k)) is not int or parsed[k] != v for k, v in exits.items()))
-    contradiction = ok_flag and (bad_status or bad_exit or bad_diff or bad_mut or bool(parsed.get("error"))
-                                 or parsed.get("blocked") is True or parsed.get("no_change") is True)
+    wrong_diff = name == "sabotage_diff_gate" and (parsed.get("base_sha"), parsed.get("head_sha")) != expected_diff
+    contradiction = ok_flag and (wrong_diff or guardrail_report_contradicts_pass(
+        name, parsed, expect_enabled=expect_enabled, expected_status=expected_status))
     passed = code == 0 and ok_flag and not disabled_mismatch and not contradiction
     status = ("passed" if passed else ("error" if (disabled_mismatch or contradiction) and code == 0
               else str(parsed.get("status") or ("failed" if code != 0 else "error"))))
@@ -369,8 +355,9 @@ def _guardrails(args, root, head_sha, env, child_env, prerequisites_ok):
 
 def _build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    verify_rust.add_impact_flags(parser)
     add = parser.add_argument
-    add("--suite", action="append", help="comma-separated or repeatable: "
+    add("--suite", action="append", help="comma-separated or repeatable (focused suites add to changed paths): "
         + ", ".join(suites.SUITES) + " (default: core)")
     add("--json", type=Path)
     add("--serial", action="store_true", help="stream each command sequentially")
@@ -397,7 +384,6 @@ def main(argv=None):
     selected = suites.select_suites(parser, args.suite)
     if args.guardrails_only:
         selected = []
-    names = [name for suite in selected for name in suites.SUITES[suite]]
     try:
         key_env_name = _validate_env_name(args.signed_junit_key_env)
         signing_keys = _pop_signing_keys((DEFAULT_SIGNING_KEY_ENV, key_env_name))
@@ -412,15 +398,25 @@ def main(argv=None):
     caches, files = bytecode_snapshot(ROOT)
     start = time.monotonic()
     deadline = start + args.core_timeout if args.core_timeout else None
+    extra = [n for s in selected for n in suites.SUITES[s]] if selected != ["core"] else []
+    plan = verify_rust.impact(args, ROOT, suites.CORE, extra) if not args.guardrails_only else None
+    if plan:
+        selected = suites.impact_suites(plan)
+        verify_rust.print_impact(plan)
+    names = [name for suite in selected for name in suites.SUITES[suite]]
     desktop = ROOT / "desktop"
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm") or "npm"
     commands = {
-        "rust": ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace", "--locked"],
+        "rust": [*PYTHON, "tools/verify_rust.py"],
         "desktop_rust": ["cargo", "test", "--manifest-path", "desktop/src-tauri/Cargo.toml"],
         "desktop_frontend": [npm, "test"],
         "docs": [*PYTHON, "tools/check_docs_links.py"],
         "python": [*PYTHON, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
     }
+
+    if plan and not plan["full"]:
+        for package in plan["selected_crates"]:
+            commands["rust"].extend(["-p", package])
 
     def launch(name, emit, abort):
         if name == "web_node":
@@ -461,6 +457,10 @@ def main(argv=None):
     report = suites.receipt(selected, checks, head=head, initial=initial, drift=drift, added=added,
                             changed=changed, preflight=preflight, seconds=seconds,
                             guardrail_checks=guardrail_checks if guardrails is not None else None)
+    if plan:
+        report["impact"] = plan
+        if not plan["full"]:
+            report.update(changed_base=plan["base"], changed_path_count=plan["changed_path_count"])
     if guardrails is not None:
         report["safety_guardrails"] = guardrails
     destination = args.json

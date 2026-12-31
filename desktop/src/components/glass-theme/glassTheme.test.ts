@@ -35,10 +35,14 @@ interface CssRule {
   declarations: Map<string, string>;
 }
 
-async function readGlassTokensCss(): Promise<string> {
+async function readLocalCss(relPath: string): Promise<string> {
   const mod = "node:fs";
   const fs = (await import(/* @vite-ignore */ mod)) as FsReadSync;
-  return fs.readFileSync(new URL("./glassTokens.css", import.meta.url), "utf8");
+  return fs.readFileSync(new URL(relPath, import.meta.url), "utf8");
+}
+
+async function readGlassTokensCss(): Promise<string> {
+  return readLocalCss("./glassTokens.css");
 }
 
 function stripComments(css: string): string {
@@ -55,6 +59,25 @@ function parseDeclarations(body: string): Map<string, string> {
     if (prop && val) decls.set(prop, val);
   }
   return decls;
+}
+
+function splitTopLevelSelectors(header: string): string[] {
+  const selectors: string[] = [];
+  let parenDepth = 0;
+  let start = 0;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "," && parenDepth === 0) {
+      const sel = header.slice(start, i).trim().replace(/\s+/g, " ");
+      if (sel) selectors.push(sel);
+      start = i + 1;
+    }
+  }
+  const tail = header.slice(start).trim().replace(/\s+/g, " ");
+  if (tail) selectors.push(tail);
+  return selectors;
 }
 
 function parseTopLevelRules(css: string): CssRule[] {
@@ -74,11 +97,7 @@ function parseTopLevelRules(css: string): CssRule[] {
     }
     const body = clean.slice(open + 1, j - 1);
     if (!header.startsWith("@")) {
-      const selectors = header
-        .split(",")
-        .map((s) => s.trim().replace(/\s+/g, " "))
-        .filter(Boolean);
-      rules.push({ selectors, declarations: parseDeclarations(body) });
+      rules.push({ selectors: splitTopLevelSelectors(header), declarations: parseDeclarations(body) });
     }
     i = j;
   }
@@ -127,10 +146,12 @@ describe("Glass default interface style tokens", () => {
     expect(DEFAULT_GLASS_THEME_MODE).toBe("dark");
     expect(GLASS_THEME_MODES).toEqual(["dark", "light", "high-contrast"]);
     expect(createGlassThemeAttributes()).toEqual({
+      "data-design-theme": "glass",
       "data-interface-style": "glass",
       "data-theme-mode": "dark",
     });
     expect(createGlassThemeAttributes("light")).toEqual({
+      "data-design-theme": "glass",
       "data-interface-style": "glass",
       "data-theme-mode": "light",
     });
@@ -354,7 +375,7 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
   it("matches every Glass color token in glassTokens.css to glassThemeModel.ts and passes WCAG checks", () => {
     const modeSelectors: readonly [GlassThemeMode, string][] = [
       ["dark", ":root"],
-      ["dark", '[data-interface-style="glass"]'],
+      ["dark", '[data-design-theme="glass"]'],
       ["light", '[data-theme-mode="light"]'],
       ["high-contrast", '[data-theme-mode="high-contrast"]'],
     ];
@@ -382,9 +403,9 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
     const rtRules = reducedTransparencyBlocks.flatMap(parseTopLevelRules);
     for (const sel of [
       ":root",
-      '[data-interface-style="glass"][data-theme-mode="dark"]',
-      '[data-interface-style="glass"][data-theme-mode="light"]',
-      '[data-interface-style="glass"][data-theme-mode="high-contrast"]',
+      '[data-design-theme="glass"][data-theme-mode="dark"]',
+      '[data-design-theme="glass"][data-theme-mode="light"]',
+      '[data-design-theme="glass"][data-theme-mode="high-contrast"]',
     ]) {
       const decls = declarationsFor(rtRules, sel);
       expect(decls.get("--glass-bg")).toBe("var(--glass-bg-opaque)");
@@ -403,9 +424,9 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
     const rmRules = reducedMotionBlocks.flatMap(parseTopLevelRules);
     for (const sel of [
       ":root",
-      '[data-interface-style="glass"][data-theme-mode="dark"]',
-      '[data-interface-style="glass"][data-theme-mode="light"]',
-      '[data-interface-style="glass"][data-theme-mode="high-contrast"]',
+      '[data-design-theme="glass"][data-theme-mode="dark"]',
+      '[data-design-theme="glass"][data-theme-mode="light"]',
+      '[data-design-theme="glass"][data-theme-mode="high-contrast"]',
     ]) {
       const decls = declarationsFor(rmRules, sel);
       expect(decls.get("--glass-transition-fast")).toBe("0ms");
@@ -434,5 +455,138 @@ describe("glassTokens.css contract and accessibility fallbacks", () => {
     expect(fcSurface.get("background")?.toLowerCase()).toBe("canvas");
     expect(fcSurface.get("color")?.toLowerCase()).toBe("canvastext");
     expect(fcSurface.get("backdrop-filter")).toBe("none");
+  });
+
+  it("derives active Glass component surfaces, scrims, and atmosphere from theme variables", () => {
+    const clean = stripComments(cssText);
+    const componentSelectors = [
+      ':root[data-design-theme="glass"]',
+      ':root[data-design-theme="glass"] body',
+      ':root[data-design-theme="glass"] .nav',
+      ':root[data-design-theme="glass"] :is(.card, .stat, .table, .fw-settings-group)',
+      ':root[data-design-theme="glass"] .btn[aria-pressed="true"]',
+    ];
+    for (const selector of componentSelectors) {
+      const decls = declarationsFor(baseRules, selector);
+      expect(decls.size, `Missing rule for ${selector}`).toBeGreaterThan(0);
+      for (const [prop, val] of decls) {
+        expect(val, `${selector} ${prop} must not hardcode hex`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(val, `${selector} ${prop} must not use !important`).not.toMatch(/!important/i);
+      }
+    }
+
+    expect(declarationsFor(baseRules, ':root[data-design-theme="glass"] body').get("background-image")).toContain(
+      "var(--accent)",
+    );
+    expect(declarationsFor(baseRules, ':root[data-design-theme="glass"] .nav').get("background")).toContain(
+      "var(--panel",
+    );
+    expect(declarationsFor(baseRules, ':root[data-design-theme="glass"]').get("--popover-scrim-bg")).toContain(
+      "var(--panel-2",
+    );
+    expect(clean).toMatch(/:root\[data-design-theme="glass"\]\[data-theme-mode="high-contrast"\] body\s*\{[^}]*background-image:\s*none/s);
+  });
+});
+
+describe("materialTokens.css theme parity across Material 3, Instrument, and Gallery", () => {
+  let cssText = "";
+  let cleanCss = "";
+  let baseRules: CssRule[] = [];
+
+  beforeAll(async () => {
+    cssText = await readLocalCss("./materialTokens.css");
+    cleanCss = stripComments(cssText);
+    baseRules = parseTopLevelRules(cssText);
+  });
+
+  it("contains zero hardcoded hex colors and never overrides Theme Studio palette tokens with !important", () => {
+    expect(cleanCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+
+    const protectedColorPrefixes = [
+      "--bg",
+      "--panel",
+      "--ink",
+      "--text",
+      "--muted",
+      "--line",
+      "--accent",
+      "--ok",
+      "--warn",
+      "--bad",
+      "--info",
+      "--surface",
+      "--subtle",
+      "--gem-",
+      "--ts-",
+      "--fw-canvas",
+      "--fw-surface",
+      "--fw-border",
+      "--fw-text",
+      "--fw-focus-ring",
+      "--fw-bg",
+      "--fw-ink",
+      "--fw-accent",
+    ];
+    for (const rule of baseRules) {
+      for (const [prop, val] of rule.declarations) {
+        if (protectedColorPrefixes.some((p) => prop === p || prop.startsWith(p))) {
+          expect(val, `${rule.selectors.join(", ")} sets ${prop} with !important`).not.toMatch(/!important/i);
+        }
+      }
+    }
+  });
+
+  it("derives Material 3 tonal roles from active theme variables without circular references", () => {
+    const m3 = declarationsFor(baseRules, ':root[data-design-theme="material"]');
+    expect(m3.get("--md-sys-color-primary")).toBe("var(--accent)");
+    expect(m3.get("--md-sys-color-on-primary")).toBe("var(--accent-ink)");
+    expect(m3.get("--md-sys-color-surface")).toBe("var(--bg)");
+    expect(m3.get("--md-sys-color-surface-container")).toContain("color-mix(in srgb,");
+    expect(m3.get("--md-sys-color-surface-container")).toContain("var(--panel)");
+    expect(m3.get("--md-sys-color-surface-container-high")).toContain("var(--panel-2)");
+    expect(m3.get("--md-sys-color-on-surface")).toBe("var(--text)");
+    expect(m3.get("--md-sys-color-on-surface-variant")).toBe("var(--muted)");
+    expect(m3.get("--md-sys-color-outline-variant")).toBe("var(--line)");
+    expect(m3.get("--md-sys-color-error")).toBe("var(--bad)");
+    expect(m3.get("--md-sys-color-success")).toBe("var(--ok)");
+    expect(m3.get("--md-sys-color-warning")).toBe("var(--warn)");
+
+    // Ensure no theme palette token points back at --md-sys-color-* (would create a CSS cycle).
+    for (const token of ["--bg", "--panel", "--panel-2", "--accent", "--text", "--muted", "--line"]) {
+      expect(m3.has(token), `Unexpected override of ${token} in Material rule`).toBe(false);
+    }
+
+    const m3Light = declarationsFor(baseRules, ':root[data-design-theme="material"][data-theme-mode="light"]');
+    expect(m3Light.get("--md-sys-color-surface-container")).toContain("color-mix(in srgb,");
+    expect(m3Light.get("--md-sys-color-surface-container")).toContain("var(--bg)");
+
+    const m3Hc = declarationsFor(baseRules, ':root[data-design-theme="material"][data-theme-mode="high-contrast"]');
+    expect(m3Hc.get("--md-sys-color-surface-container")).toBe("var(--panel)");
+  });
+
+  it("defines theme-derived surfaces, borders, and ambient atmosphere for instrument and gallery styles", () => {
+    const inst = declarationsFor(baseRules, ':root[data-design-theme="instrument"]');
+    expect(inst.get("--popover-scrim-bg")).toBe("var(--panel-2)");
+    expect(inst.get("--popover-scrim-border")).toContain("var(--line");
+    expect(declarationsFor(baseRules, ':root[data-design-theme="instrument"] .nav').get("background")).toBe("var(--panel)");
+    expect(
+      declarationsFor(baseRules, ':root[data-design-theme="instrument"] :is(.card, .stat, .table, .fw-settings-group)').get(
+        "border-radius",
+      ),
+    ).toBe("6px");
+
+    const gallery = declarationsFor(baseRules, ':root[data-design-theme="gallery"]');
+    expect(gallery.get("--popover-scrim-bg")).toContain("color-mix(in srgb,");
+    expect(declarationsFor(baseRules, ':root[data-design-theme="gallery"] body').get("background-image")).toContain(
+      "var(--accent)",
+    );
+    expect(
+      declarationsFor(baseRules, ':root[data-design-theme="gallery"] :is(.card, .stat, .table, .fw-settings-group)').get(
+        "background",
+      ),
+    ).toContain("var(--panel)");
+    expect(
+      declarationsFor(baseRules, ':root[data-design-theme="gallery"] .btn[aria-pressed="true"]').get("border-color"),
+    ).toContain("var(--accent)");
   });
 });

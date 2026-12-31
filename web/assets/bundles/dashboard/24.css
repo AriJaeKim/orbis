@@ -1,4 +1,4 @@
-  .orch-entry[data-kind="user"] {
+  .orch-entry[data-kind|="user"] {
     align-self: flex-end;
     background: var(--bg-raised) !important;
     border: 1px solid var(--line-strong) !important;

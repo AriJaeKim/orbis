@@ -140,8 +140,11 @@ fn headers_for_registry(registry: &Registry, path: &str) -> Vec<(&'static str, S
     headers
 }
 
-/// The deprecation headers for a request path. Empty for every path outside `/api/`.
+/// Path-specific headers, including on requests rejected before dispatch.
 pub(super) fn headers_for(path: &str) -> Vec<(&'static str, String)> {
+    if path == fw_contract::ROUTE_MEDIA_LOCAL {
+        return vec![("Referrer-Policy", "no-referrer".into())];
+    }
     headers_for_registry(registry(), path)
 }
 

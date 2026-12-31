@@ -29,20 +29,8 @@ fn parse_response_head(buf: &[u8]) -> Result<Option<(usize, Option<usize>)>, Emb
     if response.code != Some(200) {
         return Err(EmbedError::Unavailable);
     }
-    let mut content_length = None;
-    for header in response.headers.iter() {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(EmbedError::Unavailable);
-        }
-        if header.name.eq_ignore_ascii_case("content-length") {
-            content_length = Some(
-                std::str::from_utf8(header.value)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<usize>().ok())
-                    .ok_or(EmbedError::Unavailable)?,
-            );
-        }
-    }
+    let content_length = crate::rag_external_http::response_content_length(response.headers)
+        .map_err(|_| EmbedError::Unavailable)?;
     Ok(Some((header_len, content_length)))
 }
 
@@ -85,4 +73,26 @@ pub(super) fn read_response_body(stream: &mut TcpStream, deadline: Instant) -> R
         Some((header_len, None)) => Ok(buf[header_len..].to_vec()),
         _ => Err(EmbedError::Unavailable),
     }
+}
+
+#[test]
+fn embedding_reader_rejects_ambiguous_or_invalid_lengths() {
+    for value in [
+        "",
+        "+2",
+        "no",
+        "2, 2",
+        "18446744073709551616",
+        "2\r\ncontent-length: 2",
+        "3\r\nContent-Length: 2",
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {value}\r\n\r\nok");
+        assert_eq!(
+            parse_response_head(response.as_bytes()),
+            Err(EmbedError::Unavailable),
+            "{value:?}"
+        );
+    }
+    let valid = b"HTTP/1.1 200 OK\r\nContent-Length: \t2 \t\r\n\r\n";
+    assert_eq!(parse_response_head(valid), Ok(Some((valid.len(), Some(2)))));
 }

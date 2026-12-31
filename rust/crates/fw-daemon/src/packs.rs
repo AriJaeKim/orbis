@@ -1,9 +1,9 @@
 //! Local pack manifests. Bindings are inert data, never dispatched on import.
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
     provider_ingest::CustomProviderStore,
     storage::{atomic, ensure_dir_no_reparse, read, regular_exists_no_follow},
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -11,6 +11,7 @@ use std::sync::Mutex;
 mod admission;
 mod provenance;
 mod removals;
+mod scan;
 
 use admission::Waiver;
 use provenance::Source;
@@ -20,7 +21,7 @@ pub(crate) use removals::respond as respond_removals;
 const FILE: &str = "polymath-packs.json";
 static LOCK: Mutex<()> = Mutex::new(());
 const MAX_CUSTOM: usize = 64;
-const MAX_ID: usize = 64;
+
 const MAX_LABEL: usize = 128;
 const MAX_ITEMS: usize = 32;
 const MAX_TEXT: usize = 4096;
@@ -78,13 +79,7 @@ enum Binding {
     Uri,
 }
 
-pub(crate) fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_ID
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-}
+pub(crate) use crate::ports::review::valid_id;
 fn text(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.contains('\0')
 }
@@ -116,7 +111,10 @@ impl Pack {
                 .chain(&self.workflow_presets)
                 .all(|s| text(s, MAX_TEXT))
             && self.built_in == STARTERS.iter().any(|s| s.0 == self.id)
-            && self.source.as_ref().is_none_or(|s| !self.built_in && s.valid())
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|s| !self.built_in && s.valid())
             && self.waivers.len() <= admission::MAX_WAIVERS
             && self.waivers.iter().all(Waiver::valid)
     }
@@ -222,7 +220,7 @@ fn registry(
     waivers: bool,
 ) -> Result<Response, Response> {
     let dir = store.ok_or_else(unavailable)?.state_dir();
-    let _guard = LOCK.lock().map_err(|_| unavailable())?;
+    let guard = LOCK.lock().map_err(|_| unavailable())?;
     ensure_dir_no_reparse(dir).map_err(|_| unavailable())?;
     let path = dir.join(FILE);
     let mut saved = load_saved(&path)?;
@@ -297,13 +295,18 @@ fn registry(
         let bytes = serde_json::to_vec(&saved).map_err(|_| unavailable())?;
         atomic(&path, &bytes, None).map_err(|_| unavailable())?;
     }
+    // Scanning the packs for the list may take a while, and it needs no lock.
+    drop(guard);
     let packs = merge_saved(defaults, saved);
     let provenance: serde_json::Map<String, Value> = packs
         .iter()
         .filter_map(|p| Some((p.id.clone(), provenance::describe(p, &removals)?)))
         .collect();
     let packs: Vec<Value> = packs.iter().map(provenance::without_waivers).collect();
-    Ok(json_response(200, &json!({"packs": packs, "provenance": provenance})))
+    Ok(json_response(
+        200,
+        &json!({"packs": packs, "provenance": provenance}),
+    ))
 }
 
 /// Read and validate `polymath-packs.json`; a missing file is an empty list.
@@ -379,13 +382,14 @@ fn one_line(s: &str, max_chars: usize) -> String {
 /// Removed packs, pinned packs whose stored content changed and packs that the scan
 /// blocks are left out.
 pub(crate) fn enabled_pack_briefs(dir: &std::path::Path) -> Vec<PackBrief> {
-    let Ok(_guard) = LOCK.lock() else {
+    let Ok(guard) = LOCK.lock() else {
         return vec![];
     };
     let Ok(saved) = load_saved(&dir.join(FILE)) else {
         return vec![];
     };
     let removals = Removals::load(dir);
+    drop(guard);
     merge_saved(starters(), saved)
         .into_iter()
         .filter(|p| p.enabled && provenance::usable(p, &removals))

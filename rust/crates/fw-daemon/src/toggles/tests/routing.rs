@@ -4,7 +4,9 @@ use super::*;
 fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     let root = temp_root("toggles-auto-routing");
     let store = ToggleStore::new(&root);
-    let (status, providers) = snap_values();
+    let (status, mut providers) = snap_values();
+    providers["codex"] = json!({"models":["gpt-6-luna", "next-standard", "gpt-6.2-sol", "shared-id"]});
+    providers["claude"] = json!({"models":["Shared-ID", "claude-sonnet-5-5", "Vendor/Model@v2"]});
     let snap = Snapshot {
         status: &status,
         providers: &providers,
@@ -37,6 +39,9 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
     });
     fs::write(store.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
     let initial = parsed_body(&route("GET", TOGGLES_PATH, None));
+    let choices = initial["auto_routing_models"]["standard"].as_array().unwrap();
+    assert!(choices.iter().all(|id| !id.as_str().unwrap().eq_ignore_ascii_case("shared-id")));
+    assert!(choices.contains(&json!("Vendor/Model@v2")));
     let key = "prefer_local_colab_mesh_delegates";
     assert_eq!(initial["toggles"][key], false);
     for (method, enabled) in [("POST", true), ("PATCH", false)] {
@@ -82,12 +87,18 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
 
     let mut wrong_model = rules.clone();
     wrong_model[3]["model"] = json!("claude-opus-5-5");
+    let mut missing_model = rules.clone();
+    missing_model[1]["model"] = json!("absent-standard");
+    let mut ambiguous = rules.clone();
+    ambiguous[1]["model"] = json!("shared-id");
     let mut wrong_effort = rules.clone();
     wrong_effort[3]["effort"] = json!("high");
     let mut duplicate_id = rules.clone();
     duplicate_id.push(rules[3].clone());
     for bad in [
         json!(wrong_model),
+        json!(missing_model),
+        json!(ambiguous),
         json!(wrong_effort),
         json!(duplicate_id),
         json!([]),
@@ -103,6 +114,11 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
         assert_eq!(body["toggles"]["auto_routing_rules"], json!(rules));
     }
     rules.pop();
+    assert_eq!(initial["auto_routing_models"]["standard"].as_array().unwrap()
+        .iter().filter(|id| *id == "next-standard").count(), 1);
+    assert!(initial["pace_models"].as_array().unwrap().iter().any(|row|
+        row["model"] == "next-standard" && row["tier"] == "standard" && row["provider"] == "codex"));
+    rules[1]["model"] = json!("next-standard");
     assert_eq!(
         route(
             "PATCH",
@@ -112,7 +128,13 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
         .status,
         200
     );
-    assert_eq!(store.load().unwrap().auto_routing_rules.len(), 3);
+    let saved = store.load().unwrap().auto_routing_rules;
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[1].model, "next-standard");
+    rules[1]["model"] = json!("vendor/model@V2");
+    assert_eq!(route("PATCH", TOGGLES_PATH, Some(json!({"auto_routing_rules": rules}))).status, 200);
+    let saved = store.load().unwrap().auto_routing_rules;
+    assert_eq!(saved[1].pin(&providers), Some((crate::dispatch_eval::ProviderKind::Claude, "Vendor/Model@v2")));
     let _ = fs::remove_dir_all(root);
 }
 

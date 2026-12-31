@@ -41,11 +41,13 @@ struct OwnedTempDir(PathBuf);
 impl OwnedTempDir {
     fn new(prefix: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!(
-            "orbis-{prefix}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "orbis-{prefix}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -69,7 +71,10 @@ fn estop_multiprocess_child_clear() {
     let live = LiveServices::new().with_daemon_dir(Path::new(&dir));
     let (status, body) = estop_request(&live, "DELETE", "");
     assert_eq!(status, 200, "child DELETE failed: {body}");
-    assert_eq!(body["active"], false, "child DELETE left ESTOP active: {body}");
+    assert_eq!(
+        body["active"], false,
+        "child DELETE left ESTOP active: {body}"
+    );
 }
 
 #[test]
@@ -95,12 +100,17 @@ fn estop_two_processes_resume_after_directory_replacement_and_clear() {
 
     // Independent OS Process B clears ESTOP on the replaced directory.
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "estop_multiprocess_child_clear", "--nocapture"])
+        .args([
+            "--exact",
+            "estop_multiprocess::estop_multiprocess_child_clear",
+            "--nocapture",
+        ])
         .env("FW_TEST_ESTOP_CHILD_DIR", &dir)
         .output()
         .expect("spawn child test process");
     assert!(
-        child.status.success(),
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("test result: ok. 1 passed"),
         "child clear process failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr),
@@ -119,7 +129,9 @@ fn estop_two_processes_resume_after_directory_replacement_and_clear() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert!(
-        entries.iter().any(|e| e["action"] == "clear" && e["outcome"] == "ok" && e["active"] == false),
+        entries
+            .iter()
+            .any(|e| e["action"] == "clear" && e["outcome"] == "ok" && e["active"] == false),
         "expected durable clear audit entry, got {entries:?}"
     );
 

@@ -165,6 +165,8 @@ pub(super) struct PromptSteerRequest {
     pub(super) prompt: Option<String>,
     #[serde(default)]
     pub(super) text: Option<String>,
+    #[serde(default, deserialize_with = "crate::http::client_request_id")]
+    pub(super) client_request_id: Option<String>,
     #[serde(rename = "requestId")]
     pub(super) request_id: Option<String>,
     #[serde(default, rename = "expectedRequestId", deserialize_with = "crate::http::client_request_id")]
@@ -296,6 +298,8 @@ pub fn respond_prompt_steer(
                 Ok(v) => v,
                 Err(_) => return error(400, "invalid_json"),
             };
+            let hash = parsed_value.get("client_request_id").or_else(|| parsed_value.get("requestId"))
+                .map(|_| durable_turn::payload_sha256(&parsed_value));
             let req: PromptSteerRequest = match serde_json::from_value(parsed_value) {
                 Ok(v) => v,
                 Err(_) => return error(400, "invalid_request"),
@@ -312,6 +316,10 @@ pub fn respond_prompt_steer(
                 Ok(id) => id,
                 Err((status, code)) => return error(status, code),
             };
+            if req.client_request_id.is_some() && (req.request_id.is_some() || req.ack_ids.is_some()) {
+                return error(400, "invalid_request");
+            }
+            let request_id = req.client_request_id.as_deref().or(req.request_id.as_deref());
             if let Some(ids) = req.ack_ids {
                 if !is_valid_thread_output_id(target_id)
                     || ids.is_empty()
@@ -353,7 +361,7 @@ pub fn respond_prompt_steer(
                 Err((status, code)) => return error(status, code),
             };
             let reject_when_idle = req.when_idle == IdleDispatchMode::RejectWhenIdle;
-            if req.expected_request_id.is_some() && (!reject_when_idle || req.request_id.is_none()) {
+            if req.expected_request_id.is_some() && (!reject_when_idle || request_id.is_none()) {
                 return error(400, "invalid_request");
             }
             if reject_when_idle
@@ -379,12 +387,40 @@ pub fn respond_prompt_steer(
                     }),
                 );
             }
+            let claim = if let Some((key, hash)) = request_id.zip(hash) {
+                if validate_id(key).is_err() {
+                    return error(400, "invalid_request_id");
+                }
+                let Ok(dir) = cfg.prompt_state_dir() else {
+                    return error(503, "idempotency_receipts_unavailable");
+                };
+                let scope = format!("prompt/steer/{target_id}");
+                match dir.or_else(|| cfg.core_dir.clone()) {
+                    Some(dir) => match crate::idempotency_receipts::Claim::begin(&dir, &scope, key, &hash) {
+                        Ok(claim) => Some(claim),
+                        Err(mut response) => {
+                            // Mobile expects a projected steer object and its original requestId.
+                            if response.status == 200
+                                && let Ok(mut data) = serde_json::from_slice::<Value>(&response.body)
+                            {
+                                crate::idempotency_receipts::project_steer(&mut data, key, target_id);
+                                response.replace_json(&data);
+                            }
+                            return response;
+                        }
+                    },
+                    None if req.client_request_id.is_none() => None, // Legacy in-memory queue.
+                    None => return error(503, "idempotency_receipts_unavailable"),
+                }
+            } else {
+                None
+            };
             let enqueue = |target_active| {
                 cfg.prompt_steer_queue.enqueue_submission(
                     target_id,
                     raw_message,
                     now,
-                    req.request_id.as_deref(),
+                    request_id,
                     req.when_idle,
                     target_active,
                 )
@@ -411,7 +447,12 @@ pub fn respond_prompt_steer(
             };
             let (item, queued_count) = match submit {
                 Ok(res) => res,
-                Err((status, code)) => return error(status, code),
+                Err((status, code)) => {
+                    if let Some(claim) = claim && let Err(response) = claim.release() {
+                        return response;
+                    }
+                    return error(status, code);
+                }
             };
             // `after: usize::MAX` checks the trace's state without cloning its events.
             let trace = cfg.prompt_trace_store.snapshot(target_id, Some(usize::MAX));
@@ -430,7 +471,11 @@ pub fn respond_prompt_steer(
                     ),
                 );
             }
-            prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active)
+            let response = prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active);
+            if let Some(claim) = claim && claim.finish_prompt(&response, None).is_err() {
+                eprintln!("queued steer receipt persistence failed");
+            }
+            response
         }
         _ => error(405, "method_not_allowed"),
     }

@@ -1,5 +1,30 @@
 use super::*;
 
+impl WorkloadBalancer {
+    pub(crate) fn with_locked_peer_cache(&self, run: impl FnOnce() -> bool) -> bool {
+        let _cache = self.peers.lock().unwrap();
+        run()
+    }
+
+    pub(crate) fn recent_for_test(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, String)>> {
+        self.recent.lock().unwrap()
+    }
+
+    pub(crate) fn simulated_completion(&self, id: &str, parent: &str) {
+        self.simulated_link();
+        let mut cache = self.peers.lock().unwrap();
+        let node = "linked.example.org";
+        let owner = cache.links[node].session.as_ref().unwrap().raw_token();
+        let remote = linked::remote_parent(owner, id, parent);
+        let report = cache.reports.get_mut(node).unwrap();
+        report.results = false;
+        let agent = &mut report.agents[0];
+        agent.id = id.into();
+        agent.parent_thread_id = remote;
+        agent.state = crate::threads::DelegateState::Completed;
+    }
+}
+
 fn node(id: &str) -> NodeCapacitySample {
     NodeCapacitySample {
         node_id: id.into(),
@@ -138,78 +163,22 @@ fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
 }
 
 #[test]
-fn dynamic_effective_heavy_jobs_scales_up_steady_steps_down_and_fails_closed() {
-    let policy = BalancePolicy {
-        max_ram_pct: 90.0,
-        max_cpu_pct: 85.0,
-        max_heavy_jobs: 3,
-        ..BalancePolicy::default()
-    };
-
-    // Low load (RAM 55.8%, CPU 25%): scales base 3 -> 4 (+1 headroom bonus)
-    let low = policy.effective_max_heavy_jobs(Some(55.8), Some(25.0), true, true);
-    assert!(!low.gated);
-    assert_eq!(low.effective_slots, 4);
-    assert_eq!(low.headroom_bonus_slots, 1);
-    let scaled_node = NodeCapacitySample {
-        ram_pct: Some(55.8),
-        cpu_pct: Some(25.0),
-        active_heavy_jobs: 3,
-        ..node("scaled")
-    };
-    assert!(matches!(
-        select_balanced_node(&policy, &[scaled_node], &[]),
-        BalanceDecision::Selected { node_id, .. } if node_id == "scaled"
-    ));
-
-    // Mid load (RAM 72%, CPU 68%): steady at configured base 3
-    let steady = policy.effective_max_heavy_jobs(Some(72.0), Some(68.0), true, true);
-    assert_eq!(steady.effective_slots, 3);
-    assert_eq!(steady.headroom_bonus_slots, 0);
-
-    // High load (RAM 86% vs 90%): steps down base 3 -> 1 and rejects at 1 active heavy job
-    let pressured = NodeCapacitySample {
-        ram_pct: Some(86.0),
-        cpu_pct: Some(20.0),
-        active_heavy_jobs: 1,
-        ..node("pressured")
-    };
-    assert_eq!(
-        policy
-            .effective_max_heavy_jobs(Some(86.0), Some(20.0), true, true)
-            .effective_slots,
-        1
-    );
-    assert!(matches!(
-        select_balanced_node(&policy, &[pressured], &[]),
-        BalanceDecision::Saturated { .. }
-    ));
-
-    // Unknown telemetry fails closed (no scale-up when CPU optional; gated when required)
-    let opt_cpu = policy.effective_max_heavy_jobs(Some(20.0), None, true, false);
-    assert!(!opt_cpu.gated);
-    assert_eq!(opt_cpu.effective_slots, 3);
-    assert_eq!(opt_cpu.headroom_bonus_slots, 0);
-    assert!(policy.effective_max_heavy_jobs(Some(20.0), None, true, true).gated);
-    assert!(policy.effective_max_heavy_jobs(None, Some(20.0), true, true).gated);
-
-    // Scale-up stops at 16, and a base above 16 never scales past itself.
-    for (base, expected) in [(12, 16), (16, 16), (20, 20)] {
-        let policy = BalancePolicy { max_heavy_jobs: base, ..policy.clone() };
-        let scaled = policy.effective_max_heavy_jobs(Some(5.0), Some(5.0), true, true);
-        assert_eq!(scaled.effective_slots, expected, "base {base}");
+fn heavy_slots_are_bounded_even_with_large_legacy_values_and_dynamic_scaling() {
+    for base in [1, 2, 7, MAX_HEAVY_JOBS_PER_NODE] {
+        let policy = BalancePolicy { max_heavy_jobs: base, max_ram_pct: 90.0, ..Default::default() };
+        for scale in [false, true] {
+            let slots = |ram, cpu| policy.effective_max_heavy_jobs(ram, cpu, scale, true);
+            let low = slots(Some(10.0), Some(10.0));
+            assert_eq!(low.effective_slots, if scale { 2 } else { base.min(2) });
+            assert_eq!(low.headroom_bonus_slots, low.effective_slots.saturating_sub(base));
+            assert_eq!(slots(Some(81.0), Some(20.0)).effective_slots, 1);
+            assert!(slots(Some(86.0), Some(20.0)).gated);
+            assert!(slots(None, Some(20.0)).gated);
+            assert!(slots(Some(20.0), None).gated);
+        }
+        let busy = NodeCapacitySample { active_heavy_jobs: 2, ..node("busy") };
+        assert!(matches!(select_balanced_node(&policy, &[busy], &[]), BalanceDecision::Saturated { .. }));
     }
-
-    // Hard cap MAX_HEAVY_JOBS_PER_NODE is never exceeded
-    let huge = BalancePolicy {
-        max_heavy_jobs: MAX_HEAVY_JOBS_PER_NODE,
-        ..policy
-    };
-    assert_eq!(
-        huge.effective_max_heavy_jobs(Some(10.0), Some(10.0), true, true)
-            .effective_slots,
-        MAX_HEAVY_JOBS_PER_NODE
-    );
 }
 
 #[test]
@@ -222,12 +191,9 @@ fn implicit_local_needs_a_cpu_reading_when_a_cpu_guard_is_set() {
             "slot_refill":{"enabled":false,"min_active_streams":1,"host_guards":guards}
         }})).unwrap();
         crate::toggles::ToggleStore::new(&root).apply_patch(&patch, 1).unwrap();
-        let runner = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
-        let sessions = SessionService::new(crate::threads::ThreadStore::open(&root).unwrap(), runner);
-        let telemetry = ResourceTelemetry::with_host_sample_for_test(20.0, cpu);
-        WorkloadBalancer::new(root)
-            .allows_implicit_local("codex", &sessions, Some(&telemetry), None)
-            .unwrap_or_else(|_| panic!("the balance policy is readable"))
+        let balancer = WorkloadBalancer::new(root);
+        let capacity = Capacity { ram_pct: Some(20.0), cpu_pct: cpu, active_heavy_jobs: Some(0), capabilities: vec![] };
+        balancer.local_allowed("codex", &balancer.policy().unwrap(), &capacity, None)
     };
     let guard = json!([{"host":"local","max_cpu_pct":90}]);
     assert!(allowed(json!([]), None));
@@ -236,4 +202,85 @@ fn implicit_local_needs_a_cpu_reading_when_a_cpu_guard_is_set() {
     assert!(!allowed(guard, Some(90.0)));
     // Only a CPU limit needs a CPU reading.
     assert!(allowed(json!([{"host":"local","max_ram_pct":80}]), None));
+}
+
+#[test]
+fn peer_refresh_throttles_are_independent() {
+    let mut cache = PeerCache::default();
+    cache.refresh_state(true).running = true;
+    cache.refresh_state(true).last = Some(Instant::now());
+    assert!(!cache.refresh_state(false).running);
+    assert!(cache.refresh_state(false).last.is_none());
+}
+
+#[test]
+fn conditional_peer_report_reuses_only_matching_history_and_refreshes_capacity() {
+    let root = crate::storage::tests::TempDir::new("peer-history");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    balancer.simulated_link();
+    let mut cache = balancer.peers.lock().unwrap();
+    let peer = cache.links["linked.example.org"].clone();
+    let history = cache.agent_history(&peer).unwrap();
+    let tag = history.tag.clone();
+    let mut report = json!(cache.reports[&peer.name]);
+    let agents = report["agents"].take();
+    report["agents"] = json!([]);
+    report["capacity"]["ram_pct"] = json!(83.0);
+    report["projects"] = json!([]);
+    report["agents_unchanged"] = json!(tag);
+    let compact = |data: &serde_json::Value| Some((200, serde_json::to_vec(data).unwrap()));
+    cache.observe_report(peer.clone(), compact(&report), Some(history));
+    let refreshed = cache.fresh(&peer.name).unwrap();
+    assert_eq!(json!(refreshed.agents), agents);
+    assert_eq!(refreshed.capacity.ram_pct, Some(83.0));
+    assert!(refreshed.projects.is_empty());
+    assert_eq!(cache.agent_history(&peer).unwrap().tag, tag);
+
+    let mut replacement = peer.clone();
+    replacement.session = Some(Arc::new(crate::http::BearerToken::new(&"b".repeat(48)).unwrap()));
+    assert!(cache.agent_history(&replacement).is_none());
+    let old_history = cache.agent_history(&peer);
+    cache.links.insert(peer.name.clone(), replacement.clone());
+    cache.observe_report(peer.clone(), compact(&report), old_history);
+    assert!(cache.observations[&peer.name].endpoint == peer);
+    cache.observe(replacement.clone(), compact(&report));
+    assert!(cache.fresh(&peer.name).is_none());
+
+    report["agents"] = agents;
+    report.as_object_mut().unwrap().remove("agents_unchanged");
+    cache.observe(replacement.clone(), compact(&report));
+    assert!(cache.fresh(&peer.name).is_some());
+    report["agents"] = json!([]);
+    report["agents_unchanged"] = json!("wrong");
+    let history = cache.agent_history(&replacement);
+    cache.observe_report(replacement.clone(), compact(&report), history);
+    assert!(cache.agent_history(&replacement).is_none());
+    assert!(cache.fresh(&peer.name).is_none());
+}
+
+#[test]
+fn conditional_report_survives_fleet_sample_expiry_in_flight() {
+    let root = crate::storage::tests::TempDir::new("peer-history-expiry");
+    let balancer = WorkloadBalancer::new(root.path().into());
+    balancer.simulated_link();
+    let mut cache = balancer.peers.lock().unwrap();
+    let peer = cache.links["linked.example.org"].clone();
+    let history = cache.agent_history(&peer).unwrap();
+    let mut reply = json!(cache.reports[&peer.name]);
+    let agents = reply["agents"].take();
+    reply["agents"] = json!([]);
+    reply["agents_unchanged"] = json!(history.tag);
+    reply["capacity"]["ram_pct"] = json!(42.0);
+
+    // The independent fleet sampler prunes the observation after If-None-Match.
+    cache.observations.get_mut(&peer.name).unwrap().at = Instant::now() - MAX_PEER_SAMPLE_AGE;
+    assert!(cache.agent_history(&peer).is_none());
+    cache.observations.retain(|_, sample| sample.at.elapsed() < MAX_PEER_SAMPLE_AGE);
+    assert!(!cache.observations.contains_key(&peer.name));
+
+    let compact = Some((200, serde_json::to_vec(&reply).unwrap()));
+    cache.observe_report(peer.clone(), compact, Some(history));
+    let refreshed = cache.fresh(&peer.name).unwrap();
+    assert_eq!(json!(refreshed.agents), agents);
+    assert_eq!(refreshed.capacity.ram_pct, Some(42.0));
 }

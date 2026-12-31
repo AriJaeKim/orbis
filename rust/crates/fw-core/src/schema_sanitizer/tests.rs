@@ -19,37 +19,37 @@ fn fixes_bare_object_schemas_at_top_and_nested_levels() {
     });
     let clean = sanitize_parameter_schema(&raw);
     assert_eq!(clean["type"], "object");
-    assert_eq!(clean["required"], json!([]));
+    assert!(clean.get("required").is_none(), "empty required must be omitted: {clean}");
     assert_eq!(
         clean["properties"]["meta"],
-        json!({"type": "object", "properties": {}, "required": []})
+        json!({"type": "object", "properties": {}})
     );
     assert_eq!(
         clean["properties"]["items_list"]["items"],
-        json!({"type": "object", "properties": {}, "required": []})
+        json!({"type": "object", "properties": {}})
     );
     assert_eq!(
         clean["properties"]["bare_str"],
-        json!({"type": "object", "properties": {}, "required": []})
+        json!({"type": "object", "properties": {}})
     );
     assert_eq!(clean["properties"]["primitive_str"], json!({"type": "integer"}));
     assert_eq!(
         clean["properties"]["unknown_str"],
-        json!({"type": "object", "properties": {}, "required": []})
+        json!({"type": "object", "properties": {}})
     );
     assert_eq!(
         clean["additionalProperties"],
-        json!({"type": "object", "properties": {}, "required": []})
+        json!({"type": "object", "properties": {}})
     );
 
-    // Bare top-level object with no properties at all.
-    let bare = json!({ "type": "object" });
+    // Bare top-level object with no properties omits empty required.
+    let bare = json!({ "type": "object", "required": [] });
     assert_eq!(
         sanitize_parameter_schema(&bare),
-        json!({ "type": "object", "properties": {}, "required": [] })
+        json!({ "type": "object", "properties": {} })
     );
 
-    // Non-object parameters in OpenAI tool become minimal valid object schema.
+    // Non-object parameters in OpenAI tool become minimal valid object schema (OpenAI keeps required: []).
     let tool = json!({
         "type": "function",
         "function": { "name": "ping", "parameters": null }
@@ -58,6 +58,16 @@ fn fixes_bare_object_schemas_at_top_and_nested_levels() {
     assert_eq!(
         sanitized[0]["function"]["parameters"],
         json!({ "type": "object", "properties": {}, "required": [] })
+    );
+
+    // MCP descriptors omit empty `"required": []` arrays.
+    let mcp_tool = json!({
+        "name": "ping",
+        "inputSchema": { "type": "object", "properties": {}, "required": [] }
+    });
+    assert_eq!(
+        sanitize_mcp_tool_descriptor(&mcp_tool)["inputSchema"],
+        json!({ "type": "object", "properties": {} })
     );
 }
 

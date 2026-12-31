@@ -1,6 +1,7 @@
 //! Permission flags for each provider CLI, and the Claude permission-mode allow-list.
 
 use super::*;
+use crate::runner::PermissionModeExt;
 
 /// Optional daemon-wide default for native `claude -p` turns served by synchronous
 /// `/v1/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It can only lower the access the turn already
@@ -81,7 +82,9 @@ pub(super) fn effective_cli_permission_mode(
 ) -> PermissionMode {
     let access = request.agy_mode.access;
     if program == "claude" {
-        request.permission_mode.map_or(access, |mode| access.min(mode.access()))
+        request
+            .permission_mode
+            .map_or(access, |mode| access.min(mode.access()))
     } else {
         access
     }
@@ -90,7 +93,10 @@ pub(super) fn effective_cli_permission_mode(
 /// Always name the mode, so the user's own Claude settings cannot widen a limited run.
 pub(super) fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
     let access = effective_cli_permission_mode("claude", request);
-    args.extend(["--permission-mode".to_owned(), access.claude_mode().to_owned()]);
+    args.extend([
+        "--permission-mode".to_owned(),
+        access.claude_mode().to_owned(),
+    ]);
 }
 
 pub(super) fn push_codex_permission(access: PermissionMode, args: &mut Vec<String>) {

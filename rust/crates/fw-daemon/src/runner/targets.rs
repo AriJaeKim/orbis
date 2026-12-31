@@ -23,6 +23,7 @@ pub(crate) fn text_task_allowed(kind: Option<TaskKind>, packet: Option<&TaskPack
 pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
     use super::AgentProvider;
     match AgentProvider::parse(provider).ok()? {
+        AgentProvider::Claude => Some("claude-opus-5-6"),
         AgentProvider::Codex => Some(crate::dispatch_eval::ASTRA_MODEL),
         AgentProvider::Agy => Some("gemini-4-neon"),
         _ => None,
@@ -31,7 +32,10 @@ pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
 
 pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
     use super::AgentProvider;
+    let normalized = model.to_ascii_lowercase();
+    let model = normalized.as_str();
     match AgentProvider::parse(provider).ok() {
+        Some(AgentProvider::Claude) => matches!(model,"claude-opus-5-6"|"claude-sonnet-5-6"),
         Some(AgentProvider::Codex) => model == crate::dispatch_eval::ASTRA_MODEL,
         Some(AgentProvider::Agy) => matches!(model, "gemini-4-neon" | "gemini-helium"),
         _ => false,
@@ -88,6 +92,14 @@ fn builtin_aliases_are_reserved() {
 }
 
 #[test]
+fn ml_target_preserves_mixed_case_catalog_identity() {
+    assert!(ml_target("antigravity", "Gemini-Helium"));
+    assert!(ml_target("claude", "Claude-Sonnet-5-6"));
+    assert!(ml_target("codex", "GPT-6.3-Astra"));
+    assert!(!ml_target("codex", "Gemini-Helium"));
+}
+
+#[test]
 fn ml_vocabulary_and_path_separators() {
     for topic in [
         "Bonsai",
@@ -132,7 +144,8 @@ fn ml_isolation_requires_exact_cloud_pair_even_for_text_workers() {
     }
     assert_eq!(ml_model("agy"), Some("gemini-4-neon"));
     assert_eq!(ml_model("codex"), Some(crate::dispatch_eval::ASTRA_MODEL));
-    assert_eq!(ml_model("claude"), None);
+    assert_eq!(ml_model("claude"), Some("claude-opus-5-6"));
+    assert!(ml_target("claude","claude-sonnet-5-6"));
     assert!(ml_target("codex", "gpt-6.3-astra"));
     assert!(ml_target("agy", "gemini-4-neon"));
     assert!(ml_target("agy", "gemini-helium"));

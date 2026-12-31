@@ -170,6 +170,9 @@ pub(super) fn respond(
                                 "target":{"driverKind":driver,"model":model,"options":{(option):effort}}},
                             "policy_revision":plan.policy_revision
                         });
+                    if model == "gemini-pro-orchestrator-neon" {
+                        launch["transport"]["target"]["options"] = json!({});
+                    }
                     if let Some(check) = plan.oss_reuse_check {
                         launch["oss_reuse_check"] = check;
                     }

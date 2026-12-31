@@ -462,7 +462,7 @@
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
-                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
                     },
                     "default": [
                       "Bash",
@@ -523,7 +523,7 @@
               "uniqueItems": true,
               "items": {
                 "type": "string",
-                "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
               },
               "default": [
                 "Bash",
@@ -628,7 +628,7 @@
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
-                      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,99}$"
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_]{0,99}|[Mm][Cc][Pp]_[A-Za-z0-9_.-]{0,96})$"
                     },
                     "default": [
                       "Write",
@@ -1062,6 +1062,14 @@
                 "minLength": 1
               }
             }
+          }
+        },
+        "post_build_hygiene": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Ask the local daemon to sweep idle build outputs and worktrees after Cargo and Tauri commands.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false}
           }
         },
         "child_checkpoint": {

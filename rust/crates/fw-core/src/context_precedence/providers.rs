@@ -127,15 +127,11 @@ pub(super) fn value_contains_handoff_snapshot_hook(val: &Value) -> bool {
         if *found {
             return;
         }
-        for field in ["command", "commandWindows"] {
-            if entry
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|cmd| cmd.contains("handoff_snapshot"))
-            {
-                *found = true;
-                return;
-            }
+        if super::hook_command::effective_command(entry, cfg!(windows))
+            .is_some_and(|cmd| cmd.contains("handoff_snapshot"))
+        {
+            *found = true;
+            return;
         }
         if let Some(Value::Array(inner)) = entry.get("hooks") {
             for hook in inner {
@@ -180,8 +176,7 @@ fn antigravity_hook_files(paths: &ContextPrecedencePaths) -> Vec<PathBuf> {
     let Some(home) = paths.host_home.as_deref() else {
         return files;
     };
-    files.push(home.join(".gemini").join("antigravity").join("hooks.json"));
-    files.push(home.join(".gemini").join("hooks.json"));
+    files.push(home.join(".gemini/config/hooks.json"));
     let t3_root = home
         .join(".t3")
         .join("userdata")
@@ -204,6 +199,17 @@ fn antigravity_hook_files(paths: &ContextPrecedencePaths) -> Vec<PathBuf> {
     files
 }
 
+fn antigravity_snapshot_registered(path: &Path) -> bool {
+    let Ok(Some(packs)) = read_json_object(path) else {
+        return false;
+    };
+    use super::hook_command::{antigravity_handlers, arguments, parse_flags};
+    antigravity_handlers(&Value::Object(packs))
+        .filter(|(event, _)| *event == "Stop")
+        .filter_map(|(_, cmd)| parse_flags(arguments(cmd)?))
+        .any(|args| args.module == "handoff_snapshot")
+}
+
 fn any_handoff_snapshot_registered(paths: &ContextPrecedencePaths) -> bool {
     if let Some(dir) = paths.claude_config_dir.as_deref()
         && hook_file_has_handoff_snapshot(&dir.join("settings.json"))
@@ -217,7 +223,7 @@ fn any_handoff_snapshot_registered(paths: &ContextPrecedencePaths) -> bool {
     }
     antigravity_hook_files(paths)
         .iter()
-        .any(|p| hook_file_has_handoff_snapshot(p))
+        .any(|path| antigravity_snapshot_registered(path))
 }
 
 fn check_antigravity(

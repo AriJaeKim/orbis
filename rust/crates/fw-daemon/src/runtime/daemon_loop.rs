@@ -1,7 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     admission::WorkKind,
-    paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    paths::{default_runtime_fw_dir, default_skills_dirs},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     shutdown,
@@ -73,6 +73,7 @@ where
     if options.demo_mode {
         return crate::demo::run(interval, stop, options);
     }
+    let heartbeat = crate::service::notify::LoopHeartbeat::start();
     if options.harness.enabled && !options.http.enabled {
         return Err(invalid(
             "native_harness.enabled requires daemon_http.enabled",
@@ -105,6 +106,7 @@ where
     }
     // Size SQLite memory for this device tier before any RAG index is opened.
     crate::rag_sqlite::memory_profile::install_from_state_dir(dir);
+    let _analytics = crate::analytics_sqlite::AnalyticsWorker::start_global(dir);
     // PID plus start time identifies this process even after its PID is reused;
     // null when the host cannot report it.
     let start_time_s = fw_core::storage::own_start_time_s();
@@ -120,23 +122,19 @@ where
             .phone_pwa
             .phone_pwa_enabled
             .then_some(&options.phone_pwa),
+        || {
+            // Finish the launch record before the descriptor advertises readiness.
+            let message = format!("started pid={}", std::process::id());
+            let _ = super::status::append_daemon_log(dir, log, &message);
+        },
     )?;
-    // Record launches without exposing the bearer or redirecting inherited stderr.
-    if let Ok((mut file, _)) = crate::storage::regular(
-        &dir.join(log),
-        std::fs::OpenOptions::new().create(true).append(true),
-    ) {
-        use std::io::Write;
-        let _ = writeln!(file, "{} started pid={}", Utc::now(), std::process::id());
-    }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let mut mailbox_live = None;
-    // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
     let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
     let account_watch_drainer = crate::x_watch::AccountWatchDrainer::new();
-    let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
+    let (rag_path, rag_root) = crate::rag_admin::profile_rag_index(dir, &skill_dir, &fw_dir);
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
     let harness_service = http.as_ref().and_then(|server| {
@@ -161,11 +159,13 @@ where
     ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
     let agy_sessions = crate::web_host_routes::AgySessions::stopped_by(http.as_ref().map(|s| s.event_bus()));
+    let refill_meters = slot_refill_publisher::live::MeterUpdates::default();
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
             .with_cli_runner(Arc::new(
                 crate::web_host_routes::StdCliPromptRunner::new()
                     .with_media_state(dir.to_path_buf())
+                    .with_effort_meters(refill_meters.clone())
                     .with_agy_sessions(agy_sessions.clone())
                     .with_codex_api_dir(skill_dir.clone()),
             ))
@@ -272,6 +272,7 @@ where
         live_services.coach = coach.clone();
         live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
+        live_services.rag_root = Some(rag_root.clone());
         mailbox_live = Some(live_services.clone());
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {
@@ -316,21 +317,20 @@ where
             );
             Arc::new(crate::rag_vector_provider::UnavailableEmbedder)
         });
-        if let Some(provider) =
-            crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
-                &fw_dir,
-                query_embedder,
-                local_rag_backend
-                    .as_deref()
-                    .and_then(crate::live_routes::RagBackend::symbol_rebuild_path),
+        let vectors = rag_root.join(crate::rag_vector_provider::VECTORS_SUBDIR);
+        if crate::storage::verify_dir_no_reparse(&vectors).is_ok()
+            && let Some(provider) = crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
+                &rag_root, query_embedder, rag_path.as_deref(),
             )
         {
             composite_rag = composite_rag.with_vectors(Arc::new(provider));
         }
-        let dynamic_rag_stage = Arc::new(crate::dynamic_rag::DynamicRagStage::with_policy_store(
+        let mut stage = crate::dynamic_rag::DynamicRagStage::with_policy_store(
             crate::dynamic_rag::RagPolicyStore::new(dir),
             Some(Arc::new(composite_rag)),
-        ));
+        );
+        stage.rag_root = Some(rag_root.clone());
+        let dynamic_rag_stage = Arc::new(stage);
         // One durable steer queue for every web host config: they share the file.
         let steer_queue = Arc::new(crate::web_host_routes::PromptSteerQueue::durable(dir));
         if !options.shared_state
@@ -351,7 +351,7 @@ where
             } else {
                 web_host
             };
-            web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage))
+            web_host.with_dynamic_rag(Arc::clone(&dynamic_rag_stage)).with_trace_history(dir)
         };
         if web_host_config.is_none() && shared_prompt_executor.is_some() {
             schedule_web = Some(configure(WebHostConfig::default()));
@@ -424,9 +424,7 @@ where
     let failover = http.as_ref().and_then(|server| server.lease_balancer());
     if let Some(b) = &failover {
         refill.failover = Some(b.clone());
-        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
-            let _ = service.failover.set(b.clone());
-        }
+        schedule_access.bind_failover(b.clone());
     }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
@@ -452,7 +450,7 @@ where
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
-                fw_dir,
+                rag_root,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
                 || crate::host::sample_memory().map(|snap| snap.used_percent),
             )
@@ -559,7 +557,7 @@ where
         if let Some(server) = &http {
             // Live subagent cards refresh on these events. Polling stays as the fallback.
             sessions.subscribe(Arc::new(crate::delegate_events::DelegateEventSink::new(
-                server.event_bus().clone(),
+                server.event_bus().clone(), dir,
             )));
             server.attach_schedule_routes(&schedule_routes, sessions.clone(), schedule_web);
         }
@@ -614,10 +612,7 @@ where
                 .map(|service| service.clone() as Arc<dyn crate::worktrees::VerifyBackend>)
         });
         Some(server.start_dispatch(
-            &Snapshot {
-                status: &status,
-                providers: &options.providers,
-            },
+            &Snapshot { status: &status, providers: &options.providers },
             sessions.clone(),
             worktrees,
             verifier,
@@ -644,6 +639,12 @@ where
         // Feature off: never leave an old observation for the hook to read.
         let _ = slot_refill_publisher::clear(dir);
     }
+    refill.meters = refill_meters.clone();
+    let mut refill_worker = (!options.shared_state).then(|| {
+        super::slot_refill_worker::Worker::start(
+            gate.clone(), refill, refill_web.clone(), sessions.clone().filter(|_| has_runner),
+        )
+    }).transpose()?;
     let mut next = Instant::now();
     let mut next_lease_poll = next;
     let mut next_refill = next;
@@ -653,7 +654,13 @@ where
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     let mut restarting = false;
+    let _hygiene = (!options.shared_state).then(|| {
+        let activity = http.as_ref().map(|server| server.worktree_activity.clone()).unwrap_or_default();
+        crate::build_hygiene::Worker::start(dir, activity, crate::runtime::HYGIENE_SIGNALS)
+    }).transpose()?;
+    heartbeat.ready();
     while !stop.load(Ordering::Relaxed) {
+        heartbeat.tick();
         if stop_check_due(&mut stop_check, Instant::now()) {
             if regular_exists_no_follow(&stopped)? { break; }
             if let Some(server) = &http {
@@ -685,11 +692,14 @@ where
             }
             // Heartbeat updated_at also advances on errors. Never renew refill
             // evidence from a failed poll or from the previous on-disk status.
-            status_observed_at = (valid && status["error"].is_null()).then_some(observed_at);
+            status_observed_at = slot_refill_publisher::live::poll_observation(&status, valid, observed_at);
+            if refill_worker.is_some() || schedules_execute {
+                refill_meters.publish(&status, status_observed_at);
+            }
             let poll_duration = started.elapsed();
             if let Some(snapshot) = status.as_object_mut() {
                 snapshot.remove("cache_warming");
-                if !options.shared_state && status_observed_at.is_some()
+                if !options.shared_state && valid && snapshot["error"].is_null()
                     && let Some(web) = &refill_web
                     && let Some(advice) = web.cache_monitor.tick(Instant::now(), || {
                         web.task_routing_toggles.as_ref()?.load().ok()
@@ -731,10 +741,7 @@ where
                     && let Ok(_permit) = gate.try_enter(WorkKind::Prompt)
                 {
                     server.tick_usage_limit_recovery(
-                        &Snapshot {
-                            status: &status,
-                            providers: &options.providers,
-                        },
+                        &Snapshot { status: &status, providers: &options.providers },
                         sessions,
                         Utc::now(),
                     );
@@ -744,18 +751,8 @@ where
             next = Instant::now() + interval;
         }
         // Only the primary dispatches. Re-read settings even when disabled at startup.
-        if !options.shared_state && Instant::now() >= next_refill {
-            if let Ok(_permit) = gate.try_enter(WorkKind::Refill)
-                && let Err(e) = slot_refill_publisher::live::tick(
-                &mut refill,
-                &status,
-                status_observed_at,
-                || slot_refill_publisher::live::prompt_count(refill_web.as_ref()),
-                sessions.as_deref().filter(|_| has_runner),
-                || crate::host::sample_memory().map(|m| m.used_percent),
-            ) {
-                eprintln!("refill tick failed: {e}");
-            }
+        if let Some(worker) = &mut refill_worker && Instant::now() >= next_refill {
+            worker.submit(&status, status_observed_at)?;
             next_refill = Instant::now() + SLOT_REFILL_INTERVAL;
         }
         // Every daemon, primary or peer, honors cancels recorded for children it owns.
@@ -790,11 +787,8 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
-    let handoff = failover
-        .as_ref()
-        .filter(|_| !options.shared_state)
-        .and_then(|b| b.drain_lease());
+    let handoff = failover.filter(|_| !options.shared_state);
     let (sessions, http) = (sessions.as_ref(), http.as_ref());
     let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
-    Ok(shutdown::finish(exit, (coach_worker, dispatch), workers))
+    Ok(shutdown::finish(exit, (refill_worker, coach_worker, dispatch), workers))
 }

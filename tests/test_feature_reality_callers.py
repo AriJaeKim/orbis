@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import tool_probe_callers
-    from tools.feature_reality_callers import deadline_callers, desktop_callers, web_callers
+    from tools.feature_reality_callers import deadline_callers, desktop_callers, peer_callers, web_callers
     from tools.probe_callers import python_probe_callers
 finally:
     sys.path.pop(0)
@@ -237,20 +237,31 @@ class ProbeCallers(unittest.TestCase):
 
 
 class NativeCallers(unittest.TestCase):
+    def test_peer_transport_requires_owner_action_and_request(self):
+        daemon = ROOT / "rust/crates/fw-daemon/src"
+        owner = read(daemon / "http/peers.rs")
+        transport = read(daemon / "tailnet_dispatch.rs")
+        route = "/v1/peers/estop"
+        self.assertIn(route, peer_callers(owner, transport))
+        self.assertNotIn(route, peer_callers(owner.replace("tailnet_dispatch::estop(", "other("), transport))
+        self.assertNotIn(route, peer_callers(owner, transport.replace("request(store,", "other(store,")))
+        self.assertNotIn(route, peer_callers(owner.replace('("POST", None) => change(', 'removed('), transport))
+
     def test_image_transport_requires_a_returned_route_and_its_consumer(self):
         source = read(ROOT / "desktop/src-tauri/src/daemon_client/media.rs")
         local = "/v1/media/local"
         attachment = "/v1/integrations/t3/attachments/"
-        self.assertEqual(deadline_callers(source), {local, attachment})
+        workspace = "/v1/workspace/file"
+        self.assertEqual(deadline_callers(source), {local, attachment, workspace})
         for old, new, expected in (
             ("&target,", "&other,", set()),
-            ("let target = image_target(", "let target = unused(", set()),
+            ("let target = image_target(", "let target = unused(", {workspace}),
             ("exchange_with_stage_deadline(", "debug(", set()),
             ("Ok(target)", "Ok(other)", {attachment}),
-            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local}),
-            ('/attachments/{id}"', '/attachments/old"', {local}),
-            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment}),
-            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", set()),
+            ('Ok(T3_ATTACHMENT.replace(', 'debug(T3_ATTACHMENT.replace(', {local, workspace}),
+            ('/attachments/{id}"', '/attachments/old"', {local, workspace}),
+            ('"{ROUTE_MEDIA_LOCAL}?', '"{UNKNOWN}?', {attachment, workspace}),
+            ("let reply = exchange_", "let target = other();\n    let reply = exchange_", {workspace}),
         ):
             with self.subTest(old=old):
                 self.assertIn(old, source)

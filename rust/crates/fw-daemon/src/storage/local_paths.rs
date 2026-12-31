@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 // Both daemons and hook repair write the same host provider files.
 pub(crate) static PROVIDER_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -139,8 +142,12 @@ fn pin_directory(path: &Path, sharing: u32) -> io::Result<fs::File> {
 pub(crate) fn open_local_mirror(path: &Path) -> io::Result<fs::File> {
     #[cfg(windows)]
     {
-        let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
-        let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| super::invalid("missing parent"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| super::invalid("missing file"))?;
         let _pins = pin_directories(parent)?;
         open_local_file(&parent.canonicalize()?.join(name))
     }
@@ -150,9 +157,13 @@ pub(crate) fn open_local_mirror(path: &Path) -> io::Result<fs::File> {
 
 /// Undo creation of a local mirror without following a replaced ancestor.
 pub(crate) fn remove_local(path: &Path, expected: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| super::invalid("missing parent"))?;
     #[cfg(unix)]
-    let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| super::invalid("missing file"))?;
     #[cfg(windows)]
     let _pins = pin_directories(parent)?;
     #[cfg(unix)]
@@ -182,41 +193,24 @@ pub(crate) fn atomic_private_local_checked(
 ) -> io::Result<()> {
     *published = false;
     verify_local_path(path, false)?;
-    let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| super::invalid("missing parent"))?;
     #[cfg(windows)]
     {
-        use std::io::Write;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        let policy = super::private_file::OwnerOnly::new()?;
-        // Deny directory mutation only until create_new makes the directory
-        // nonempty. Keep the no-delete pins during the write and rename.
-        let mut retries = super::LOCKED_RENAME_RETRIES;
-        let (_pins, guard) = loop {
-            let result = pin_directories(parent).and_then(|pins| {
-                pin_directory(parent, FILE_SHARE_READ).map(|guard| (pins, guard))
-            });
-            match result {
-                Ok(pair) => break pair,
-                Err(e) if retries > 0 && e.raw_os_error() == Some(super::WIN_ERROR_SHARING_VIOLATION) => {
-                    retries -= 1;
-                    std::thread::sleep(std::time::Duration::from_millis(super::LOCKED_RENAME_RETRY_DELAY_MS));
-                }
-                Err(e) => return Err(e),
-            }
+        let acquire = || {
+            let pins = pin_directories(parent)?;
+            let guard = pin_directory(parent, FILE_SHARE_READ)?;
+            Ok((pins, guard))
         };
-        if !fw_core::storage::file_path_matches(&guard, &parent.canonicalize()?) {
-            return Err(super::invalid("redirected media parent"));
-        }
-        super::replace_with(path, policy.permissions(), Some(&policy), |file| {
-            drop(guard);
-            file.write_all(bytes)
-        }, validate)?;
-        *published = true;
-        Ok(())
+        super::publish_pinned(path, parent, bytes, acquire, validate, published)
     }
     #[cfg(unix)]
     {
-        let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| super::invalid("missing file"))?;
         crate::unix_dir::atomic_private_checked(parent, name, bytes, validate, published)
     }
     #[cfg(not(any(unix, windows)))]

@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod burn_plan;
+pub mod quota;
+pub mod team_gate;
+
 use caseless::Caseless;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_PRE_RESET_BURN_WINDOW_MINS: u64 = 30;
@@ -10,6 +14,60 @@ pub const MIN_PRE_RESET_BURN_WINDOW_MINS: u64 = 0;
 pub const MAX_PRE_RESET_BURN_WINDOW_MINS: u64 = 180;
 pub const QUOTA_EXHAUSTED_PCT: f64 = 100.0;
 const SECONDS_PER_MINUTE: u64 = 60;
+
+/// The legacy top-level usage fields only cover Claude. This specific error
+/// leaves independent provider readings available in an otherwise valid poll.
+pub const NO_CLAUDE_USAGE: &str = "no current Claude usage reading";
+
+pub fn poll_has_usable_meters(status: &Map<String, Value>) -> bool {
+    status.get("stale").is_none_or(|v| v.is_null() || v == false)
+        && status.get("error").is_none_or(|v| v.is_null() || v == NO_CLAUDE_USAGE)
+}
+
+/// A heartbeat or a failed check can disprove freshness after a clock rollback.
+/// Neither can replace the original observation or extend its lifetime.
+pub fn meter_observation_s(
+    status: &Map<String, Value>,
+    meter: &Map<String, Value>,
+    provider: &str,
+    now_s: f64,
+    parse: impl Fn(&Value) -> Option<f64>,
+) -> Option<f64> {
+    if !poll_has_usable_meters(status)
+        || (matches!(provider, "claude" | "anthropic")
+            && status.get("error").is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    for stamp in [
+        status.get("updated_at"),
+        status.get("snapshot_at"),
+        meter.get("checked_at"),
+        meter.get("last_error").and_then(|error| error.get("checked_at")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        if parse(stamp)? > now_s {
+            return None;
+        }
+    }
+    let observed_s = parse(meter.get("as_of")?)?;
+    let age_s = now_s - observed_s;
+    if !age_s.is_finite() || age_s < 0.0 {
+        return None;
+    }
+    // age_min is rounded to tenths of a minute when the snapshot is taken.
+    if let Some(raw) = meter.get("age_min").filter(|v| !v.is_null()) {
+        const AGE_ROUNDING_S: f64 = SECONDS_PER_MINUTE as f64 * 0.05;
+        let reported_s = raw.as_f64()? * SECONDS_PER_MINUTE as f64;
+        if reported_s < 0.0 || reported_s > age_s + AGE_ROUNDING_S {
+            return None;
+        }
+    }
+    Some(observed_s)
+}
 
 /// Resolve the saved setting for a provider, accepting the meter and dashboard aliases.
 pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> u64 {
@@ -41,11 +99,32 @@ pub fn provider_pre_reset_burn_window_mins(profiles: &Value, provider: &str) -> 
     }
 }
 
-/// Both standard gate meters must be fresh, below exhaustion, and have a future reset.
+/// A wall-clock step must not move a cached observation into the burn window.
+/// Require a fresh observation already inside it, and a countdown that has only
+/// decreased since then. An impossible window makes the whole decision unknown.
+pub fn pre_reset_burn_window_state(
+    reset_in_s: f64,
+    age_s: f64,
+    duration_mins: f64,
+    window_mins: u64,
+) -> Option<bool> {
+    let observed_left_s = reset_in_s + age_s;
+    if !(0.0..=crate::maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S).contains(&age_s)
+        || !reset_in_s.is_finite()
+        || reset_in_s <= 0.0
+        || !duration_mins.is_finite()
+        || observed_left_s > duration_mins * SECONDS_PER_MINUTE as f64
+    {
+        return None;
+    }
+    Some(in_pre_reset_burn_window(observed_left_s, window_mins))
+}
+
+/// Both standard gate meters must supply fresh (usage, observation, reset) readings.
 pub fn gate_pre_reset_burn_active(
     profiles: &Value,
     provider: &str,
-    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64)>,
+    mut fresh_meter: impl FnMut(&str) -> Option<(f64, f64, f64)>,
     now_s: f64,
 ) -> bool {
     let window_mins = provider_pre_reset_burn_window_mins(profiles, provider);
@@ -53,18 +132,23 @@ pub fn gate_pre_reset_burn_active(
         return false;
     }
     let mut in_window = false;
-    for window in ["five_hour", "weekly"] {
-        let Some((used_pct, reset_s)) = fresh_meter(window) else {
+    use crate::maximize_usage::{FIVE_HOUR_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
+    for (window, minutes) in [
+        ("five_hour", FIVE_HOUR_WINDOW_MINUTES),
+        ("weekly", WEEKLY_WINDOW_MINUTES),
+    ] {
+        let Some((used_pct, observed_s, reset_s)) = fresh_meter(window) else {
             return false;
         };
-        let reset_in_s = reset_s - now_s;
-        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct)
-            || !reset_in_s.is_finite()
-            || reset_in_s <= 0.0
-        {
+        if !(0.0..QUOTA_EXHAUSTED_PCT).contains(&used_pct) {
             return false;
         }
-        in_window |= in_pre_reset_burn_window(reset_in_s, window_mins);
+        let Some(active) =
+            pre_reset_burn_window_state(reset_s - now_s, now_s - observed_s, minutes, window_mins)
+        else {
+            return false;
+        };
+        in_window |= active;
     }
     in_window
 }
@@ -228,7 +312,7 @@ pub fn pacing(
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MeterPace {
     pub elapsed_pct: Option<f64>,
     pub gap_pts: Option<f64>,
@@ -238,11 +322,71 @@ pub struct MeterPace {
 // Formatting rounds the exact binary value to decimal, ties to even. Scaling
 // by 10 first can introduce a second rounding (e.g. Python round(2.55, 1)).
 pub(crate) fn round_decimal(x: f64, places: usize) -> f64 {
-    format!("{x:.places$}")
+    let rounded: f64 = format!("{x:.places$}")
         .parse()
-        .expect("formatted finite float")
+        .expect("formatted finite float");
+    // Keep equal gaps tied under total_cmp and consistently formatted in output.
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
-/// Display pace is measured at observation time and expires at reset.
+pub const PACE_START_SLACK_S: f64 = 60.0;
+pub const PACE_UNDER_BY: f64 = 10.0;
+
+/// Unrounded progress at observation time. The reading expires at reset.
+pub fn elapsed_percent(
+    used: Option<f64>,
+    observed_at: Option<f64>,
+    reset_at: Option<f64>,
+    window_minutes: Option<f64>,
+    now: f64,
+) -> Option<f64> {
+    let (used, observed_at, reset_at) = (used?, observed_at?, reset_at?);
+    let length = window_minutes? * 60.;
+    let opened = reset_at - length;
+    if ![used, observed_at, reset_at, length, opened, now]
+        .iter()
+        .all(|v| v.is_finite())
+        || !(0.0..=100.).contains(&used)
+        || length <= 0.
+        || observed_at > now
+        || reset_at <= now
+        || observed_at < opened - PACE_START_SLACK_S
+    {
+        return None;
+    }
+    Some((100. * (observed_at - opened) / length).clamp(0., 100.))
+}
+
+/// Both gate readers round elapsed first, then the difference from actual usage.
+pub fn projected_meter_pace(
+    used: Option<f64>,
+    observed_at: Option<f64>,
+    reset_at: Option<f64>,
+    window_minutes: Option<f64>,
+    now: f64,
+) -> MeterPace {
+    let raw = elapsed_percent(used, observed_at, reset_at, window_minutes, now);
+    let (Some(used), Some(raw)) = (used, raw) else {
+        return MeterPace {
+            elapsed_pct: None,
+            gap_pts: None,
+            level: "unknown",
+        };
+    };
+    let elapsed = round_decimal(raw, 1);
+    let gap = round_decimal(used - elapsed, 1);
+    MeterPace {
+        elapsed_pct: Some(elapsed),
+        gap_pts: Some(gap),
+        level: if gap > 0. {
+            "over"
+        } else if gap < -PACE_UNDER_BY {
+            "under"
+        } else {
+            "on"
+        },
+    }
+}
+
 pub fn meter_pace(
     used: f64,
     observed_at: f64,
@@ -250,36 +394,7 @@ pub fn meter_pace(
     window_minutes: f64,
     now: f64,
 ) -> MeterPace {
-    let length = window_minutes * 60.;
-    let opened = reset_at - length;
-    if ![used, observed_at, reset_at, length, now]
-        .iter()
-        .all(|v| v.is_finite())
-        || !(0.0..=100.).contains(&used)
-        || length <= 0.
-        || observed_at > now
-        || reset_at <= now
-        || observed_at < opened - 60.
-    {
-        return MeterPace {
-            elapsed_pct: None,
-            gap_pts: None,
-            level: "unknown",
-        };
-    }
-    let elapsed = round_decimal((100. * (observed_at - opened) / length).clamp(0., 100.), 1);
-    let gap = round_decimal(used - elapsed, 1);
-    MeterPace {
-        elapsed_pct: Some(elapsed),
-        gap_pts: Some(gap),
-        level: if gap > 0. {
-            "over"
-        } else if gap < -10. {
-            "under"
-        } else {
-            "on"
-        },
-    }
+    projected_meter_pace(Some(used), Some(observed_at), Some(reset_at), Some(window_minutes), now)
 }
 #[derive(Debug, Serialize, PartialEq)]
 pub struct SpendGap {
@@ -343,9 +458,9 @@ mod pre_reset_tests {
         let meters = |week_pct, week_reset: Option<f64>| {
             move |window: &str| {
                 if window == "five_hour" {
-                    Some((99.5, reset))
+                    Some((99.5, now, reset))
                 } else {
-                    week_reset.map(|reset| (week_pct, reset))
+                    week_reset.map(|reset| (week_pct, now, reset))
                 }
             }
         };
@@ -383,5 +498,44 @@ mod pre_reset_tests {
             0.0,
             DEFAULT_PRE_RESET_BURN_WINDOW_MINS
         ));
+    }
+
+    #[test]
+    fn gate_pre_reset_burn_requires_an_in_window_observation() {
+        let now = 1_000_000.0;
+        let reset = now + 1_800.0;
+        let active = |observed, at| {
+            gate_pre_reset_burn_active(&json!({}), "claude", |_| Some((50., observed, reset)), at)
+        };
+        assert!(!active(now - 1., now));
+        assert!(!active(now + 1., now));
+        assert!(active(now, now + 60.));
+        assert!(!active(now, reset));
+    }
+
+    #[test]
+    fn pre_reset_burn_rejects_stale_or_unbounded_countdowns() {
+        use crate::maximize_usage::{DEFAULT_MAX_TELEMETRY_AGE_S, FIVE_HOUR_WINDOW_MINUTES};
+        let state = |left, age| {
+            pre_reset_burn_window_state(left, age, FIVE_HOUR_WINDOW_MINUTES, 60)
+        };
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S), Some(true));
+        assert_eq!(state(60., DEFAULT_MAX_TELEMETRY_AGE_S + 1.), None);
+        assert_eq!(state(18_000., 1.), None);
+        assert_eq!(state(f64::INFINITY, 0.), None);
+        assert_eq!(state(60., f64::NAN), None);
+    }
+
+    #[test]
+    fn a_window_that_opened_at_negative_infinity_has_no_pace() {
+        const UNKNOWN: MeterPace = MeterPace { elapsed_pct: None, gap_pts: None, level: "unknown" };
+        // Every input is finite, but reset - length is below f64::MIN.
+        let window_minutes = 1.7e308_f64 / 60.;
+        assert!((window_minutes * 60.).is_finite());
+        assert_eq!(meter_pace(50., -1.6e308, -1e308, window_minutes, -1.5e308), UNKNOWN);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(meter_pace(50., 100., bad, 60., 200.), UNKNOWN);
+            assert_eq!(meter_pace(50., 100., 300., bad, 200.), UNKNOWN);
+        }
     }
 }

@@ -424,6 +424,46 @@ class Rust(unittest.TestCase):
                  "tests/common/child.rs": "", "src/main.rs": '#[path="../tests/x.rs"] mod demo;'}
         self.assertEqual(graph(files).caps["tests/common/child.rs"], 800)
 
+    def test_explicit_path_overrides_conventional_sibling(self):
+        for literal in ('"../tests/live.rs"', r'"\x2e\u{2e}/tests/live.rs"',
+                        'r"../tests/live.rs"', 'r##"../tests/live.rs"##'):
+            files = {"Cargo.toml": '[package]\nname="x"\n',
+                     "src/lib.rs": f'#[path = {literal}] mod live;',
+                     "src/live.rs": "", "tests/live.rs": ""}
+            with self.subTest(literal=literal):
+                self.assertEqual(graph(files).caps["tests/live.rs"], 800)
+
+    def test_module_path_can_contain_a_closing_bracket(self):
+        for literal in ('"../tests/[v2]/live.rs"', 'r"../tests/[v2]/live.rs"', 'r#"../tests/[v2]/live.rs"#'):
+            files = {"Cargo.toml": '[package]\nname="x"\n',
+                     "src/lib.rs": f'#[path = {literal}] pub mod live;',
+                     "src/live.rs": "", "tests/[v2]/live.rs": "fn f() {}\n" * 801}
+            with self.subTest(literal=literal):
+                self.assertEqual(graph(files).caps["tests/[v2]/live.rs"], 800)
+
+    def test_attribute_examples_in_doc_strings_are_not_module_attributes(self):
+        for doc in ('"Avoid #[cfg(test)]"', 'r"Example #[cfg(test)]"',
+                    'r##"Example #[path = r#"../tests/decoy.rs"#]"##'):
+            files = {"Cargo.toml": '[package]\nname="x"',
+                     "src/lib.rs": f'#[doc = {doc}]\n#[path = "../tests/live.rs"]\nmod live;',
+                     "tests/live.rs": "// code\n" * 801, "tests/decoy.rs": ""}
+            with self.subTest(doc=doc):
+                caps = graph(files).caps
+                self.assertEqual(caps["tests/live.rs"], 800)
+                self.assertEqual(caps["tests/decoy.rs"], 1000)
+
+    def test_module_examples_outside_module_declarations_do_not_change_caps(self):
+        for example in ('const DOC: &str = "#[cfg(test)] mod support;";',
+                        'const RAW: &str = r##"#[cfg(test)] #[path = r#"support.rs"#] mod example;"##;',
+                        '#[doc = r##"#[cfg(test)] #[path = r#"support.rs"#] mod example;"##] fn demo() {}'):
+            with self.subTest(example=example):
+                files = {"Cargo.toml": '[package]\nname="x"',
+                         "src/lib.rs": example + '\n#[path = "../tests/real.rs"] mod real;',
+                         "src/support.rs": "// production\n" * 801, "tests/real.rs": ""}
+                caps = graph(files).caps
+                self.assertEqual(caps["src/support.rs"], 800)
+                self.assertEqual(caps["tests/real.rs"], 800)
+
     def test_cfg_is_item_scoped(self):
         files = {"Cargo.toml": '[package]\nname="x"',
                  "src/lib.rs": '#[cfg(test)]\n#[path="a.rs"]\nmod tests;\npub mod regression;',

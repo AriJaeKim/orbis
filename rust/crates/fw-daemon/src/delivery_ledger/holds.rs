@@ -7,16 +7,7 @@ use std::path::Path;
 /// Hold target that covers every recipient running on the provider.
 pub(crate) const ANY_TARGET: &str = "*";
 
-/// One name per provider account, whichever client reports the failure.
-pub(crate) fn provider_name(raw: &str) -> String {
-    let name = raw.trim().to_ascii_lowercase();
-    match name.as_str() {
-        "claudeagent" | "claude_code" | "claude-code" | "anthropic" => "claude".into(),
-        "agy" | "antigravity" | "google" => "gemini".into(),
-        "openai" => "codex".into(),
-        _ => name,
-    }
-}
+pub(crate) use crate::ports::delivery::provider_name;
 
 impl Ledger {
     /// Start a hold. A repeated report never extends one that is still active. A
@@ -35,7 +26,13 @@ impl Ledger {
              SET reason=excluded.reason, started_ms=excluded.started_ms, until_ms=excluded.until_ms
              WHERE delivery_holds.until_ms <= excluded.started_ms
                 OR delivery_holds.started_ms > excluded.started_ms",
-            params![target, provider, reason.as_str(), now_ms, now_ms.saturating_add(duration_ms)],
+            params![
+                target,
+                provider,
+                reason.as_str(),
+                now_ms,
+                now_ms.saturating_add(duration_ms)
+            ],
         )?;
         Ok(())
     }

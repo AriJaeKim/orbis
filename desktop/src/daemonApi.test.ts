@@ -201,6 +201,7 @@ describe("daemonApi", () => {
 
     it("backs off errors and empty EOF, resumes the cursor and resets after delivery", async () => {
       vi.useFakeTimers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(1);
       const poll = vi.fn()
         .mockRejectedValueOnce(new Error("offline"))
         .mockResolvedValueOnce({ frames: [], last_event_id: null, eof: true })
@@ -227,6 +228,7 @@ describe("daemonApi", () => {
         expect(poll).toHaveBeenCalledTimes(5);
       } finally {
         handle.stop();
+        random.mockRestore();
         vi.useRealTimers();
       }
     });

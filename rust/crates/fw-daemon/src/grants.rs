@@ -1,10 +1,8 @@
 //! Authenticated storage for standing grants and their integrity digest.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow},
-};
+use crate::storage::{atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -150,7 +148,7 @@ mod tests {
         let dir = crate::storage::tests::temp_root("grants-revision");
         let put = |body: serde_json::Value, headers: &str| {
             let raw = format!("PUT /v1/grants HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n{body}");
-            let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+            let head = fw_http_proto::parse_head(raw.as_bytes()).unwrap();
             respond(&head, Some(&dir)).status
         };
         let first = json!({"content":"one","expected_sha256":null});

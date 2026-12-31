@@ -58,6 +58,20 @@ fn extracts_supported_declarations_without_bodies_or_comment_examples() {
     }
 }
 
+impl Fixture {
+    pub(crate) fn create_symbols_index(&self, path: &Path) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
+            .unwrap();
+        db.execute(
+            "INSERT INTO repos VALUES('demo',?)",
+            [self.0.to_str().unwrap()],
+        )
+        .unwrap();
+        db
+    }
+}
+
 #[test]
 fn incremental_sync_preserves_unchanged_rows_and_prunes_fts() {
     let fixture = Fixture::new();
@@ -65,14 +79,7 @@ fn incremental_sync_preserves_unchanged_rows_and_prunes_fts() {
     let state = storage::tests::temp_root("sync-index");
     let store = RagPolicyStore::new(&state);
     let path = state.join("symbols.sqlite3");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
-        .unwrap();
-    db.execute(
-        "INSERT INTO repos VALUES('demo',?)",
-        [root.to_str().unwrap()],
-    )
-    .unwrap();
+    let db = fixture.create_symbols_index(&path);
     let job = SyncJob::default();
     let run = || sync(&path, &store, &job, Some(store.state_dir())).unwrap();
     fs::write(root.join("one.rs"), "pub fn before() {}").unwrap();
@@ -177,12 +184,8 @@ impl AutoFixture {
         let fixture = Fixture::new();
         let dir = storage::tests::temp_root(label);
         let path = dir.join("symbols.sqlite3");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(crate::rag_sqlite::tests::SYMBOL_SCHEMA)
-            .unwrap();
+        fixture.create_symbols_index(&path);
         let root = fixture.0.clone();
-        db.execute("INSERT INTO repos VALUES('demo',?)", [root.to_str().unwrap()])
-            .unwrap();
         Self {
             _fixture: fixture,
             root,
@@ -251,6 +254,26 @@ impl AutoFixture {
                 && progress.files_skipped_unchanged == skipped
         });
     }
+}
+
+#[test]
+fn active_binary_sync_failure_reaches_the_index_job() {
+    use crate::modular_choices::{ModularChoicesStore, RagEngineUpdate};
+    let fixture = AutoFixture::new("rag-binary-sync-failure");
+    let dir = fixture.store.state_dir();
+    let binary = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(dir);
+    std::fs::create_dir_all(binary.db_path()).unwrap();
+    assert!(fixture.sync().is_ok());
+    ModularChoicesStore::new(dir)
+        .set_rag_engine(
+            &RagEngineUpdate {
+                engine: "binary_compact_1bit".into(),
+                ..Default::default()
+            },
+            1_765_200_005_000,
+        )
+        .unwrap();
+    assert_eq!(fixture.sync().err(), Some("binary_index_sync_failed"));
 }
 
 #[test]

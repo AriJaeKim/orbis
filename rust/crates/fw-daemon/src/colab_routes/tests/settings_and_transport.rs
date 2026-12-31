@@ -158,6 +158,8 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
 
     // Reject <= 0 and non-numeric JSON values fail-closed.
     for (payload, expected_code) in [
+        (r#"{"per_runtime_cu_cap":0}"#, "invalid_per_runtime_cu_cap"),
+        (r#"{"per_runtime_cu_cap":3001}"#, "invalid_per_runtime_cu_cap"),
         (r#"{"daily_cu_cap":0}"#, "invalid_daily_cu_cap"),
         (r#"{"daily_cu_cap":0.0}"#, "invalid_daily_cu_cap"),
         (r#"{"daily_cu_cap":-5.0}"#, "invalid_daily_cu_cap"),
@@ -187,6 +189,7 @@ fn patch_settings_validates_and_updates_daily_cu_cap() {
         assert!(!validate_daily_cu_cap(bad), "expected reject for {bad}");
         assert_eq!(
             validate_settings_request(&ColabSettingsRequest {
+                per_runtime_cu_cap: None,
                 max_concurrent_runtimes: None,
                 always_active: None,
                 daily_cu_cap: Some(bad),

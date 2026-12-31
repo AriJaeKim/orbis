@@ -295,6 +295,21 @@
   let flushingOffline = false;
   window.__fwPendingOfflinePrompts = offlineQueue;
 
+  // The reply marks delivery order. A newer online turn may have finished while
+  // this queued prompt was paused, so move only the pending row.
+  window.addEventListener("fw:orch-prompt-finished", ({ detail }) => {
+    const item = offlineQueue[0];
+    const row = item?.entry?.row;
+    if (!detail?.ok || !item?.sending || detail.promptId !== item.id || !row?.isConnected) return;
+    const replies = row.parentElement.querySelectorAll(':scope > .orch-entry[data-kind="assistant"]');
+    const reply = replies[replies.length - 1];
+    if (!reply || reply.dataset.rawMessage !== detail.reply ||
+        (reply.dataset.replyId && reply.dataset.replyId !== String(detail.messageId))) return;
+    if (row.nextElementSibling !== reply && (row.compareDocumentPosition(reply) & window.Node.DOCUMENT_POSITION_FOLLOWING)) {
+      reply.before(row);
+    }
+  });
+
   function isConnectionOffline() {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
     if (window.__fwTailscaleOffline === true) return true;
@@ -414,9 +429,21 @@
     const id = "offline_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
     const createdAt = Date.now();
     const pendingTime = new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    // Only acknowledged user turns belong in outgoing conversation history.
     const entry = typeof window.__fwOrchAddEntry === "function"
-      ? window.__fwOrchAddEntry("user", "You", clean, { pendingConnection: true, pendingTime: pendingTime })
+      ? window.__fwOrchAddEntry("user-pending", "You", clean, { pendingConnection: true, pendingTime: pendingTime })
       : null;
+    if (entry?.row) {
+      // The dispatcher passes rawMessage as the displayed turn to deduplicate.
+      // Pending rows have no turn in history yet, even if a prior turn has identical text.
+      entry.pendingText = clean;
+      entry.row.dataset.rawMessage = "";
+      entry.row.querySelector(".fw-md-copy")?.addEventListener("click", (event) => {
+        if (!entry.pendingText) return;
+        event.stopPropagation();
+        window.fwCopyTextToClipboard(entry.pendingText, event.currentTarget, "Copy");
+      });
+    }
     const item = { id, text: clean, createdAt, entry, thread, route };
     offlineQueue.push(item);
     attachCancelButton(entry, id);
@@ -430,6 +457,9 @@
 
   function markEntryFlushed(entry) {
     if (!entry || !entry.row) return;
+    entry.row.dataset.rawMessage = entry.pendingText;
+    delete entry.pendingText;
+    entry.row.dataset.kind = "user";
     const footer = entry.row.querySelector(".fw-pending-conn-status");
     if (!footer) return;
     footer.classList.add("is-sent");

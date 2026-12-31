@@ -343,6 +343,133 @@ it("keeps a queued repeat distinct and uses request IDs to match late same-text 
   expect(web).toHaveBeenCalledTimes(2);
 });
 
+it("retires a completed turn when history takes ownership, even with a draft and another active turn", async () => {
+  const first = deferred<typeof done>();
+  const second = deferred<typeof done>();
+  const web = vi.spyOn(daemon, "sendDaemonWebPrompt")
+    .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const handler = vi.fn(send);
+  const view = render(chat("alpha", [], handler));
+  submit("First");
+  const createdAt = new Date().toISOString();
+  const echo: ChatMessage = { id: "saved", role: "user", text: "First", createdAt,
+    clientRequestId: handler.mock.calls[0][0].clientRequestId };
+  const reply: ChatMessage = { id: "answer", role: "assistant", text: "Done", createdAt };
+  view.rerender(chat("alpha", [echo, reply]));
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => first.resolve(done));
+  expect(screen.getAllByText("Done")).toHaveLength(1);
+  submit("Second");
+  type("Keep my draft");
+  attach("draft.png");
+  const later: ChatMessage = { ...reply, id: "later", text: "Latest history" };
+  view.rerender(chat("alpha", [later]));
+  expect(screen.queryByText("First")).toBeNull();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.getByText("Second")).toBeTruthy();
+  expect(screen.getByText("Streaming")).toBeTruthy();
+  view.rerender(chat("beta"));
+  await act(async () => second.resolve({ ok: true, reply: "New reply" }));
+  view.rerender(chat("alpha", [later]));
+  expect(screen.getByText("New reply")).toBeTruthy();
+  expect(screen.queryByText("First")).toBeNull();
+  expect(draft().value).toBe("Keep my draft");
+  expect(screen.getByLabelText("Remove draft.png")).toBeTruthy();
+  expect(web).toHaveBeenCalledTimes(2);
+});
+
+it("remembers a saved pair that leaves the page before the send settles", async () => {
+  const turn = deferred<typeof done>();
+  vi.spyOn(daemon, "sendDaemonWebPrompt").mockReturnValue(turn.promise);
+  const handler = vi.fn(send);
+  const view = render(chat("alpha", [], handler));
+  submit("Early echo");
+  const createdAt = new Date().toISOString();
+  const clientRequestId = handler.mock.calls[0][0].clientRequestId;
+  view.rerender(chat("alpha", [
+    { id: "u", role: "user", text: "Early echo", createdAt, clientRequestId },
+    { id: "a", role: "assistant", text: "Done", createdAt },
+  ]));
+  view.rerender(chat("alpha", [{ id: "later", role: "assistant", text: "Later", createdAt }]));
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => turn.resolve(done));
+  expect(screen.queryByText("Early echo")).toBeNull();
+  expect(screen.queryByText("Done")).toBeNull();
+  expect(screen.getByText("Later")).toBeTruthy();
+});
+
+it("releases only the matched pair's links and retains incomplete, uncertain and text-only matches", () => {
+  const createdAt = new Date().toISOString();
+  const user: ChatMessage = { id: "local", role: "user", text: "Same", createdAt,
+    delivery: "accepted", clientRequestId: "mine" };
+  const answer: ChatMessage = { id: "answer", role: "assistant", text: "Done", createdAt };
+  const echo: ChatMessage = { id: "recorded", role: "user", text: "Edited", createdAt, clientRequestId: "mine" };
+  const reply = { ...answer, id: "reply" };
+  const local = [user, answer];
+  const links = new Map([["other", "other-recorded"]]);
+  const active = reconcileWorkbenchMessages([echo, reply], [user, { ...answer, streaming: true }], links);
+  expect(active.retired.size).toBe(0);
+  expect(active.links.get(user.id)).toBe(echo.id);
+  expect(active.links.get(answer.id)).toBe(reply.id);
+  const complete = reconcileWorkbenchMessages([echo, reply], local, active.links);
+  expect(complete.retired).toEqual(new Set([user.id, answer.id]));
+  expect(complete.links).toEqual(links);
+  expect(complete.messages).toEqual([echo, reply]);
+  expect(reconcileWorkbenchMessages([echo], local, active.links).retired.size).toBe(0);
+  expect(reconcileWorkbenchMessages([echo, { ...reply, streaming: true }], local, active.links).retired.size).toBe(0);
+  expect(reconcileWorkbenchMessages([echo, reply], [{ ...user, delivery: "unknown" }], links).retired.size).toBe(0);
+  const weak = { ...echo, text: user.text, clientRequestId: undefined };
+  expect(reconcileWorkbenchMessages([weak, reply], local, links).retired.size).toBe(0);
+});
+
+it("remembers several identified prompts across acceptance and delayed replies without metadata", () => {
+  const createdAt = "2026-12-19T00:00:00Z";
+  const users: ChatMessage[] = ["first", "second"].map(id => ({
+    id, clientRequestId: id, role: "user", text: id, delivery: "accepted", createdAt,
+  }));
+  const replies: ChatMessage[] = users.map(user => ({
+    id: user.id + "-a", role: "assistant", text: "answer " + user.text, createdAt,
+  }));
+  const local = users.flatMap((user, index) => [user, replies[index]]);
+  const echoes = users.map(user => ({ ...user, id: "saved-" + user.id, delivery: undefined }));
+  const first = reconcileWorkbenchMessages(echoes, local, new Map());
+  const withoutIds = echoes.map(row => ({ ...row, clientRequestId: undefined }));
+  const waiting = reconcileWorkbenchMessages(withoutIds, local, first.links, first.earlyEcho);
+  expect(waiting.retired.size).toBe(0);
+  const saved = withoutIds.flatMap((user, i) => [user, { ...replies[i], id: "saved-" + replies[i].id }]);
+  const completed = reconcileWorkbenchMessages(saved, local, waiting.links, waiting.earlyEcho);
+  expect(completed.retired).toEqual(new Set(local.map(message => message.id)));
+  expect(completed.earlyEcho).toBeUndefined();
+  expect(completed.links.size).toBe(0);
+});
+
+it("keeps ambiguous, unbounded and mismatched daemon pairs local", () => {
+  const createdAt = "2026-12-19T00:00:00Z";
+  const user: ChatMessage = { id: "local", role: "user", text: "Repeated", createdAt,
+    clientRequestId: "mine", delivery: "accepted", submissionEndedAtMs: Date.parse(createdAt) + 10 };
+  const answer: ChatMessage = { id: "local-a", role: "assistant", createdAt, text: "Done" };
+  const prompt: ChatMessage = { id: "u", role: "user", text: user.text, createdAt };
+  const reply = { ...answer, id: "a" };
+  const pair = [user, answer];
+  const ambiguous = [prompt, reply, { ...prompt, id: "u2" }, { ...reply, id: "a2" }];
+  const first = reconcileWorkbenchMessages(ambiguous, pair, new Map());
+  expect(first.links.size).toBe(0);
+  expect(first.messages).toHaveLength(6);
+  const pinned = reconcileWorkbenchMessages([prompt, reply], pair, new Map());
+  expect(pinned.retired.size).toBe(0);
+  expect(pinned.links.size).toBe(2);
+  const nowAmbiguous = reconcileWorkbenchMessages(ambiguous, pair, pinned.links);
+  expect(nowAmbiguous.retired.size).toBe(0);
+  expect(nowAmbiguous.links).toEqual(pinned.links);
+  expect(reconcileWorkbenchMessages([], pair, nowAmbiguous.links).messages).toEqual(pair);
+  expect(reconcileWorkbenchMessages([prompt, { ...reply, text: "Other" }], pair, pinned.links).retired.size).toBe(0);
+  const late = { ...prompt, createdAt: "2026-12-19T00:01:00Z" };
+  expect(reconcileWorkbenchMessages([late, reply], pair, pinned.links).retired.size).toBe(0);
+  const complete = reconcileWorkbenchMessages([prompt, reply], pair, pinned.links);
+  expect(complete.retired).toEqual(new Set(["local", "local-a"]));
+  expect(complete.links.size).toBe(0);
+});
+
 it("keeps the composer live while a turn runs and labels each explicit send honestly", async () => {
   const turn = deferred<typeof done>();
   vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);

@@ -70,9 +70,15 @@ pub(super) fn terminal(
     status: OccurrenceStatus,
     text: &str,
 ) {
-    if record.category == ScheduleCategory::CustomLoopAutopilot
+    if number != record.run_count {
+        return;
+    }
+    // The last iteration completes at dispatch. It can still contribute to
+    // compute escalation if the retry ladder refunds it, but must never pause.
+    if record.status != ScheduleStatus::Completed
+        && record.category == ScheduleCategory::CustomLoopAutopilot
         && record.execution_mode == ExecutionMode::Direct
-        && number == record.run_count && status == OccurrenceStatus::Failed
+        && status == OccurrenceStatus::Failed
         && text.trim_start_matches(SCHEDULE_OUTCOME_ERROR_PREFIX).starts_with("bounded_")
         && record.run_history.iter().any(|previous| {
             previous.run_number.checked_add(1) == Some(number)

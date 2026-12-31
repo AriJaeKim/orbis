@@ -3,6 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
+use crate::event::ToolName;
 use crate::{prompt_cache_guard, registry, surgical_read_guard, write_security_scan};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 pub const COMMANDS: &str = "guard_commands";
 pub const PATHS: &str = "guard_paths";
 pub const BRANCHES: &str = "guard_protected_branches";
+const MAX_NAME_CHARS: usize = 100;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_INPUT: usize = 1024 * 1024;
@@ -26,11 +28,171 @@ pub enum Failure {
     ParserBudgetExceeded,
 }
 use Failure::Invalid;
+mod aliases;
+mod ansi_c;
+mod brace_expand;
+mod command_context;
+mod command_policy;
+#[cfg(test)]
+mod command_regressions;
+#[cfg(test)]
+mod command_regressions_r10;
+#[cfg(test)]
+mod command_regressions_r11;
+#[cfg(test)]
+mod command_regressions_r12;
+#[cfg(test)]
+mod command_regressions_r13;
+#[cfg(test)]
+mod command_regressions_r14;
+#[cfg(test)]
+mod command_regressions_r15;
+#[cfg(test)]
+mod command_regressions_r16;
+#[cfg(test)]
+mod command_regressions_r17;
+#[cfg(test)]
+mod command_regressions_r18;
+#[cfg(test)]
+mod command_regressions_r19;
+#[cfg(test)]
+mod command_regressions_r2;
+#[cfg(test)]
+mod command_regressions_r20;
+#[cfg(test)]
+mod command_regressions_r21;
+#[cfg(test)]
+mod command_regressions_r22;
+#[cfg(test)]
+mod command_regressions_r23;
+#[cfg(test)]
+mod command_regressions_r24;
+#[cfg(test)]
+mod command_regressions_r25;
+#[cfg(test)]
+mod command_regressions_r26;
+#[cfg(test)]
+mod command_regressions_r27;
+#[cfg(test)]
+mod command_regressions_r28;
+#[cfg(test)]
+mod command_regressions_r29;
+#[cfg(test)]
+mod command_regressions_r3;
+#[cfg(test)]
+mod command_regressions_r30;
+#[cfg(test)]
+mod command_regressions_r31;
+#[cfg(test)]
+mod command_regressions_r32;
+#[cfg(test)]
+mod command_regressions_r33;
+#[cfg(test)]
+mod command_regressions_r33_ps;
+#[cfg(test)]
+mod command_regressions_r34;
+#[cfg(test)]
+mod command_regressions_r34_ps;
+#[cfg(test)]
+mod command_regressions_r35;
+#[cfg(test)]
+mod command_regressions_r35_ps;
+#[cfg(test)]
+mod command_regressions_r37;
+#[cfg(test)]
+mod command_regressions_r4;
+#[cfg(test)]
+mod command_regressions_r40;
+#[cfg(test)]
+mod command_regressions_r5;
+#[cfg(test)]
+mod command_regressions_r6;
+#[cfg(test)]
+mod command_regressions_r7;
+#[cfg(test)]
+mod command_regressions_r8;
+#[cfg(test)]
+mod command_regressions_r9;
 mod commands;
+mod literal;
+mod comments;
+mod deobfuscate;
 mod desktop;
+mod directories;
+mod document_ends;
+mod ends;
+mod evaluated;
+mod expansion_edits;
+mod expansions;
+mod extglob;
+mod fetch_download;
+mod fetch_exec;
+mod fetch_subst;
+mod file_removal;
+mod finding;
+mod function_bodies;
+mod funsubs;
+mod git_branches;
+mod git_commands;
+mod git_settings;
+mod groups;
+mod hardline;
+mod held_commands;
+mod heredoc;
+mod heredoc_commit;
+mod heredoc_shadow;
+mod inputs;
+mod known_words;
+mod lex_words;
+mod listings;
+mod nested_documents;
 pub use desktop::valid_matcher;
+mod parallel;
+mod path_text;
+use path_text::absolute;
+pub use path_text::candidate;
+pub(crate) use path_text::{in_workspace, normalized_tail, windows_prefix};
+mod pipelines;
+mod positional;
+mod preview;
+pub use preview::{
+    preview_builtin_command, preview_builtin_command_with_shell, BuiltinPreviewVerdict,
+    PREVIEW_POWERSHELL_TOOL, PREVIEW_TOOL,
+};
+mod printf;
 mod protected_branches;
+mod ps_aliases;
+mod ps_computed;
+mod ps_constant;
+mod ps_functions;
+mod ps_members;
+mod ps_objects;
+mod ps_parens;
+mod ps_text;
+mod read_inputs;
+mod redirects;
+#[cfg(test)]
+mod schema_tests;
+mod script_calls;
+mod script_text;
+mod script_tokens;
+mod sed_script;
+mod self_repo;
 mod shell;
+pub(crate) mod supply_chain;
+mod start_process;
+mod streams;
+mod subst_state;
+mod text_readings;
+mod tmux;
+mod tool_commands;
+mod unicode;
+mod variables;
+mod whatif;
+mod windows_hardline;
+mod wrapper_options;
+mod wrappers;
+mod xargs;
 pub type Checked<T> = Result<T, Failure>;
 
 pub struct GuardCli {
@@ -84,14 +246,18 @@ fn names(value: &Value, branches: bool) -> Checked<()> {
     let mut seen = HashSet::new();
     for value in values {
         let name = value.as_str().ok_or(Invalid)?;
+        let mcp = crate::event::mcp_tool_id(name).is_some();
         let mut chars = name.bytes();
         let first = chars.next().ok_or(Invalid)?;
         require(
-            name.len() <= 100
+            name.len() <= MAX_NAME_CHARS
                 && seen.insert(name)
                 && (first.is_ascii_alphabetic() || branches && first.is_ascii_digit())
                 && chars.all(|c| {
-                    c.is_ascii_alphanumeric() || c == b'_' || branches && b"./-".contains(&c)
+                    c.is_ascii_alphanumeric()
+                        || c == b'_'
+                        || mcp && b".-".contains(&c)
+                        || branches && b"./-".contains(&c)
                 }),
         )?;
     }
@@ -243,120 +409,19 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
     })
 }
 
-fn drive_absolute(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+fn guarded(opts: &Value, tool: ToolName<'_>) -> bool {
+    opts["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|name| tool.matches(name) || name == crate::event::tool_alias(tool.name))
 }
 
-pub(crate) fn windows_prefix(path: &str) -> bool {
-    !path.starts_with('/') || path.starts_with("//")
-}
-
-// Normalize as text, without consulting the host filesystem or crossing a volume root.
-pub(crate) fn normalized_tail(path: &str, windows: bool) -> String {
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    if windows {
-        parts = parts
-            .into_iter()
-            .map(|s| s.trim_end_matches(['.', ' ']))
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    parts.join("/")
-}
-
-fn windows_root(path: &str) -> Option<(String, &str)> {
-    let mut p = path;
-    if let Some(tail) = p.strip_prefix("//?/").or_else(|| p.strip_prefix("//./")) {
-        p = tail;
-        if p.get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
-        {
-            return share_root(&p[4..]);
-        }
-    }
-    if let Some(share) = p.strip_prefix("//") {
-        return share_root(share);
-    }
-    if drive_absolute(p) {
-        return Some((p[..2].to_owned(), &p[3..]));
-    }
-    let b = p.as_bytes();
-    if b.first() == Some(&b'/')
-        && b.get(1).is_some_and(u8::is_ascii_alphabetic)
-        && matches!(b.get(2), None | Some(b'/'))
-    {
-        return Some((format!("{}:", b[1] as char), p.get(3..).unwrap_or("")));
-    }
-    None
-}
-
-fn share_root(path: &str) -> Option<(String, &str)> {
-    let (host, rest) = path.split_once('/')?;
-    let (share, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    if host.is_empty() || share.is_empty() || matches!(share, "." | "..") {
-        return None;
-    }
-    Some((format!("//{host}/{share}"), tail))
-}
-
-fn absolute(path: &str, windows: bool) -> Option<String> {
-    if !windows {
-        return path
-            .starts_with('/')
-            .then(|| format!("/{}", normalized_tail(path, false)));
-    }
-    let p = path.replace('\\', "/");
-    let (root, tail) = windows_root(&p)?;
-    Some(caseless::default_case_fold_str(&format!(
-        "{root}/{}",
-        normalized_tail(tail, true)
-    )))
-}
-
-pub fn candidate(path: &str, cwd: Option<&str>, windows: bool) -> Checked<Option<String>> {
-    if windows && path.as_bytes().get(1) == Some(&b':') && !drive_absolute(path) {
-        return Err(Invalid);
-    }
-    if let Some(p) = absolute(path, windows) {
-        return Ok(Some(p));
-    }
-    if windows && path.starts_with(r"\\") {
-        return Err(Invalid);
-    }
-    if absolute(path, !windows).is_some() {
-        return Ok(None);
-    }
-    let cwd = cwd
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .ok_or(Invalid)?;
-    let Some(base) = absolute(cwd, windows) else {
-        return if absolute(cwd, !windows).is_some() {
-            Ok(None)
-        } else {
-            Err(Invalid)
-        };
-    };
-    let joined = if windows && path.starts_with('\\') {
-        let (root, _) = windows_root(&base).ok_or(Invalid)?;
-        format!("{root}{path}")
-    } else {
-        format!("{}/{path}", base.trim_end_matches('/'))
-    };
-    absolute(&joined, windows).map(Some).ok_or(Invalid)
-}
-
-fn guarded(opts: &Value, tool: &str) -> bool {
-    opts["tools"].as_array().unwrap().iter().any(|v| v == tool)
+fn guarded_command(opts: &Value, tool: ToolName<'_>) -> bool {
+    guarded(opts, tool)
+        || tool.name == "Monitor"
+            && (guarded(opts, ToolName::flat("Bash")) || guarded(opts, ToolName::flat("PowerShell")))
 }
 
 enum Decision<'a> {
@@ -366,7 +431,7 @@ enum Decision<'a> {
 
 fn paths<'a>(
     opts: &'a Value,
-    tool: &str,
+    tool: ToolName<'_>,
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<Decision<'a>> {
@@ -377,11 +442,14 @@ fn paths<'a>(
         .iter()
         .filter(|r| guarded(r, tool))
     {
-        let path = input["file_path"]
-            .as_str()
-            .or_else(|| input["notebook_path"].as_str())
-            .filter(|s| !s.is_empty() && !s.contains('\0'))
-            .ok_or(Invalid)?;
+        let path = match tool.name {
+            "read_file" | "write_file" | "edit_file" => tool_path(tool.name, input).ok(),
+            _ => input["file_path"]
+                .as_str()
+                .or_else(|| input["notebook_path"].as_str()),
+        }
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .ok_or(Invalid)?;
         for prefix in rule["prefixes"].as_array().unwrap() {
             let prefix = prefix.as_str().unwrap();
             let windows = windows_prefix(prefix);
@@ -417,7 +485,9 @@ pub fn envelope(module: &str, action: &str, rule: &str, message: &str) -> String
         _ => message,
     };
     let ascii = to_python_json_string_literal(&format!("{message} [hooks-pack {module}:{rule}]"));
-    format!("{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n")
+    format!(
+        "{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n"
+    )
 }
 
 pub(crate) fn advisory(event: &str, message: &str) -> String {
@@ -452,42 +522,9 @@ pub(crate) fn tool_path<'a>(tool: &str, input: &'a Value) -> Checked<&'a str> {
     .ok_or(Invalid)
 }
 
-fn under_root(target: &str, root: &str) -> bool {
-    target
-        .strip_prefix(root.trim_end_matches('/'))
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
-pub(crate) fn in_workspace(path: &str, cwd: &str) -> Checked<bool> {
-    let windows = windows_prefix(cwd);
-    let root = absolute(cwd, windows).ok_or(Invalid)?;
-    if windows {
-        let bytes = path.as_bytes();
-        let first_sep = bytes.first().is_some_and(|b| matches!(b, b'/' | b'\\'));
-        let second_sep = bytes.get(1).is_some_and(|b| matches!(b, b'/' | b'\\'));
-        if first_sep && second_sep {
-            let target = absolute(path, true).ok_or(Invalid)?;
-            return Ok(under_root(&target, &root));
-        }
-        if first_sep {
-            let (vol, _) = windows_root(&root).ok_or(Invalid)?;
-            let joined = format!("{vol}{path}");
-            let volume_target = absolute(&joined, true).ok_or(Invalid)?;
-            if under_root(&volume_target, &root) {
-                return Ok(true);
-            }
-            if path.starts_with('/') {
-                if let Some(msys_target) = absolute(path, true) {
-                    return Ok(under_root(&msys_target, &root));
-                }
-            }
-            return Ok(false);
-        }
-    }
-    let Some(target) = candidate(path, Some(cwd), windows)? else {
-        return Ok(false);
-    };
-    Ok(under_root(&target, &root))
+/// `None` if the check panicked. A guard must not allow a call that it could not check.
+fn unwinding<T>(check: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).ok()
 }
 
 fn ask(module: &str) -> String {
@@ -516,18 +553,50 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     }
     let short = |v: &Value, limit| v.as_str().is_some_and(|s| s.chars().count() <= limit);
     require(event["transcript_path"].is_null() || short(&event["transcript_path"], 4096))?;
-    let tool = event["tool_name"].as_str().ok_or(Invalid)?;
+    let tool = ToolName::from_event(event).ok_or(Invalid)?;
     let input = &event["tool_input"];
-    require(!tool.is_empty() && tool.chars().count() <= 100 && input.is_object())?;
+    require(tool.within_limit(MAX_NAME_CHARS) && input.is_object())?;
     if module == prompt_cache_guard::MODULE_NAME {
         return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
     }
     if module == surgical_read_guard::MODULE_NAME {
-        return surgical_read_guard::evaluate(tool, input, event);
+        return surgical_read_guard::evaluate(tool.name, input, event);
     }
     if module == write_security_scan::MODULE_NAME {
-        return write_security_scan::evaluate(tool, input, event, cfg);
+        return write_security_scan::evaluate(tool.name, input, event, cfg);
     }
+    let canonical = match tool.name.to_ascii_lowercase().as_str() {
+        "bash" | "sh" | "shell" | "exec_command" | "run_command" | "shell_command" => "Bash",
+        "powershell" | "pwsh" => "PowerShell",
+        "monitor" => "Monitor",
+        _ => tool.name,
+    };
+    let sent = tool;
+    let normalized;
+    let (tool, input) = if matches!(module, COMMANDS | BRANCHES)
+        && matches!(canonical, "Bash" | "PowerShell" | "Monitor")
+    {
+        let mut fields = input.as_object().ok_or(Invalid)?.iter().filter(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "command" | "commandline" | "cmd" | "command_line"
+            )
+        });
+        let Some((key, cmd)) = fields.next() else {
+            return Ok(ask(module));
+        };
+        if !cmd.is_string() || fields.next().is_some() {
+            return Ok(ask(module));
+        }
+        if key == "command" {
+            (ToolName::flat(canonical), input)
+        } else {
+            normalized = serde_json::json!({"command":cmd});
+            (ToolName::flat(canonical), &normalized)
+        }
+    } else {
+        (tool, input)
+    };
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
         require(
@@ -535,14 +604,12 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         )?;
     }
     if module == COMMANDS {
-        return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
+        return commands::evaluate(cfg, (tool, sent), input, event["cwd"].as_str());
     }
     if module == BRANCHES {
-        if guarded(&cfg.opts, tool)
-            || tool == "Monitor" && (guarded(&cfg.opts, "Bash") || guarded(&cfg.opts, "PowerShell"))
-        {
+        if guarded_command(&cfg.opts, tool) || guarded_command(&cfg.opts, sent) {
             let cmd = input["command"].as_str().ok_or(Invalid)?;
-            return protected_branches::evaluate(cmd, &cfg.opts);
+            return protected_branches::evaluate(cmd, &cfg.opts, tool.name == "PowerShell");
         }
         return Ok(ALLOW.to_owned());
     }
@@ -580,7 +647,45 @@ pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
 
+#[cfg(test)]
+thread_local! {
+    static RUNNER_REQUIRE_BLOOM_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn require_bloom_for_runner() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(std::cell::Cell::get) {
+        return override_val;
+    }
+    write_security_scan::require_bloom_enabled(&|k| std::env::var(k).ok())
+}
+
+#[cfg(test)]
+pub(crate) fn run_with_reader_env(
+    cli: &GuardCli,
+    reader: impl Read,
+    env_get: &impl Fn(&str) -> Option<String>,
+) -> String {
+    struct ResetGuard(Option<bool>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let next = Some(write_security_scan::require_bloom_enabled(env_get));
+    let prev = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.replace(next));
+    let _reset = ResetGuard(prev);
+    run_with_reader(cli, reader)
+}
+
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
+    let mut data = Vec::new();
+    unwinding(|| read_guard(cli, reader, &mut data))
+        .unwrap_or_else(|| crate::event::prefix(&data).0.line(ask(&cli.module)))
+}
+
+fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
     let overlay = desktop::load(cli);
     if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
         return ALLOW.to_owned();
@@ -599,63 +704,76 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         }
         Ok((cfg, overlay))
     });
-    let mut data = Vec::new();
     let scanner = cli.module == write_security_scan::MODULE_NAME;
+    let require_bloom = scanner && require_bloom_for_runner();
     let (cfg, overlay) = match cfg {
         Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
         Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
-        Err(_) if scanner => return write_security_scan::not_scanned("invalid settings", "allow"),
         Err(_) => {
-            if cli.module == prompt_cache_guard::MODULE_NAME {
-                // Even a partial event can identify an advisory-only submission.
-                let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
-                if prompt_cache_guard::is_prompt_submit(&data) {
-                    return ALLOW.to_owned();
-                }
-            }
-            return envelope(&cli.module, "ask", "invalid_config", INVALID);
+            let _ = reader.take(MAX_INPUT as u64).read_to_end(data);
+            let (wire, submit) = crate::event::prefix(data);
+            let reply = if scanner {
+                write_security_scan::not_scanned(
+                    "invalid settings",
+                    if require_bloom { "deny" } else { "allow" },
+                )
+            } else if cli.module == prompt_cache_guard::MODULE_NAME && submit {
+                ALLOW.to_owned()
+            } else {
+                envelope(&cli.module, "ask", "invalid_config", INVALID)
+            };
+            return wire.line(reply);
         }
     };
     let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
         || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
     let not_scanned = |reason: &str| {
-        write_security_scan::not_scanned(reason, cfg.opts["on_error"].as_str().unwrap_or("allow"))
+        let on_error = if require_bloom {
+            "deny"
+        } else {
+            cfg.opts["on_error"].as_str().unwrap_or("allow")
+        };
+        write_security_scan::not_scanned(reason, on_error)
     };
-    let input_error = |data: &[u8]| {
-        if scanner {
+    let input_error = |(wire, submit): (crate::event::Wire, bool)| {
+        let reply = if scanner {
             not_scanned("the hook input is too large or unreadable")
-        } else if advisory_only
-            || cli.module == prompt_cache_guard::MODULE_NAME
-                && prompt_cache_guard::is_prompt_submit(data)
-        {
+        } else if advisory_only || cli.module == prompt_cache_guard::MODULE_NAME && submit {
             ALLOW.to_owned()
         } else {
             ask(&cli.module)
-        }
+        };
+        wire.line(reply)
     };
     let read = reader
         .take((cfg.input_limit + 1) as u64)
-        .read_to_end(&mut data);
+        .read_to_end(data);
     if read.is_err() || data.len() > cfg.input_limit {
-        return input_error(&data);
+        return input_error(crate::event::prefix(data));
     }
-    let Ok(event) = parse(&data) else {
+    let Ok(event) = parse(data) else {
         return if !scanner && cfg.opts["on_error"] == "allow" {
             ALLOW.to_owned()
         } else {
-            input_error(&data)
+            input_error(crate::event::prefix(data))
         };
     };
-    let warning = match overlay.evaluate(&event) {
-        Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
-        Ok(desktop::Verdict::Warn(id)) => {
-            Some(format!("Guard warning: {id}"))
-        }
-        Ok(desktop::Verdict::Allow) => None,
-        Err(_) => return ask(&cli.module),
+    let wire = crate::event::Wire::detect(&event);
+    let Some(event) = crate::event::normalize(event) else {
+        return input_error((wire, false));
     };
-    let output = match evaluate(&cli.module, &cfg, &event) {
+    let checked = desktop::decide(
+        &cli.module,
+        advisory_only,
+        || overlay.evaluate(&event),
+        || evaluate(&cli.module, &cfg, &event),
+    );
+    let (warning, verdict) = match checked {
+        Ok(pair) => pair,
+        Err(response) => return wire.line(response),
+    };
+    let output = match verdict {
         Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
         Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
             ALLOW.to_owned()
@@ -670,5 +788,5 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
         Err(_) => ask(&cli.module),
     };
-    with_warning(output, warning)
+    wire.line(with_warning(output, warning))
 }

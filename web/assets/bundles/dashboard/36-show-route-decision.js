@@ -20,7 +20,7 @@
           if (statusData && activeTid && activeTid === window.__fwActiveChatThreadId) window.chatContext?.update(promptId, statusData);
           if (statusData) {
             window.__fwLastOrchStatus = statusData;
-            if (typeof window.__fwMarkLiveHeartbeat === "function") window.__fwMarkLiveHeartbeat();
+            window.__fwMarkLiveHeartbeat?.();
           }
           if (typeof window.__fwPollPendingSecrets === "function") {
             try { window.__fwPollPendingSecrets(); } catch (_) {}
@@ -54,16 +54,19 @@
           const executedLabel = turn.route && fwResolvedRouteLabel(turn.route.provider, turn.route.model, liveInfo.isAuto, turn.route.effort);
           const effectiveModel = executedLabel || (statusData?.prompt_id === promptId &&
             [stProv, stModel, statusData?.effort].filter(Boolean).join(" · ")) || "Awaiting route";
-          cModel.textContent = effectiveModel;
-          cRoute.textContent = liveInfo.routeChip;
-          cScope.textContent = liveInfo.scopeChip + " · " + liveInfo.extraChip;
+          function setWorkText(node, value) {
+            if (node.textContent !== value) node.textContent = value;
+          }
+          setWorkText(cModel, effectiveModel);
+          setWorkText(cRoute, liveInfo.routeChip);
+          setWorkText(cScope, liveInfo.scopeChip + " · " + liveInfo.extraChip);
 
           if (statusData) {
             const connLabel = statusData.connected === false ? "Offline" : "Connected";
             const ctxLabel = Number.isFinite(statusData.context_pct) ? (" · Ctx " + statusData.context_pct + "%") : "";
-            cLiveStatus.textContent = connLabel + ctxLabel;
+            setWorkText(cLiveStatus, connLabel + ctxLabel);
           } else {
-            cLiveStatus.textContent = "Polling live…";
+            setWorkText(cLiveStatus, "Polling live…");
           }
 
           // Build real Thinking / Phase / Telemetry lines
@@ -71,7 +74,7 @@
           const phaseStr = executionPhase || (statusData && (statusData.phase || statusData.stage || statusData.status_text))
             || (liveDataSnap && liveDataSnap.prompt_trace && liveDataSnap.prompt_trace.phase)
             || (statusData && statusData.connected ? "Executing" : "Routing");
-          phaseBadge.textContent = String(phaseStr).slice(0, 28);
+          setWorkText(phaseBadge, String(phaseStr).slice(0, 28));
 
           const rawThinking = (statusData && (statusData.thinking || statusData.reasoning || statusData.partial_output || statusData.output)) || "";
           if (rawThinking && String(rawThinking).trim()) {
@@ -107,7 +110,7 @@
             );
           }
 
-          thinkBody.textContent = thinkingLines.join("\n");
+          setWorkText(thinkBody, thinkingLines.join("\n"));
           if (!traceEvents.length && threadOut?.ok) fwRecentWork(wrap, threadOut);
 
           // Build real Tasks & Tools checklist
@@ -198,7 +201,7 @@
             }));
           } catch (_) {}
           if (wrap.isConnected && stream && (stream.scrollHeight - stream.clientHeight - stream.scrollTop <= ORCH_PAGE.bottomGap + 48)) {
-            stream.scrollTop = stream.scrollHeight;
+            if (stream.scrollHeight > stream.clientHeight + stream.scrollTop + 1) stream.scrollTop = stream.scrollHeight;
           }
         } catch (_) {
         } finally {

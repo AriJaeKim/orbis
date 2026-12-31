@@ -19,8 +19,8 @@ const httpRs = [
   rust("http/web_delivery.rs"),
   rust("http/workspace_routes.rs"),
 ].join("\n");
-// modular_choices.rs re-exports its submodules; the RAG enum and API body live in modular_choices/.
-const ragRs = rust("modular_choices/rag.rs");
+// modular_choices.rs re-exports its submodules; the RAG enum lives in rag_config.rs.
+const ragRs = rust("rag_config.rs");
 const modular = [rust("modular_choices.rs"), ragRs, rust("modular_choices/api.rs")].join("\n");
 
 function between(start, end, from = 0) {
@@ -649,7 +649,7 @@ test("Orbit reports configured, disabled, overlay only and unavailable guard sta
 });
 
 // ───────────── Gap #2: RAG selector aligns with /v1/rag/engine ─────────────
-const rustRagIds = [...ragRs.matchAll(/Self::\w+ => "([a-z0-9_]+)",/g)].map((m) => m[1]);
+const rustRagIds = [...ragRs.slice(ragRs.indexOf("pub const fn as_id"), ragRs.indexOf("pub fn from_id")).matchAll(/Self::\w+ => "([a-z0-9_]+)",/g)].map((m) => m[1]);
 
 test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", () => {
   assert.deepEqual([...rustRagIds].sort(), ["binary_compact_1bit", "external_http", "fts5_keyword_only", "hybrid", "hybrid_bge_small", "off", "tree_index"]);
@@ -660,24 +660,25 @@ test("RAG engine ids in the web UI are exactly the daemon's RagEngineType ids", 
   assert.doesNotMatch(html, /hybrid_fts5_bge|binary_1bit_compact|custom_http|custom_url/);
 });
 
-test("RAG controls default to SQLite and mark unsupported engines unavailable", () => {
+test("RAG controls default to SQLite and enable all implemented engines", () => {
   assert.match(html, /<option value="fts5_keyword_only" selected>FTS5 Keyword-Only \(Default\)/);
   for (const id of ["hybrid_bge_small", "binary_compact_1bit", "external_http"]) {
-    assert.ok(html.includes('data-rag-engine="' + id + '" disabled>'));
-    assert.ok(html.includes('<option value="' + id + '" disabled>'));
+    assert.ok(html.includes('data-rag-engine="' + id + '"'), id + " missing from grid");
+    assert.ok(!html.includes('data-rag-engine="' + id + '" disabled>'), id + " must be enabled in grid");
+    assert.ok(html.includes('<option value="' + id + '">'), id + " must be enabled in select");
   }
 });
 
-test("a saved unsupported engine warns on both panels and can be replaced with SQLite", async () => {
+test("a saved disabled/unknown engine warns on both panels and can be replaced with SQLite", async () => {
   const els = {};
   const calls = [];
   const src = between("  const RAG_ENGINE_LABELS = {", "  if (ragApplyBtn) {");
   const el = id => els[id] ||= { addEventListener() {} };
   const select = el("fwEngineRagEngineSelect");
-  select.options = [{ value: "external_http", disabled: true }, { value: "fts5_keyword_only", disabled: false }];
+  select.options = [{ value: "legacy_removed", disabled: true }, { value: "fts5_keyword_only", disabled: false }];
   const ctx = {
     document: { getElementById: id => id === "fwRagEngineGrid" ? null : el(id) },
-    apiJsonLive: async () => ({ ok: true, data: { engine: "external_http" } }),
+    apiJsonLive: async () => ({ ok: true, data: { engine: "legacy_removed" } }),
     apiJson: async (path, opts) => {
       const payload = JSON.parse(opts.body);
       calls.push([path, payload]);
@@ -693,7 +694,7 @@ test("a saved unsupported engine warns on both panels and can be replaced with S
     assert.match(el(prefix + "ActiveTag").className, /amber/);
     assert.equal(el(prefix + "Status").tone, "is-warn");
   }
-  await apply("external_http");
+  await apply("legacy_removed");
   assert.equal(calls.length, 0);
   await apply("fts5_keyword_only");
   assert.deepEqual(calls, [["/v1/rag/engine", { engine: "fts5_keyword_only" }]]);
@@ -704,46 +705,61 @@ test("a saved unsupported engine warns on both panels and can be replaced with S
   }
 });
 
-test("RAG request body uses the daemon's field names (engine, external_url)", () => {
+test("RAG request body uses the daemon's field names (engine, external_url, adapter, bge_model_dir)", () => {
   assert.match(modular, /pub struct RagEngineUpdate \{\s*pub engine: String,\s*#\[serde\(default\)\]\s*pub external_url: Option<String>,/);
-  const src = between("  let ragSaving = false;", "  function syncRagEngineControls()") +
+  const src = between("  let ragSaving = false;", "  function ensureRagConfigInputs(") +
+    between("  function hydrateRagEngineFields(", "  var ragEngineLive = false;") +
     between("  async function applyRagEngine(", "  if (ragEngineGrid) {");
-  const run = async (choice, url, reply) => {
+  const run = async (choice, fields, reply) => {
     const sent = [];
     const status = [];
     const ctx = {
       selectedRagEngine: null, activeRagEngine: null, syncRagEngineControls() {}, setStatus: (_el, msg, tone) => status.push([msg, tone]),
       ragApplyBtn: { disabled: false }, engRagApplyBtn: { disabled: false }, ragStatus: {}, engRagStatus: {}, engRagSelect: null,
-      RAG_ENGINE_LABELS: { hybrid_bge_small: "H", external_http: "E", off: "Off" }, toast() {}, JSON, String,
+      ragCustomUrl: { value: fields.url || "" }, engRagCustomUrl: { value: fields.url || "" },
+      ragExternalAdapter: { value: fields.adapter || "" }, engRagExternalAdapter: { value: fields.adapter || "" },
+      ragExternalCollection: { value: fields.collection || "" }, engRagExternalCollection: { value: fields.collection || "" },
+      ragExternalApiKeyEnv: { value: fields.apiKeyEnv || "" }, engRagExternalApiKeyEnv: { value: fields.apiKeyEnv || "" },
+      ragExternalTimeoutMs: { value: fields.timeoutMs ?? "" }, engRagExternalTimeoutMs: { value: fields.timeoutMs ?? "" },
+      ragBgeModelDir: { value: fields.bgeDir || "" }, engRagBgeModelDir: { value: fields.bgeDir || "" },
+      ragBgeBadge: null, ragBgeStatusHint: null,
+      RAG_ENGINE_LABELS: { hybrid_bge_small: "H", binary_compact_1bit: "B", external_http: "E", off: "Off" }, toast() {}, JSON, String, Number,
       apiJson: async (path, opts) => { sent.push([path, JSON.parse(opts.body)]); return reply; }
     };
     const fn = vm.runInNewContext(src + "\napplyRagEngine", ctx);
-    await fn(choice, url);
+    await fn(choice, false);
     return { sent, status, ctx };
   };
   return (async () => {
-    let r = await run("external_http", " http://127.0.0.1:6333 ", { ok: true, status: 200, data: { ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333" } });
-    assert.deepEqual(r.sent, [["/v1/rag/engine", { engine: "external_http", external_url: "http://127.0.0.1:6333" }]]);
+    let r = await run(
+      "external_http",
+      { url: " http://127.0.0.1:6333 ", adapter: "qdrant", collection: "orbis", timeoutMs: "2500" },
+      { ok: true, status: 200, data: { ok: true, engine: "external_http", external_url: "http://127.0.0.1:6333" } }
+    );
+    assert.deepEqual(r.sent, [["/v1/rag/engine", {
+      engine: "external_http", external_url: "http://127.0.0.1:6333",
+      external_adapter: "qdrant", external_collection: "orbis", external_timeout_ms: 2500
+    }]]);
     assert.equal(r.ctx.activeRagEngine, "external_http");
     assert.equal(r.status.at(-1)[1], "is-ok");
 
-    r = await run("hybrid_bge_small", "ignored", { ok: true, status: 200, data: { ok: true, engine: "hybrid_bge_small" } });
-    assert.deepEqual(r.sent[0][1], { engine: "hybrid_bge_small" });
+    r = await run("hybrid_bge_small", { bgeDir: "/opt/bge" }, { ok: true, status: 200, data: { ok: true, engine: "hybrid_bge_small" } });
+    assert.deepEqual(r.sent[0][1], { engine: "hybrid_bge_small", bge_model_dir: "/opt/bge" });
 
-    r = await run("external_http", "", { ok: false, status: 400, data: { error: { code: "external_url_required" } } });
+    r = await run("external_http", { url: "" }, { ok: false, status: 400, data: { error: { code: "external_url_required" } } });
     assert.equal(r.ctx.activeRagEngine, null);
     assert.equal(r.status.at(-1)[0], "Apply failed: external_url_required");
     assert.equal(r.status.at(-1)[1], "is-err");
 
-    r = await run("off", "", { ok: true, status: 200, data: { engine: "weird" } });
+    r = await run("off", {}, { ok: true, status: 200, data: { engine: "weird" } });
     assert.equal(r.ctx.activeRagEngine, null, "an unrecognised 200 body is not a success");
     assert.equal(r.status.at(-1)[1], "is-err");
   })();
 });
 
 test("RAG GET reads the daemon's external_url field", () => {
-  assert.match(modular, /"external_url": config\.external_url,\s*"updated_at_ms"/);
-  assert.match(between("  async function fetchRagEngine()", "  async function applyRagEngine("), /res\.data\.external_url/);
+  assert.match(modular, /"external_url": config\.external_url,/);
+  assert.match(between("  function hydrateRagEngineFields(", "  async function applyRagEngine("), /data\.external_url/);
 });
 
 // ───────────── Gap #9: no web action targets an unmatched daemon route ─────────────
@@ -778,7 +794,7 @@ function coreHarness(fetchImpl) {
   const input = { value: "" };
   const state = { coreConfig: { mode: "bundled", endpoint: "", verified: false } };
   const ctx = {
-    state, fetch: fetchImpl, AbortSignal, JSON, String, RegExp, Object, document: {}, showToast: (m) => toasts.push(m),
+    state, fetch: fetchImpl, AbortSignal, URL, location: new URL("http://127.0.0.1:7842"), document: {}, showToast: (m) => toasts.push(m),
     savePass3State() {}, saveLivePrefs() {}, renderCoreConnect() {}, renderCoreConnect_preserve: null,
     $: (id) => (id === "coreCustomStatus" ? statusEl : (id === "customCoreEndpoint" ? input : null)),
     ENCRYPTION_META: {}
@@ -790,39 +806,40 @@ function coreHarness(fetchImpl) {
   return { verify, state, toasts, statusEl, input };
 }
 
-test("custom core: syntactically valid http endpoint is NOT verified until /healthz confirms", async () => {
+test("custom core: syntactically valid http endpoint is NOT verified until /v1/health confirms", async () => {
   const calls = [];
-  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, engine: "fw-daemon" }); });
+  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, service: "fw-daemon" }); });
   h.input.value = "http://127.0.0.1:7842/";
   await h.verify("customCoreEndpoint");
-  assert.deepEqual(calls, ["http://127.0.0.1:7842/healthz"]);
+  assert.deepEqual(calls, ["http://127.0.0.1:7842/v1/health"]);
   assert.equal(h.state.coreConfig.verified, true);
   assert.equal(h.state.coreConfig.note, "");
-  assert.match(h.toasts.at(-1), /^Connected to http:\/\/127\.0\.0\.1:7842\/$/);
+  assert.equal(h.toasts.at(-1), "Verified http://127.0.0.1:7842/. This page still uses its own daemon.");
 });
 
-test("custom core: ws endpoints probe the matching http(s) /healthz", async () => {
+test("custom core: ws endpoints probe the matching http(s) /v1/health", async () => {
   const calls = [];
-  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, engine: "fw" }); });
+  const h = coreHarness(async (url) => { calls.push(url); return jsonRes(200, { ok: true, service: "fw-daemon" }); });
   h.input.value = "wss://core.example.com:9000";
   await h.verify("customCoreEndpoint");
-  assert.deepEqual(calls, ["https://core.example.com:9000/healthz"]);
+  assert.deepEqual(calls, ["https://core.example.com:9000/v1/health"]);
 });
 
 test("custom core: unreachable, HTTP error, wrong body and CORS block all stay unverified with a reason", async () => {
   for (const [impl, reason] of [
     [async () => { throw new TypeError("Failed to fetch"); }, /unreachable or blocked/],
     [async () => jsonRes(503, { error: "x" }), /HTTP 503/],
-    [async () => jsonRes(200, { ok: true }), /unexpected \/healthz response/],
-    [async () => jsonRes(200, { ok: false, engine: "x" }), /unexpected \/healthz response/],
-    [async () => jsonRes(200, "not-an-object"), /unexpected \/healthz response/]
+    [async () => jsonRes(200, { ok: true }), /unexpected health response/],
+    [async () => jsonRes(200, { ok: true, service: "other" }), /unexpected health response/],
+    [async () => jsonRes(200, { ok: false, service: "fw-daemon" }), /unexpected health response/],
+    [async () => jsonRes(200, "not-an-object"), /unexpected health response/]
   ]) {
     const h = coreHarness(impl);
-    h.input.value = "http://unreachable.test:7842";
+    h.input.value = "http://127.0.0.1:7842";
     await h.verify("customCoreEndpoint");
     assert.equal(h.state.coreConfig.verified, false);
     assert.match(h.state.coreConfig.note, reason);
-    assert.doesNotMatch(h.toasts.at(-1), /^Connected|demo/i);
+    assert.doesNotMatch(h.toasts.at(-1), /^Verified|^Connected|demo/i);
   }
 });
 
@@ -849,7 +866,7 @@ test("custom core: binary paths and unix sockets are checked by the daemon, neve
   bin.input.value = "/usr/local/bin/fw-core";
   await bin.verify("customCoreEndpoint");
   assert.match(bin.state.coreConfig.note, /not launched/);
-  assert.equal(bin.toasts.at(-1), "Daemon verified /usr/local/bin/fw-core");
+  assert.equal(bin.toasts.at(-1), "Verified /usr/local/bin/fw-core. This page still uses its own daemon.");
   for (const fail of [async () => { throw new Error("offline"); }, async () => jsonRes(400, { error: { code: "invalid_endpoint" } }),
     async () => jsonRes(200, { ok: true, checks: [] })]) {
     const h = coreHarness(fail);
@@ -939,15 +956,17 @@ test("license tag reflects daemon status or an explicit unknown, never a static 
     assert.deepEqual([h.els.settingsLicenseTag.textContent, h.els.settingsLicenseTag.className], ["License status unknown", "tag amber"]);
   }
   assert.match(httpRs, /"\/v1\/license" => Some\(Resource::License\)/);
-  assert.match(httpRs, /LICENSE_IMPORT_PATH: &str = "\/v1\/license\/import"/);
+  assert.match(httpRs, /LICENSE_IMPORT_PATH/);
+  assert.match(fs.readFileSync("rust/crates/fw-http-proto/src/lib.rs", "utf8"),
+    /LICENSE_IMPORT_PATH: &str = "\/v1\/license\/import"/);
   assert.doesNotMatch(html, /FW4-HONOR-9274-UNLOCK|clean\.length < 4/);
   await flush();
 });
 
-test("custom core: a stale /healthz success cannot mark a newer endpoint verified", async () => {
+test("custom core: a stale /v1/health success cannot mark a newer endpoint verified", async () => {
   let releaseA;
   const fetchImpl = async (url) => {
-    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, engine: "fw" }); }
+    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, service: "fw-daemon" }); }
     return jsonRes(503, { error: "x" });
   };
   const h = coreHarness(fetchImpl);

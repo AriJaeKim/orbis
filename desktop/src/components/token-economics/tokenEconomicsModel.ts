@@ -488,8 +488,9 @@ function processedOf(t: TokenCounts): number | null {
   return sumAll([t.input, t.cacheRead, t.cacheWrite, t.output]);
 }
 
+/** Cached share of all input, cache writes included; the daemon and turn meter use the same ratio. */
 function hitPctOf(t: TokenCounts): number | null {
-  const denom = sumAll([t.input, t.cacheRead]);
+  const denom = sumAll([t.input, t.cacheRead, t.cacheWrite]);
   if (denom === null || denom === 0 || !isNum(t.cacheRead)) return null;
   return (t.cacheRead / denom) * 100;
 }
@@ -1092,7 +1093,7 @@ function breakdownFromPricedSegments(
 ): BreakdownRow[] {
   const acc = new Map<
     string,
-    { name: string; provider: ProviderKey | null; tokens: number; input: number; cacheRead: number; hasHit: boolean; cost: number; hasCost: boolean }
+    { name: string; provider: ProviderKey | null; tokens: number; input: number; cacheRead: number; cacheWrite: number; hasHit: boolean; cost: number; hasCost: boolean }
   >();
   for (const s of segments) {
     const prov = safeProvider(s.provider);
@@ -1100,13 +1101,14 @@ function breakdownFromPricedSegments(
     const name = groupBy === "provider" ? (prov ? PROVIDER_LABELS[prov] : s.provider) : s.model;
     let row = acc.get(key);
     if (row === undefined) {
-      row = { name, provider: prov, tokens: 0, input: 0, cacheRead: 0, hasHit: true, cost: 0, hasCost: false };
+      row = { name, provider: prov, tokens: 0, input: 0, cacheRead: 0, cacheWrite: 0, hasHit: true, cost: 0, hasCost: false };
       acc.set(key, row);
     }
     row.tokens += s.observed_tokens;
-    if (s.tokens.input !== null && s.tokens.cacheRead !== null) {
+    if (s.tokens.input !== null && s.tokens.cacheRead !== null && s.tokens.cacheWrite !== null) {
       row.input += s.tokens.input;
       row.cacheRead += s.tokens.cacheRead;
+      row.cacheWrite += s.tokens.cacheWrite;
     } else {
       row.hasHit = false;
     }
@@ -1118,7 +1120,7 @@ function breakdownFromPricedSegments(
   return [...acc.values()]
     .map((r) => {
       const share = sharePct(r.tokens, totalProcessed);
-      const hitDenom = r.input + r.cacheRead;
+      const hitDenom = r.input + r.cacheRead + r.cacheWrite;
       return {
         name: r.name,
         provider: r.provider,
@@ -1162,7 +1164,10 @@ function computeVersionedMetrics(
     netCacheSavingsUsd: summary.net_cache_savings_usd,
     cacheMultiplier: multiplier,
     cachedInputTokens: t.cacheRead,
-    cacheHitPct: summary.missing_counts_by_type.input || summary.missing_counts_by_type.cacheRead ? null : hitPctOf(t),
+    cacheHitPct:
+      summary.missing_counts_by_type.input || summary.missing_counts_by_type.cacheRead || summary.missing_counts_by_type.cacheWrite
+        ? null
+        : hitPctOf(t),
     uncachedAndOutputTokens: sumAll([t.input, t.output]),
     cacheWriteTokens: t.cacheWrite,
     reasoningTokens: t.reasoning,

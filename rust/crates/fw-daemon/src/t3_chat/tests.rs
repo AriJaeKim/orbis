@@ -147,6 +147,8 @@ INSERT INTO orchestration_v2_projection_subagents VALUES('agent','mcp:launch:1',
                        assert!(options.recheck.unwrap()(false));
                        let result = deliver_with(verb, thread, input, options, |_| {
                            db.execute("UPDATE orchestration_v2_projection_runs SET status='waiting'", []).unwrap();
+                           // T3 holds a queued message until the waiting turn ends.
+                           assert!(options.recheck.unwrap()(false));
                            Err(DeliveryError::Runtime)
                        }, || Ok(()), |(), _| panic!("queued text must not answer the question"));
                        assert_eq!(result, Err(DeliveryError::NotSendable));

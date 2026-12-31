@@ -84,6 +84,9 @@ fn validate_max_streams(streams: u64) -> bool {
     (1..=MAX_PARALLEL_STREAMS).contains(&streams)
 }
 
+/// Above this, less than half of the 5h window is usable.
+pub const RESERVE_5H_WARN_PCT: f64 = 50.0;
+
 /// Per-provider live burn, always-active, step-down, and CU-cap settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +114,8 @@ impl ProviderToggleSettings {
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_runtime_cu_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_runtimes: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -118,6 +123,8 @@ pub struct ProviderPacingSettings {
     pub reserve_5h_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_cap_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_deadline_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +136,17 @@ pub struct ProviderPacingSettings {
 }
 
 impl ProviderPacingSettings {
+    /// A reserve this large is valid but usually a "percent used" typed into a "keep free" field.
+    #[must_use]
+    pub fn reserve_5h_warning(&self) -> Option<String> {
+        self.reserve_5h_pct.filter(|&pct| pct > RESERVE_5H_WARN_PCT).map(|pct| {
+            format!(
+                "reserve_5h_pct {pct} keeps {pct}% of the 5h window free: workers stop at {}% used",
+                100.0 - pct
+            )
+        })
+    }
+
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
         if self.max_streams.is_some_and(|n| !validate_max_streams(n)) {
@@ -139,6 +157,12 @@ impl ProviderPacingSettings {
 
     // Older clients could persist larger caps. Keep them effective until explicitly edited.
     pub(super) fn validate_saved(&self) -> Result<(), ToggleError> {
+        if self
+            .per_runtime_cu_cap
+            .is_some_and(|n| !validate_daily_cu_cap(n))
+        {
+            return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
+        }
         if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
             return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
         }
@@ -212,6 +236,12 @@ impl ProviderTogglePatch {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderPacingPatch {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_runtime_cu_cap: Option<Option<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_runtimes: Option<u8>,
     #[serde(
@@ -232,6 +262,8 @@ pub struct ProviderPacingPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub hard_cap_pct: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub burn_deadline_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(
         default,
         deserialize_with = "deserialize_double_option",
@@ -257,6 +289,13 @@ pub struct ProviderPacingPatch {
 impl ProviderPacingPatch {
     /// Validate supplied pacing settings.
     pub fn validate(&self) -> Result<(), ToggleError> {
+        if self
+            .per_runtime_cu_cap
+            .flatten()
+            .is_some_and(|n| !validate_daily_cu_cap(n))
+        {
+            return Err(ToggleError::InvalidInput("invalid_per_runtime_cu_cap"));
+        }
         if self.max_concurrent_runtimes.is_some_and(|n| !(1..=5).contains(&n)) {
             return Err(ToggleError::InvalidInput("invalid_max_concurrent_runtimes"));
         }

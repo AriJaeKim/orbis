@@ -1,0 +1,214 @@
+{
+  "capabilities": {
+    "Build hygiene": [
+      "hygiene"
+    ],
+    "Connectors": [
+      "connectors"
+    ],
+    "Diagnostics & health": [
+      "diagnostics",
+      "doctor",
+      "health",
+      "ready",
+      "status",
+      "telemetry"
+    ],
+    "Import & export": [
+      "import",
+      "export"
+    ],
+    "Runtime switches & capabilities": [
+      "toggles",
+      "capabilities"
+    ],
+    "Standalone cutover": [
+      "standalone",
+      "cutover"
+    ],
+    "Updater & rollback": [
+      "updater"
+    ]
+  },
+  "domain": "platform-lifecycle-ops",
+  "entries": [
+    {
+      "id": "build-hygiene",
+      "status": "Live & Wired",
+      "summary": "**Build hygiene** · {status}. [Preview and enable cleanup](WORKTREE_HYGIENE.md) for merged agent checkouts and idle Cargo targets. The daemon checks disk pressure and accepts authenticated post-build sweeps from the optional PostToolUse hook.",
+      "title": "Build hygiene",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "crate::build_hygiene::Worker::start(dir, activity, crate::runtime::HYGIENE_SIGNALS)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "crate::build_hygiene::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/build_hygiene.rs",
+          "build_hygiene::sweep("
+        ],
+        [
+          "rust/crates/fw-hooks/src/main.rs",
+          "fw_hooks::post_build_hygiene::run("
+        ],
+        [
+          "rust/crates/fw-hooks/src/post_build_hygiene.rs",
+          "fw_contract::HYGIENE_RUN"
+        ]
+      ]
+    },
+    {
+      "id": "restart-when-idle",
+      "status": "Live & Wired",
+      "summary": "**Restart when idle** · {status}. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.",
+      "title": "Restart when idle",
+      "wiring_checks": [
+        [
+          "web/index.html",
+          "/assets/restart_panel.js"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartWhenIdle"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartCancel"
+        ],
+        [
+          "web/assets/restart_panel.js",
+          "postUpdaterRestartForce"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "updater_restart_routes::"
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "restart.poll("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "shutdown::finish("
+        ],
+        [
+          "rust/crates/fw-daemon/src/main.rs",
+          "--restart-when-idle"
+        ]
+      ]
+    },
+    {
+      "id": "windows-install-rollback",
+      "status": "Live & Wired",
+      "summary": "**Windows install rollback** · {status}. [install.ps1](../install.ps1) checks the archive for all required binaries before replacing files. If a copy fails, it attempts to restore backups and remove new files in reverse order. It reports rollback failures and stops the install.",
+      "title": "Windows install rollback",
+      "wiring_checks": [
+        [
+          "install.ps1",
+          "Release archive is missing required binary"
+        ],
+        [
+          "install.ps1",
+          "$changes.Push("
+        ],
+        [
+          "install.ps1",
+          "Move-Item -LiteralPath $change.Backup"
+        ],
+        [
+          "install.ps1",
+          "Remove-Item -LiteralPath $change.Path"
+        ]
+      ]
+    },
+    {
+      "id": "posix-install-rollback",
+      "status": "Live & Wired",
+      "summary": "**POSIX install rollback** · {status}. On macOS and Linux, [install.sh](../install.sh) stages the release under an exclusive install lock and checks the installed CLI version before committing. On failure it restores previous files and removes new files. If a backup is unavailable, it leaves the affected destination in place and reports the recovery path.",
+      "title": "POSIX install rollback",
+      "wiring_checks": [
+        [
+          "install.sh",
+          "mkdir \"$LOCK_DIR\""
+        ],
+        [
+          "install.sh",
+          "cp -pRP \"$dest\" \"$STAGE_DIR/old/$name\""
+        ],
+        [
+          "install.sh",
+          "mv -f \"$backup\" \"$INSTALL_DIR/$name\""
+        ],
+        [
+          "install.sh",
+          "installed fleet-watch --version returned invalid output"
+        ],
+        [
+          "install.sh",
+          "trap 'cleanup \"$?\"' EXIT"
+        ]
+      ]
+    },
+    {
+      "id": "live-install-doctor",
+      "status": "Live & Wired",
+      "summary": "**Installation diagnostics** · {status}. [rust_live_doctor.py](../tools/rust_live_doctor.py) masks home paths in JSON unless you pass `--show-local-paths`. The optional `--probe-daemon` check reads the loopback readiness endpoint with one deadline and rejects truncated responses. The separate [cutover smoke test](../tools/rust_live_cutover_smoke.py) requires nonempty `UserPromptSubmit` context from its synthetic usage fixture.",
+      "title": "Installation diagnostics",
+      "wiring_checks": [
+        [
+          "tools/rust_live_doctor.py",
+          "homes = None if show_local_paths else home_pattern(home)"
+        ],
+        [
+          "tools/rust_live_doctor.py",
+          "check_daemon_probe(probe_daemon_url"
+        ],
+        [
+          "tools/doctor_probe.py",
+          "_DeadlineHandler(deadline)"
+        ],
+        [
+          "tools/doctor_probe.py",
+          "raise http.client.IncompleteRead"
+        ],
+        [
+          "tools/rust_live_cutover_smoke.py",
+          "if not _has_prompt_context(out)"
+        ]
+      ]
+    },
+    {
+      "id": "release-patch-bases",
+      "status": "Live & Wired",
+      "summary": "**Release patch verification** · {status}. [Release builds](../tools/release.py) verify the previous manifest before reusing its history. [build_patch](../tools/release_archives.py) refuses a base archive if its signed identity is missing or the archive does not match.",
+      "title": "Release patch verification",
+      "wiring_checks": [
+        [
+          "tools/release.py",
+          "load_old_manifest(out, pkg_pub, profile)"
+        ],
+        [
+          "tools/release.py",
+          "build_patch(out, stage, prev"
+        ],
+        [
+          "tools/release_archives.py",
+          "UU.verify_manifest(m, pub)"
+        ],
+        [
+          "tools/release_archives.py",
+          "patch base does not match the signed manifest"
+        ]
+      ]
+    }
+  ],
+  "order": 20,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "updater"
+  ]
+}

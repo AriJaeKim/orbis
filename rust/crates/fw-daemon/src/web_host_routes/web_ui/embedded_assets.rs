@@ -174,6 +174,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/runtime_approvals.js"),
     ),
     (
+        "t3_approval_cards.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_approval_cards.js"),
+    ),
+    (
         "onboarding_cards.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/onboarding_cards.js"),
@@ -222,6 +227,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "event_stream_cursor.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/event_stream_cursor.js"),
+    ),
+    (
+        "multitab_sse_mux.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/multitab_sse_mux.js"),
     ),
     (
         "delegate_events.js",
@@ -368,14 +378,22 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/schedule-compute.js"),
     ),
+    ("media_lightbox.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/media_lightbox.js")),
+    ("media_players.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/media_players.js")),
+    ("html_preview_card.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/html_preview_card.js")),
+    ("artifact_cards.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/artifact_cards.js")),
+    ("styles/rich_media_cards.css", WEB_UI_CONTENT_TYPE_CSS,
+     include_bytes!("../../../../../../web/assets/styles/rich_media_cards.css")),
     (
         "thread_documents.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_documents.js"),
     ),
-    (
-        "thread_media.js",
-        WEB_UI_CONTENT_TYPE_JS,
+    ("thread_media.js", WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_media.js"),
     ),
     (
@@ -684,9 +702,19 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/peer_nodes.js"),
     ),
     (
+        "peer_security.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_security.js"),
+    ),
+    (
         "project_pools.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/project_pools.js"),
+    ),
+    (
+        "styles/material3-expressive.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/material3-expressive.css"),
     ),
     (
         "ui_theme_sync.js",
@@ -704,6 +732,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/thread_main_model.js"),
     ),
     (
+        "thread_context_actions.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_context_actions.js"),
+    ),
+    (
         "context_lifecycle_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/context_lifecycle_panel.js"),
@@ -717,6 +750,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "estop_banner.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/estop_banner.js"),
+    ),
+    (
+        "trace_inspector.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/trace_inspector.js"),
     ),
 ];
 
@@ -733,39 +771,29 @@ mod tests {
 
     #[test]
     fn embedded_assets_include_rich_text_markdown_js() {
+        assert_script("rich_text_markdown.js");
+    }
+
+    fn assert_script(asset: &str) {
         let entry = EMBEDDED_WEB_UI_ASSETS
             .iter()
-            .find(|(path, _, _)| *path == "rich_text_markdown.js")
-            .expect("rich_text_markdown.js must be registered in EMBEDDED_WEB_UI_ASSETS");
+            .find(|(path, _, _)| *path == asset)
+            .unwrap_or_else(|| panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS"));
         assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
         assert!(!entry.2.is_empty());
     }
 
     #[test]
     fn embedded_assets_include_standalone_panel_scripts() {
-        for asset in ["peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
-            let entry = EMBEDDED_WEB_UI_ASSETS
-                .iter()
-                .find(|(path, _, _)| *path == asset)
-                .unwrap_or_else(|| {
-                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
-                });
-            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
-            assert!(!entry.2.is_empty());
+        for asset in ["peer_security.js", "peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
+            assert_script(asset);
         }
     }
 
     #[test]
     fn embedded_assets_include_lifecycle_and_mailbox_panels() {
-        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js"] {
-            let entry = EMBEDDED_WEB_UI_ASSETS
-                .iter()
-                .find(|(path, _, _)| *path == asset)
-                .unwrap_or_else(|| {
-                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
-                });
-            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
-            assert!(!entry.2.is_empty());
+        for asset in ["thread_context_actions.js", "context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
+            assert_script(asset);
         }
     }
 }

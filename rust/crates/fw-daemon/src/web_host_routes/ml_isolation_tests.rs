@@ -62,7 +62,7 @@ fn ml_isolation_auto_prompt_models_paths_and_vision_retries() {
             ["codex", "antigravity"]
         );
         assert_eq!(calls[0].1.as_deref(), Some("gpt-6.3-astra"));
-        assert_eq!(calls[1].1.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(calls[1].1.as_deref(), Some("gemini-helium"));
     }
     let _ = fs::remove_dir_all(uploads);
 }
@@ -435,7 +435,7 @@ fn ml_isolation_inline_auto_promotes_retained_pin_before_recording() {
         .with_prompt_executor(exec.clone());
     let snap = Snapshot {
         status: &quota_status_with_meters(60., 60., 5., 5., 40., 40., json!({})),
-        providers: &json!({"codex":{"enabled":true},"antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
+        providers: &json!({"codex":{"enabled":true},"claude":{"enabled":false},"antigravity":{"enabled":false},"bonsai":{"enabled":false}}),
     };
     let body = json!({"prompt":"Continue","thread_id":id,"provider":"auto",
         "record_in_thread":true,"model":"gpt-6.2-sol"});

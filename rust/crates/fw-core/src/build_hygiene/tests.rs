@@ -1,0 +1,515 @@
+use super::*;
+
+struct Fixture {
+    root: PathBuf,
+    cfg: Config,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root =
+            std::env::temp_dir().join(format!("orbis-hygiene-{:016x}", getrandom::u64().unwrap()));
+        let pool = root.join("pool");
+        fs::create_dir_all(&pool).unwrap();
+        Self {
+            root,
+            cfg: Config {
+                enabled: true,
+                roots: vec![pool],
+                worktree_min_age_minutes: 0,
+                target_min_age_minutes: 0,
+                low_disk_target_min_age_minutes: 0,
+                ..Default::default()
+            },
+        }
+    }
+    fn target(&self) -> PathBuf {
+        let path = self.cfg.roots[0].join("project/rust/target");
+        fs::create_dir_all(path.join("debug")).unwrap();
+        let project = self.cfg.roots[0].join("project");
+        run(&project, &["init", "-b", "main"]);
+        fs::write(project.join(".gitignore"), "/rust/target/\n").unwrap();
+        fs::write(path.with_file_name("Cargo.toml"), "").unwrap();
+        fs::write(path.join("debug/.cargo-lock"), "").unwrap();
+        fs::write(path.join("debug/output"), "artifact").unwrap();
+        path
+    }
+    fn checkout(&self) -> PathBuf {
+        let repo = self.root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("source"), "original").unwrap();
+        run(&repo, &["add", "source"]);
+        run(&repo, &["commit", "-m", "base"]);
+        run(&repo, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+        let path = self.cfg.roots[0].join("topic");
+        run(
+            &repo,
+            &["worktree", "add", "-b", "topic", path.to_str().unwrap()],
+        );
+        path
+    }
+    fn sweep(&self, scope: Scope, dry: bool) -> BuildHygieneReport {
+        sweep(
+            &self.cfg,
+            scope,
+            dry,
+            |_| Some(100 * GIB),
+            || false,
+            |_| Some(()),
+        )
+        .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run(dir: &Path, args: &[&str]) {
+    let result = command("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn dirty_pending_protected_and_unmerged_worktrees_survive() {
+    let f = Fixture::new();
+    let p = f.checkout();
+    fs::write(p.join("source"), "change").unwrap();
+    let check = |why: &str| {
+        let report = f.sweep(Scope::Worktrees, false);
+        assert!(
+            p.exists() && report.skipped[0].reason.contains(why),
+            "{report:?}"
+        );
+    };
+    check("dirty");
+    run(&p, &["restore", "source"]);
+    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ").unwrap();
+    for marker in [
+        "index.lock",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "MERGE_HEAD",
+    ] {
+        let file = admin.join(marker);
+        fs::write(&file, "").unwrap();
+        check("pending");
+        fs::remove_file(file).unwrap();
+    }
+    run(&p, &["switch", "-c", "staging"]);
+    check("protected");
+    run(&p, &["switch", "topic"]);
+    run(&p, &["commit", "--allow-empty", "-m", "unpublished"]);
+    check("unmerged");
+}
+
+#[test]
+fn age_then_preview_then_unregister_clean_checkout() {
+    let mut f = Fixture::new();
+    let p = f.checkout();
+    f.cfg.worktree_min_age_minutes = 60;
+    assert!(
+        f.sweep(Scope::Worktrees, false)
+            .removed_worktrees
+            .is_empty()
+    );
+    f.cfg.worktree_min_age_minutes = 0;
+    let preview = f.sweep(Scope::Worktrees, true);
+    assert_eq!(preview.candidates, std::slice::from_ref(&p), "{preview:?}");
+    assert!(p.exists() && preview.removed_worktrees.is_empty());
+    let applied = f.sweep(Scope::Worktrees, false);
+    assert_eq!(
+        applied.removed_worktrees,
+        std::slice::from_ref(&p),
+        "{applied:?}"
+    );
+    assert!(!p.exists());
+}
+
+#[test]
+fn active_lock_blocks_pressure_then_preview_and_apply() {
+    let mut f = Fixture::new();
+    let path = f.target();
+    let lock = rust_targets::claim(&path.join("debug/.cargo-lock")).unwrap();
+    let r = f.sweep(Scope::Targets, false);
+    assert!(r.skipped[0].reason.contains("Cargo lock"), "{r:?}");
+    drop(lock);
+    f.cfg.target_min_age_minutes = 30;
+    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
+    let pressure = |dry| {
+        sweep(
+            &f.cfg,
+            Scope::Targets,
+            dry,
+            |_| Some(GIB),
+            || false,
+            |_| Some(()),
+        )
+        .unwrap()
+    };
+    assert_eq!(pressure(true).candidates, std::slice::from_ref(&path));
+    assert!(path.exists());
+    let r = pressure(false);
+    assert_eq!(r.removed_targets, std::slice::from_ref(&path), "{r:?}");
+    assert_eq!(r.reclaimed_bytes, 8);
+    assert!(!path.exists());
+}
+
+#[test]
+fn reject_prohibited_and_overlapping_roots() {
+    let mut f = Fixture::new();
+    f.cfg = Config {
+        roots: f.cfg.roots.clone(),
+        ..Default::default()
+    };
+    assert!(f.cfg.validate().is_ok());
+    for name in [
+        "Ariex",
+        "HEAVYPLAYTOYS",
+        "asdf",
+        "Other",
+        "Documents",
+        "nested",
+    ] {
+        let path = f.cfg.roots[0].join(name);
+        fs::create_dir(&path).unwrap();
+        if name != "nested" {
+            assert!(checked(&path).is_err());
+        }
+        f.cfg.roots.push(path);
+        assert!(f.cfg.validate().is_err());
+        f.cfg.roots.pop();
+    }
+}
+
+#[test]
+fn redirect_inside_target_and_in_ancestor_never_followed() {
+    let f = Fixture::new();
+    let target = f.target();
+    let external = f.root.join("outside");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("keep"), "safe").unwrap();
+    let link = target.join("junction");
+    #[cfg(windows)]
+    assert!(
+        command("cmd")
+            .current_dir(&target)
+            .args(["/D", "/C", "mklink", "/J", "junction"])
+            .arg(&external)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, &link).unwrap();
+    assert!(checked(&link.join("keep")).is_err());
+    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
+    assert!(target.exists() && external.join("keep").exists());
+}
+
+fn command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = crate::child_env::command(exe, crate::child_env::Child::Tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
+#[test]
+fn age_limits_reject_single_digit_minutes() {
+    for key in [
+        "worktree_min_age_minutes",
+        "target_min_age_minutes",
+        "low_disk_target_min_age_minutes",
+    ] {
+        let cfg: Config = serde_json::from_value(serde_json::json!({(key):9})).unwrap();
+        assert!(cfg.validate().is_err());
+    }
+    assert!(Config::default().validate().is_ok());
+}
+
+#[test]
+fn missing_owner_nested_and_tracked_outputs_survive() {
+    let f = Fixture::new();
+    let target = f.target();
+    let project = f.cfg.roots[0].join("project");
+    run(&project, &["add", "-f", "rust/target/debug/output"]);
+    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
+    fs::rename(project.join(".git"), project.join("metadata")).unwrap();
+    assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
+    fs::rename(project.join("metadata"), project.join(".git")).unwrap();
+    run(&project, &["rm", "--cached", "rust/target/debug/output"]);
+    run(&project.join("rust"), &["init"]);
+    let r = f.sweep(Scope::Targets, false);
+    assert!(
+        target.exists() && r.skipped[0].reason.contains("nested"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn retry_interrupted_target_with_cargo_markers() {
+    let f = Fixture::new();
+    let target = f.target();
+    let abandoned = sibling(&target, "retiring").unwrap();
+    fs::rename(&target, &abandoned).unwrap();
+    let unrelated = target.with_file_name(".orbis-retiring-1234");
+    fs::create_dir(&unrelated).unwrap();
+    let preview = f.sweep(Scope::Targets, true);
+    assert_eq!(
+        preview.candidates,
+        std::slice::from_ref(&abandoned),
+        "{preview:?}"
+    );
+    let result = f.sweep(Scope::Targets, false);
+    assert_eq!(
+        result.removed_targets,
+        std::slice::from_ref(&abandoned),
+        "{result:?}"
+    );
+    assert!(unrelated.exists() && !abandoned.exists());
+}
+
+#[test]
+fn retirement_name_without_cargo_markers_never_authorizes_cleanup() {
+    let f = Fixture::new();
+    let target = f.target();
+    let unrelated = sibling(&target, "retiring").unwrap();
+    fs::rename(target, &unrelated).unwrap();
+    fs::remove_file(unrelated.join("debug/.cargo-lock")).unwrap();
+    for dry_run in [true, false] {
+        let report = f.sweep(Scope::Targets, dry_run);
+        assert!(report.candidates.is_empty() && report.removed_targets.is_empty());
+        assert_eq!(report.skipped[0].path, unrelated);
+        assert_eq!(report.skipped[0].reason, "unrecognized Cargo output");
+        assert_eq!(
+            fs::read(unrelated.join("debug/output")).unwrap(),
+            b"artifact"
+        );
+    }
+}
+
+#[test]
+fn estop_after_rename_restores_target() {
+    let f = Fixture::new();
+    let target = f.target();
+    let result = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| None,
+        || !target.exists(),
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(
+        target.join("debug/output").exists() && result.skipped[0].reason.contains("stopped"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn reservation_and_late_changes_protect_checkout() {
+    let f = Fixture::new();
+    let checkout = f.checkout();
+    let report = sweep(
+        &f.cfg,
+        Scope::Worktrees,
+        false,
+        |_| None,
+        || false,
+        |_| None::<()>,
+    )
+    .unwrap();
+    assert!(checkout.exists() && report.skipped[0].reason.contains("reserved"));
+    let calls = std::cell::Cell::new(0);
+    let report = sweep(
+        &f.cfg,
+        Scope::Worktrees,
+        false,
+        |_| None,
+        || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::write(checkout.join("new-file"), "late").unwrap();
+            }
+            false
+        },
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(
+        checkout.join("new-file").exists() && report.skipped[0].reason.contains("dirty"),
+        "{report:?}"
+    );
+}
+
+#[cfg(windows)]
+fn while_running(exe: &Path, cwd: &Path, check: impl FnOnce()) {
+    let mut child = command(exe)
+        .current_dir(cwd)
+        .args(["/D", "/Q", "/C", "set /p waiting="])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    check();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn process_cwd_preserves_every_checkout_file() {
+    let f = Fixture::new();
+    let p = f.checkout();
+    while_running(Path::new("cmd.exe"), &p, || {
+        let r = f.sweep(Scope::Worktrees, false);
+        assert_eq!(r.skipped.len(), 1, "{r:?}");
+        assert!(
+            r.partially_removed.is_empty() && p.join(".git").exists() && p.join("source").exists()
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn running_image_prevents_retirement() {
+    let f = Fixture::new();
+    let target = f.target();
+    let exe = target.join("debug/busy.EXE");
+    fs::copy(std::env::var_os("ComSpec").unwrap(), &exe).unwrap();
+    while_running(&exe, &f.root, || {
+        let report = f.sweep(Scope::Targets, false);
+        assert!(
+            exe.exists() && report.skipped[0].reason.contains("executable"),
+            "{report:?}"
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_removal_is_partial_and_retried_after_release() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let f = Fixture::new();
+    let target = f.target();
+    let abandoned = sibling(&target, "retiring").unwrap();
+    fs::rename(&target, &abandoned).unwrap();
+    let busy = fs::OpenOptions::new()
+        .read(true)
+        // Allow Cargo lock checks but prevent the marker itself being deleted.
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(abandoned.join("debug/.cargo-lock"))
+        .unwrap();
+    let report = f.sweep(Scope::Targets, false);
+    assert_eq!(report.partially_removed.len(), 1, "{report:?}");
+    assert_eq!(report.partially_removed[0].path, abandoned);
+    assert!(report.removed_targets.is_empty() && report.skipped.is_empty());
+    drop(busy);
+    let retry = f.sweep(Scope::Targets, false);
+    assert_eq!(retry.removed_targets, [abandoned], "{retry:?}");
+}
+
+#[test]
+fn fresh_branch_resets_idle_period_even_on_unchanged_files() {
+    let mut f = Fixture::new();
+    let p = f.checkout();
+    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    for path in [
+        p.join("source"),
+        p.join(".git"),
+        p.clone(),
+        admin.join("HEAD"),
+        admin.join("index"),
+        admin.join("logs/HEAD"),
+    ] {
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(path).unwrap().set_modified(old).unwrap();
+    }
+    f.cfg.worktree_min_age_minutes = 10;
+    let before = f.sweep(Scope::Worktrees, true);
+    assert_eq!(before.candidates, std::slice::from_ref(&p), "{before:?}");
+    run(&p, &["switch", "-c", "fresh"]);
+    let after = f.sweep(Scope::Worktrees, false);
+    assert!(
+        p.exists() && after.skipped[0].reason.contains("recent"),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn replacement_during_retirement_is_not_deleted() {
+    let f = Fixture::new();
+    let target = f.target();
+    fs::rename(
+        target.join("debug/.cargo-lock"),
+        target.join(".rustc_info.json"),
+    )
+    .unwrap();
+    let root = target.parent().unwrap();
+    let moved = root.join("moved");
+    let report = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| None,
+        || {
+            if !target.exists() && !moved.exists() {
+                let retired = fs::read_dir(root)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir())
+                    .unwrap();
+                fs::rename(&retired, &moved).unwrap();
+                fs::create_dir(&retired).unwrap();
+                fs::write(retired.join("keep"), "untouched").unwrap();
+            }
+            false
+        },
+        |_| Some(()),
+    )
+    .unwrap();
+    assert!(report.removed_targets.is_empty(), "{report:?}");
+    assert!(moved.join("debug/output").exists());
+    assert!(report.partially_removed[0].path.join("keep").exists());
+}

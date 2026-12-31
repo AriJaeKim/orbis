@@ -25,7 +25,8 @@ fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
 
     let explicit: CreateThreadBody = serde_json::from_value(json!({
         "title": "Local", "provider": "bonsai", "model": "bonsai-2.5-27b"
-    })).unwrap();
+    }))
+    .unwrap();
     assert_eq!(explicit.provider, "bonsai");
     assert_eq!(explicit.model, "bonsai-2.5-27b");
 }
@@ -74,7 +75,12 @@ impl CreateThreadBody {
             model: self.model,
             project_id: self.project_id,
         };
-        NewChat { thread, initial_message: self.initial_message, pending_title, effort: self.effort }
+        NewChat {
+            thread,
+            initial_message: self.initial_message,
+            pending_title,
+            effort: self.effort,
+        }
     }
 }
 
@@ -156,7 +162,9 @@ pub(crate) fn client_request_id<'de, D: serde::Deserializer<'de>>(
 pub(super) fn valid_client_request_id(id: &str) -> bool {
     const MAX_ID_BYTES: usize = 128;
     (1..=MAX_ID_BYTES).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 fn delegate_permission_mode<'de, D: serde::Deserializer<'de>>(
@@ -214,7 +222,11 @@ pub(super) struct CreateDelegateBody {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) author_provider: Option<crate::dispatch_eval::ProviderKind>,
-    #[serde(default, alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "reviewer_provider",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) reviewer_family: Option<crate::dispatch_eval::ProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) effort: Option<crate::dispatch_eval::EffortLevel>,
@@ -247,7 +259,11 @@ pub(super) struct CreateDelegateBody {
     #[serde(default)]
     pub(super) repo_path: Option<String>,
     /// Omitted requests use the supervised default, subject to the stored parent ceiling.
-    #[serde(default, deserialize_with = "delegate_permission_mode", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "delegate_permission_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(super) permission_mode: Option<crate::runner::PermissionMode>,
     #[serde(default)]
     pub(super) target_node: Option<String>,
@@ -305,28 +321,6 @@ pub(super) struct CreateWorktreeBody {
     pub(super) base_ref: Option<String>,
     #[serde(default)]
     pub(super) repo_path: Option<String>,
-}
-
-pub(super) fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
-    parse_json_body_with_limit(body, MAX_BODY_BYTES)
-}
-
-pub(crate) fn parse_json_body_with_limit<T: for<'de> Deserialize<'de>>(
-    body: &[u8],
-    max_bytes: usize,
-) -> Result<T, Response> {
-    if body.is_empty() {
-        return Err(error(400, "empty_body"));
-    }
-    if body.len() > max_bytes {
-        return Err(error(413, "payload_too_large"));
-    }
-    let limits = Limits {
-        max_bytes,
-        ..Limits::default()
-    };
-    let value = parse_strict(body, limits).map_err(|_| error(400, "invalid_json"))?;
-    serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))
 }
 
 pub(super) fn map_worktree_error(err: WorktreeError) -> Response {

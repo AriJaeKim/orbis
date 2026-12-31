@@ -111,11 +111,23 @@ pub fn identify(
     policy: &GateSettings,
     config: &Map<String, Value>,
 ) -> (Option<Destination>, &'static str) {
+    identify_tool(tool, hook.tool_kind(tool), args, hook, pools, policy, config)
+}
+
+fn identify_tool(
+    tool: &str,
+    kind: Option<&str>,
+    args: Option<&Value>,
+    hook: &HookSettings,
+    pools: &BTreeMap<String, PoolConfig>,
+    policy: &GateSettings,
+    config: &Map<String, Value>,
+) -> (Option<Destination>, &'static str) {
     let empty_map = Map::new();
     let args_map = args.and_then(Value::as_object).unwrap_or(&empty_map);
     let roster = tg::dispatch_roster(config, policy);
 
-    if let Some(kind) = hook.tool_kind(tool) {
+    if let Some(kind) = kind {
         if kind == "thread" {
             let tids: Vec<String> = args_map
                 .get("threadId")
@@ -282,17 +294,19 @@ pub fn decide(
     rows_override: Option<&[ProjectedWindow]>,
 ) -> Option<Value> {
     let obj = event.as_object()?;
-    let tool = obj.get("tool_name").and_then(Value::as_str)?;
+    let call = crate::event::ToolName::from_event(event)?;
+    let tool = call.name;
 
     let (config, errors) = load_config(skill);
     let (s, setting_errors) = tg::settings(&config);
     let hook = &s.hook;
-    if hook.tool_kind(tool).is_none() && !hook.has_shell_tool(tool) {
+    let kind = hook.kind_for(call);
+    if kind.is_none() && !hook.has_shell_tool(tool) {
         return None;
     }
 
     let (pools, pool_errors) = tg::load_pools(&config);
-    let (dest_opt, why) = identify(tool, obj.get("tool_input"), hook, &pools, &s, &config);
+    let (dest_opt, why) = identify_tool(tool, kind, obj.get("tool_input"), hook, &pools, &s, &config);
     let destination = dest_opt?;
 
     let any_unreadable = errors
@@ -314,7 +328,7 @@ pub fn decide(
         return None;
     }
 
-    let is_launch = matches!(hook.tool_kind(tool), Some("delegate" | "launch"));
+    let is_launch = matches!(kind, Some("delegate" | "launch"));
     let clock = match now {
         Some(t) if t.is_finite() => t,
         Some(_) => {
@@ -447,41 +461,43 @@ pub fn event_decision_with_limit(
         max_int_digits: Some(4300),
         reject_out_of_range_ints: false,
     };
-    let event = match parse_strict(&raw, limits) {
-        Ok(v) => v,
-        Err(JsonError::DepthExceeded) => return too_deep_input(skill),
-        Err(JsonError::TooLarge) => return oversized_input(skill, stdin_max),
-        Err(JsonError::Syntax) => {
-            if raw.len() == stdin_max && stream_has_more(&mut stream) {
-                return oversized_input(skill, stdin_max);
-            }
-            return None;
+    let error = match parse_strict(&raw, limits) {
+        Ok(event @ Value::Object(_)) => {
+            let wire = crate::event::Wire::detect(&event);
+            let output = match crate::event::normalize(event) {
+                Some(event) => decide(&event, skill, now, rows_override),
+                None => unverifiable_input(
+                    skill,
+                    "invalid event fields",
+                    "an ambiguous or malformed hook event",
+                ),
+            };
+            return output.map(|out| wire.reply(out));
         }
-        Err(JsonError::LoneSurrogate) => {
-            if raw.len() == stdin_max && stream_has_more(&mut stream) {
-                return oversized_input(skill, stdin_max);
-            }
-            return unverifiable_input(
-                skill,
-                "invalid JSON input",
-                "a hook event with invalid UTF-8 or ambiguous JSON",
-            );
-        }
-        Err(
-            JsonError::InvalidUtf8
-            | JsonError::DuplicateKey
-            | JsonError::NonFiniteNumber
-            | JsonError::IntegerTooLarge
-            | JsonError::NumberOutOfRange,
-        ) => {
-            return unverifiable_input(
-                skill,
-                "invalid JSON input",
-                "a hook event with invalid UTF-8 or ambiguous JSON",
-            );
-        }
+        Ok(_) => return None,
+        Err(error) => error,
     };
-    decide(&event, skill, now, rows_override)
+    let output = match error {
+        JsonError::DepthExceeded => too_deep_input(skill),
+        JsonError::TooLarge => oversized_input(skill, stdin_max),
+        JsonError::Syntax | JsonError::LoneSurrogate
+            if raw.len() == stdin_max && stream_has_more(&mut stream) =>
+        {
+            oversized_input(skill, stdin_max)
+        }
+        JsonError::Syntax => None,
+        JsonError::LoneSurrogate
+        | JsonError::InvalidUtf8
+        | JsonError::DuplicateKey
+        | JsonError::NonFiniteNumber
+        | JsonError::IntegerTooLarge
+        | JsonError::NumberOutOfRange => unverifiable_input(
+            skill,
+            "invalid JSON input",
+            "a hook event with invalid UTF-8 or ambiguous JSON",
+        ),
+    };
+    output.map(|out| crate::event::prefix(&raw).0.reply(out))
 }
 
 /// Run the hook over arbitrary readers/writers. Note: emits NO trailing newline on deny!
@@ -502,6 +518,66 @@ pub fn run(skill: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_pre_tool_use_checks_the_destination_and_rejects_ambiguous_keys() {
+        let dir = std::env::temp_dir().join(format!("fw-dispatch-agy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("daemon")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"dispatch_gate":{"enabled":true,"enforce":true,
+                "pools":{"worker":{"agents":["Worker 1"],"meters":["openai/weekly"]}}}}"#,
+        )
+        .unwrap();
+        let decide = |event: &Value| {
+            event_decision_with_limit(
+                event.to_string().as_bytes(),
+                &dir,
+                2048,
+                Some(1_700_000_000.0),
+                Some(&[]),
+            )
+        };
+        let event = serde_json::json!({
+            "hookEventName":"PreToolUse",
+            "toolName":"mcp__t3-code__delegate_task",
+            "toolInput":{"title":"Worker 1: run"}
+        });
+        let deny = decide(&event).expect("missing meter must deny a dispatch");
+        let output = &deny["hookSpecificOutput"];
+        assert_eq!(output["permissionDecision"], "deny");
+        assert!(output["permissionDecisionReason"].as_str().unwrap().contains("pool worker"));
+        for (key, value) in [
+            ("tool_name", serde_json::json!("unrelated")),
+            ("tool_input", serde_json::json!({})),
+            ("hook_event_name", serde_json::json!("Stop")),
+        ] {
+            let mut ambiguous = event.clone();
+            ambiguous[key] = value;
+            let denial = decide(&ambiguous).expect("ambiguous event must be unverifiable");
+            let output = &denial["hookSpecificOutput"];
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(output["permissionDecisionReason"].as_str().unwrap().contains("cannot verify"));
+        }
+        for call in [
+            serde_json::json!({"name":"call_mcp_tool","args":{"ServerName":"t3-code",
+                "ToolName":"delegate_task","Arguments":{"title":"Worker 1: run"}}}),
+            serde_json::json!({"name":"mcp_t3_code_direct_delegate_task",
+                "args":{"title":"Worker 1: run"}}),
+        ] {
+            let mut native = serde_json::json!({"hookEventName":"PreToolUse", "toolCall":call});
+            let denied = decide(&native).expect("missing destination meter");
+            assert_eq!(denied["decision"], "deny");
+            assert!(denied["reason"].as_str().unwrap().contains("pool worker"));
+            native["tool_input"] = serde_json::json!({});
+            let denied = decide(&native).expect("ambiguous native input");
+            assert_eq!(denied["decision"], "deny");
+            assert!(denied["reason"].as_str().unwrap().contains("cannot verify"));
+        }
+        assert_eq!(decide(&Value::Null), None);
+        assert_eq!(decide(&serde_json::json!([])), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unresolved_config_only_maps_not_found_to_missing() {

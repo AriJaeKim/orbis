@@ -133,28 +133,6 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Pro Routing Rules"
-      ],
-      "source": "web/assets/bundles/ux-w2/05-on-applied.js",
-      "route": "/v1/toggles",
-      "source_token": "dispatch keeps using the Auto Routing tiers until it supports Pro rules.",
-      "note": "Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "RAG Engine Type"
-      ],
-      "source": "rust/crates/fw-daemon/src/rag_backend_select.rs",
-      "route": "/v1/rag/engine",
-      "source_token": "RagEngineType::HybridBgeSmall",
-      "note": "fts5_keyword_only, tree_index, hybrid and off select live backends; hybrid_bge_small, binary_compact_1bit and external_http save to rag-engine.json but return unsupported on queries."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Quick Connect"
       ],
       "source": "web/assets/bundles/ux5/02-init-providers.js",
@@ -211,7 +189,7 @@
       ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
       "source_token": "Fallback chains, offload, queue depth and hourly limits are unsupported.",
-      "note": "Fallback chains, offload, queue depth and hourly limits are unsupported on the daemon, and saved Pro rules do not drive dispatch."
+      "note": "The desktop editor preserves existing Pro rules but cannot edit their fallback chains or offload targets, queue depth or hourly limits."
     },
     {
       "surface": "Desktop panels",
@@ -237,7 +215,7 @@
       "surface": "Settings groups",
       "status": "Built / Unwired",
       "items": [
-        "Default Text-Gen / Local Model"
+        "Saved Model Preference"
       ],
       "source": "web/assets/bundles/dashboard/05-default-providers-catalog.js",
       "source_token": "state.defaultModel = id;",
@@ -255,14 +233,14 @@
     },
     {
       "surface": "Settings groups",
-      "status": "Dead / Legacy",
+      "status": "Partially Wired / Drifted",
       "items": [
         "Provider & Compute Blocks",
         "Overview Compute & Provider Cards"
       ],
       "source": "web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js",
       "source_token": "simpleNote: category + \" source added via Customize FW\"",
-      "note": "Add-provider form creates localStorage-only static meter bars without calling /v1/providers/custom (handled by Universal Providers)."
+      "note": "Adding or removing a custom provider writes /v1/providers/custom. Its load and status are typed by hand, and row order and visibility stay in this browser."
     },
     {
       "surface": "Settings groups",
@@ -273,7 +251,7 @@
       ],
       "source": "web/assets/bundles/dashboard/08-render-pro-env-settings.js",
       "source_token": "state.coreConfig.verified = verified;",
-      "note": "Verifies endpoint or path and saves state.coreConfig to localStorage without switching the active API origin or daemon core."
+      "note": "Verifies an endpoint through /v1/health, or a path through the daemon, and labels it verified but not active. The page keeps using its own daemon."
     },
     {
       "surface": "Settings groups",
@@ -294,6 +272,51 @@
       "source": "web/assets/bundles/dashboard/46-target-btn.js",
       "source_token": "max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2",
       "note": "RAM/CPU/heavy-jobs, PQ TLS and Disk/Tailscale persist to the daemon, but compute fleet chips and openPrCap save to localStorage only and auto heavy-jobs coerces to 2."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "request_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner the daemon refuses the request at once with 503 owner_confirmation_unavailable."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/secrets"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner a new prompt is refused with 503 owner_confirmation_unavailable, and nobody can list, answer or cancel one."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/auth"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "POST /v1/auth/init needs OS owner confirmation, which is unavailable in this build. GET /v1/auth/status reports this as owner_confirmation_available, and the login card shows the terminal setup steps. The other auth routes work."
+    },
+    {
+      "surface": "Tauri commands",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "owner_list_approvals",
+        "owner_respond_approval",
+        "owner_check_approval",
+        "owner_list_secrets",
+        "owner_submit_secret",
+        "owner_cancel_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build, so no desktop session can pass the owner gate and these commands are refused."
     }
   ]
 }

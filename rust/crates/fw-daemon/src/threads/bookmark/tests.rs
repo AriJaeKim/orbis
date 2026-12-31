@@ -282,8 +282,8 @@ fn custom_md_rejects_malformed_markers_and_unsafe_paths() {
     };
     for bad_rel in [
         "../escape.md",
-        "Ariex/bookmark.md",
-        "HeavyPlayToys/bookmark.md",
+        "short~1/bookmark.md",
+        "COM1/bookmark.md",
         "asdf/bookmark.md",
         "Other/bookmark.md",
         "not_markdown.txt",
@@ -798,4 +798,29 @@ fn auto_clear_warns_when_global_mirror_goes_offline_but_restore_still_works() {
         Some(transaction::MIRROR_WARNING)
     );
     assert!(path.is_dir());
+}
+
+#[test]
+fn context_actions_t3_clean_marker_tolerates_offline_mirror_and_rolls_back_on_profile_failure() {
+    let root = TempDir::new("t3-clear-marker");
+    let notes = TempDir::new("t3-clear-mirror");
+    let path = notes.path().join("notes.md");
+    let mut store = ThreadStore::open(root.path()).unwrap();
+    let key = ThreadKey::parse("t3:mcp:1").unwrap();
+    let now = Utc::now();
+    store.patch_thread_profile(&key, patch(json!({"overrides":{"custom_bookmark_md_path":path}})), now).unwrap();
+    let prior = store.save_bookmark(&key, sample_input("original"), now).unwrap();
+    let mirror = fs::read(&path).unwrap();
+    store.fail_profile_write = true;
+    let digest = Some(prior.bookmark.content_sha256.as_str());
+    assert!(store.confirm_t3_clear(&key, None, digest, "r:1", now).is_err());
+    assert_eq!(store.load_bookmark(&key).unwrap().unwrap(), prior);
+    assert_eq!(fs::read(&path).unwrap(), mirror);
+    store.fail_profile_write = false;
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    store.confirm_t3_clear(&key, None, digest, "r:1", now).unwrap();
+    let (profile, latest) = store.load_bookmark_with_profile(&key).unwrap();
+    assert_eq!(profile.runtime.last_bookmark_warning.as_deref(), Some(transaction::MIRROR_WARNING));
+    assert_eq!(latest.unwrap().bookmark.summary, crate::threads::ThreadRecord::reset_marker());
 }

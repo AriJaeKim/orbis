@@ -119,7 +119,7 @@
       const help = $(IDS.help);
       if (help) {
         help.hidden = !view.showHelp;
-        if (view.state === "disabled-local") help.textContent = "Choose a username and password. Save the recovery codes privately.";
+        if (view.state === "disabled-local") help.textContent = "Setup needs one terminal command on this computer. Save the recovery codes privately.";
         if (view.state === "disabled-remote") {
           const link = doc.createElement("a");
           link.href = link.textContent = guide.setupLink(win.location.origin);

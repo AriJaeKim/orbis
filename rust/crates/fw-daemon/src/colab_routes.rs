@@ -13,13 +13,13 @@
 #![forbid(unsafe_code)]
 
 pub use crate::colab_clear_lock::ColabClearLockRequest;
-use crate::http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use crate::storage::{
     is_reparse_or_symlink, read as storage_read, regular_exists_no_follow, verify_dir_no_reparse,
     verify_file_no_reparse, verify_parent_no_reparse,
 };
 use crate::toggles::{ProviderPacingPatch, TogglePatch, ToggleStore};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{

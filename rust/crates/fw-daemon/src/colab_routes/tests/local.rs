@@ -80,6 +80,7 @@ fn local_colab_start_uses_durable_balance_without_warm_ledger() {
         assert_start_refused(&ctrl, ColabError::CuBudgetUnknown);
     }
     ctrl.update_settings(&ColabSettingsRequest {
+        per_runtime_cu_cap: None,
         max_concurrent_runtimes: None,
         daily_cu_cap: Some(100.0),
         always_active: None,
@@ -120,6 +121,7 @@ fn local_colab_start_positive_balance_cannot_replace_existing_spend() {
         runner.clone(),
     ));
     ctrl.update_settings(&ColabSettingsRequest {
+        per_runtime_cu_cap: None,
         max_concurrent_runtimes: None,
         daily_cu_cap: Some(100.0),
         always_active: None,
@@ -262,6 +264,7 @@ fn local_colab_controller_missing_and_corrupt_files_fail_closed_never_zero() {
     assert_eq!(bad_tog_st.cap_cu, None);
     assert!(matches!(
         ctrl.update_settings(&ColabSettingsRequest {
+            per_runtime_cu_cap: None,
             max_concurrent_runtimes: None,
             always_active: Some(true),
             daily_cu_cap: None,
@@ -327,6 +330,7 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
     // Update daily_cu_cap + always_active and verify sibling keys remain intact.
     let updated = ctrl
         .update_settings(&ColabSettingsRequest {
+            per_runtime_cu_cap: None,
             max_concurrent_runtimes: None,
             always_active: Some(true),
             daily_cu_cap: Some(325.5),
@@ -370,6 +374,7 @@ fn local_colab_controller_scans_profiles_and_persists_toggles_atomically() {
     for bad_cap in [0.5, 0.0, -10.0, 3000.1, f64::NAN] {
         assert!(matches!(
             ctrl.update_settings(&ColabSettingsRequest {
+                per_runtime_cu_cap: None,
                 max_concurrent_runtimes: None,
                 always_active: None,
                 daily_cu_cap: Some(bad_cap),
@@ -431,6 +436,7 @@ fn local_colab_controller_start_stop_enforces_cu_cap_and_allowlisted_commands() 
 
     // 2. Raise daily_cu_cap to 100.0 -> start invokes allowlisted python command.
     ctrl.update_settings(&ColabSettingsRequest {
+        per_runtime_cu_cap: None,
         max_concurrent_runtimes: None,
         always_active: None,
         daily_cu_cap: Some(100.0),
@@ -525,6 +531,8 @@ fn check_cu_cap_distinguishes_lifetime_settled_from_daily_cap() {
         daily_cu_cap: Some(500.0),
         idle_timeout_s: Some(3600),
         always_active: true,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     };
     assert!(check_cu_cap(&base).is_ok());

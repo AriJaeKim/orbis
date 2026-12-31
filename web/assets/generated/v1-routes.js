@@ -3,8 +3,13 @@
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
   putAgentRules: "/v1/agent-rules",
+  getAnalyticsDigestWeekly: "/v1/analytics/digest/weekly",
+  getAnalyticsExport: "/v1/analytics/export",
+  getAnalyticsFleetScorecard: "/v1/analytics/fleet-scorecard",
   getApprovals: "/v1/approvals",
+  postApprovalsIdCheck: "/v1/approvals/{id}/check",
   postApprovalsIdDecide: "/v1/approvals/{id}/decide",
+  postApprovalsIdRespond: "/v1/approvals/{id}/respond",
   postAttachments: "/v1/attachments",
   postAuthInit: "/v1/auth/init",
   postAuthLogin: "/v1/auth/login",
@@ -15,12 +20,15 @@ export const V1_ROUTES = Object.freeze({
   getBacklogBookmarks: "/v1/backlog/bookmarks",
   putBacklogBookmarks: "/v1/backlog/bookmarks",
   postBacklogClaimNext: "/v1/backlog/claim-next",
+  postBacklogPropose: "/v1/backlog/propose",
   postBacklogSplitSlice: "/v1/backlog/split-slice",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
   postBacklogIdClaim: "/v1/backlog/{id}/claim",
   postBacklogIdClose: "/v1/backlog/{id}/close",
   postBacklogIdComplete: "/v1/backlog/{id}/complete",
+  postBacklogIdDismiss: "/v1/backlog/{id}/dismiss",
   postBacklogIdHeartbeat: "/v1/backlog/{id}/heartbeat",
+  postBacklogIdPromote: "/v1/backlog/{id}/promote",
   postBacklogIdRelease: "/v1/backlog/{id}/release",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
@@ -58,6 +66,7 @@ export const V1_ROUTES = Object.freeze({
   getFilePolicy: "/v1/file-policy",
   postFilePolicy: "/v1/file-policy",
   getFleetPeers: "/v1/fleet/peers",
+  getFleetThreads: "/v1/fleet/threads",
   getGlassesHud: "/v1/glasses/hud",
   getGrants: "/v1/grants",
   getHarnesses: "/v1/harnesses",
@@ -70,6 +79,9 @@ export const V1_ROUTES = Object.freeze({
   postHooksRepair: "/v1/hooks/repair",
   getHooksWriteScan: "/v1/hooks/write-scan",
   putHooksWriteScan: "/v1/hooks/write-scan",
+  patchHygieneConfig: "/v1/hygiene/config",
+  postHygieneRun: "/v1/hygiene/run",
+  getHygieneStatus: "/v1/hygiene/status",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -92,7 +104,10 @@ export const V1_ROUTES = Object.freeze({
   deleteMcpServersId: "/v1/mcp/servers/{id}",
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
+  getMediaProbe: "/v1/media/probe",
   getMemoryFiles: "/v1/memory-files",
+  postMergeTrainBuild: "/v1/merge-train/build",
+  postMergeTrainPlan: "/v1/merge-train/plan",
   getMessages: "/v1/messages",
   postMessages: "/v1/messages",
   getMessagesDeadTargets: "/v1/messages/dead-targets",
@@ -105,10 +120,16 @@ export const V1_ROUTES = Object.freeze({
   postMessagesIdAck: "/v1/messages/{id}/ack",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
+  getModelsDriftCatalog: "/v1/models/drift/catalog",
+  postModelsDriftCatalogAck: "/v1/models/drift/catalog/ack",
   patchModelsDriftConfig: "/v1/models/drift/config",
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
+  postOnboardingApply: "/v1/onboarding/apply",
+  getOnboardingDiscover: "/v1/onboarding/discover",
+  postOnboardingPlan: "/v1/onboarding/plan",
+  postOnboardingVerify: "/v1/onboarding/verify",
   getPacing: "/v1/pacing",
   getPackRemovals: "/v1/pack-removals",
   postPackRemovals: "/v1/pack-removals",
@@ -120,7 +141,16 @@ export const V1_ROUTES = Object.freeze({
   getPairingSessions: "/v1/pairing/sessions",
   getPeers: "/v1/peers",
   postPeers: "/v1/peers",
+  postPeersEstop: "/v1/peers/estop",
+  getPeersIdentity: "/v1/peers/identity",
+  postPeersIdentityHost: "/v1/peers/identity/host",
+  postPeersIdentityPin: "/v1/peers/identity/pin",
+  postPeersIdentityRevoke: "/v1/peers/identity/revoke",
+  postPeersIdentityRotate: "/v1/peers/identity/rotate",
   postPeersPairingCode: "/v1/peers/pairing-code",
+  postPreviewFetch: "/v1/preview/fetch",
+  postPreviewHtmlPrepare: "/v1/preview/html/prepare",
+  postPreviewSnapshot: "/v1/preview/snapshot",
   getProjects: "/v1/projects",
   getProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
   postProjectsProjectIdMemory: "/v1/projects/{project_id}/memory",
@@ -203,6 +233,7 @@ export const V1_ROUTES = Object.freeze({
   getThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdBookmark: "/v1/threads/{id}/bookmark",
   postThreadsIdClear: "/v1/threads/{id}/clear",
+  postThreadsIdContext: "/v1/threads/{id}/context",
   getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
   postThreadsIdLifecycleEvaluate: "/v1/threads/{id}/lifecycle/evaluate",
@@ -217,6 +248,11 @@ export const V1_ROUTES = Object.freeze({
   postTokenEfficiencyApply: "/v1/token-efficiency/apply",
   postTokenEfficiencyRollback: "/v1/token-efficiency/rollback",
   getTokenEfficiencyStatus: "/v1/token-efficiency/status",
+  deleteTraces: "/v1/traces",
+  getTraces: "/v1/traces",
+  getTracesPolicy: "/v1/traces/policy",
+  putTracesPolicy: "/v1/traces/policy",
+  getTracesId: "/v1/traces/{id}",
   postTranscribe: "/v1/transcribe",
   getTurnsEvents: "/v1/turns/events",
   getTurnsSettlement: "/v1/turns/settlement",
@@ -230,6 +266,7 @@ export const V1_ROUTES = Object.freeze({
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
+  getWorkspaceFile: "/v1/workspace/file",
   postWorktreesPrune: "/v1/worktrees/prune",
   getXWatch: "/v1/x-watch",
   patchXWatch: "/v1/x-watch",
@@ -241,31 +278,28 @@ function withQuery(path, query) {
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 /** @param {string} path @param {string | undefined} id */
 function threadOutputPath(path, id) {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 /** @param {string | undefined} id */
 function t3Id(id, message = false) {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 /** @param {string | undefined} id */
 function threadKey(id) {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
 
 /**
  * @param {keyof typeof V1_ROUTES} operation
- * @param {string} [id] First path parameter, required thread output ID or local media path
+ * @param {string} [id] First path parameter, required thread output ID or media or workspace file path
  * @param {string} [itemId] Optional second path parameter
  * @param {Record<string, string | number | boolean | undefined>} [query] Optional paging parameters
  */
@@ -273,13 +307,14 @@ export function v1Route(operation, id, itemId, query) {
   /** @type {string} */
   let path = V1_ROUTES[operation];
   if (operation === "getThreadOutput") return threadOutputPath(path, id);
-  if (operation === "getMediaLocal") {
-    if (!id) throw new Error("Missing media path");
-    return withQuery(path, { path: id });
+  if (operation === "getMediaLocal" || operation === "getMediaProbe" || operation === "getWorkspaceFile") {
+    if (!id) throw new Error(operation === "getWorkspaceFile" ? "Missing workspace path" : "Missing media path");
+    if (operation === "getWorkspaceFile") return withQuery(path, { path: id, root: query?.root });
+    return withQuery(path, { path: id, download: operation === "getMediaLocal" ? query?.download : undefined });
   }
   if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
       || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
-      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate || path === V1_ROUTES.postThreadsIdContext)
     return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));

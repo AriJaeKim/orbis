@@ -194,7 +194,12 @@ export function applyHistoryPage(state: WorkspaceHistory, page: DaemonThreadPage
   if (isChildLinkId(id)) return state;
   const existing = workspace.threads[id];
   if (!existing && workspace.selectedThreadId !== id) return state;
-  const result = refreshLoadedThreadPage(replace ? undefined : existing, pages[id], page);
+  // A manual retry may follow a transient read error or a genuine gap.
+  // Keep the loaded window whenever it overlaps. An expired cursor without
+  // a pending history refresh still starts from a fresh boundary.
+  const retry = replace && pages[id]?.refreshNeeded;
+  let result = refreshLoadedThreadPage(replace && !retry ? undefined : existing, pages[id], page);
+  if (replace && result.kind === "gap") result = refreshLoadedThreadPage(undefined, undefined, page);
   if (result.kind === "gap") {
     return { ...state, pages: { ...pages, [id]: {
       ...(pages[id] ?? { cursor: null, hasMore: false }), loading: false, refreshNeeded: true,

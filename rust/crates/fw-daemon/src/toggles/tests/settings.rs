@@ -284,7 +284,7 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
             "cacheBatch": true, "spillover": false
         }
     });
-    let body = json!({"maximize_usage": settings}).to_string();
+    let body = json!({"maximize_usage": settings, "expected_maximize_usage": null}).to_string();
     let (status, providers) = snap_values();
     let snap = Snapshot {
         status: &status,
@@ -295,6 +295,9 @@ fn mcp_manager_wave_maximize_usage_round_trips_through_toggles() {
     let request = req_bytes("POST", TOGGLES_PATH, &headers, body.as_bytes());
     let response = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
     assert_eq!(response.status, 200);
+    // A second first-time writer can no longer replace the newly stored value.
+    let stale = route_with_toggles(&request, &snap, Some(&store), Some(&bearer), at_now());
+    assert_eq!(stale.status, 409);
     let reopened = ToggleStore::new(&root);
     let request = req_bytes("GET", TOGGLES_PATH, &auth_hdr(), b"");
     let response = route_with_toggles(&request, &snap, Some(&reopened), Some(&bearer), at_now());
@@ -374,9 +377,13 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
     let refill = |pools: Value| json!({"enabled":true,"min_active_streams":2,"project_pools":pools});
     let saved = || json!(store.load().unwrap().engine_settings.unwrap().slot_refill)["project_pools"].clone();
     let full = json!([{"project_id":"pmh-sidekick","label":"PMH Sidekick","enabled":true,"min_workers":1,
-        "max_workers":null,"priority_weight":250,"stretch_enabled":false,"preferred_hosts":["desktop-1"]}]);
+        "max_workers":null,"priority_weight":250,"stretch_enabled":false,"preferred_hosts":["desktop-1"],
+        "refill_mode":"always"}]);
     assert_eq!(send(refill(full.clone())), 200);
-    assert_eq!(saved(), full);
+    // The default mode is accepted but not written, so 0.6.0 can still read the settings.
+    let mut stored = full.clone();
+    stored[0].as_object_mut().unwrap().remove("refill_mode");
+    assert_eq!(saved(), stored);
     for bad in [
         json!([{"project_id":"orbis","max_worker":2}]),
         json!([{"project_id":"Orbis"}]),
@@ -387,10 +394,10 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
         json!({"project_id":"orbis"}),
     ] {
         assert_eq!(send(refill(bad.clone())), 400, "{bad}");
-        assert_eq!(saved(), full);
+        assert_eq!(saved(), stored);
     }
     assert_eq!(send(json!({"enabled":false,"min_active_streams":3})), 200);
-    assert_eq!(saved(), full, "a client without pool support must not remove them");
+    assert_eq!(saved(), stored, "a client without pool support must not remove them");
     assert_eq!(send(refill(json!([{"project_id":"orbis"}]))), 200);
     assert_eq!(saved()[0]["priority_weight"], 100);
     assert_eq!(send(refill(json!([]))), 200);
@@ -413,4 +420,46 @@ fn project_pool_settings_round_trip_survive_older_clients_and_reject_invalid_val
     assert_eq!(kept(), list, "a client without guard support must not remove them");
     assert_eq!(send(guards(json!([]))), 200);
     assert_eq!(kept(), json!([]));
+}
+
+#[test]
+fn project_pool_patch_preserves_saved_refill_mode_when_older_client_omits_it() {
+    let store = ToggleStore::new(temp_root("project-pool-refill-mode-compat"));
+    let (status, providers) = snap_values();
+    let snap = Snapshot { status: &status, providers: &providers };
+    let patch = |pools: Value| {
+        let bytes = json!({"engine_settings":{
+            "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+            "phone_https_bridge":false, "parallel_streams":null,
+            "slot_refill":{"enabled":true,"min_active_streams":2,"project_pools":pools},
+            "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
+        }})
+        .to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        route_with_toggles(
+            &req_bytes("PATCH", "/v1/toggles", &headers, bytes.as_bytes()),
+            &snap, Some(&store), Some(&bearer()), at_now(),
+        )
+        .status
+    };
+    let saved = || json!(store.load().unwrap().engine_settings.unwrap().slot_refill)["project_pools"].clone();
+
+    assert_eq!(patch(json!([{"project_id":"orbis","label":"Orbis","refill_mode":"burn_until_on_pace"}])), 200);
+    assert_eq!(saved()[0]["refill_mode"], "burn_until_on_pace");
+
+    // Older client updates label/priority without sending `refill_mode`; saved mode must survive.
+    assert_eq!(patch(json!([
+        {"project_id":"orbis","label":"Orbis Updated","priority_weight":200},
+        {"project_id":"elnath","label":"Elnath"}
+    ])), 200);
+    assert_eq!(saved()[0]["label"], "Orbis Updated");
+    assert_eq!(saved()[0]["refill_mode"], "burn_until_on_pace");
+    // The default mode is not written.
+    assert_eq!(saved()[1].get("refill_mode"), None);
+
+    // Explicit `refill_mode: "always"` clears it back to always.
+    assert_eq!(patch(json!([{"project_id":"orbis","label":"Orbis","refill_mode":"always"}])), 200);
+    assert_eq!(saved()[0].get("refill_mode"), None);
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().slot_refill.pools()[0].refill_mode,
+        fw_core::elastic_pools::RefillMode::Always);
 }

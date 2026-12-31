@@ -3,6 +3,9 @@
 use super::*;
 
 pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(route) = crate::http::onboarding::OnboardingRoute::lookup(path) {
+        return Some(Resource::Onboarding(route));
+    }
     if let Some(route) = crate::updater_restart_routes::RestartRoute::from_path(path) {
         return Some(Resource::UpdaterRestart(route));
     }
@@ -25,6 +28,18 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::ApprovalDecide(id));
     }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/respond"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalRespond(id));
+    }
+    if let Some(id) = path.strip_prefix(crate::approval_inbox::APPROVAL_INBOX_PATH)
+        .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/check"))
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        return Some(Resource::ApprovalCheck(id));
+    }
     if let Some(id) = path.strip_prefix(crate::approval_inbox::RUNTIME_REQUESTS_PATH)
         .and_then(|s| s.strip_prefix('/')).and_then(|s| s.strip_suffix("/cancel"))
         .filter(|s| !s.is_empty() && !s.contains('/'))
@@ -37,12 +52,19 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
     {
         return Some(Resource::RuntimeRequestConsume(id));
     }
+    if let Some(id) = path.strip_prefix("/v1/traces/") {
+        if id == "policy" {
+            return Some(Resource::TracePolicy);
+        }
+        return Some(Resource::Trace(id));
+    }
     match path {
         crate::approval_inbox::APPROVAL_INBOX_PATH => Some(Resource::Approvals),
         crate::approval_inbox::RUNTIME_REQUESTS_PATH => Some(Resource::RuntimeRequests),
         "/v1/skills" => Some(Resource::Skills),
         "/v1/backlog/bookmarks" => Some(Resource::Bookmarks),
         crate::ui_theme::UI_THEME_PATH => Some(Resource::UiTheme),
+        "/v1/traces" => Some(Resource::Traces),
         "/v1/rag/telemetry" => Some(Resource::RagTelemetry),
         "/v1/team/roster" => Some(Resource::TeamRoster),
         "/v1/team/invite" => Some(Resource::TeamInvite),
@@ -89,10 +111,12 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
         crate::workspace_routes::WORKSPACE_TREE_PATH => Some(Resource::WorkspaceTree),
+        "/v1/media/probe" => Some(Resource::MediaProbe),
         "/v1/media/local" => Some(Resource::LocalMedia),
         crate::workspace_routes::WORKSPACE_FILE_PATH => Some(Resource::WorkspaceFile),
         crate::workspace_routes::WORKSPACE_GIT_PATH => Some(Resource::WorkspaceGit),
         crate::live_routes::LIVE_PATH => Some(Resource::Live),
+        crate::live_routes::fleet_threads::PATH => Some(Resource::FleetThreads),
         crate::live_routes::FLEET_PEERS_PATH => Some(Resource::FleetPeers),
         crate::live_routes::PROVIDERS_TEST_PATH => Some(Resource::ProvidersTest),
         crate::live_routes::PROVIDERS_SCRIPT_PATH => Some(Resource::ProvidersScript),
@@ -130,6 +154,12 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         )),
         crate::model_drift::MODEL_DRIFT_CONFIG_PATH => Some(Resource::ModelDrift(
             crate::model_drift::routes::DriftRoute::Config,
+        )),
+        crate::model_drift::MODEL_DRIFT_CATALOG_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Catalog,
+        )),
+        crate::model_drift::MODEL_DRIFT_CATALOG_ACK_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::CatalogAck,
         )),
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
         crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
@@ -190,9 +220,18 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         UPDATER_CHECK_PATH => Some(Resource::UpdaterCheck),
         UPDATER_REMOVE_PATH => Some(Resource::UpdaterRemove),
         UPDATER_RESTORE_PATH => Some(Resource::UpdaterRestore),
+        crate::analytics_routes::ANALYTICS_SCORECARD_PATH => Some(Resource::AnalyticsScorecard),
+        crate::analytics_routes::ANALYTICS_EXPORT_PATH => Some(Resource::AnalyticsExport),
+        crate::analytics_routes::ANALYTICS_WEEKLY_DIGEST_PATH => Some(Resource::AnalyticsWeeklyDigest),
         "/v1/token-economics" => Some(Resource::TokenEconomics),
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
+        "/v1/peers/estop" => Some(Resource::PeerEstop),
         "/v1/peers" => Some(Resource::Peers),
+        "/v1/peers/identity" => Some(Resource::PeerIdentity),
+        "/v1/peers/identity/host" => Some(Resource::PeerIdentityHost),
+        "/v1/peers/identity/pin" => Some(Resource::PeerIdentityPin),
+        "/v1/peers/identity/rotate" => Some(Resource::PeerIdentityRotate),
+        "/v1/peers/identity/revoke" => Some(Resource::PeerIdentityRevoke),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
         "/v1/slot-refill/pools" => Some(Resource::SlotRefillPools),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
@@ -218,6 +257,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         PREVIEW_STATUS_PATH => Some(Resource::PreviewStatus),
         PREVIEW_OPEN_PATH => Some(Resource::PreviewOpen),
         PREVIEW_SCREENSHOT_PATH => Some(Resource::PreviewScreenshot),
+        PREVIEW_SNAPSHOT_PATH => Some(Resource::PreviewSnapshot),
+        PREVIEW_FETCH_PATH => Some(Resource::PreviewFetch),
+        "/v1/preview/html/prepare" => Some(Resource::PreviewHtmlPrepare),
         PREVIEW_HTML_VALIDATE_PATH => Some(Resource::PreviewHtmlValidate),
         SCHEDULE_PREVIEW_PATH => Some(Resource::SchedulePreview),
         "/v1/wake/status" => Some(Resource::WakeStatus),
@@ -229,6 +271,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
         "/v1/prs/links" => Some(Resource::PrLinkCreate),
+        "/v1/merge-train/plan" => Some(Resource::MergeTrainPlan),
+        "/v1/merge-train/build" => Some(Resource::MergeTrainBuild),
         SCHEDULES_PATH => Some(Resource::Schedules),
         HOOK_TIMERS_PATH => Some(Resource::HookTimers),
         crate::sse::SSE_STREAM_PATH => Some(Resource::EventsStream),
@@ -239,12 +283,21 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/delegates" => Some(Resource::Delegates),
         "/v1/verify" => Some(Resource::Verify),
         "/v1/reviews" => Some(Resource::Reviews),
+        "/v1/hygiene/status" => Some(Resource::HygieneStatus),
+        "/v1/hygiene/run" => Some(Resource::HygieneRun),
+        "/v1/hygiene/config" => Some(Resource::HygieneConfig),
         "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
         "/v1/feature-requests" => Some(Resource::FeatureRequests),
         "/v1/backlog" => Some(Resource::Backlog),
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
+        // These writes share the close route's POST-only policy and body limit.
+        "/v1/backlog/propose" => Some(Resource::BacklogClose),
         _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/promote"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
+        _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/dismiss"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
         _ if crate::backlog::is_lease_path(path) => Some(Resource::BacklogLease),
         _ => {
@@ -270,6 +323,10 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 if let Some(id) = rest.strip_suffix("/bookmark") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadBookmark(id));
+                }
+                if let Some(id) = rest.strip_suffix("/context") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadContext(id));
                 }
                 if let Some(id) = rest.strip_suffix("/restore") {
                     return (!id.is_empty() && !id.contains('/'))

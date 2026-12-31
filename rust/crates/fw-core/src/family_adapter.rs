@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_AGY_ARGV_PROMPT_BYTES: usize = 28 * 1024;
 const AGY_PRINT: &str = "--print";
 const WORKER: &str = "Worker only. Never orchestrate or delegate. Stay within the assigned scope.";
+const TERSE_WORKER: &str = "Worker only. Assigned scope only. No orchestration or delegation.";
 const RECEIPT: &str =
     "Return a receipt with outcome, changed paths, checks and results, skips and blockers.";
 
@@ -24,6 +25,8 @@ pub enum Effort {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 impl Effort {
@@ -32,6 +35,8 @@ impl Effort {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -41,11 +46,14 @@ impl Effort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
     pub fn append_cli_args(self, provider: &str, args: &mut Vec<String>) {
         match provider {
+            "agy" | "gemini" | "antigravity" if self == Self::Max => {}
             "claude" | "agy" | "gemini" | "antigravity" => {
                 args.extend(["--effort".into(), self.as_str().into()])
             }
@@ -76,11 +84,23 @@ pub struct RenderedWorkerDispatch {
 }
 
 impl ModelFamily {
+    /// Set ORBIS_TERSE_WORKER_PREAMBLE to a truthy value (`1`, `true`, `yes`, `on`) to shorten only the worker instructions.
     pub fn render(
         self,
         packet: &WorkerPacket<'_>,
         effort: Option<Effort>,
         permission: &'static str,
+    ) -> RenderedWorkerDispatch {
+        let terse = crate::env_bool::enabled("ORBIS_TERSE_WORKER_PREAMBLE");
+        self.render_worker(packet, effort, permission, terse)
+    }
+
+    fn render_worker(
+        self,
+        packet: &WorkerPacket<'_>,
+        effort: Option<Effort>,
+        permission: &'static str,
+        terse: bool,
     ) -> RenderedWorkerDispatch {
         let (task_label, key) = match self {
             Self::Gemini => ("Bounded task", Some("thought_level")),
@@ -91,7 +111,8 @@ impl ModelFamily {
                 None,
             ),
         };
-        let mut prompt = format!("{WORKER}\n{task_label}:\n{}", packet.task);
+        let preamble = if terse { TERSE_WORKER } else { WORKER };
+        let mut prompt = format!("{preamble}\n{task_label}:\n{}", packet.task);
         if !packet.owned_paths.is_empty() {
             prompt.push_str("\nFile ownership (only these paths): ");
             prompt.push_str(&serde_json::to_string(packet.owned_paths).expect("string paths"));
@@ -109,7 +130,7 @@ impl ModelFamily {
         prompt.push_str(RECEIPT);
         RenderedWorkerDispatch {
             prompt,
-            effort_option: key.zip(effort),
+            effort_option: key.zip(effort.filter(|e| self != Self::Gemini || *e != Effort::Max)),
             permission_mode: (self == Self::Anthropic).then_some(permission),
             text_only: matches!(self, Self::LocalQwen | Self::LocalBonsai),
         }
@@ -149,15 +170,27 @@ mod tests {
             (ModelFamily::OpenAi, Some("reasoningEffort")),
             (ModelFamily::Anthropic, Some("effort")),
             (ModelFamily::LocalQwen, None),
+            (ModelFamily::LocalBonsai, None),
         ] {
             for effort in [Effort::Low, Effort::Medium, Effort::High] {
-                let rendered = family.render(&packet, Some(effort), "plan");
+                let rendered = family.render_worker(&packet, Some(effort), "plan", false);
+                let terse = family.render_worker(&packet, Some(effort), "plan", true);
+                assert!(terse.prompt.len() < rendered.prompt.len());
+                assert_eq!(
+                    terse.prompt.strip_prefix(
+                        "Worker only. Assigned scope only. No orchestration or delegation."
+                    ).unwrap(),
+                    rendered.prompt.strip_prefix(WORKER).unwrap()
+                );
+                assert_eq!(terse.permission_mode, rendered.permission_mode);
+                assert_eq!(terse.effort_option, rendered.effort_option);
+                assert_eq!(terse.text_only, rendered.text_only);
                 assert_eq!(rendered.effort_option, name.map(|n| (n, effort)));
                 assert_eq!(
                     rendered.permission_mode,
                     (family == ModelFamily::Anthropic).then_some("plan")
                 );
-                assert_eq!(rendered.text_only, family == ModelFamily::LocalQwen);
+                assert_eq!(rendered.text_only, name.is_none());
                 for required in [
                     WORKER,
                     packet.task,
@@ -171,6 +204,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn family_adapter_extended_effort_round_trips_and_respects_provider_ceiling() {
+        for name in ["xhigh", "max"] {
+            let effort = Effort::parse(name).unwrap();
+            assert_eq!(serde_json::to_value(effort).unwrap(), name);
+            assert_eq!(effort.as_str(), name);
+            for provider in ["codex", "claude", "gemini"] {
+                let mut args = vec![];
+                effort.append_cli_args(provider, &mut args);
+                assert_eq!(args.iter().any(|s| s.contains(name)), provider != "gemini" || name != "max");
+            }
+        }
+        assert!(Effort::parse("ultra").is_none());
+        assert!(ModelFamily::Gemini.render(&WorkerPacket::default(), Some(Effort::Max), "plan")
+            .effort_option.is_none());
     }
 
     #[test]

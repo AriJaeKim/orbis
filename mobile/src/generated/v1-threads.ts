@@ -348,8 +348,10 @@ export type ThreadToolResult = {
   tool_call_id?: string | null;
   verdict?: string | null;
 };
-
 export type V1Queries = {
+  getAnalyticsDigestWeekly: { end_day?: number; };
+  getAnalyticsExport: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; format?: "json" | "csv"; gzip?: boolean; };
+  getAnalyticsFleetScorecard: { window?: "7d" | "30d" | "90d"; repo?: string; group_by?: "none" | "repo" | "model" | "task_class" | "wave"; };
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
   getIntegrationsT3Threads: { offset?: number; limit?: number; view?: "full" | "summary"; };
   getIntegrationsT3ThreadsId: {
@@ -368,6 +370,7 @@ export type V1Queries = {
   };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
   getMessagesDeliveries: { state?: string; target?: string; limit?: number; before?: number; };
+  getPeers: { view?: "readiness"; };
   deleteSchedulesIdNotepad: { key?: string; all?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; subthreads_limit?: number; subthreads_cursor?: string; };
@@ -378,25 +381,21 @@ export function withQuery(path: string, query?: Record<string, string | number |
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");
 }
-
 function threadOutputPath(path: string, id: string) {
   if (typeof id !== "string" || !id || id.length > 128 || id === "." || id.includes("..") || /[^a-zA-Z0-9:_.-]/.test(id))
     throw new Error("Invalid thread output identifier");
   return withQuery(path, { id });
 }
-
 function t3Id(id: string, message = false) {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
-
 function threadKey(id: string) {
-  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (id?.startsWith("t3:") && (!id.includes("%") || id.startsWith("t3:thread:delegated-task:"))) return "t3%3A" + t3Id(id.slice(3));
   if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
-
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
@@ -416,9 +415,12 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("GET", V1_ROUTES.getIntegrationsT3ThreadsIdMessagesMessageId.replace("{id}", t3Id(id)).replace("{message_id}", t3Id(messageId, true))); },
     async postIntegrationsT3ThreadsIdSend<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", V1_ROUTES.postIntegrationsT3ThreadsIdSend.replace("{id}", t3Id(id))); },
-    async getMediaLocal<T>(request: Request<"GET", string, T>, path: string) {
+    async getMediaLocal<T>(request: Request<"GET", string, T>, path: string, download?: 1) {
       if (!path) throw new Error("Missing media path");
-      return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path })); },
+      return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path, download })); },
+    async getMediaProbe<T>(request: Request<"GET", string, T>, path: string) {
+      if (!path) throw new Error("Missing media path");
+      return request("GET", withQuery(V1_ROUTES.getMediaProbe, { path })); },
     async getMessages<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessages, T>] |
       [request: Request<"GET", string, T>, query: V1Queries["getMessages"] | undefined]) {
       if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessages);
@@ -451,6 +453,10 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
     async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
       return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
+    async getPeers<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getPeers, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getPeers"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getPeers);
+      return args[0]("GET", withQuery(V1_ROUTES.getPeers, args[1])); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |
@@ -471,6 +477,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
     async postThreadsIdClear<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdClear, id)); },
+    async postThreadsIdContext<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdContext.replace("{id}", threadKey(id))); },
     async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
@@ -485,5 +493,8 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("PATCH", V1_ROUTES.patchThreadsIdProfile.replace("{id}", threadKey(id))); },
     async postThreadsIdRestore<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", V1_ROUTES.postThreadsIdRestore.replace("{id}", threadKey(id))); },
+    async getWorkspaceFile<T>(request: Request<"GET", string, T>, path: string, root?: string) {
+      if (!path) throw new Error("Missing workspace path");
+      return request("GET", withQuery(V1_ROUTES.getWorkspaceFile, { path, root })); },
   };
 }

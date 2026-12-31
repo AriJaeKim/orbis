@@ -2,16 +2,21 @@
 
 use super::*;
 
+mod estop_input;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource<'a> {
     Approvals,
-    ApprovalDecide(&'a str),
+    ApprovalDecide(&'a str), ApprovalRespond(&'a str), ApprovalCheck(&'a str),
     RuntimeRequests,
     RuntimeRequestCancel(&'a str),
     RuntimeRequestConsume(&'a str),
     Bookmarks,
     Skills,
     UiTheme,
+    Traces,
+    Trace(&'a str),
+    TracePolicy,
     RagTelemetry,
     TeamRoster,
     TeamInvite,
@@ -20,6 +25,7 @@ pub(super) enum Resource<'a> {
     Health,
     Capabilities,
     Estop,
+    PeerEstop,
     WakeStatus,
     WakePoll,
     WakeDelivery,
@@ -40,9 +46,17 @@ pub(super) enum Resource<'a> {
     ColabClearLock,
     ColabSettings,
     RegressionSummary,
+    AnalyticsScorecard,
+    AnalyticsExport,
+    AnalyticsWeeklyDigest,
     TokenEconomics,
     TelemetryResources,
     Peers,
+    PeerIdentity,
+    PeerIdentityHost,
+    PeerIdentityPin,
+    PeerIdentityRotate,
+    PeerIdentityRevoke,
     DelegationBalance,
     DelegationBalancePolicy,
     SlotRefillPools,
@@ -85,6 +99,7 @@ pub(super) enum Resource<'a> {
     ThreadBookmark(&'a str),
     ThreadLifecycle(&'a str),
     ThreadRestore(&'a str),
+    ThreadContext(&'a str),
     ThreadHandoff(&'a str),
     ImportHandoff,
     ThreadArchive(&'a str),
@@ -95,6 +110,7 @@ pub(super) enum Resource<'a> {
     DelegateCancel(&'a str),
     DelegateLogs(&'a str),
     Verify,
+    HygieneStatus, HygieneRun, HygieneConfig,
     WorktreePrune,
     Worktrees,
     Worktree(&'a str),
@@ -191,12 +207,13 @@ pub(super) enum Resource<'a> {
     FileCheck,
     FileSession,
     WorkspaceTree,
-    LocalMedia,
+    LocalMedia, MediaProbe,
     T3Attachment(&'a str),
     WorkspaceFile,
     WorkspaceGit,
     Live,
     FleetPeers,
+    FleetThreads,
     ProvidersTest,
     ProvidersScript,
     RagContents,
@@ -230,6 +247,7 @@ pub(super) enum Resource<'a> {
     ProviderEval,
     ProviderOutcome,
     ModelDrift(crate::model_drift::routes::DriftRoute),
+    Onboarding(crate::http::onboarding::OnboardingRoute),
     ExportConfigsMd,
     ExportInfo,
     ImportService,
@@ -251,7 +269,9 @@ pub(super) enum Resource<'a> {
     PreviewStatus,
     PreviewOpen,
     PreviewScreenshot,
-    PreviewHtmlValidate,
+    PreviewSnapshot,
+    PreviewFetch,
+    PreviewHtmlValidate, PreviewHtmlPrepare,
     /// `GET /v1/threads/{id}/tail`.
     ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
@@ -278,6 +298,10 @@ pub(super) enum Resource<'a> {
     PrCiLogs(&'a str),
     /// `POST /v1/prs/{id}/ci-rerun`.
     PrCiRerun(&'a str),
+    /// `POST /v1/merge-train/plan`.
+    MergeTrainPlan,
+    /// `POST /v1/merge-train/build`.
+    MergeTrainBuild,
 }
 
 /// Keep the socket path, in-process router and status readback on one sentinel.
@@ -320,7 +344,7 @@ impl<'a> RouteServices<'a> {
 }
 
 impl EstopStore<'_> {
-    fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
+    pub(super) fn dir(&self) -> Result<Option<std::borrow::Cow<'_, std::path::Path>>, Response> {
         if let Some(dir) = self.dir {
             return Ok(Some(dir.into()));
         }
@@ -353,12 +377,13 @@ fn steer_ack(body: &[u8]) -> bool {
 impl Resource<'_> {
     // Both the socket server (including its short-circuit handlers) and the
     // in-process router call this after authentication and body preflight.
-    pub(super) fn estop_response(
+    pub(super) fn estop_response<'a>(
         self,
         head: &Head<'_>,
         store: EstopStore<'_>,
         events: Option<&crate::sse::EventBus>,
         now: DateTime<Utc>,
+        signer: impl FnOnce() -> Result<&'a crate::peer_identity::VerifiedPeerRequest, Response>,
     ) -> Option<Response> {
         use crate::estop;
         let live_clarify = self == Self::Clarify && store.live_clarify;
@@ -366,16 +391,19 @@ impl Resource<'_> {
             self,
             Self::DispatchEvaluate | Self::Delegates | Self::WakePoll
                 | Self::ScheduleRun(_) | Self::HookTimerRun(_) | Self::WebPrompt
-                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_)
+                | Self::HarnessPrompt | Self::T3Threads | Self::T3Send(_) | Self::ApprovalRespond(_)
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
                 | Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot
+                | Self::PreviewSnapshot | Self::PreviewFetch
+                | Self::SecretsRequest | Self::SecretsSubmit(_) | Self::SecretsConsume(_)
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
+                | Self::MergeTrainPlan | Self::MergeTrainBuild
         ) || (self == Self::PromptSteer && !steer_ack(head.body)));
-        if self != Self::Estop && !admission {
+        if !matches!(self, Self::Estop | Self::PeerEstop) && !admission {
             return None;
         }
         let resolved = match store.dir() {
@@ -387,19 +415,26 @@ impl Resource<'_> {
         if admission {
             return estop::active(dir).then(|| error(503, estop::BLOCKED));
         }
-        if head.query.is_some() {
-            return Some(error(400, "estop_query_not_allowed"));
-        }
-        let mutation = matches!(head.method, "POST" | "DELETE");
-        let reason = if head.method == "POST" && !head.body.is_empty() {
-            match serde_json::from_slice::<fw_contract::operations::EstopRequest>(head.body) {
-                Ok(input) => input.reason,
-                Err(_) => return Some(error(400, "invalid_estop_request")),
-            }
-        } else {
-            None
+        let estop_input::EstopInput { reason, expected } = match estop_input::parse(self, head) {
+            Ok(input) => input,
+            Err(response) => return Some(response),
         };
-        let result = if mutation {
+        let mutation = matches!(head.method, "POST" | "DELETE");
+        let result = if self == Self::PeerEstop {
+            if head.method != "POST" { return Some(error(405, "method_not_allowed")); }
+            let peer = match signer() {
+                Ok(peer) => peer,
+                Err(response) => return Some(response),
+            };
+            estop::audit::engage_peer(dir, peer, reason, now)
+        } else if let Some((at, by)) = expected {
+            match estop::audit::clear_if_current(dir, &at, &by, now) {
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Some(error(409, "estop_changed"));
+                }
+                result => result,
+            }
+        } else if mutation {
             estop::audit::mutate(dir, head.method == "POST", reason, now)
         } else {
             Ok(estop::status(dir))
@@ -460,7 +495,7 @@ mod estop_tests {
         live.daemon_dir = Some(tmp.path().join("missing"));
         let store = RouteServices { live_services: Some(&live), ..Default::default() }.estop_store(None);
         let head = parse_head(b"DELETE /v1/estop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-        let response = Resource::Estop.estop_response(&head, store, None, Utc::now()).unwrap();
+        let response = Resource::Estop.estop_response(&head, store, None, Utc::now(), || unreachable!()).unwrap();
         assert_error(response, 503, "estop_store_error");
     }
 
@@ -475,7 +510,7 @@ mod estop_tests {
         for (method, active) in [("POST", true), ("DELETE", false)] {
             let raw = format!("{method} /v1/estop HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             let head = parse_head(raw.as_bytes()).unwrap();
-            let response = Resource::Estop.estop_response(&head, store, Some(&bus), Utc::now()).unwrap();
+            let response = Resource::Estop.estop_response(&head, store, Some(&bus), Utc::now(), || unreachable!()).unwrap();
             assert_eq!(response.status, 200);
             let Some(RecvOutcome::Event(event)) = stream.try_recv() else { panic!("missing update") };
             let LiveEvent::LocalReadingUpdated { snapshot, .. } = &event.event else { panic!("wrong event") };
@@ -520,7 +555,7 @@ mod estop_tests {
         let services = RouteServices { wake_router: router.as_ref(), ..Default::default() };
         let store = services.estop_store(None);
         let head = parse_head(b"POST /v1/wake/poll HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-        let poll = || Resource::WakePoll.estop_response(&head, store, None, Utc::now());
+        let poll = || Resource::WakePoll.estop_response(&head, store, None, Utc::now(), || unreachable!());
         assert!(poll().is_none());
         crate::estop::engage(dir, None, Utc::now()).unwrap();
         assert_error(poll().unwrap(), 503, crate::estop::BLOCKED);
@@ -663,7 +698,9 @@ mod estop_tests {
             "/v1/models/refresh", "/v1/models/probe", "/v1/models/registry/probe",
             "/v1/local-llm/start", "/v1/verify", "/v1/cores/verify",
             "/v1/providers/script", "/v1/providers/test", "/v1/prs/one/ci-rerun",
+            "/v1/merge-train/plan", "/v1/merge-train/build",
             "/v1/devices/demo/action", "/v1/devices/demo/screenshot", "/v1/preview/screenshot",
+            "/v1/preview/snapshot", "/v1/preview/fetch",
             "/v1/rag/sync", "/v1/rag/rebuild",
             "/v1/wake/poll", "/v1/schedules/nightly/run", "/v1/prompt",
             "/v1/integrations/t3/threads", "/v1/integrations/t3/threads/one/send",
@@ -695,7 +732,7 @@ mod estop_tests {
             let raw = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
             let head = parse_head(raw.as_bytes()).unwrap();
             let res = worktree_routes::request_resource(&head).unwrap();
-            assert!(res.estop_response(&head, store, None, Utc::now()).is_none(), "{path}");
+            assert!(res.estop_response(&head, store, None, Utc::now(), || unreachable!()).is_none(), "{path}");
         }
     }
 

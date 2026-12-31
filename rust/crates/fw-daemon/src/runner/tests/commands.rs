@@ -1,3 +1,4 @@
+use crate::runner::PermissionModeExt;
 use super::*;
 
 #[test]
@@ -30,6 +31,7 @@ fn command_plan_builder_covers_supported_providers_explicitly() {
                 "gpt-5.3-codex",
                 "--sandbox",
                 "read-only",
+                "--skip-git-repo-check",
                 "-",
             ],
         ),
@@ -282,6 +284,9 @@ fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
         if let Some((_, sandbox)) = policy {
             expected.extend(["--sandbox", sandbox]);
+            if sandbox == "read-only" {
+                expected.push("--skip-git-repo-check");
+            }
         } else {
             expected.push("--dangerously-bypass-approvals-and-sandbox");
         }

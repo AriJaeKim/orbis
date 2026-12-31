@@ -3,6 +3,7 @@
 use fw_mcp::compact::{
     env_flag_on, CompactOptions, COMPACT_ENV, DEFAULT_MAX_TOOL_TEXT_BYTES, MIN_MAX_TOOL_TEXT_BYTES,
 };
+use fw_mcp::tool_exposure::ToolExposureMode;
 use fw_mcp::tool_profile::{ToolProfile, TOOL_PROFILE_ENV};
 use fw_mcp::{
     load_sources_config, serve_stdio, ServerConfig, DEFAULT_MAX_LINE_BYTES, DEFAULT_SERVER_NAME,
@@ -33,7 +34,8 @@ fn print_help() {
            --server-name NAME     Name advertised in initialize (fw or deprecated cuw; default: fw)\n\
            --max-line-bytes N     Maximum bytes per JSON-RPC input line (default: {DEFAULT_MAX_LINE_BYTES})\n\
            --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
-           --defer-tools          Discover additional tools with tool_search (opt-in)\n\
+           --eager-tools          List all enabled tools eagerly at startup (opt-out of default DeferredProxy)\n\
+           --defer-tools          Use legacy list_changed tool discovery instead of DeferredProxy\n\
            --tool-profile NAME    Catalog scope: implementation (all tools), research or review\n\
                                   (read-only tools only; the stricter of this and\n\
                                   {TOOL_PROFILE_ENV} applies)\n\
@@ -75,7 +77,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     let mut server_name = DEFAULT_SERVER_NAME.to_owned();
     let mut max_line_bytes = DEFAULT_MAX_LINE_BYTES;
     let mut max_output_bytes = fw_mcp::strict_json::MAX_OUTPUT_FRAME_BYTES;
-    let mut tool_exposure = false;
+    let mut exposure_mode = ToolExposureMode::default();
     let mut tool_profile: Option<ToolProfile> = None;
     let mut compact = CompactOptions {
         compact_default: env_flag_on(env::var(COMPACT_ENV).ok().as_deref()),
@@ -155,7 +157,8 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
                     return Err("--max-output-bytes must be at least 256".to_owned());
                 }
             }
-            "--defer-tools" => tool_exposure = true,
+            "--eager-tools" => exposure_mode = ToolExposureMode::Eager,
+            "--defer-tools" => exposure_mode = ToolExposureMode::Deferred,
             "--tool-profile" => {
                 let val = args
                     .next()
@@ -228,7 +231,7 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     cfg.max_line_bytes = max_line_bytes;
     cfg.max_output_bytes = max_output_bytes;
     cfg.compact = compact;
-    cfg.tool_exposure = tool_exposure;
+    cfg.exposure_mode = exposure_mode;
     // Lossy: a value that is not Unicode counts as unrecognized, not as unset.
     let env_profile = env::var_os(TOOL_PROFILE_ENV);
     let (profile, warning) = ToolProfile::resolve(

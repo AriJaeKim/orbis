@@ -62,7 +62,7 @@ pub fn attachment_token_allowance(attachments: &[AttachmentKind]) -> u64 {
             AttachmentKind::Image => IMAGE_ATTACHMENT_TOKENS,
             AttachmentKind::File => FILE_ATTACHMENT_TOKENS,
         })
-        .sum()
+        .fold(0, u64::saturating_add)
 }
 
 /// Estimated tokens for text at about four UTF-8 bytes per token.
@@ -126,6 +126,12 @@ pub struct HandoffBudgetInput<'a> {
 /// Bytes of history that may be handed off. One UTF-8 byte per remaining token
 /// keeps the native context window reservation pessimistic.
 pub fn handoff_budget(input: &HandoffBudgetInput<'_>) -> u64 {
+    budget_with_attachment_tokens(input, attachment_token_allowance(input.attachments))
+}
+
+/// [`handoff_budget`] with the attachment allowance already counted.
+/// `input.attachments` is not read.
+fn budget_with_attachment_tokens(input: &HandoffBudgetInput<'_>, attachment_tokens: u64) -> u64 {
     let usage = input.context_usage;
     let window = input
         .model_context_window
@@ -139,7 +145,7 @@ pub fn handoff_budget(input: &HandoffBudgetInput<'_>) -> u64 {
         );
     let native = usage.map_or(input.native_context_estimate, |u| u.used_tokens);
     let current = (serde_json::to_string(input.user_text).map_or(0, |s| s.len()) as u64)
-        .saturating_add(attachment_token_allowance(input.attachments));
+        .saturating_add(attachment_tokens);
     // A measured native session keeps compacting on its own, so it needs room
     // for one turn, not a quarter of its window.
     let unmeasured_reserve = if usage.is_none() {
@@ -159,14 +165,18 @@ pub fn handoff_budget(input: &HandoffBudgetInput<'_>) -> u64 {
 
 /// Use the same work reserve and attachment allowance before recording and on retry.
 pub(crate) fn restore_budget(window: u64, prompt: &str, prefix_bytes: u64, images: usize) -> usize {
-    handoff_budget(&HandoffBudgetInput {
+    // Counted, not listed: a list of `images` entries could exceed the largest allocation.
+    let image_tokens =
+        u64::try_from(images).unwrap_or(u64::MAX).saturating_mul(IMAGE_ATTACHMENT_TOKENS);
+    let input = HandoffBudgetInput {
         token_cap: DEFAULT_HANDOFF_TOKEN_CAP,
         user_text: prompt,
-        attachments: &vec![AttachmentKind::Image; images],
+        attachments: &[],
         context_usage: None,
         native_context_estimate: prefix_bytes,
         model_context_window: Some(window),
-    }) as usize
+    };
+    usize::try_from(budget_with_attachment_tokens(&input, image_tokens)).unwrap_or(usize::MAX)
 }
 
 /// Keep handed-off command evidence small so it cannot crowd out conversation;
@@ -247,6 +257,23 @@ mod tests {
             cancelled_before_start: false,
             scheduled_fresh: false,
         }
+    }
+
+    #[test]
+    fn restore_budget_counts_images_without_overflow() {
+        const WINDOW: u64 = 200_000;
+        for images in [0, 1, 3] {
+            let attachments = vec![AttachmentKind::Image; images];
+            let listed = handoff_budget(&HandoffBudgetInput {
+                attachments: &attachments,
+                native_context_estimate: 100,
+                model_context_window: Some(WINDOW),
+                ..input(None)
+            });
+            assert_eq!(restore_budget(WINDOW, "", 100, images) as u64, listed, "{images}");
+        }
+        assert_eq!(restore_budget(WINDOW, "", 0, usize::MAX), 0);
+        assert_eq!(restore_budget(u64::MAX, "", u64::MAX, usize::MAX), 0);
     }
 
     #[test]

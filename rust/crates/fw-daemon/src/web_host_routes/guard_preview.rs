@@ -1,23 +1,59 @@
 //! Synthetic command_regex replay. Compile each pattern once with the native hook engine.
-//! A non-shell tool isolates the requested regex from unrelated built-in shell guards.
+//! Shares the deobfuscated command-guard engine with `fw-hooks` (`guard_commands`).
 use super::*;
-use fw_hooks::guards::{self, COMMANDS};
+use fw_hooks::guards::{
+    self, BuiltinPreviewVerdict, COMMANDS, Failure, PREVIEW_POWERSHELL_TOOL, PREVIEW_TOOL,
+};
 
 const MAX_EXAMPLES: usize = 32;
 const MAX_COMMAND_CHARS: usize = 4096;
 const MAX_SCAN_CHARS: usize = 65_536;
-const PREVIEW_TOOL: &str = "Preview";
 pub(super) const ACTIONS: [&str; 3] = ["block", "require_approval", "warn"];
 
 pub(super) fn tool(value: &Value) -> bool {
-    matches!(value.as_str(), Some("bash" | "edit" | "write" | "read"))
+    matches!(
+        value.as_str(),
+        Some("bash" | "powershell" | "edit" | "write" | "read")
+    )
+}
+
+fn example_powershell(example: &Value) -> Option<bool> {
+    let ps_field = match example.get("ps") {
+        Some(v) => Some(v.as_bool()?),
+        None => None,
+    };
+    let shell_field = match example.get("shell") {
+        Some(v) => match v.as_str()?.to_ascii_lowercase().as_str() {
+            "powershell" | "pwsh" => Some(true),
+            "bash" | "sh" | "posix" => Some(false),
+            _ => return None,
+        },
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (ps_field, shell_field)
+        && a != b
+    {
+        return None;
+    }
+    Some(
+        ps_field
+            .or(shell_field)
+            .unwrap_or_else(|| example["tool"] == "powershell"),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    Outside,
+    No,
+    Yes,
+    Error,
 }
 
 struct Rule<'a> {
     id: &'a str,
     action: &'a str,
-    // None means this tool is outside the rule's scope.
-    matches: Vec<Option<bool>>,
+    matches: Vec<Match>,
 }
 
 impl<'a> Rule<'a> {
@@ -34,7 +70,7 @@ impl<'a> Rule<'a> {
         }
         let config = guards::config(
             &json!({"enabled":true,"modules":{(COMMANDS):{
-                "enabled":true,"rules":[{"id":"preview","tools":[PREVIEW_TOOL],
+                "enabled":true,"rules":[{"id":"preview","tools":[PREVIEW_TOOL,PREVIEW_POWERSHELL_TOOL],
                     "pattern":rule["pattern"],"action":"deny"}]
             }}}),
             COMMANDS,
@@ -44,16 +80,27 @@ impl<'a> Rule<'a> {
         let mut matches = Vec::with_capacity(examples.len());
         for example in examples {
             if rule["tool"] != "any" && rule["tool"] != example["tool"] {
-                matches.push(None);
+                matches.push(Match::Outside);
                 continue;
             }
-            let event = json!({"hook_event_name":"PreToolUse","tool_name":PREVIEW_TOOL,
+            let tool = if example_powershell(example)? {
+                PREVIEW_POWERSHELL_TOOL
+            } else {
+                PREVIEW_TOOL
+            };
+            let event = json!({"hook_event_name":"PreToolUse","tool_name":tool,
                 "tool_input":{"command":example["command"]}});
-            let response = guards::evaluate(COMMANDS, &config, &event).ok()?;
-            if response != guards::ALLOW && response != hit {
-                return None;
-            }
-            matches.push(Some(response == hit));
+            let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guards::evaluate(COMMANDS, &config, &event)
+            }));
+            let matched = match evaluated {
+                Ok(Ok(response)) if response == hit => Match::Yes,
+                Ok(Ok(response)) if response == guards::ALLOW => Match::No,
+                Ok(Err(Failure::ParserBudgetExceeded)) => Match::No,
+                Err(_) => Match::Error,
+                Ok(_) => return None,
+            };
+            matches.push(matched);
         }
         Some(Self {
             id,
@@ -64,15 +111,31 @@ impl<'a> Rule<'a> {
 }
 
 // Highest severity wins. Preserve policy order for ties and replace a draft in place.
-fn decide<'a>(policy: &[&Rule<'a>], index: usize) -> (&'a str, Option<&'a str>) {
+// Built-in deobfuscated shell guards apply to `bash` and `powershell` examples at the same
+// severity tiers.
+fn decide<'a>(
+    policy: &[&Rule<'a>],
+    index: usize,
+    builtin: Option<BuiltinPreviewVerdict>,
+) -> (&'a str, Option<&'a str>) {
     for action in ACTIONS {
         for rule in policy {
             if rule.action != action {
                 continue;
             }
-            if rule.matches[index] == Some(true) {
+            if rule.matches[index] == Match::Yes {
                 return (rule.action, Some(rule.id));
             }
+        }
+        if let Some(verdict) = builtin
+            && verdict.decision == action
+        {
+            return (verdict.decision, Some(verdict.rule_id));
+        }
+        if action == "require_approval"
+            && policy.iter().any(|rule| rule.matches[index] == Match::Error)
+        {
+            return ("require_approval", Some("guard_error"));
         }
     }
     ("allow", None)
@@ -104,6 +167,7 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
         if !ids.insert(example["id"].as_str()?)
             || !example["label"].is_string()
             || !tool(&example["tool"])
+            || example_powershell(example).is_none()
             || command.contains('\0')
             || len > MAX_COMMAND_CHARS
         {
@@ -128,8 +192,16 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
     }
     let mut results = Vec::with_capacity(examples.len());
     for (i, e) in examples.iter().enumerate() {
-        let (before, old_id) = decide(&current, i);
-        let (after, new_id) = decide(&proposed, i);
+        let builtin = if matches!(e["tool"].as_str(), Some("bash" | "powershell")) {
+            let ps = example_powershell(e)?;
+            e["command"]
+                .as_str()
+                .and_then(|cmd| guards::preview_builtin_command_with_shell(cmd, ps))
+        } else {
+            None
+        };
+        let (before, old_id) = decide(&current, i, builtin);
+        let (after, new_id) = decide(&proposed, i, builtin);
         results.push(json!({
             "exampleId":e["id"],"label":e["label"],"tool":e["tool"],"command":e["command"],
             "currentDecision":before,"currentRuleId":old_id,"draftDecision":after,
@@ -140,4 +212,39 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
         200,
         &json!({"schema_version":SCHEMA_VERSION,"results":results}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_preview_decide_fails_closed_on_rule_error_without_downgrading_block() {
+        let err_rule = Rule {
+            id: "err",
+            action: "warn",
+            matches: vec![Match::Error],
+        };
+        let block_rule = Rule {
+            id: "blk",
+            action: "block",
+            matches: vec![Match::Yes],
+        };
+        assert_eq!(
+            decide(&[&err_rule], 0, None),
+            ("require_approval", Some("guard_error"))
+        );
+        assert_eq!(
+            decide(&[&err_rule, &block_rule], 0, None),
+            ("block", Some("blk"))
+        );
+        let builtin_block = Some(BuiltinPreviewVerdict {
+            decision: "block",
+            rule_id: "hardline-windows",
+        });
+        assert_eq!(
+            decide(&[&err_rule], 0, builtin_block),
+            ("block", Some("hardline-windows"))
+        );
+    }
 }

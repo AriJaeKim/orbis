@@ -84,7 +84,7 @@ function eventClient() {
   const api = ctx.fwDelegateEvents;
   const batches = [];
   const client = api.connect({ url: "/v1/events/stream", EventSource: FakeSource, onChange: changes => batches.push(changes),
-    setTimeout: (fn, ms) => timers.push({ fn, ms }) - 1, clearTimeout: id => { timers[id] = null; } });
+    random: () => 1, setTimeout: (fn, ms) => timers.push({ fn, ms }) - 1, clearTimeout: id => { timers[id] = null; } });
   const run = () => { const due = timers.splice(0); for (const t of due) t?.fn(); };
   return { api, client, sources, timers, batches, run };
 }
@@ -153,6 +153,8 @@ test("W15 a stream resync re-reads the delegate list and rejects when it cannot"
     const calls = [];
     const ctx = vm.createContext({
       window: { __fwRefreshOrchSubagentStrip: () => calls.push("strip") },
+      nativeDelegateView: 0, delegatesLoadedOnce: false, DELEGATE_LIST_LIMIT: 100,
+      document: { getElementById: () => ({}) }, listEl: { hidden: true }, activeFilter: "all",
       allDelegates: ["old"], activeThreadId: "thr-1", currentT3: () => chat,
       fwPanelReadsInvalidate: url => calls.push("drop " + url),
       fwPanelRead: async url => { calls.push("read " + url); return { data: await read() }; },
@@ -161,7 +163,8 @@ test("W15 a stream resync re-reads the delegate list and rejects when it cannot"
       isInlineSubagent: d => d.state === "running",
       activeChatStream: () => ({ querySelectorAll: () => [{ dataset: { subagentId: "shown" } }] }),
     });
-    vm.runInContext(section("  async function onStreamResync(", "  if (!window.FW_DEMO && window.fwDelegateEvents)"), ctx);
+    vm.runInContext(section("  const threadPolls = new Map();", "  function pollDelegateList(") +
+      section("  async function onStreamResync(", "  if (!window.FW_DEMO && window.fwDelegateEvents)"), ctx);
     return { ctx, calls };
   };
   const url = "/v1/delegates?limit=100";

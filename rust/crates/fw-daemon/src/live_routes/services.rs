@@ -38,6 +38,7 @@ pub(super) struct LiveSnapshotFingerprint {
     fw_dir: Option<PathBuf>,
     lessons_path: Option<PathBuf>,
     policy_dir: Option<PathBuf>,
+    active_prompts: Option<usize>,
     has_schedules: bool,
     toggles_stamp: FileStatStamp,
     team_gate_stamp: FileStatStamp,
@@ -61,6 +62,7 @@ pub(super) fn build_live_snapshot_fingerprint(
     toggles: Option<&ToggleStore>,
     live: Option<&LiveServices>,
     schedules: Option<&ScheduleAccess>,
+    active_prompts: Option<usize>,
 ) -> LiveSnapshotFingerprint {
     let toggles_stamp = toggles.map(|store| file_stat_stamp(&store.path())).unwrap_or(None);
     let team_gate_stamp = effective_daemon_dir
@@ -79,9 +81,13 @@ pub(super) fn build_live_snapshot_fingerprint(
             effective_daemon_dir.map(|dir| file_stat_stamp(&dir.join("t3_schedules.json")))
         })
         .unwrap_or(None);
-    let rag_index_stamp = effective_fw_dir
-        .map(|dir| file_stat_stamp(&dir.join("index").join("symbols.sqlite3")))
-        .unwrap_or(None);
+    let rag_index_stamp = live
+        .and_then(|s| s.rag.as_ref()?.sync_path())
+        .map(file_stat_stamp)
+        .unwrap_or_else(|| {
+            live.map_or(effective_fw_dir, LiveServices::rag_root)
+                .and_then(|dir| file_stat_stamp(&dir.join("index/symbols.sqlite3")))
+        });
     let lessons_stamp = effective_lessons_path.map(file_stat_stamp).unwrap_or(None);
     let file_policy_stamp = effective_policy_dir
         .map(|dir| file_stat_stamp(&dir.join("file-policy.json")))
@@ -96,6 +102,7 @@ pub(super) fn build_live_snapshot_fingerprint(
         lessons_path: effective_lessons_path.map(Path::to_path_buf),
         policy_dir: effective_policy_dir.map(Path::to_path_buf),
         has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_) | ScheduleAccess::EditOnly(_))),
+        active_prompts,
         toggles_stamp,
         team_gate_stamp,
         gate_queue_stamp,
@@ -292,11 +299,14 @@ impl LiveSnapshotCacheState {
 /// Optional live/RAG/provider-test/export-import/service-probe/hardware/pr-snapshot/fleet backends wired into HTTP.
 #[derive(Clone)]
 pub struct LiveServices {
+    pub(crate) worktree_activity: Arc<crate::worktree_activity::Activity>,
     pub(crate) colab: Option<Arc<dyn crate::colab_routes::ColabController>>,
     pub(crate) runtime_capabilities: Option<crate::runtime_capabilities::RuntimeCapabilities>,
     pub(crate) bridge_userdata: Option<PathBuf>,
     pub provider_tester: Option<Arc<dyn ProviderTestBackend>>,
     pub rag: Option<Arc<dyn RagBackend>>,
+    /// Root selected for this profile's vector reads and writes at startup.
+    pub(crate) rag_root: Option<PathBuf>,
     pub export_import: Option<Arc<crate::export_import_routes::ExportImportConfig>>,
     pub service_prober: Option<Arc<dyn ServiceProbeBackend>>,
     pub hardware_prober: Option<Arc<dyn HardwareProbeBackend>>,
@@ -325,6 +335,7 @@ impl Default for LiveServices {
             colab: None,
             provider_tester: None,
             rag: None,
+            rag_root: None,
             export_import: None,
             runtime_capabilities: None,
             bridge_userdata: None,
@@ -332,6 +343,7 @@ impl Default for LiveServices {
             hardware_prober: None,
             pr_snapshot: None,
             fleet_peers: None,
+            worktree_activity: Arc::default(),
             daemon_dir: None,
             skill_dir: None,
             fw_dir: None,
@@ -391,6 +403,14 @@ impl LiveServices {
     pub fn with_provider_tester(mut self, tester: Arc<dyn ProviderTestBackend>) -> Self {
         self.provider_tester = Some(tester);
         self
+    }
+
+    pub(crate) fn rag_root(&self) -> Option<&Path> {
+        // Standalone callers can supply an explicit store without a daemon profile.
+        self.rag_root
+            .as_deref()
+            .or(self.fw_dir.as_deref())
+            .or(self.daemon_dir.as_deref())
     }
 
     pub fn with_rag(mut self, rag: Arc<dyn RagBackend>) -> Self {

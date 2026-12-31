@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use chrono::Utc;
-use fw_core::child_env::BASELINE_ENV_VARS;
+use fw_core::child_env::{BASELINE_ENV_VARS, FORBIDDEN_ENV_KEYS};
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -149,30 +149,6 @@ const FORBIDDEN_SHELL_STEMS: [&str; 10] = [
 /// Script and legacy command extensions forbidden for shell-free hook execution.
 const FORBIDDEN_SCRIPT_EXTENSIONS: [&str; 12] = [
     "cmd", "bat", "com", "ps1", "vbs", "wsf", "sh", "bash", "zsh", "dash", "ksh", "fish",
-];
-
-/// Environment variable keys that cannot be overridden by hook timer configs
-/// because they alter dynamic linker, shell, or interpreter startup behavior.
-const FORBIDDEN_ENV_KEYS: [&str; 19] = [
-    "PATH",
-    "PATHEXT",
-    "COMSPEC",
-    "IFS",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "BASH_ENV",
-    "ENV",
-    "NODE_OPTIONS",
-    "PYTHONSTARTUP",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "RUBYOPT",
-    "RUBYLIB",
-    "PERL5OPT",
-    "JAVA_TOOL_OPTIONS",
-    "SHELL",
 ];
 
 /// Opt-in configuration for the background hook-timer worker

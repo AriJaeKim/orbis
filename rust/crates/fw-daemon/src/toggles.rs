@@ -9,9 +9,7 @@
 use crate::{
     auto_task_routing::{AutoRoutingRule, default_rules, model_choices, validate_rules},
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{
-        atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
-    },
+    storage::{ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
@@ -24,11 +22,16 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(test)]
+use crate::storage::atomic;
 mod approval;
+mod config_hub;
+mod context_mirror;
+pub(crate) use context_mirror::ContextWrite;
 mod providers;
 mod routes;
 mod safety_guardrails;
-mod sharing;
+mod sharing_patch;
 mod state;
 mod store;
 #[cfg(test)]
@@ -38,15 +41,18 @@ pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
 };
+#[cfg(test)]
+pub(crate) use config_hub::DISK_READS;
+pub(crate) use config_hub::{ConfigHub, ConfigListener};
 pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
 pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
 pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
-pub use sharing::{
+pub use sharing_patch::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
-    PeerSharingOverridesPatch, LOCAL_MAIN,
+    PeerSharingOverridesPatch, LEASE_LEADER, LOCAL_MAIN,
 };
 pub use state::{
     AutoDelegationSettings, MaximizeUsageModules, MaximizeUsageSettings, PaceGoal, TogglePatch,
@@ -187,14 +193,5 @@ fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-pub(crate) fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
-
-fn default_true() -> bool {
-    true
-}
+pub(crate) use crate::ports::sharing::deserialize_double_option;
+use crate::ports::sharing::default_true;

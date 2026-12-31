@@ -36,7 +36,7 @@ const ERROR_TEXT: Record<string, string> = {
   another_main: "Another computer is also set as Main. Keep only one.",
 };
 
-function statusLabel(status: string): string {
+export function statusLabel(status: string): string {
   return STATUS_LABELS[status] ?? "Unknown";
 }
 
@@ -95,26 +95,27 @@ export function PeerConfigSyncCard({
   const minimized = controlledMinimized ?? ownMinimized;
   const [data, setData] = useState<PeerConfigSync | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const active = useViewActive();
-  // A read that started before a change, or after unmount, must not replace newer state.
-  const version = useRef(0);
-  const busy = useRef(false);
+  // Hiding the card retires polls, but a role change belongs to the mounted card.
+  const pollVersion = useRef(0);
+  const pendingSave = useRef<symbol | null>(null);
   const refreshInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
-    if (busy.current || refreshInFlight.current) return;
+    if (pendingSave.current || refreshInFlight.current) return;
     refreshInFlight.current = true;
-    const current = ++version.current;
+    const current = ++pollVersion.current;
     try {
       const next = await load();
-      if (current !== version.current) return;
+      if (current !== pollVersion.current) return;
       setData(next);
-      setError(null);
+      setPollError(null);
     } catch {
-      if (current !== version.current) return;
+      if (current !== pollVersion.current) return;
       setData(null);
-      setError("Config sync status is unavailable.");
+      setPollError("Config sync status is unavailable.");
     } finally {
       refreshInFlight.current = false;
     }
@@ -155,30 +156,37 @@ export function PeerConfigSyncCard({
       disposed = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      version.current += 1;
+      pollVersion.current += 1;
     };
   }, [active, minimized, refresh]);
 
+  // eslint-disable-next-line no-restricted-syntax -- ignore daemon save responses after unmount.
+  useEffect(() => () => { pendingSave.current = null; }, []);
+
   const change = async (payload: PeerConfigSyncAction) => {
-    if (busy.current) return;
-    busy.current = true;
-    const current = ++version.current;
+    if (pendingSave.current) return;
+    const current = Symbol();
+    pendingSave.current = current;
+    pollVersion.current += 1;
     setSaving(true);
-    setError(null);
+    setSaveError(null);
     try {
       const next = await save(payload);
-      if (current === version.current) setData(next);
+      if (current === pendingSave.current) setData(next);
     } catch {
-      if (current === version.current) {
-        setError("Could not update config sync. Check that the computers are linked and online.");
+      if (current === pendingSave.current) {
+        setSaveError("Could not update config sync. Check that the computers are linked and online.");
       }
     } finally {
-      busy.current = false;
-      setSaving(false);
+      if (current === pendingSave.current) {
+        pendingSave.current = null;
+        setSaving(false);
+      }
     }
   };
 
   const config = data?.config;
+  const error = [saveError, pollError].filter(Boolean).join(" ");
   const summary = config ? `${ROLE_LABELS[config.local_role]} · ${statusLabel(config.status)}` : "Status unavailable";
 
   return (

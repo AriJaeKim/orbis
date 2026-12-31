@@ -1,8 +1,8 @@
+import { shareSnapshot } from "../pollSnapshot";
 import { useOnReshow } from "../KeepAlive";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CollapsibleCard } from "../CollapsibleCard";
 import {
-  createDefaultFleetSharingConfig,
   fetchFleetPeers,
   patchFleetSharing,
   type FleetCapability,
@@ -12,6 +12,7 @@ import {
   type FleetSharingPatch,
   type PeerSharingOverrides,
 } from "../daemonApi";
+import { PeerSecurityCard, type PeerSecurityCardProps } from "./PeerSecurityCard";
 import "./fleetMeshSharing.css";
 
 export const FLEET_MESH_SHARING_CARD_ID = "fleet-mesh-sharing";
@@ -42,6 +43,7 @@ export interface FleetMeshSharingCardProps {
   initialData?: FleetPeersResponse;
   loadPeers?: () => Promise<FleetPeersResponse>;
   saveSharing?: (patch: FleetSharingPatch) => Promise<FleetSharingConfig>;
+  peerSecurity?: PeerSecurityCardProps;
 }
 
 function isTailscaleCgnatIp(ip: string): boolean {
@@ -99,6 +101,11 @@ function countPeerOverrides(config: FleetSharingConfig): number {
   return count;
 }
 
+function hasSnapshot(data: FleetPeersResponse | undefined): data is FleetPeersResponse {
+  // The daemon sets ok to false for an empty peer list, even with complete settings.
+  return !!data?.fleet_sharing && (data.sharingAvailable ?? data.ok);
+}
+
 export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
   const {
     minimized: controlledMinimized,
@@ -121,53 +128,44 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
     [onToggleMinimize],
   );
 
-  const [confirmed, setConfig] = useState<FleetSharingConfig>(() =>
-    initialData ? initialData.fleet_sharing : createDefaultFleetSharingConfig(true),
-  );
-  const [peers, setPeers] = useState<FleetPeer[]>(() => (initialData ? initialData.peers : []));
-  const [legacyResponse, setLegacyResponse] = useState<boolean>(() => Boolean(initialData?.legacy));
+  const initial = hasSnapshot(initialData) ? initialData : null;
+  const [confirmed, setConfig] = useState<FleetSharingConfig | null>(initial?.fleet_sharing ?? null);
+  const [peers, setPeers] = useState<FleetPeer[]>(initial?.peers ?? []);
+  const [legacyResponse, setLegacyResponse] = useState(initial?.legacy ?? false);
   const [loading, setLoading] = useState<boolean>(() => !initialData);
+  const [readFailed, setReadFailed] = useState(!!initialData && !initial);
   const [pending, setPending] = useState<FleetSharingConfig | null>(null);
   const config = pending ?? confirmed;
   const saving = pending !== null;
   const saveRevision = useRef(0);
+  const readRevision = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const refresh = useCallback(async () => {
     if (initialData) return;
-    let active = true;
+    const read = ++readRevision.current;
     const revision = saveRevision.current;
-    setLoading(true);
-    setError(null);
-    async function refresh() {
-      try {
-        const res = await loadPeers();
-        if (!active) return;
-        // A PATCH replaces the sharing config only. The peer inventory is still useful.
-        if (revision === saveRevision.current) setConfig(res.fleet_sharing);
-        setPeers(res.peers);
-        setLegacyResponse(res.legacy);
-      } catch (err) {
-        if (active && revision === saveRevision.current) {
-          setError((current) => current ?? (err instanceof Error ? err.message : "Failed to load fleet peers."));
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
+    try {
+      const res = await loadPeers();
+      if (read !== readRevision.current) return;
+      if (!hasSnapshot(res)) throw new Error("Fleet sharing unavailable");
+      // A PATCH replaces the sharing config only. The peer inventory is still useful.
+      if (revision === saveRevision.current) setConfig(prev => shareSnapshot(prev, res.fleet_sharing));
+      setPeers(prev => shareSnapshot(prev, res.peers));
+      setLegacyResponse(res.legacy);
+      setReadFailed(false);
+    } catch {
+      if (read === readRevision.current && revision === saveRevision.current) setReadFailed(true);
+    } finally {
+      if (read === readRevision.current) setLoading(false);
     }
-    void refresh();
-    return () => { active = false; };
   }, [initialData, loadPeers]);
 
-  useOnReshow(() => {
-    if (initialData) return;
-    const revision = saveRevision.current;
-    void loadPeers().then((res) => {
-      if (revision === saveRevision.current) setConfig(res.fleet_sharing);
-      setPeers(res.peers);
-      setLegacyResponse(res.legacy);
-    }).catch(() => undefined);
-  });
+  useEffect(() => {
+    void refresh();
+    return () => { readRevision.current += 1; };
+  }, [refresh]);
+  useOnReshow(refresh);
 
   const applyOptimisticPatch = useCallback(
     async (nextConfig: FleetSharingConfig, patch: FleetSharingPatch) => {
@@ -188,6 +186,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
   );
 
   const handleToggleGlobal = (cap: FleetCapability, nextValue: boolean) => {
+    if (!config || saving) return;
     const nextConfig: FleetSharingConfig = {
       ...config,
       [cap]: nextValue,
@@ -197,6 +196,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
   };
 
   const handleTogglePeer = (peerKey: string, cap: FleetCapability, nextValue: boolean) => {
+    if (!config || saving) return;
     const existing = config.peers[peerKey] ?? {};
     const nextConfig: FleetSharingConfig = {
       ...config,
@@ -219,6 +219,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
   };
 
   const handleResetPeerCell = (peerKey: string, cap: FleetCapability) => {
+    if (!config || saving) return;
     const existing = { ...(config.peers[peerKey] ?? {}) };
     delete existing[cap];
     const nextPeers = { ...config.peers };
@@ -242,11 +243,14 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
   };
 
   const enabledDefaultsCount = useMemo(
-    () => CAPABILITY_COLUMNS.filter((col) => config[col.key]).length,
+    () => CAPABILITY_COLUMNS.filter((col) => config?.[col.key]).length,
     [config],
   );
-  const overrideCount = useMemo(() => countPeerOverrides(config), [config]);
-  const summaryText = `${enabledDefaultsCount}/${TOTAL_CAPABILITY_COUNT} defaults ON${
+  const overrideCount = useMemo(() => config ? countPeerOverrides(config) : 0, [config]);
+  const defaultsText = config
+    ? `${readFailed ? "Stale · " : ""}${enabledDefaultsCount}/${TOTAL_CAPABILITY_COUNT} defaults ON`
+    : loading ? "Loading…" : "Unavailable";
+  const summaryText = `${defaultsText}${
     overrideCount > 0 ? ` · ${overrideCount} custom ${overrideCount === 1 ? "override" : "overrides"}` : ""
   }`;
 
@@ -258,7 +262,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
       headerExtra={
         <div className="fms-header-pills">
           <span className={`fms-pill${enabledDefaultsCount === TOTAL_CAPABILITY_COUNT ? " fms-pill-ok" : ""}`}>
-            {enabledDefaultsCount}/{TOTAL_CAPABILITY_COUNT} defaults ON
+            {defaultsText}
           </span>
           {overrideCount > 0 && (
             <span className="fms-pill fms-pill-override">
@@ -271,6 +275,11 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
       onToggleMinimize={handleToggleMinimize}
     >
       <div className="fms-card-body">
+        {readFailed && (
+          <div className="banner error" role="alert">
+            {confirmed ? "Fleet sharing data is stale. Showing the last confirmed settings." : "Fleet sharing settings are unavailable."}
+          </div>
+        )}
         {error && (
           <div className="banner error" role="alert">
             {error}
@@ -304,15 +313,16 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
                       type="checkbox"
                       className="fms-toggle"
                       aria-label={`Default ${col.label}`}
-                      checked={config[col.key]}
-                      disabled={saving}
+                      ref={input => { if (input) input.indeterminate = !config; }}
+                      checked={config?.[col.key] ?? false}
+                      disabled={!config || saving}
                       onChange={(e) => handleToggleGlobal(col.key, e.target.checked)}
                     />
                   </td>
                 ))}
               </tr>
 
-              {peers.map((peer) => {
+              {config && peers.map((peer) => {
                 const { key: peerKey, overrides } = findPeerOverrides(config, peer);
                 const cgnatIp = firstCgnatIp(peer);
                 const tooltip = peer.dns_name ?? peer.dns ?? peer.host;
@@ -391,7 +401,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
         </div>
 
         {loading && <p className="fms-note">Loading Tailscale fleet peers…</p>}
-        {!loading && peers.length === 0 && (
+        {!loading && confirmed && peers.length === 0 && (
           <div className="fms-empty">
             No Tailscale peers discovered yet. Global defaults still apply when peers join.
           </div>
@@ -401,6 +411,7 @@ export function FleetMeshSharingCard(props: FleetMeshSharingCardProps) {
             Legacy daemon response detected: defaults are synced with share_tailscale_local_llms.
           </p>
         )}
+        <PeerSecurityCard {...props.peerSecurity} />
       </div>
     </CollapsibleCard>
   );

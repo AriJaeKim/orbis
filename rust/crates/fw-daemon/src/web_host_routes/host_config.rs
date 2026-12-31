@@ -233,7 +233,7 @@ impl WebHostConfig {
         }
     }
 
-    pub(super) fn is_thread_prompt_active(&self, id: &str) -> bool {
+    pub(crate) fn is_thread_prompt_active(&self, id: &str) -> bool {
         self.active_thread_prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -355,6 +355,7 @@ impl WebHostConfig {
             schedule_target_limit: None,
             schedule_auto: false,
             schedule_pinned_quota_fallback: false,
+            schedule_context: Default::default(),
             scheduled_compute: None,
             held_prompts: None,
             outages: None,
@@ -393,6 +394,13 @@ impl WebHostConfig {
     #[must_use]
     pub fn with_dynamic_rag(mut self, stage: Arc<DynamicRagStage>) -> Self {
         self.dynamic_rag = Some(stage);
+        self
+    }
+
+    /// The daemon's state directory, which also holds the login.
+    #[must_use]
+    pub fn with_core_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.core_dir = Some(dir.into());
         self
     }
 

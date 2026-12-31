@@ -1,6 +1,6 @@
 #![cfg(feature = "signing")]
 
-mod common;
+use crate::common;
 use curve25519_dalek::{constants::EIGHT_TORSION, edwards::CompressedEdwardsY};
 use fw_core::{
     json::{Limits, parse_strict},

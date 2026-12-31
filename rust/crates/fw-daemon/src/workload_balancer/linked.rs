@@ -13,7 +13,7 @@ mod results {
 
     const MAX_OUTPUT_BYTES: usize = 8192;
 
-    #[derive(Deserialize, Serialize)]
+    #[derive(Clone, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) struct SharedProject {
         pub id: String,
@@ -201,6 +201,8 @@ pub(crate) struct Report {
     pub capacity: Capacity,
     pub models: BTreeMap<String, Vec<String>>,
     pub agents: Vec<Agent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_unchanged: Option<String>,
     #[serde(default)]
     pub projects: Vec<SharedProject>,
     #[serde(default)]
@@ -208,6 +210,12 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    // Only the owner's ordered rows are cached. Capacity, projects and models stay live.
+    pub(crate) fn agents_tag(&self) -> String {
+        let bytes = serde_json::to_vec(&self.agents).expect("serializable agent metadata");
+        format!("\"agents-v1-{}\"", blake3::hash(&bytes).to_hex())
+    }
+
     pub(crate) fn supports(&self, provider: &str, model: &str) -> bool {
         model.is_empty()
             || self
@@ -229,20 +237,8 @@ pub(crate) fn permitted(
             || crate::auto_router::is_verification_category(category))
 }
 
-fn decode(bytes: &[u8]) -> Option<Report> {
-    let r: Report = serde_json::from_slice(bytes).ok()?;
-    (r.schema_version == SCHEMA_VERSION
-        && valid_capabilities(&r.capacity.capabilities)
-        && r.agents.len() <= MAX_AGENTS
-        && r.agents.iter().all(Agent::valid)
-        && r.projects.len() <= 64
-        && r.projects.iter().all(SharedProject::valid)
-        && r.models.len() <= MAX_CAPABILITIES
-        && r.models.iter().all(|(p, ids)| {
-            p.len() <= 64 && ids.len() <= MAX_AGENTS && ids.iter().all(|m| m.len() <= 256)
-        }))
-    .then_some(r)
-}
+mod history;
+use history::decode;
 
 pub(crate) fn valid_host(name: &str) -> bool {
     name.contains('.')
@@ -288,10 +284,11 @@ fn resolve(url: &str) -> Option<PeerEndpoint> {
 }
 
 mod leases;
+mod readiness;
 mod persistence;
 
 impl PeerCache {
-    fn fresh(&self, name: &str) -> Option<&Report> {
+    pub(super) fn fresh(&self, name: &str) -> Option<&Report> {
         let sample = self.observations.get(name)?;
         (sample.at.elapsed() < MAX_PEER_SAMPLE_AGE
             && self.links.get(name) == Some(&sample.endpoint))
@@ -300,12 +297,19 @@ impl PeerCache {
     }
 
     pub(super) fn observe(&mut self, endpoint: PeerEndpoint, reply: Option<(u16, Vec<u8>)>) {
+        self.observe_report(endpoint, reply, None);
+    }
+
+    pub(super) fn observe_report(
+        &mut self, endpoint: PeerEndpoint, reply: Option<(u16, Vec<u8>)>,
+        previous: Option<history::AgentHistory>,
+    ) {
         let name = endpoint.name.clone();
         let Some(link) = self.links.get_mut(&name).filter(|l| **l == endpoint) else {
             return;
         };
-        self.observations.remove(&name);
         self.reports.remove(&name);
+        self.observations.remove(&name);
         match reply {
             Some((401, _)) => {
                 link.session = None;
@@ -314,15 +318,10 @@ impl PeerCache {
                 }
             }
             Some((200, bytes)) => {
-                if let Some(report) = decode(&bytes) {
-                    self.observations.insert(
-                        name.clone(),
-                        PeerObservation {
-                            endpoint,
-                            capacity: report.capacity.clone(),
-                            at: Instant::now(),
-                        },
-                    );
+                if let Some(report) = decode(&bytes, previous) {
+                    self.observations.insert(name.clone(), PeerObservation {
+                        endpoint, capacity: report.capacity.clone(), at: Instant::now(),
+                    });
                     self.reports.insert(name, report);
                 }
             }
@@ -551,7 +550,7 @@ pub(crate) fn lookup(
     id: &str,
     parent: &str,
 ) -> Option<Response> {
-    let bytes = match tailnet_dispatch::report(store, endpoint)? {
+    let bytes = match tailnet_dispatch::report(store, endpoint, None)? {
         (200, bytes) => bytes,
         (401, _) => {
             balancer.reject_session(endpoint);
@@ -560,7 +559,7 @@ pub(crate) fn lookup(
         _ => return None,
     };
     let expected = remote_parent(endpoint.session.as_ref()?.raw_token(), id, parent);
-    let mut agent = decode(&bytes)?
+    let mut agent = decode(&bytes, None)?
         .agents
         .into_iter()
         .find(|a| a.id == id && a.parent_thread_id == expected)?;
@@ -649,7 +648,7 @@ mod tests {
             cache.link_refresh.running = true;
             cache.links.insert(e.name.clone(), e.clone());
             let (_, bytes) = sample(12.0).unwrap();
-            let mut report = decode(&bytes).unwrap();
+            let mut report = decode(&bytes, None).unwrap();
             report.results = true;
             report.projects.push(SharedProject {
                 id: "shared".into(),
@@ -711,15 +710,6 @@ mod tests {
         b.reject_session(&e);
         assert_eq!(b.views()[0]["status"], "login_required");
         assert!(!b.unlink(&e.name).unwrap());
-    }
-
-    #[test]
-    fn peer_refresh_throttles_are_independent() {
-        let mut cache = PeerCache::default();
-        cache.refresh_state(true).running = true;
-        cache.refresh_state(true).last = Some(Instant::now());
-        assert!(!cache.refresh_state(false).running);
-        assert!(cache.refresh_state(false).last.is_none());
     }
 
     #[test]

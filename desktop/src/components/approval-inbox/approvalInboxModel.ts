@@ -244,9 +244,12 @@ export type ReconcileDecisionHandler = (
   context: ReconcileContext,
 ) => Promise<unknown> | unknown;
 
+export type CancelState = "working" | "failed" | "cancelled";
+
 export interface DecisionControllerSnapshot {
   readonly pendingIds: ReadonlySet<string>;
   readonly states: ReadonlyMap<string, ItemDecisionState>;
+  readonly cancelStates: ReadonlyMap<string, CancelState>;
 }
 
 export type SubmitOutcome = DecisionOutcomeStatus | "ignored";
@@ -254,6 +257,7 @@ export type SubmitOutcome = DecisionOutcomeStatus | "ignored";
 export interface DecisionStateStore {
   readonly inFlight: Set<string>;
   readonly states: Map<string, ItemDecisionState>;
+  readonly cancelStates: Map<string, CancelState>;
   readonly listeners: Set<(snapshot: DecisionControllerSnapshot) => void>;
 }
 
@@ -261,6 +265,7 @@ export function createDecisionStore(): DecisionStateStore {
   return {
     inFlight: new Set<string>(),
     states: new Map<string, ItemDecisionState>(),
+    cancelStates: new Map<string, CancelState>(),
     listeners: new Set<(snapshot: DecisionControllerSnapshot) => void>(),
   };
 }
@@ -276,6 +281,7 @@ export function getDefaultApprovalDecisionStore(): DecisionStateStore {
 export function resetApprovalDecisionStoreForTests(): void {
   defaultApprovalDecisionStore.inFlight.clear();
   defaultApprovalDecisionStore.states.clear();
+  defaultApprovalDecisionStore.cancelStates.clear();
   defaultApprovalDecisionStore.listeners.clear();
 }
 
@@ -293,6 +299,7 @@ export interface DecisionController {
   isPending(id: string): boolean;
   getState(id: string): ItemDecisionState | undefined;
   submit(id: string, decision: ApprovalDecision, revision?: string): Promise<SubmitOutcome>;
+  cancel(id: string, handler: (id: string) => Promise<unknown>): Promise<void>;
   reconcile(id: string): Promise<SubmitOutcome>;
   subscribe(listener: (snapshot: DecisionControllerSnapshot) => void): () => void;
   setActiveItemIds(ids: ReadonlySet<string> | null): void;
@@ -427,6 +434,7 @@ export function createDecisionController(options: DecisionControllerOptions): De
     return {
       pendingIds: new Set(store.inFlight),
       states: new Map(store.states),
+      cancelStates: new Map(store.cancelStates),
     };
   }
 
@@ -594,10 +602,27 @@ export function createDecisionController(options: DecisionControllerOptions): De
       ownedListeners.clear();
     },
 
+    async cancel(id, handler) {
+      if (disposed || !isItemActive(id) || store.inFlight.has(id) || store.cancelStates.get(id) === "cancelled") return;
+      // The host cancels by request ID. Keep the lock through remounts and notify the current subscribers.
+      store.inFlight.add(id);
+      store.cancelStates.set(id, "working");
+      emit();
+      try {
+        await handler(id);
+        store.cancelStates.set(id, "cancelled");
+      } catch {
+        store.cancelStates.set(id, "failed");
+      } finally {
+        store.inFlight.delete(id);
+        emit();
+      }
+    },
+
     async submit(id, decision, revision) {
       const submitHandler = options.onDecision;
       if (disposed || !submitHandler || !isItemActive(id) || store.inFlight.has(id)) return "ignored";
-      if (!isValidRevision(revision)) return "ignored";
+      if (!isValidRevision(revision) || store.cancelStates.get(id) === "cancelled") return "ignored";
       const current = store.states.get(id);
       if (current?.status === "unconfirmed") {
         return "ignored";

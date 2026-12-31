@@ -2,10 +2,22 @@
     const root = document.documentElement;
     const s = root.style;
     const isLight = themeObj.baseMode === "light";
+    const isHighContrast = themeObj.baseMode === "high-contrast";
     const accentSoft = rgbaFromHex(themeObj.accent, isLight ? 0.12 : 0.15);
     const accentLine = rgbaFromHex(themeObj.accent, isLight ? 0.34 : 0.42);
-    const accentInk = contrastRatio(themeObj.accent, "#0B0D12") >= 4.5 ? "#0B0D12"
-      : contrastRatio(themeObj.accent, "#FFFFFF") >= 4.5 ? "#FFFFFF" : "#000000";
+    const pickOnColor = (hex) => contrastRatio(hex, "#0B0D12") >= 4.5 ? "#0B0D12"
+      : contrastRatio(hex, "#FFFFFF") >= 4.5 ? "#FFFFFF"
+      : (contrastRatio(hex, "#000000") >= contrastRatio(hex, "#FFFFFF") ? "#000000" : "#FFFFFF");
+    const accentInk = pickOnColor(themeObj.accent);
+    const violet = themeObj.violet || themeObj.accent;
+    const orbAccent = themeObj.orbAccent || themeObj.accent;
+    const shell = themeObj.shell || themeObj.bg;
+    const card = themeObj.card || themeObj.bg;
+    const raised = themeObj.raised || card;
+    const hover = themeObj.hover || raised;
+    const m3MinContrast = isHighContrast ? 7.0 : 4.5;
+    const m3PrimaryContainer = isHighContrast ? themeObj.accent : mixHex(card, themeObj.accent, isLight ? 0.20 : 0.28);
+    const m3SecondaryContainer = isHighContrast ? raised : mixHex(raised, violet, isLight ? 0.16 : 0.22);
     s.setProperty("--bg", themeObj.bg);
     s.setProperty("--bg-well", themeObj.bg);
     s.setProperty("--bg-shell", themeObj.shell);
@@ -20,8 +32,34 @@
     s.setProperty("--line-strong", themeObj.lineStrong);
     s.setProperty("--line-focus", themeObj.lineFocus);
     s.setProperty("--accent", themeObj.accent);
+    s.setProperty("--accent-ink", accentInk);
     s.setProperty("--accent-soft", accentSoft);
     s.setProperty("--accent-line", accentLine);
+    s.setProperty("--u-accent-ink", accentInk);
+    s.setProperty("--u-overlay", rgbaFromHex(shell, isLight ? 0.90 : 0.92));
+    s.setProperty("--md-sys-color-primary", themeObj.accent);
+    s.setProperty("--md-sys-color-on-primary", accentInk);
+    s.setProperty("--md-sys-color-primary-container", m3PrimaryContainer);
+    s.setProperty("--md-sys-color-on-primary-container", ensureContrast(isHighContrast ? accentInk : themeObj.ink, m3PrimaryContainer, m3MinContrast));
+    s.setProperty("--md-sys-color-secondary", violet);
+    s.setProperty("--md-sys-color-on-secondary", pickOnColor(violet));
+    s.setProperty("--md-sys-color-secondary-container", m3SecondaryContainer);
+    s.setProperty("--md-sys-color-on-secondary-container", ensureContrast(themeObj.ink, m3SecondaryContainer, m3MinContrast));
+    s.setProperty("--md-sys-color-tertiary", orbAccent);
+    s.setProperty("--md-sys-color-on-tertiary", pickOnColor(orbAccent));
+    s.setProperty("--md-sys-color-surface", isHighContrast ? themeObj.bg : mixHex(themeObj.bg, themeObj.accent, isLight ? 0.02 : 0.03));
+    s.setProperty("--md-sys-color-surface-container-lowest", themeObj.bg);
+    s.setProperty("--md-sys-color-surface-container-low", isHighContrast ? shell : mixHex(shell, themeObj.accent, isLight ? 0.03 : 0.04));
+    s.setProperty("--md-sys-color-surface-container", isHighContrast ? card : mixHex(card, themeObj.accent, isLight ? 0.04 : 0.05));
+    s.setProperty("--md-sys-color-surface-container-high", isHighContrast ? raised : mixHex(raised, themeObj.accent, isLight ? 0.06 : 0.07));
+    s.setProperty("--md-sys-color-surface-container-highest", isHighContrast ? hover : mixHex(hover, themeObj.accent, isLight ? 0.08 : 0.10));
+    s.setProperty("--md-sys-color-on-surface", themeObj.ink);
+    s.setProperty("--md-sys-color-on-surface-variant", themeObj.ink2);
+    s.setProperty("--md-sys-color-outline", themeObj.lineStrong);
+    s.setProperty("--md-sys-color-outline-variant", themeObj.line);
+    s.setProperty("--md-sys-color-error", themeObj.danger);
+    s.setProperty("--md-sys-color-success", themeObj.ok);
+    s.setProperty("--md-sys-color-warning", themeObj.amber);
     s.setProperty("--gem-bg", themeObj.bg);
     s.setProperty("--gem-surface", themeObj.card);
     s.setProperty("--gem-surface-2", themeObj.raised);
@@ -47,9 +85,11 @@
     s.setProperty("--ok-soft", rgbaFromHex(themeObj.ok, 0.13));
     s.setProperty("--ok-line", rgbaFromHex(themeObj.ok, 0.35));
     s.setProperty("--amber", themeObj.amber);
+    s.setProperty("--warn", themeObj.amber);
     s.setProperty("--amber-soft", rgbaFromHex(themeObj.amber, 0.13));
     s.setProperty("--amber-line", rgbaFromHex(themeObj.amber, 0.35));
     s.setProperty("--danger", themeObj.danger);
+    s.setProperty("--bad", themeObj.danger);
     s.setProperty("--danger-soft", rgbaFromHex(themeObj.danger, 0.13));
     s.setProperty("--danger-line", rgbaFromHex(themeObj.danger, 0.38));
     s.setProperty("--violet", themeObj.violet);
@@ -154,6 +194,9 @@
       themeUndoSnapshot = captureThemeSnapshot();
     }
     let tid = normalizePrefThemeId(nextTheme);
+    if (!tid && nextTheme && CURATED_THEMES[String(nextTheme).trim().toLowerCase()]) {
+      tid = String(nextTheme).trim().toLowerCase();
+    }
     if (!tid) tid = "obsidian";
 
     let resolved;
@@ -177,7 +220,24 @@
     } else {
       if (tid === "custom") tid = "obsidian";
       const preset = CURATED_THEMES[tid] || CURATED_THEMES.obsidian;
-      resolved = buildDerivedThemeFromCore(preset);
+      const merged = o.daemonTokens && typeof o.daemonTokens === "object"
+        ? Object.assign({}, preset, {
+            bg: o.daemonTokens.bg || preset.bg,
+            shell: o.daemonTokens.shell || preset.shell,
+            card: o.daemonTokens.card || preset.card,
+            raised: o.daemonTokens.raised || preset.raised,
+            hover: o.daemonTokens.hover || preset.hover,
+            ink: o.daemonTokens.ink || preset.ink,
+            ink2: o.daemonTokens.ink2 || preset.ink2,
+            ink3: o.daemonTokens.ink3 || preset.ink3,
+            accent: o.daemonTokens.accent || preset.accent,
+            ok: o.daemonTokens.ok || preset.ok,
+            amber: o.daemonTokens.warn || preset.amber,
+            danger: o.daemonTokens.bad || preset.danger,
+            violet: o.daemonTokens.violet || preset.violet
+          })
+        : preset;
+      resolved = buildDerivedThemeFromCore(merged);
       state.themeId = preset.id;
       if (!o.keepCustom) state.customTheme = null;
     }
@@ -233,8 +293,8 @@
     function palette(values) {
       const [baseMode, primary, secondary, contrast, saturation] = values;
       const light = baseMode === "light";
-      const neutral = light ? "#ffffff" : "#090b10";
-      const tint = light ? "#e0deda" : "#303441";
+      const neutral = light ? "#FDFCF9" : "#080A0E";
+      const tint = light ? "#EBEAE2" : "#1E2228";
       const bg = mixHex(tint, neutral, contrast / 100);
       const saturate = color => {
         const {r, g, b} = hexToRgb(color);

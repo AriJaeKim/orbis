@@ -3,11 +3,11 @@
 //! to regenerate docs/openapi.v1.json. Pass -- --stdout for drift checks.
 
 use fw_contract::{
-    AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    APPROVAL_CHECK, APPROVAL_RESPOND, AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, ROUTE_WORKSPACE_FILE, Route,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, media::*, onboarding::*, operations::*, pairing::*, payload::*, preview::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
-    token_efficiency::*, work::*,
+    token_efficiency::*, trace_history::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -40,7 +40,57 @@ fn content<T: JsonSchema>(schemas: &mut SchemaGenerator) -> Value {
 fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Option<Value>) {
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
+    if route.path.starts_with("/v1/hygiene/") {
+        let media = |schema: Value| json!({"application/json":{"schema":schema}});
+        let minutes = json!({"type":"integer","minimum":10,"maximum":525600});
+        let config = json!({"type":"object","additionalProperties":false,"properties":{
+            "enabled":{"type":"boolean"},"roots":{"type":"array","maxItems":64,"items":{"type":"string"}},
+            "interval_minutes":{"type":"integer","minimum":1,"maximum":525600},
+            "worktree_min_age_minutes":minutes,"target_min_age_minutes":minutes,
+            "low_disk_target_min_age_minutes":minutes,"min_free_gb":{"type":"integer","minimum":0}
+        }});
+        let paths = json!({"type":"array","items":{"type":"string"}});
+        let bytes = json!({"type":["integer","null"],"minimum":0});
+        let issues = json!({"type":"array","items":{"type":"object","properties":{
+            "path":{"type":"string"},"reason":{"type":"string"}}}});
+        let report = json!({"type":"object","properties":{
+            "dry_run":{"type":"boolean"},"reason":{"type":"string"},
+            "before_free_bytes":bytes,"after_free_bytes":bytes,"reclaimed_bytes":{"type":"integer"},
+            "removed_worktrees":paths,"removed_targets":paths,"candidates":paths,
+            "skipped":issues,"partially_removed":issues,
+            "finished_at":{"type":"integer"},"last_full_sweep":{"type":["integer","null"]}
+        }});
+        return match route.method {
+            "GET" => read(media(json!({"type":"object","properties":{
+                "config":config,"root_errors":issues,"last_report":{"anyOf":[report,{"type":"null"}]},
+                "disk_free_gb":{"type":["number","null"]},"estop":{"type":"boolean"},
+                "next_scheduled_sweep":{"type":["integer","null"]}
+            }}))),
+            "PATCH" => write(media(config.clone()),media(config)),
+            "POST" => write(media(json!({"type":"object","additionalProperties":false,
+                "required":["dry_run","scope","reason"],"properties":{
+                "dry_run":{"type":"boolean"},"scope":{"enum":["all","worktrees","targets"]},
+                "reason":{"type":"string","minLength":1,"maxLength":128}
+            }})),media(report)),
+            _ => unreachable!(),
+        };
+    }
     match (route.method, route.path) {
+        ("GET", "/v1/analytics/fleet-scorecard") => read(content::<FleetScorecardResponse>(schemas)),
+        ("GET", "/v1/analytics/export") => {
+            let mut media = content::<FleetScorecardResponse>(schemas);
+            media["text/csv"] = json!({"schema": {"type": "string"}});
+            read(media)
+        }
+        ("GET", "/v1/analytics/digest/weekly") => read(json!({"text/markdown": {"schema": {"type": "string"}}})),
+        ("GET", "/v1/traces") => read(content::<TraceListResponse>(schemas)),
+        ("DELETE", "/v1/traces") => read(content::<TraceDeletedResponse>(schemas)),
+        ("GET", "/v1/traces/{id}") => read(content::<TraceDetailResponse>(schemas)),
+        ("GET", "/v1/traces/policy") => read(content::<TracePolicyResponse>(schemas)),
+        ("PUT", "/v1/traces/policy") => write(
+            content::<TraceRetentionPolicy>(schemas),
+            content::<TracePolicyResponse>(schemas),
+        ),
         ("GET", "/v1/token-efficiency/status") => read(content::<EfficiencyStatus>(schemas)),
         ("POST", "/v1/token-efficiency/apply") => write(
             content::<EfficiencyApply>(schemas), content::<EfficiencyReport>(schemas),
@@ -74,6 +124,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<ThreadPatched>(schemas),
         ),
         ("DELETE", "/v1/threads/{id}") => read(content::<ThreadDeleted>(schemas)),
+        ("POST", "/v1/backlog/propose") => write(
+            content::<BacklogProposal>(schemas),
+            content::<BacklogProposalResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/promote") => write(
+            content::<BacklogPromotion>(schemas),
+            content::<BacklogReviewResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/dismiss") => write(
+            content::<BacklogDismissal>(schemas),
+            content::<BacklogReviewResponse>(schemas),
+        ),
         ("POST", "/v1/backlog/{id}/close") => write(
             content::<CloseBacklogRequest>(schemas),
             content::<BacklogClosed>(schemas),
@@ -133,7 +195,14 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
         ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
-        ("POST", "/v1/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
+        ("GET", "/v1/peers") => read(json!({"application/json": {"schema": {"anyOf": [
+            schemas.subschema_for::<PeerReadinessView>(), {"type": "object", "additionalProperties": true}
+        ]}}})),
+        ("GET", ONBOARDING_DISCOVER) => read(content::<OnboardingDiscovery>(schemas)),
+        ("POST", ONBOARDING_PLAN) => write(content::<OnboardingDesired>(schemas), content::<OnboardingPlan>(schemas)),
+        ("POST", ONBOARDING_APPLY) => write(content::<OnboardingApply>(schemas), content::<OnboardingReceipt>(schemas)),
+        ("POST", ONBOARDING_VERIFY) => write(content::<OnboardingVerifyRequest>(schemas), content::<OnboardingVerifyResponse>(schemas)),
+        ("POST", "/v1/estop" | "/v1/peers/estop") => write(content::<EstopRequest>(schemas), content::<EstopStatus>(schemas)),
         ("GET", "/v1/health") => read(content::<HealthResponse>(schemas)),
         ("GET", "/v1/ready") => read(content::<ReadyResponse>(schemas)),
         ("GET", "/v1/status") => read(content::<StatusResponse>(schemas)),
@@ -197,6 +266,23 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DecisionInput>(schemas),
             content::<DecisionResponse>(schemas),
         ),
+        ("POST", APPROVAL_RESPOND) => write(
+            content::<ApprovalRespondInput>(schemas),
+            content::<ApprovalReceipt>(schemas),
+        ),
+        ("POST", APPROVAL_CHECK) => write(
+            content::<ApprovalCheckInput>(schemas),
+            content::<ApprovalReceipt>(schemas),
+        ),
+        ("GET", "/v1/secrets/pending") => read(content::<ApprovalSecretsResponse>(schemas)),
+        ("POST", "/v1/secrets/{id}/submit") => write(
+            content::<ApprovalSecretSubmit>(schemas),
+            content::<ApprovalSecretReceipt>(schemas),
+        ),
+        ("POST", "/v1/secrets/{id}/cancel") => write(
+            content::<ApprovalSecretCancel>(schemas),
+            content::<ApprovalSecretReceipt>(schemas),
+        ),
         ("GET", "/v1/runtime-requests") => read(content::<RuntimeRequestsResponse>(schemas)),
         ("POST", "/v1/runtime-requests") => write(
             content::<RuntimeRequestInput>(schemas),
@@ -233,6 +319,20 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<DeadTargetsClearRequest>(schemas),
             content::<DeadTargetsClearResponse>(schemas),
         ),
+        ("POST", PREVIEW_SNAPSHOT) => write(
+            content::<PreviewSnapshotRequest>(schemas),
+            content::<PreviewSnapshotResponse>(schemas),
+        ),
+        ("GET", ROUTE_WORKSPACE_FILE) => read(content::<WorkspaceFileResponse>(schemas)),
+        ("GET", ROUTE_MEDIA_PROBE) => read(content::<MediaProbeResponse>(schemas)),
+        ("POST", ROUTE_PREVIEW_HTML_PREPARE) => write(
+            content::<HtmlPreviewPrepareRequest>(schemas),
+            content::<HtmlPreviewPrepareResponse>(schemas),
+        ),
+        ("POST", PREVIEW_FETCH) => write(
+            content::<PreviewFetchRequest>(schemas),
+            content::<PreviewFetchResponse>(schemas),
+        ),
         ("GET", LOOP_GUARD) => read(content::<LoopGuardResponse>(schemas)),
         ("PUT", LOOP_GUARD) => write(
             content::<LoopGuardSettings>(schemas),
@@ -257,6 +357,42 @@ fn render(value: &Value, indent: &str) -> String {
     format!("{{\n{}\n{indent}}}", lines.join(",\n"))
 }
 
+fn owner_note(route: &Route) -> Option<&'static str> {
+    Some(match (route.method, route.path) {
+        ("POST", AUTH_INIT) => concat!(
+            "Local browser on the host computer only, with a matching Origin. confirmation_code comes from ",
+            "fleet-watch auth confirm-init on that computer, works once and expires after two minutes. ",
+            "A bearer token is always refused, with or without a code."
+        ),
+        ("GET", "/v1/approvals") => concat!(
+            "A bearer token reads native approvals only. A signed-in browser session also gets t3. ",
+            "Any t3 status other than ok means the T3 requests are unknown, not absent."
+        ),
+        ("POST", APPROVAL_RESPOND) => concat!(
+            "Requires a browser session whose owner was confirmed on the host computer, and a matching Origin. ",
+            "Bearer, paired and linked-computer credentials are refused. A 202 means the outcome is unconfirmed. ",
+            "Use check, never a second reply."
+        ),
+        ("POST", APPROVAL_CHECK) => {
+            "Same access as respond. Reads the saved receipt for one attempt and sends nothing to T3."
+        }
+        _ => return None,
+    })
+}
+
+/// These accept the owner's browser session. A bearer is refused.
+fn is_owner_only(route: &Route) -> bool {
+    matches!(
+        route.path,
+        "/v1/peers/pairing-code"
+            | APPROVAL_RESPOND
+            | APPROVAL_CHECK
+            | "/v1/secrets/pending"
+            | "/v1/secrets/{id}/submit"
+            | "/v1/secrets/{id}/cancel"
+    )
+}
+
 fn main() {
     let mut settings = SchemaSettings::draft2020_12();
     settings.definitions_path = "/components/schemas".into();
@@ -271,18 +407,28 @@ fn main() {
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
                 object([]),
             ]
-        } else if route.path == "/v1/peers/pairing-code" {
+        } else if route.path == "/v1/peers/estop" {
+            vec![json!({"peerSession": [], "peerSignature": []})]
+        } else if route.path == AUTH_INIT {
+            // The local cookie only opens setup. The body code proves the owner is present.
+            vec![object([("localBootstrapCookie", Value::Array(vec![]))])]
+        } else if is_owner_only(route) {
             vec![
                 object([(SESSION, Value::Array(vec![]))]),
                 object([(STAGING_SESSION, Value::Array(vec![]))]),
             ]
         } else if matches!(
             route.path,
-            "/v1/rag/threads/search"
+            ROUTE_MEDIA_PROBE | ROUTE_PREVIEW_HTML_PREPARE | ROUTE_WORKSPACE_FILE
+                | "/v1/rag/threads/search"
                 | "/v1/rag/engine"
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
+                | "/v1/backlog/propose"
+                | "/v1/backlog/{id}/promote"
+                | "/v1/backlog/{id}/dismiss"
                 | "/v1/backlog/{id}/close"
+                | "/v1/approvals"
                 | "/v1/backlog/split-slice"
                 | "/v1/backlog/claim-next"
                 | "/v1/backlog/{id}/claim"
@@ -339,7 +485,9 @@ fn main() {
                     "content": content::<RefusedMessageResponse>(&mut schemas)
                 });
             }
-            if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
+            if matches!(route.path, "/v1/backlog/propose" | "/v1/backlog/{id}/promote" | "/v1/backlog/{id}/dismiss") {
+                responses["409"] = json!({"description": "Capacity or review status conflict", "content": error});
+            } else if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
                 responses["409"] = json!({
                     "description": "The lease was refused. No task changed owner.",
                     "content": content::<BacklogLeaseConflict>(&mut schemas)
@@ -366,6 +514,9 @@ fn main() {
             ("security", Value::Array(security)),
             ("responses", responses),
         ]);
+        if let Some(text) = owner_note(route) {
+            operation.insert("description", text.into());
+        }
         match (route.method, route.path) {
             ("GET", "/v1/rag/threads/search") => {
                 operation.insert("description", "Supply q or its alias query.".into());
@@ -393,6 +544,18 @@ fn main() {
                         "It has no ID and is never replayed."
                     ).into(),
                 );
+            }
+            ("GET", "/v1/peers") => {
+                operation.insert("description", concat!(
+                    "Use view=readiness for the separately versioned readiness view. Its agents are available ",
+                    "runners and its runs are recent workers. The default view is unchanged."
+                ).into());
+            }
+            ("GET", "/v1/fleet/threads") => {
+                operation.insert("description", concat!(
+                    "Returns hosts with active threads grouped by computer. Unavailable hosts have null threads. ",
+                    "Set local_only=1 to exclude all linked computers. Other query values are rejected."
+                ).into());
             }
             ("GET", "/v1/live") => {
                 operation.insert(
@@ -426,7 +589,8 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+            let required = !matches!(route.path, "/v1/backlog/{id}/promote" | "/v1/estop" | "/v1/peers/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+                | PREVIEW_SNAPSHOT
                 | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
                 "requestBody",
@@ -434,6 +598,16 @@ fn main() {
             );
         }
         let mut parameters = Vec::new();
+        if route.path == "/v1/peers/estop" {
+            use fw_contract::peer_identity::*;
+            for name in [
+                HEADER_PEER_SENDER, HEADER_PEER_RECEIVER, HEADER_PEER_KEY_ID,
+                HEADER_PEER_TIMESTAMP, HEADER_PEER_NONCE, HEADER_PEER_BODY_SHA256,
+            ] {
+                parameters.push(json!({"name": name, "in": "header", "required": true,
+                    "schema": {"type": "string"}}));
+            }
+        }
         for name in ["project_id", "id", "run"] {
             if route.path.contains(&format!("{{{name}}}")) {
                 parameters.push(object([
@@ -451,12 +625,31 @@ fn main() {
             }));
         }
         let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
-        if route.method == "GET" || removes_note {
+        let removes_traces = route.method == "DELETE" && route.path == "/v1/traces";
+        let resumes = route.method == "DELETE" && route.path == "/v1/estop";
+        if resumes {
+            operation.insert("description", "Supply activated_at and activated_by together, in that order, to resume only the confirmed stop. A changed record returns 409.".into());
+        }
+        if route.method == "GET" || removes_note || removes_traces || resumes {
             let query: &[(&str, &str)] = match route.path {
+                "/v1/estop" if resumes => &[("activated_at", "string"), ("activated_by", "string")],
                 schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
+                "/v1/analytics/digest/weekly" => &[("end_day", "integer")],
+                "/v1/analytics/fleet-scorecard" => &[("window", "string"), ("repo", "string"), ("group_by", "string")],
+                "/v1/analytics/export" => &[
+                    ("window", "string"), ("repo", "string"), ("group_by", "string"),
+                    ("format", "string"), ("gzip", "boolean"),
+                ],
+                "/v1/traces" if removes_traces => &[("thread_id", "string")],
+                "/v1/traces" => &[("thread_id", "string"), ("before_id", "integer"), ("limit", "integer")],
+                "/v1/traces/{id}" => &[("offset", "integer"), ("limit", "integer")],
+                "/v1/peers" => &[("view", "string")],
+                "/v1/fleet/threads" => &[("local_only", "integer")],
                 "/v1/live" => &[("view", "string"), ("refresh", "integer")],
-                ROUTE_MEDIA_LOCAL => &[("path", "string")],
+                ROUTE_MEDIA_LOCAL => &[("path", "string"), ("download", "integer")],
+                ROUTE_WORKSPACE_FILE => &[("path", "string"), ("root", "string")],
+                ROUTE_MEDIA_PROBE => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
                     ("after_seq", "integer"),
@@ -494,13 +687,23 @@ fn main() {
                 _ => &[],
             };
             for &(name, kind) in query {
-                let schema = if name == "max_bytes" {
+                let schema = if name == "window" {
+                    json!({"type": kind, "enum": ["7d", "30d", "90d"], "default": "30d"})
+                } else if name == "group_by" {
+                    json!({"type": kind, "enum": ["none", "repo", "model", "task_class", "wave"]})
+                } else if name == "format" {
+                    json!({"type": kind, "enum": ["json", "csv"], "default": "json"})
+                } else if name == "end_day" {
+                    json!({"type": kind, "description": "Inclusive end date in YYYYMMDD format"})
+                } else if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if name == "view" && route.path == "/v1/peers" {
+                    json!({"type": kind, "enum": ["readiness"]})
                 } else if name == "view" {
                     json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
                 } else if name == "refresh" {
                     json!({"type": kind, "enum": [0, 1]})
-                } else if matches!(name, "full" | "preview") {
+                } else if matches!(name, "full" | "preview" | "local_only" | "download") {
                     json!({"type": kind, "enum": [1]})
                 } else {
                     json!({"type": kind})
@@ -508,7 +711,7 @@ fn main() {
                 parameters.push(object([
                     ("name", name.into()),
                     ("in", "query".into()),
-                    ("required", (route.path == ROUTE_MEDIA_LOCAL).into()),
+                    ("required", (name == "path" && matches!(route.path, ROUTE_MEDIA_LOCAL | ROUTE_MEDIA_PROBE | ROUTE_WORKSPACE_FILE)).into()),
                     ("schema", schema),
                 ]));
             }
@@ -520,6 +723,23 @@ fn main() {
             operation.insert("x-alias-of", target.into());
         }
         fw_contract::thread_api::describe(route, &mut operation, &mut schemas);
+        if route.path == ROUTE_MEDIA_LOCAL {
+            let parameters = operation.get_mut("parameters").unwrap().as_array_mut().unwrap();
+            for name in ["Range", "If-Range"] {
+                parameters.push(json!({"in":"header", "name":name, "required":false, "schema":{"type":"string"}}));
+            }
+            let responses = operation.get_mut("responses").unwrap();
+            for mime in ["image/svg+xml", "application/pdf", "video/mp4", "video/quicktime", "video/webm",
+                         "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4"] {
+                responses["2XX"]["content"][mime] = json!({"schema":{"type":"string","format":"binary"}});
+            }
+            responses["206"] = responses["2XX"].clone();
+            responses["206"]["description"] = json!("Single byte range. Open-ended requests return up to 4 MiB.");
+            responses["416"] = json!({"description":"Invalid or unsatisfiable byte range"});
+            for code in ["206", "416"] {
+                responses[code]["headers"]["Content-Range"] = json!({"schema":{"type":"string"}});
+            }
+        }
         let methods = paths.entry(route.path).or_insert_with(BTreeMap::new);
         let previous = methods.insert(route.method.to_ascii_lowercase(), operation);
         assert!(previous.is_none(), "duplicate operation: {route:?}");
@@ -527,6 +747,13 @@ fn main() {
     let bearer = object([("type", "http".into()), ("scheme", "bearer".into())]);
     let schemes = object([
         ("bearerAuth", bearer),
+        ("peerSession", json!({"type": "apiKey", "in": "header", "name": "Authorization",
+            "description": "Peer followed by a space and the linked computer's session token."})),
+        ("peerSignature", json!({"type": "apiKey", "in": "header",
+            "name": fw_contract::peer_identity::HEADER_PEER_SIGNATURE,
+            "description": "Ed25519 signature of the canonical orbis-peer-v1 request."})),
+        ("localBootstrapCookie", json!({"type": "apiKey", "in": "cookie", "name": "fw_session",
+            "description": "Set by the dashboard on the host computer before login exists (fw_session_staging on staging). It proves nothing about the person."})),
         (SESSION, cookie("fw_session")),
         (STAGING_SESSION, cookie("fw_session_staging")),
     ]);

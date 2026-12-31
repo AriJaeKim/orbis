@@ -61,7 +61,8 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
 /// Most processes a console can list when it was created just for this process.
 #[cfg(windows)]
 const SOLE_CONSOLE_OWNER: u32 = 1;
-/// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
+/// Scheduled and detached runs (`--supervise`, `--background-run`) must never leave a console
+/// window on screen.
 ///
 /// The binary uses the console subsystem so interactive `--status`, `--start` and `--run`
 /// print to, and block, the caller's terminal. Spawns by this crate use `CREATE_NO_WINDOW`,
@@ -70,7 +71,7 @@ const SOLE_CONSOLE_OWNER: u32 = 1;
 #[cfg(windows)]
 fn release_background_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    if !env::args_os().any(|a| a == "--background-run") {
+    if !env::args_os().any(|a| a == "--background-run" || a == "--supervise") {
         return;
     }
     let mut pids = [0u32; 2];
@@ -99,9 +100,15 @@ const DEFAULT_SERVICE_WAIT_SECS: u64 = 5;
 const TABLE_KEY: &str = "table";
 
 #[derive(Debug, PartialEq, Eq)]
+enum Directory {
+    Skill(PathBuf),
+    State(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     action: String,
-    dir: Option<PathBuf>,
+    dir: Option<Directory>,
     install: Option<PathBuf>,
     bundle: Option<PathBuf>,
     detached: bool,
@@ -147,14 +154,8 @@ where
         match flag {
             #[cfg(windows)]
             "--background-run" if action.is_none() => action = Some("--run".to_owned()),
-            "--state-dir" | "--skill-dir" if dir.is_none() => {
-                let p = PathBuf::from(next(&mut args)?);
-                dir = Some(if flag == "--skill-dir" {
-                    p.join("daemon")
-                } else {
-                    p
-                })
-            }
+            "--state-dir" if dir.is_none() => dir = Some(Directory::State(next(&mut args)?.into())),
+            "--skill-dir" if dir.is_none() => dir = Some(Directory::Skill(next(&mut args)?.into())),
             "--install-dir" if install.is_none() => install = Some(PathBuf::from(next(&mut args)?)),
             "--bundle" if bundle.is_none() => bundle = Some(PathBuf::from(next(&mut args)?)),
             "--port" if port.is_none() => {
@@ -185,12 +186,14 @@ where
             }
             "--json" => json = true,
             "--run"
+            | "--supervise"
             | "--start"
             | "--stop"
             | "--status"
             | "--doctor"
             | "--install-service"
             | "--restart-when-idle"
+            | "--apply-slot"
             | "--apply-update"
             | "--recover-update"
             | "--reset-update-rollbacks"
@@ -213,7 +216,7 @@ where
         "--apply-update" | "--recover-update" | "--reset-update-rollbacks"
     );
     if detached && action != "--start"
-        || bundle.is_some() && action != "--apply-update"
+        || bundle.is_some() && !matches!(action.as_str(), "--apply-update" | "--apply-slot")
         || install.is_some() && !update_action
         || staging && update_action
         || deadline_s.is_some() && action != "--restart-when-idle"
@@ -241,21 +244,21 @@ where
     })
 }
 
-fn resolve_state_dir_with(
-    explicit_dir: Option<PathBuf>,
-    staging: bool,
-    default_fn: impl FnOnce() -> io::Result<PathBuf>,
-) -> io::Result<PathBuf> {
-    match explicit_dir {
-        Some(p) => Ok(p),
-        None => {
-            let base = default_fn()?;
-            if staging {
-                Ok(base.join(runtime::STAGING_STATE_SUBDIR))
-            } else {
-                Ok(base)
-            }
+impl CliArgs {
+    fn resolve_state_dir_with(
+        &self,
+        default_fn: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<PathBuf> {
+        let mut base = match &self.dir {
+            // Service registrations and supervised children pass the resolved path back.
+            Some(Directory::State(path)) => return Ok(path.clone()),
+            Some(Directory::Skill(root)) => root.join("daemon"),
+            None => default_fn()?,
+        };
+        if self.staging && !self.shared_state {
+            base.push(runtime::STAGING_STATE_SUBDIR);
         }
+        Ok(base)
     }
 }
 
@@ -281,11 +284,12 @@ fn execute() -> io::Result<Value> {
         // The demo loop owns its temporary root. Never resolve a user directory.
         PathBuf::new()
     } else {
-        resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?
+        cli.resolve_state_dir_with(default_dir)?
     };
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            fw_core::trace_context::disable_env_fallback();
             // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
             if !cli.demo && service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
                 == service::RunGate::BlockedByStopMarker
@@ -326,6 +330,29 @@ fn execute() -> io::Result<Value> {
                 }
             }
         }
+        "--supervise" => {
+            fw_core::trace_context::disable_env_fallback();
+            // From a terminal this clears a `--stop` marker. A marker that stays ends
+            // supervision at once.
+            service::gate_run_after_stop(&dir, io::stdin().is_terminal())?;
+            runtime::install_signals()?;
+            let outcome = service::supervisor::run(&dir, &env::current_exe()?, cli.staging)?;
+            if outcome == service::supervisor::Outcome::AlreadyRunning {
+                // Only systemd is told not to restart after exit code 75. launchd and Task
+                // Scheduler would retry any failure code, so they get success.
+                return Ok(json!({
+                    "ok": true,
+                    "action": "supervise",
+                    "started": false,
+                    "reason": "already_running",
+                    "already_running": cfg!(target_os = "linux"),
+                }));
+            }
+        }
+        "--apply-slot" => {
+            let bundle = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
+            return service::slots::apply(&dir, &bundle);
+        }
         "--start" => {
             return Ok(serde_json::to_value(service::start(
                 &dir,
@@ -336,12 +363,17 @@ fn execute() -> io::Result<Value> {
             ))?);
         }
         "--status" => {
-            return Ok(match live_status(&dir) {
+            let mut status = match live_status(&dir) {
                 Ok(s) => json!({"ok":true,"action":"status","daemon":{"running":true},"status":s}),
                 Err(e) => {
                     json!({"ok":false,"action":"status","daemon":{"running":false},"error":e.to_string()})
                 }
-            });
+            };
+            let slots = service::slots::report(&dir);
+            if !slots.is_null() {
+                status["program_slots"] = slots;
+            }
+            return Ok(status);
         }
         "--doctor" => {
             let mut run = headless_doctor::run(&dir);
@@ -420,14 +452,35 @@ mod tests {
         assert_eq!(cli.dir, None);
 
         let prod_base = PathBuf::from("/example/skills/usage-ledger/daemon");
-        let prod_dir =
-            resolve_state_dir_with(None, false, || Ok(prod_base.clone())).unwrap();
-        let staging_dir =
-            resolve_state_dir_with(cli.dir, cli.staging, || Ok(prod_base.clone())).unwrap();
+        let prod_dir = parse_args(os_args(&["--run"]))
+            .unwrap()
+            .resolve_state_dir_with(|| Ok(prod_base.clone()))
+            .unwrap();
+        let staging_dir = cli.resolve_state_dir_with(|| Ok(prod_base.clone())).unwrap();
 
         assert_eq!(prod_dir, prod_base);
         assert_eq!(staging_dir, prod_base.join(runtime::STAGING_STATE_SUBDIR));
         assert_ne!(staging_dir, prod_dir);
+    }
+
+    #[test]
+    fn skill_dir_uses_the_same_staging_rules_as_the_default_root() {
+        let resolve = |args: &[&str]| {
+            parse_args(os_args(args))
+                .unwrap()
+                .resolve_state_dir_with(|| panic!("explicit skill root"))
+                .unwrap()
+        };
+        let primary = PathBuf::from("/custom/daemon");
+        let staging = primary.join("staging");
+        assert_eq!(resolve(&["--status", "--skill-dir", "/custom"]), primary);
+        assert_eq!(resolve(&["--stop", "--skill-dir", "/custom", "--staging"]), staging);
+        assert_eq!(resolve(&["--staging", "--skill-dir", "/custom", "--run"]), staging);
+        assert_eq!(
+            resolve(&["--run", "--skill-dir", "/custom", "--staging", "--shared-state"]),
+            primary
+        );
+        assert!(parse_args(os_args(&["--run", "--skill-dir", "/a", "--state-dir", "/b"])).is_err());
     }
 
     #[test]
@@ -447,7 +500,7 @@ mod tests {
         assert!(cli.staging);
         assert_eq!(cli.port, Some(EXPLICIT_PORT));
         let resolved =
-            resolve_state_dir_with(cli.dir, cli.staging, || unreachable!("should not use default"))
+            cli.resolve_state_dir_with(|| unreachable!("should not use default"))
                 .unwrap();
         assert_eq!(resolved, explicit_path);
     }
@@ -483,6 +536,23 @@ mod tests {
             &["--restart-when-idle", "--relaunch-after", "r1"],
             &["--relaunch-after"],
             &["--restart-when-idle", "--port", "1"],
+        ] {
+            assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn supervise_and_apply_slot_take_only_their_own_options() {
+        let cli = parse_args(os_args(&["--supervise", "--state-dir", "/s", "--staging"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.staging), ("--supervise", true));
+        assert_eq!(cli.dir, Some(Directory::State("/s".into())));
+        let cli = parse_args(os_args(&["--apply-slot", "--bundle", "/b"])).unwrap();
+        assert_eq!(cli.bundle, Some("/b".into()));
+        for args in [
+            &["--supervise", "--bundle", "/b"][..],
+            &["--supervise", "--port", "1"],
+            &["--supervise", "--run"],
+            &["--apply-slot", "--bundle", "/b", "--install-dir", "/i"],
         ] {
             assert!(parse_args(os_args(args)).is_err(), "{args:?}");
         }

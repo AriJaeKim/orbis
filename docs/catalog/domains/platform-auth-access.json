@@ -1,0 +1,88 @@
+{
+  "capabilities": {
+    "Authentication & sessions": [
+      "auth",
+      "devices"
+    ],
+    "Browser pairing (origin-bound)": [
+      "pairing"
+    ],
+    "Licensing": [
+      "license"
+    ],
+    "Secrets request flow": [
+      "secrets"
+    ],
+    "Tailscale & Serve proxy": [
+      "tailscale"
+    ],
+    "Team & cloud collaboration": [
+      "team"
+    ]
+  },
+  "domain": "platform-auth-access",
+  "entries": [
+    {
+      "id": "auth-pairing-secrets",
+      "status": "Live & Wired",
+      "summary": "**Authentication & browser pairing** · {status}. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.",
+      "title": "Authentication & browser pairing",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-cli/src/auth.rs",
+          "auth_store::init("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/auth/init.rs",
+          "owner::init_confirmed("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "auth::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/connection.rs",
+          "peer_verify::respond_pairing("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "crate::tailscale::respond("
+        ],
+        [
+          "web/assets/auth_init_card.js",
+          "fleet-watch auth init"
+        ],
+        [
+          "web/assets/bundles/dashboard/58-render-live-tailscale-status.js",
+          "/v1/tailscale/status"
+        ],
+        [
+          "web/assets/connect_onboarding.js",
+          "V1_ROUTES.postPairingBegin"
+        ],
+        [
+          "web/assets/t3_visuals_and_secrets.js",
+          "V1_ROUTES.getSecretsPending"
+        ],
+        [
+          "web/auth_gate.js",
+          "/v1/auth/login"
+        ]
+      ]
+    },
+    {
+      "id": "owner-secret-prompts",
+      "status": "Partially Wired / Drifted",
+      "summary": "**Secret prompts & desktop owner commands** · Partially Wired / Drifted. OS owner confirmation is unavailable in this build, so nobody can become the confirmed owner who answers a prompt. `POST /v1/secrets/request` and the MCP tool `request_secret` are therefore refused at once: the daemon returns `503 owner_confirmation_unavailable` before it creates a prompt or takes one of the eight waiter slots. The owner gate still refuses the pending, submit and cancel routes and the desktop commands `owner_list_approvals`, `owner_respond_approval`, `owner_check_approval`, `owner_list_secrets`, `owner_submit_secret` and `owner_cancel_secret`.",
+      "title": "Secret prompts & desktop owner commands"
+    }
+  ],
+  "order": 10,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "auth_store",
+    "tailscale",
+    "secrets_prompt"
+  ]
+}

@@ -12,6 +12,8 @@
         win7d: c7,
         expected7d: c7Exp,
         unknown: cUnknown,
+        stale: Boolean(claude.stale || claude.last_error?.error),
+        cached: Boolean(claude.cached),
         liveOnline: !cUnknown,
         remainingText: cUnknown
           ? ("Unknown (" + (claude.error || "no reading") + ")")
@@ -45,6 +47,8 @@
         win7d: x7,
         expected7d: x7Exp,
         unknown: xUnknown,
+        stale: Boolean(codex.stale || codex.last_error?.error),
+        cached: Boolean(codex.cached),
         liveOnline: !xUnknown,
         remainingText: xUnknown
           ? ("Unknown (" + (codex.error || "no reading") + ")")
@@ -77,6 +81,8 @@
         win7d: g7,
         expected7d: g7Exp,
         unknown: gUnknown,
+        stale: Boolean(gemini.stale || gemini.last_error?.error),
+        cached: Boolean(gemini.cached),
         liveOnline: !gUnknown,
         remainingText: gUnknown
           ? ("Unknown (" + (gemini.error || "unverified") + ")")

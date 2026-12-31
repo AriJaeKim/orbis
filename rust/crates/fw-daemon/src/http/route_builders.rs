@@ -83,6 +83,14 @@ pub(super) struct RouteServices<'a> {
     pub(super) repo_updater: Option<&'a Arc<RepoUpdater>>,
     pub(super) secrets_prompt: Option<&'a SecretPromptStore>,
     pub(super) preview_sessions: Option<&'a PreviewSessionStore>,
+    pub(super) event_bus: Option<&'a crate::sse::EventBus>,
+    /// A verified connection and T3 fixture. Real in-process requests have neither, so they can
+    /// never act as the owner.
+    #[cfg(test)]
+    pub(super) owner: Option<(&'a transport::VerifiedTransport, &'a crate::t3_pending::T3Pending)>,
+    /// The broker's own tests call the secret handlers without an owner.
+    #[cfg(test)]
+    pub(super) ungated_secrets: bool,
 }
 
 /// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the
@@ -670,7 +678,9 @@ pub fn route_with_repo_updater_and_schedules(
     )
 }
 
-/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`.
+/// Route a complete request with a [`SecretPromptStore`] backing `/v1/secrets/*`, without the
+/// owner check that every shipped path makes first.
+#[cfg(test)]
 pub fn route_with_secrets_prompt(
     raw: &[u8],
     snap: &Snapshot,
@@ -683,6 +693,7 @@ pub fn route_with_secrets_prompt(
         snap,
         RouteServices {
             secrets_prompt: Some(secrets_prompt),
+            ungated_secrets: true,
             ..RouteServices::default()
         },
         token,
@@ -702,21 +713,33 @@ pub(super) fn is_secrets_prompt_resource(res: Resource<'_>) -> bool {
     )
 }
 
+/// The caller has already passed [`approval_routes::Caller::admit`]. `owner` repeats the login
+/// check under the store's lock, so ending the login also stops an answer in progress. `stopped`
+/// reads ESTOP, which blocks delivery of a value but never cancelling the request.
 pub(super) fn respond_secrets_prompt(
     res: Resource<'_>,
     head: &Head<'_>,
     store: Option<&SecretPromptStore>,
-    shutdown: Option<&AtomicBool>,
+    shutdown: Option<&Arc<AtomicBool>>,
     now: DateTime<Utc>,
+    owner: &dyn Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
 ) -> Response {
     let Some(store) = store else {
         return error(503, "secrets_prompt_unavailable");
     };
     match res {
-        Resource::SecretsRequest => respond_secret_request(head, store, shutdown, now),
+        Resource::SecretsRequest => {
+            let flag = shutdown.cloned();
+            respond_secret_request(head, store, shutdown.map(Arc::as_ref), now, SecretRequestContext {
+                // No request proves which T3 thread it came from, so a prompt names none.
+                verified_run: None,
+                active: Arc::new(move || !flag.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))),
+            })
+        }
         Resource::SecretsPending => respond_secret_pending(head, store),
-        Resource::SecretsSubmit(id) => respond_secret_submit(head, id, store),
-        Resource::SecretsCancel(id) => respond_secret_cancel(head, id, store),
+        Resource::SecretsSubmit(id) => respond_secret_submit(head, id, store, &|| owner() && !stopped()),
+        Resource::SecretsCancel(id) => respond_secret_cancel(head, id, store, owner),
         Resource::SecretsConsume(id) => respond_secret_consume(head, id, store),
         _ => error(404, "not_found"),
     }

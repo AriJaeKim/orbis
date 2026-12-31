@@ -616,7 +616,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
         saved["mcp_servers"]["cuw"].as_table_like().unwrap(),
         "env_vars",
     );
-    assert_eq!(vars, vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]);
+    assert_eq!(vars, vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE", "TRACEPARENT", "TRACESTATE"]);
 
     // Already configured server needs no extra -c override.
     assert!(codex_args(&home.0).unwrap().is_empty());
@@ -638,7 +638,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
             "args = [\"wrapper.js\"]\n\n",
             "[mcp_servers.already]\n",
             "command = \"fw-mcp\"\n",
-            "env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\"]\n\n",
+            "env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]\n\n",
             "[mcp_servers.disabled_fw]\n",
             "command = \"fw-mcp\"\n",
             "enabled = false\n\n",
@@ -646,7 +646,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
             "command = \"sample-tool\"\n\n",
             "[mcp_servers.\"dotted.ok\"]\n",
             "command = \"fw-mcp\"\n",
-            "env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\"]\n",
+            "env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]\n",
         )
         .as_bytes(),
     );
@@ -657,11 +657,11 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
         cli_args,
         vec![
             "-c",
-            "mcp_servers.cuw.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+            "mcp_servers.cuw.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]",
             "-c",
-            "mcp_servers.fleet-watch.env_vars=[\"EXISTING_VAR\",\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+            "mcp_servers.fleet-watch.env_vars=[\"EXISTING_VAR\",\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]",
             "-c",
-            "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+            "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\",\"TRACEPARENT\",\"TRACESTATE\"]",
         ]
     );
 
@@ -720,7 +720,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
     );
     assert_eq!(
         stage::read_toml_string_array(staged_doc["mcp_servers"]["cuw"].as_table_like().unwrap(), "env_vars"),
-        vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]
+        vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE", "TRACEPARENT", "TRACESTATE"]
     );
     stage_enabled_for_provider(&home.0, "claude", &staged).unwrap();
     let staged_claude: Value =

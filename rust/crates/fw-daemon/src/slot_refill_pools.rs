@@ -11,7 +11,7 @@ use crate::{
 use fw_core::{
     elastic_pools::{
         ElasticBudgets, ElasticInput, LOCAL_HOST, PoolReason, ProjectBudget, ProjectLoad, ProjectPool,
-        allocate_elastic_budgets, project_for_repo,
+        RefillMode, allocate_elastic_budgets, project_for_repo,
     },
     remote_refill::HostCapacity,
 };
@@ -64,12 +64,19 @@ impl Resting {
     }
 }
 
+#[derive(Default)]
+struct Offers {
+    project_by_task: BTreeMap<String, String>,
+    total: BTreeMap<String, usize>,
+    local: BTreeMap<String, usize>,
+}
+
 /// Start allowance for one backlog scan.
 pub(super) struct Budget {
     pools: Vec<ProjectPool>,
     loads: BTreeMap<String, ProjectLoad>,
     starts: BTreeMap<String, usize>,
-    offered: RefCell<BTreeMap<String, usize>>,
+    offered: RefCell<Offers>,
     resting: Resting,
     resting_tasks: BTreeSet<String>,
     /// JSON list of repositories that may not start work, so SQLite can skip their rows.
@@ -78,32 +85,63 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    /// The task's project, when it may offer another candidate.
-    pub fn admits(&self, repo: &str, task: &str) -> Option<String> {
+    /// Keep at most one local replacement per portable offer. Both share the
+    /// same start allowance. The overall scan and checkout limits still apply.
+    pub fn admits(&self, repo: &str, task: &str, portable: bool) -> Option<String> {
         let project = project_for_repo(&self.pools, repo);
-        let offered = self.offered.borrow().get(&project).copied().unwrap_or_default();
-        (offered < self.starts.get(&project).copied().unwrap_or_default()
-            && !self.resting_tasks.contains(task))
-        .then_some(project)
+        let slots = *self.starts.get(&project)?;
+        let offered = self.offered.borrow();
+        let counts = if portable { &offered.total } else { &offered.local };
+        (counts.get(&project).copied().unwrap_or(0) < slots && !self.resting_tasks.contains(task))
+            .then_some(project)
     }
 
-    pub fn offer(&self, project: &str) {
-        *self.offered.borrow_mut().entry(project.to_owned()).or_default() += 1;
+    pub fn offer(&self, project: String, id: &str, portable: bool) {
+        let mut offered = self.offered.borrow_mut();
+        *offered.total.entry(project.clone()).or_default() += 1;
+        if !portable {
+            *offered.local.entry(project.clone()).or_default() += 1;
+        }
+        offered.project_by_task.insert(id.into(), project);
+    }
+
+    /// The hook and the plan must never count a replacement as another slot.
+    pub fn limit(&self, candidates: &mut Vec<RefillCandidate>) {
+        let mut slots = self.starts.clone();
+        let offered = self.offered.borrow();
+        candidates.retain(|c| {
+            let Some(n) = offered.project_by_task.get(&c.task_id).and_then(|p| slots.get_mut(p)) else {
+                return false;
+            };
+            if *n == 0 { return false }
+            *n -= 1;
+            true
+        });
+    }
+
+    pub fn remaining(&mut self, task: &str) -> Option<&mut usize> {
+        let project = self.offered.get_mut().project_by_task.get(task)?;
+        self.starts.get_mut(project).filter(|n| **n > 0)
     }
 
     pub fn rest_task(&self, id: &str) {
         self.resting.rest_task(id);
     }
 
+    pub fn refill_mode(&self, repo: &str) -> RefillMode {
+        let project = project_for_repo(&self.pools, repo);
+        self.pools.iter().find(|p| p.project_id == project).map_or(RefillMode::Always, |p| p.refill_mode)
+    }
+
     pub fn filled(&self) -> bool {
-        self.offered.borrow().values().sum::<usize>() >= self.starts.values().sum()
+        self.offered.borrow().local.values().sum::<usize>() >= self.starts.values().sum()
     }
 
     /// After a complete scan, release the share of projects that had nothing to start.
     pub fn rest_idle_projects(&self) {
         let offered = self.offered.borrow();
         let mut state = self.resting.state();
-        for project in self.starts.iter().filter(|(id, n)| **n > 0 && !offered.contains_key(*id)).map(|(id, _)| id) {
+        for project in self.starts.iter().filter(|(id, n)| **n > 0 && !offered.total.contains_key(*id)).map(|(id, _)| id) {
             let load = self.loads.get(project).copied().unwrap_or_default();
             state.projects.insert(project.clone(), (Instant::now(), load));
         }
@@ -149,6 +187,7 @@ pub(super) struct Live<'a> {
     pub policy: &'a SlotRefillPolicy,
     pub active: usize,
     pub provider_headroom: usize,
+    pub burn_provider_headroom: usize,
     pub burn: bool,
     pub ram: Option<f64>,
     pub cpu: Option<f64>,
@@ -214,15 +253,22 @@ impl Live<'_> {
             max_ram_pct: self.policy.max_ram_pct,
             cpu_gated: !self.policy.allows_cpu(self.cpu),
             provider_headroom: self.provider_headroom,
+            burn_provider_headroom: Some(self.burn_provider_headroom),
             hosts,
         });
+        let globally_empty = extra.is_none() && loads.values().all(|load| load.queued == 0);
         for project in &mut budgets.projects {
             let queued = loads.get(&project.project_id).map_or(0, |load| load.queued);
             if queued > 0 && resting.contains(&project.project_id) && extra != Some(project.project_id.as_str()) {
                 project.queued_demand = queued;
-                if matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {
+                if matches!(
+                    project.reason,
+                    PoolReason::NoDemand | PoolReason::DemandMet | PoolReason::EmptyBacklogPaused
+                ) {
                     project.reason = PoolReason::NoLaunchableWork;
                 }
+            } else if globally_empty && matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {
+                project.reason = PoolReason::EmptyBacklogPaused;
             }
         }
         budgets
@@ -337,13 +383,9 @@ impl Services<'_> {
         let (ram, cpu) = self.telemetry.map(ResourceTelemetry::host_load).unwrap_or_default();
         let streams = ProviderStreams::read(&t, Some(&policy), &config, snap.status, snap.providers, ram, cpu);
         let live = Live {
-            t: &t,
-            policy: &policy,
-            active,
-            provider_headroom: streams.headroom(Some(active)),
-            burn: streams.allows_burn(),
-            ram,
-            cpu,
+            t: &t, policy: &policy, active, provider_headroom: streams.headroom(Some(active)),
+            burn_provider_headroom: streams.burn_eligible_headroom(Some(active)),
+            burn: streams.allows_burn(), ram, cpu,
         };
         let pools = saved_pools(&t);
         let loads = project_loads(&pools, &repo_loads(dir).ok_or_else(|| error(503, "backlog_unavailable"))?);
@@ -481,6 +523,7 @@ pub(crate) fn respond(query: Option<&str>, snap: &Snapshot, services: &Services<
             "ram_gated": seen.budgets.ram_gated,
             "cpu_pct": seen.cpu, "max_cpu_pct": seen.policy.effective_max_cpu_pct(),
             "cpu_gated": !seen.policy.allows_cpu(seen.cpu), "reason": seen.budgets.reason,
+            "empty_backlog_paused": seen.budgets.projects.iter().all(|p| p.queued_demand == 0),
             "projects": projects, "hosts": hosts,
         }),
     )

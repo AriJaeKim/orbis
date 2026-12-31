@@ -1,10 +1,10 @@
 //! Packs that must not be used: a list shipped with the daemon and a local one.
 use super::{LOCK, MAX_BODY_BYTES, Pack, provenance, text, valid_id};
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
     provider_ingest::CustomProviderStore,
     storage::{atomic, ensure_dir_no_reparse, read, regular_exists_no_follow},
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, sync::LazyLock};
@@ -97,7 +97,10 @@ impl Removals {
                 .and_then(RemovalFile::checked),
             Err(_) => None,
         };
-        Self { built_in: &BUILT_IN, local }
+        Self {
+            built_in: &BUILT_IN,
+            local,
+        }
     }
 
     pub(super) fn available(&self) -> bool {
@@ -105,7 +108,10 @@ impl Removals {
     }
 
     pub(super) fn find(&self, pack: &Pack) -> Option<&Removal> {
-        self.built_in.iter().chain(self.local.iter().flatten()).find(|r| r.matches(pack))
+        self.built_in
+            .iter()
+            .chain(self.local.iter().flatten())
+            .find(|r| r.matches(pack))
     }
 
     pub(super) fn matches(&self, pack: &Pack) -> bool {
@@ -169,7 +175,10 @@ fn edit(
         }
         _ => return Err(error(405, "method_not_allowed")),
     }
-    let file = RemovalFile { schema_version: SCHEMA_VERSION, entries };
+    let file = RemovalFile {
+        schema_version: SCHEMA_VERSION,
+        entries,
+    };
     if method != "GET" {
         let bytes = serde_json::to_vec(&file).map_err(|_| unavailable())?;
         atomic(&dir.join(FILE), &bytes, None).map_err(|_| unavailable())?;
@@ -186,7 +195,10 @@ fn edit(
     };
     let mut removals = listed(built_in, true);
     removals.extend(listed(&file.entries, false));
-    Ok(json_response(200, &json!({"removals": removals, "max_local": MAX_ENTRIES})))
+    Ok(json_response(
+        200,
+        &json!({"removals": removals, "max_local": MAX_ENTRIES}),
+    ))
 }
 
 #[cfg(test)]
@@ -194,5 +206,8 @@ pub(super) fn with_built_in(entries: Value) -> Removals {
     let list: RemovalFile =
         serde_json::from_value(json!({"schema_version": SCHEMA_VERSION, "entries": entries}))
             .unwrap();
-    Removals { built_in: list.checked().unwrap().leak(), local: Some(vec![]) }
+    Removals {
+        built_in: list.checked().unwrap().leak(),
+        local: Some(vec![]),
+    }
 }

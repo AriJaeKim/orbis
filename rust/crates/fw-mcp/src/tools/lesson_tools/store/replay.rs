@@ -360,6 +360,14 @@ pub(super) fn apply_event(
             ) {
                 return Err("illegal transition to rejected".to_owned());
             }
+            // A direct verifier rejection has no preceding verified event.
+            // Supersession and policy rejections must not replace the verifier.
+            if let ("proposed", Some(verdict @ Value::Object(_))) =
+                (lesson.state.as_str(), ev.payload.get("verdict"))
+            {
+                lesson.verifier = Some(ev.actor.clone());
+                lesson.verdict = Some(verdict.clone());
+            }
             lesson.state = "rejected".to_owned();
             if let Some(by) = ev.payload.get("by").and_then(Value::as_str) {
                 lesson.superseded_by = Some(by.to_owned());

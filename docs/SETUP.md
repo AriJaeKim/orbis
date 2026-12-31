@@ -38,6 +38,8 @@ fleet-watch doctor --json
 
 `fw-daemon`, `fleet-watch`, and `fw-mcp` share one default data folder: `FW_SKILL_DIR`, then `FLEET_WATCH_SKILL_DIR`, then `skills/usage-ledger` under `CLAUDE_CONFIG_DIR` (default `~/.claude`). On Windows, `fw-daemon` is a console program: `--run` stays in your terminal, and `--status --json` and `--start --no-task --json` print to it. `fw-daemon --stop` leaves a `daemon/stopped.json` marker so logon and supervisors do not restart the daemon. Running `fw-daemon --run` from a terminal, or `fw-daemon --start`, clears the marker. A background or supervised `--run` keeps honoring it and prints `"started": false` with `"reason": "stopped_marker_present"`.
 
+To let a linked computer send work to this one, see [Set up a new computer](PEER_NODES.md#set-up-a-new-computer).
+
 To use a custom installation, pass the same `--skill-dir DIR` to both executables. The daemon writes its state under `DIR/daemon`. A missing provider reading appears as unknown. See the [desktop build instructions](../desktop/README.md) for the Tauri UI.
 
 ## Browser sign-in
@@ -46,9 +48,10 @@ To use a custom installation, pass the same `--skill-dir DIR` to both executable
    If Orbis is stopped, use PowerShell, Command Prompt or a macOS / Linux terminal.
    Enter `fw-daemon --run --web --port 39180` and keep that terminal open.
    The web dashboard is enabled for this run only. This command does not set up remote networking.
-2. For remote access, open [Login on the host](http://127.0.0.1:39180/#login) on that same computer.
-   In **Settings → General → Login & Remote Access**, choose a username and password,
-   select **Enable Login** and save the one-time recovery codes privately. Local use can skip this step.
+2. For remote access, run `fleet-watch auth --help` on that same computer and use the `auth init`
+   command it shows. Save the one-time recovery codes privately. Local use can skip this step.
+   This build has no owner confirmation, so the browser cannot turn on Login.
+   **Settings → General → [Login & Remote Access](http://127.0.0.1:39180/#login)** shows these terminal steps.
 3. On the other device, return to the private HTTPS address that opened Orbis.
    Select **Check again** and sign in. The loopback address above always refers to the device using it.
 
@@ -207,15 +210,20 @@ using `local` or the peer's full Tailscale DNS name. A larger weight gives a hos
 
 ## Read-only MCP without a watcher
 
-Configure the client's stdio server to run the trusted local `fw-mcp` executable. Review the tools and client permissions before enabling the connection.
+Configure a standalone client's stdio server to run the trusted local `fw-mcp` executable with `--tool-profile research`.
+The default `implementation` profile includes tools that can make changes when permissions allow.
+The research profile limits the client to read-only tools plus `message_ack` to mark received messages as read.
+Keep this entry separate from [provider configs used by Orbis](#provider-tool-permissions).
+
 For clients using `mcpServers`, replace both example paths with your executable and the same skill directory used by the daemon.
+Review the tools and client permissions before enabling the connection.
 
 ```json
 {
   "mcpServers": {
     "fleet-watch": {
       "command": "C:/Tools/fw-mcp.exe",
-      "args": ["--skill-dir", "C:/FleetWatch/data"]
+      "args": ["--skill-dir", "C:/FleetWatch/data", "--tool-profile", "research"]
     }
   }
 }
@@ -395,6 +403,23 @@ use under `triage`, with an `error` if the file could not be used and the defaul
 Orbis always adds a rule that posts and linked pages are untrusted data. These
 instructions do not change what the thread is allowed to do.
 
+An Auto thread can hand a batch of up to 16 posts to a read-only research worker
+when automatic delegation and `always_delegate` are enabled and policy permits it.
+The worker runs on the same computer and receives the same triage rules and
+untrusted-post labels. A saved provider or model pin keeps triage on the thread.
+While a worker waits to start, its posts stay reserved and other turns skip
+them. A rejected start can retry. After launch the thread saves a receipt with
+the run ID before acknowledging the posts. If the receipt cannot be saved, the
+next drain checks that same run. Cancellation and failures after launch end
+the investigation without dispatching it again. Track it in **Workers**.
+
+If policy requires confirmation, automatic triage pauses for that batch.
+If the approval inbox is unavailable, Orbis retries the notification separately.
+Review the request and send an ordinary message in the thread to handle the
+posts. That turn runs inline even with `always_delegate` enabled. If older
+messages fill the delivery window, the hold continues until a turn reaches
+the posts.
+
 ### T3 Code sign-in
 
 Orbis uses explicit CLI environment settings and standalone sign-ins first.
@@ -434,6 +459,10 @@ has no host registration or invocation evidence.
   delegates up to Min Active Streams and the configured concurrency cap.
   It counts web prompts and shared delegate runs. Missing web occupancy,
   unknown RAM or RAM usage at or above 90% blocks automatic launches.
+  Implementation tasks run locally with `AutoAcceptEdits` when managed policy allows.
+  With Full Fleet, refill can send eligible tasks to linked computers if the title
+  starts with `[portable read-only]` followed by `review`, `audit` or `research`.
+  Peer runs are always read-only. Use `[read-only]` for local read-only work.
   Engine settings take precedence over legacy `slot_refill` configuration.
   Only advisory mode accepts a fresh `daemon/slot_refill_input.json` override.
   Automatic mode imports actionable `todo` items from

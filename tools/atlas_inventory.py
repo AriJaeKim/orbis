@@ -2,6 +2,35 @@
 import re
 
 
+def desktop_view_ids(registry):
+    """Keep catalog identities stable when destination labels change."""
+    block = registry.partition("export const LEGACY_VIEWS = [")[2].partition("] as const")[0]
+    return dict(re.findall(r'id:\s*"(\w+)"[^{}]*catalog:\s*"([\w -]+)"', block))
+
+
+def primary_tabs(lines):
+    """Count the main navigation once. Nested shortcuts also use data-tab."""
+    tabs = {}
+    primary = False
+    for number, line in enumerate(lines, 1):
+        if '<nav class="desktop-nav"' in line:
+            primary = True
+        if primary:
+            for tab in re.findall(r'<button\b[^>]*data-tab="([\w-]+)"', line):
+                tabs.setdefault(tab, number)
+            if "</nav>" in line:
+                break
+    return tabs
+
+
+def tab_aliases(switch):
+    routes = switch.partition("const routes = {")[2].partition("};")[0]
+    aliases = dict(re.findall(r'(\w+):\s*"(\w+)"', routes)) if "routes[tabName]" in switch else {}
+    for checks, target in re.findall(r'if \(([^)]+)\) \{\s*targetTab = "(\w+)"', switch):
+        aliases.update(dict.fromkeys(re.findall(r'targetTab === "(\w+)"', checks), target))
+    return aliases
+
+
 def hook_shim_summary(crates, production):
     registry = production(crates / "fw-hooks/src/registry.rs")
     clients = re.findall(r'Client::\w+\s*=>\s*"([a-z]+)"',

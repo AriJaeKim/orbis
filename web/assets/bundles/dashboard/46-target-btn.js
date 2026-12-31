@@ -136,20 +136,35 @@
       syncComposerTargetPill();
     }
 
-    // 3 Switchable Design Themes (gallery | instrument | glass)
-    const DESIGN_THEMES = ["gallery", "instrument", "glass"];
+    // These legacy badges start with .ok in the HTML. Only restore their
+    // positive styling when the renderer has supplied a known reading.
+    for (const id of ["simpleFleetQueueTag", "timelineQuotaSummaryPill", "pipelineGateTag"]) {
+      const tag = $(id);
+      if (!tag) continue;
+      const syncReading = () => {
+        const value = tag.textContent.trim();
+        tag.toggleAttribute("data-fw-measured", !!value && !/loading|unknown|unavailable|—/i.test(value));
+      };
+      syncReading();
+      new MutationObserver(syncReading).observe(tag, { childList: true, characterData: true, subtree: true });
+    }
+
+    // Switchable Design Themes (gallery | instrument | glass | material)
+    const DESIGN_THEMES = ["gallery", "instrument", "glass", "material"];
+    const DESIGN_THEME_BADGES = { gallery: "Gallery", instrument: "Instrument", glass: "Glass", material: "Material 3" };
     function applyDesignTheme(name, persist) {
       const th = DESIGN_THEMES.includes(name) ? name : "glass";
       if (document.documentElement.getAttribute("data-design-theme") !== th) {
         document.documentElement.setAttribute("data-design-theme", th);
       }
+      document.documentElement.setAttribute("data-interface-style", th);
       document.querySelectorAll("[data-design-theme-pick]").forEach((b) => {
         const active = b.getAttribute("data-design-theme-pick") === th;
         b.setAttribute("aria-pressed", String(active));
         b.classList.toggle("is-active", active);
       });
       const badge = $("settingsDesignThemeBadge");
-      if (badge) badge.textContent = th === "gallery" ? "Gallery" : th === "instrument" ? "Instrument" : "Glass";
+      if (badge) badge.textContent = DESIGN_THEME_BADGES[th];
       if (persist) {
         try { localStorage.setItem("fw.designTheme", th); } catch (_) {}
       }
@@ -163,7 +178,8 @@
         e.stopPropagation();
         const next = btn.getAttribute("data-design-theme-pick");
         applyDesignTheme(next, true);
-        showToast("Theme: " + (next === "gallery" ? "Gallery Monochrome" : next === "instrument" ? "Precision Instrument" : "Calm Frosted Glass"));
+        const names = { gallery: "Gallery Monochrome", instrument: "Precision Instrument", material: "Material 3 Expressive" };
+        showToast("Theme: " + (names[next] || "Calm Frosted Glass"));
       });
     });
     document.addEventListener("keydown", (e) => {
@@ -447,10 +463,3 @@
     if ($("settingsCopyCoreBridgeBtn")) {
       $("settingsCopyCoreBridgeBtn").addEventListener("click", () => copyCoreText("settingsCoreBridgeCmd", "bridge command"));
     }
-
-    // (9) Safety Pro Encryption-at-Rest choices
-    document.querySelectorAll("[data-enc-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        setEncryptionMode(btn.getAttribute("data-enc-mode"));
-      });
-    });

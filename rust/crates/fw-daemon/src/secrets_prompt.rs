@@ -1,44 +1,30 @@
 //! Secure interactive `request_secret` broker for `fw-daemon`.
 //!
-//! Lets agents and MCP tools request sensitive input (passwords, tokens, PINs,
-//! pairing codes) from the user via the web UI modal without ever logging or
-//! persisting secret values into chat history, thread storage, or diagnostics:
-//! - `POST /v1/secrets/request` — creates a pending secret prompt and either
-//!   blocks until submitted/cancelled/timed out (`wait: true`, default) or
-//!   returns `request_id` immediately for polling (`wait: false`).
-//! - `GET /v1/secrets/pending` — lists active pending prompts (metadata only,
-//!   NEVER secret values or delivery file paths).
-//! - `POST /v1/secrets/{id}/submit` — receives the secret from the UI, writes
-//!   it to a `0600`/user-only temp file (`delivery == "file"`) or stores it in a
-//!   one-shot in-memory buffer (`delivery == "token"`), immediately clears
-//!   plaintext from the request buffer, and wakes the waiting caller.
-//! - `POST /v1/secrets/{id}/cancel` — cancels a pending prompt and wakes any
-//!   waiter.
-//! - `POST /v1/secrets/{id}/consume` — one-shot claim endpoint for callers
-//!   using non-blocking `wait: false` polling.
-#![forbid(unsafe_code)]
+//! Blocking deliveries belong to the parked connection. Polling deliveries
+//! require a separate machine-only capability. Public prompt IDs never authorize reads.
+#![deny(unsafe_code)]
 
-use crate::{
-    harness_api::redact_text,
-    http::{Head, Response, SCHEMA_VERSION, error, json_response},
-    storage::{nonce, verify_dir_no_reparse},
-};
+mod spool;
+use crate::{ports::redaction::redact_text, storage::nonce};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use spool::{UnclaimedFile, write_private_secret_file};
+use std::sync::{Arc, MutexGuard};
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// Canonical route to create a secret prompt (and optionally block for delivery).
 pub const SECRETS_REQUEST_PATH: &str = "/v1/secrets/request";
@@ -111,18 +97,9 @@ impl DeliveryMode {
 /// Never exposes plaintext via `Debug` and scrubs its buffer on drop.
 struct SecretBuf(Vec<u8>);
 
-impl SecretBuf {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn take_string(mut self) -> Result<String, &'static str> {
-        let owned = std::mem::take(&mut self.0);
-        String::from_utf8(owned).map_err(|_| "invalid_utf8_secret")
+impl<'de> Deserialize<'de> for SecretBuf {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(|s| Self(s.into_bytes()))
     }
 }
 
@@ -134,9 +111,7 @@ impl fmt::Debug for SecretBuf {
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        self.0.fill(0);
-        std::hint::black_box(&self.0);
-        self.0.clear();
+        self.0.zeroize();
     }
 }
 
@@ -149,16 +124,40 @@ pub struct PendingSecretMetadata {
     pub delivery: DeliveryMode,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+enum DeliveryOwner {
+    WaitingConnection,
+    Polling { claim_digest: [u8; 32] },
+}
+
+struct PromptBinding {
+    thread_id: String,
+    run_id: String,
+}
+
+/// Supplied only by authenticated daemon execution. The predicate must be
+/// nonblocking and must not re-enter the broker. It includes run and stop state.
+pub(crate) struct RequestContext {
+    pub verified_run: Option<(String, String)>,
+    pub active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 enum EntryState {
     Pending,
+    Submitting {
+        reservation: [u8; 16],
+    },
     FulfilledFile {
-        file_path: String,
+        file: UnclaimedFile,
         resolved_at: Instant,
     },
     FulfilledToken {
-        secret: Option<SecretBuf>,
+        secret: SecretBuf,
         resolved_at: Instant,
     },
     Cancelled {
@@ -166,22 +165,76 @@ enum EntryState {
     },
 }
 
+impl EntryState {
+    fn unresolved(&self) -> bool {
+        matches!(self, Self::Pending | Self::Submitting { .. })
+    }
+}
+
 struct SecretEntry {
     meta: PendingSecretMetadata,
     deadline: Instant,
     state: EntryState,
+    owner: DeliveryOwner,
+    binding: Option<PromptBinding>,
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    wake: Arc<Condvar>,
 }
+
+impl SecretEntry {
+    fn metadata(&self) -> PendingSecretMetadata {
+        let mut meta = self.meta.clone();
+        if let Some(binding) = &self.binding {
+            meta.thread_id = Some(binding.thread_id.clone());
+            meta.run_id = Some(binding.run_id.clone());
+        }
+        meta
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        match &self.state {
+            EntryState::Pending | EntryState::Submitting { .. } => now >= self.deadline,
+            EntryState::FulfilledFile { resolved_at, .. }
+            | EntryState::FulfilledToken { resolved_at, .. }
+            | EntryState::Cancelled { resolved_at } => {
+                now.saturating_duration_since(*resolved_at) >= UNCONSUMED_TTL
+            }
+        }
+    }
+}
+
+const MAX_SECRET_ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct StoreInner {
     entries: BTreeMap<String, SecretEntry>,
+    stopped: bool,
+    sweeping: bool,
 }
 
-/// Thread-safe in-memory coordinator for interactive secret prompts.
+impl StoreInner {
+    // Drop file handles (and unlink) only after releasing the broker mutex.
+    fn sweep(&mut self, now: Instant) -> Vec<SecretEntry> {
+        let keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let remove = entry.expired(now) || !(entry.active)();
+                if remove {
+                    entry.wake.notify_one();
+                }
+                remove.then(|| id.clone())
+            })
+            .collect();
+        keys.iter()
+            .filter_map(|id| self.entries.remove(id))
+            .collect()
+    }
+}
+
 pub struct SecretPromptStore {
-    inner: Mutex<StoreInner>,
-    cv: Condvar,
-    temp_dir: Option<PathBuf>,
+    inner: Arc<Mutex<StoreInner>>,
+    temp_dir: PathBuf,
 }
 
 impl Default for SecretPromptStore {
@@ -192,110 +245,120 @@ impl Default for SecretPromptStore {
 
 impl fmt::Debug for SecretPromptStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretPromptStore")
-            .field("temp_dir", &self.temp_dir)
-            .finish()
+        f.write_str("SecretPromptStore { .. }")
     }
 }
 
 impl SecretPromptStore {
-    /// Create a store writing `delivery == "file"` secrets into the OS user temp directory.
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(StoreInner::default()),
-            cv: Condvar::new(),
-            temp_dir: None,
-        }
+        let dir = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        Self::with_temp_dir(dir)
     }
 
-    /// Create a store writing `delivery == "file"` secrets into an explicit directory
-    /// (primarily for isolated tests).
     pub fn with_temp_dir(dir: PathBuf) -> Self {
+        spool::sweep_startup(&dir);
         Self {
-            inner: Mutex::new(StoreInner::default()),
-            cv: Condvar::new(),
-            temp_dir: Some(dir),
+            inner: Arc::default(),
+            temp_dir: dir,
         }
     }
 
-    /// Wake all blocked `POST /v1/secrets/request` waiters and clean up unconsumed secret files on shutdown.
+    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // One timer per nonempty store. No store lifetime extension or dependence
+    // on another HTTP request for expiry.
+    fn ensure_timer(&self, guard: &mut StoreInner) -> std::io::Result<()> {
+        if !guard.sweeping {
+            let weak = Arc::downgrade(&self.inner);
+            std::thread::Builder::new()
+                .name("fw-secret-expiry".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let Some(inner) = weak.upgrade() else { break };
+                        let mut guard = inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let expired = guard.sweep(Instant::now());
+                        let done = guard.entries.is_empty();
+                        guard.sweeping = !done;
+                        drop(guard);
+                        drop(expired);
+                        if done {
+                            break;
+                        }
+                    }
+                })?;
+            guard.sweeping = true;
+        }
+        Ok(())
+    }
+
     pub fn notify_all(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, entry) in std::mem::take(&mut guard.entries) {
-            if let EntryState::FulfilledFile { file_path, .. } = entry.state {
-                let _ = std::fs::remove_file(file_path);
-            }
-        }
+        let mut guard = self.lock();
+        guard.stopped = true;
+        let entries = std::mem::take(&mut guard.entries);
         drop(guard);
-        self.cv.notify_all();
+        for entry in entries.into_values() {
+            entry.wake.notify_one();
+        }
     }
 
-    fn resolved_temp_dir(&self) -> PathBuf {
-        self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
-    }
-
-    fn sweep_locked(inner: &mut StoreInner, now_mono: Instant) {
-        inner.entries.retain(|_, entry| {
-            let keep = match &entry.state {
-                EntryState::Pending => now_mono < entry.deadline,
-                EntryState::FulfilledFile { resolved_at, .. }
-                | EntryState::FulfilledToken { resolved_at, .. }
-                | EntryState::Cancelled { resolved_at } => {
-                    now_mono.saturating_duration_since(*resolved_at) < UNCONSUMED_TTL
-                }
-            };
-            if !keep
-                && let EntryState::FulfilledFile { file_path, .. } = &entry.state
-            {
-                let _ = std::fs::remove_file(file_path);
-            }
-            keep
-        });
-    }
-
-    /// List currently pending secret prompt metadata (never values or file paths).
     pub fn list_pending(&self) -> Vec<PendingSecretMetadata> {
-        let now_mono = Instant::now();
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::sweep_locked(&mut guard, now_mono);
-        guard
+        let mut guard = self.lock();
+        let expired = guard.sweep(Instant::now());
+        let pending = guard
             .entries
             .values()
             .filter(|e| matches!(e.state, EntryState::Pending))
-            .map(|e| e.meta.clone())
-            .collect()
+            .map(SecretEntry::metadata)
+            .collect();
+        drop(guard);
+        drop(expired);
+        pending
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSecretRequest {
     label: String,
-    #[serde(default)]
     hint: Option<String>,
-    #[serde(default)]
     delivery: Option<String>,
-    #[serde(default)]
     timeout_secs: Option<u64>,
-    #[serde(default)]
     wait: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSecretSubmit {
-    value: String,
+    value: SecretBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClaim {
+    claim: SecretBuf,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyActionBody {}
+
+// Serde's typed struct visitor rejects duplicate and unknown fields. Restrict
+// it to object form (structs otherwise also accept positional JSON arrays).
+fn action<T: serde::de::DeserializeOwned>(body: &[u8], limit: usize) -> Result<T, Response> {
+    if body.len() > limit || body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(error(400, "invalid_json"));
+    }
+    serde_json::from_slice(body).map_err(|_| error(400, "invalid_payload"))
+}
 
 struct ParsedSecretRequest {
     label: String,
@@ -318,7 +381,7 @@ pub fn is_valid_request_id(id: &str) -> bool {
 }
 
 fn parse_request_body(body: &[u8]) -> Result<ParsedSecretRequest, &'static str> {
-    if body.is_empty() {
+    if body.trim_ascii_start().first() != Some(&b'{') {
         return Err("invalid_json");
     }
     let val = parse_strict(
@@ -357,777 +420,7 @@ fn parse_request_body(body: &[u8]) -> Result<ParsedSecretRequest, &'static str> 
     })
 }
 
-fn parse_optional_empty_body(body: &[u8]) -> Result<(), &'static str> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    let val = parse_strict(
-        body,
-        Limits {
-            max_bytes: MAX_SECRET_ACTION_BODY_BYTES,
-            ..Limits::default()
-        },
-    )
-    .map_err(|_| "invalid_json")?;
-    let _: EmptyActionBody = serde_json::from_value(val).map_err(|_| "invalid_payload")?;
-    Ok(())
-}
-
-/// Write secret bytes to a freshly created, user-only (`0600` on Unix) temporary file
-/// without following symlinks or Windows reparse points.
-fn write_private_secret_file(dir: &Path, secret: &SecretBuf) -> io::Result<PathBuf> {
-    verify_dir_no_reparse(dir)?;
-    let filename = format!("fw-secret-{}.tmp", nonce()?);
-    let path = dir.join(filename);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_ATTRIBUTE_TEMPORARY (0x100) + FILE_FLAG_OPEN_REPARSE_POINT (0x200000)
-        opts.attributes(0x0000_0100);
-        opts.custom_flags(0x0020_0000);
-    }
-    let mut file = opts.open(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if let Err(err) = file.write_all(secret.as_bytes()).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&path);
-        return Err(err);
-    }
-    Ok(path)
-}
-
-/// Handle `POST /v1/secrets/request`.
-pub(crate) fn respond_request(
-    head: &Head<'_>,
-    store: &SecretPromptStore,
-    shutdown: Option<&AtomicBool>,
-    now: DateTime<Utc>,
-) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    let parsed = match parse_request_body(head.body) {
-        Ok(p) => p,
-        Err(code) => return error(400, code),
-    };
-    let Ok(rand_hex) = nonce() else {
-        return error(500, "nonce_unavailable");
-    };
-    let request_id = format!("sec_{rand_hex}");
-    let created_at = now.to_rfc3339();
-    let expires_at = (now + ChronoDuration::seconds(parsed.timeout_secs as i64)).to_rfc3339();
-    let now_mono = Instant::now();
-    let deadline = now_mono + Duration::from_secs(parsed.timeout_secs);
-    let meta = PendingSecretMetadata {
-        request_id: request_id.clone(),
-        label: parsed.label,
-        hint: parsed.hint,
-        delivery: parsed.delivery,
-        created_at,
-        expires_at,
-    };
-
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
-    let pending_count = guard
-        .entries
-        .values()
-        .filter(|e| matches!(e.state, EntryState::Pending))
-        .count();
-    if pending_count >= MAX_PENDING_SECRET_REQUESTS {
-        return error(429, "too_many_pending_secrets");
-    }
-    guard.entries.insert(
-        request_id.clone(),
-        SecretEntry {
-            meta: meta.clone(),
-            deadline,
-            state: EntryState::Pending,
-        },
-    );
-
-    if !parsed.wait {
-        drop(guard);
-        return json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": meta.request_id,
-                "label": meta.label,
-                "hint": meta.hint,
-                "delivery": meta.delivery,
-                "created_at": meta.created_at,
-                "expires_at": meta.expires_at,
-            }),
-        );
-    }
-
-    loop {
-        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            if let Some(removed) = guard.entries.remove(&request_id)
-                && let EntryState::FulfilledFile { file_path, .. } = removed.state
-            {
-                let _ = std::fs::remove_file(file_path);
-            }
-            return error(503, "daemon_shutting_down");
-        }
-        let resolved = match guard.entries.get(&request_id).map(|e| &e.state) {
-            Some(EntryState::Pending) => None,
-            Some(_) => guard.entries.remove(&request_id),
-            None => {
-                // Any other request can sweep the expired entry before this waiter wakes.
-                let expired = Instant::now() >= deadline;
-                return json_response(
-                    200,
-                    &json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": false,
-                        "status": if expired { "timed_out" } else { "cancelled" },
-                        "request_id": request_id,
-                    }),
-                );
-            }
-        };
-        if let Some(entry) = resolved {
-            drop(guard);
-            return entry_to_response(&request_id, entry);
-        }
-        let now_loop = Instant::now();
-        if now_loop >= deadline {
-            guard.entries.remove(&request_id);
-            return json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": false,
-                    "status": "timed_out",
-                    "request_id": request_id,
-                }),
-            );
-        }
-        let wait_for = deadline.saturating_duration_since(now_loop).min(WAIT_TICK);
-        let (next_guard, _) = store
-            .cv
-            .wait_timeout(guard, wait_for)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
-    }
-}
-
-fn entry_to_response(request_id: &str, entry: SecretEntry) -> Response {
-    match entry.state {
-        EntryState::FulfilledFile { file_path, .. } => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "fulfilled",
-                "request_id": request_id,
-                "delivery": DeliveryMode::File.as_str(),
-                "file_path": file_path,
-            }),
-        ),
-        EntryState::FulfilledToken { mut secret, .. } => {
-            let Some(buf) = secret.take() else {
-                return error(410, "secret_already_consumed");
-            };
-            match buf.take_string() {
-                Ok(mut value) => {
-                    let resp = json_response(
-                        200,
-                        &json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "ok": true,
-                            "status": "fulfilled",
-                            "request_id": request_id,
-                            "delivery": DeliveryMode::Token.as_str(),
-                            "value": value,
-                        }),
-                    );
-                    // Best-effort scrub of local owned string immediately after serialization.
-                    let mut bytes = std::mem::take(&mut value).into_bytes();
-                    bytes.fill(0);
-                    std::hint::black_box(&bytes);
-                    resp
-                }
-                Err(code) => error(500, code),
-            }
-        }
-        EntryState::Cancelled { .. } => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": false,
-                "status": "cancelled",
-                "request_id": request_id,
-            }),
-        ),
-        EntryState::Pending => json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": request_id,
-            }),
-        ),
-    }
-}
-
-/// Handle `GET /v1/secrets/pending`.
-pub(crate) fn respond_pending(head: &Head<'_>, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    let pending = store.list_pending();
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "count": pending.len(),
-            "pending": pending,
-        }),
-    )
-}
-
-/// Handle `POST /v1/secrets/{id}/submit`.
-pub(crate) fn respond_submit(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
-    }
-    if head.body.is_empty() {
-        return error(400, "invalid_json");
-    }
-    let val = match parse_strict(
-        head.body,
-        Limits {
-            max_bytes: MAX_SECRET_SUBMIT_BODY_BYTES,
-            ..Limits::default()
-        },
-    ) {
-        Ok(v) => v,
-        Err(_) => return error(400, "invalid_json"),
-    };
-    let raw: RawSecretSubmit = match serde_json::from_value(val) {
-        Ok(r) => r,
-        Err(_) => return error(400, "invalid_payload"),
-    };
-    if raw.value.is_empty() {
-        return error(400, "empty_secret");
-    }
-    let secret = SecretBuf::new(raw.value.into_bytes());
-
-    let now_mono = Instant::now();
-    let delivery = {
-        let mut guard = store
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        SecretPromptStore::sweep_locked(&mut guard, now_mono);
-        let Some(entry) = guard.entries.get(id) else {
-            return error(404, "secret_request_not_found");
-        };
-        if !matches!(entry.state, EntryState::Pending) {
-            return error(409, "secret_request_not_pending");
-        }
-        entry.meta.delivery
-    };
-
-    match delivery {
-        DeliveryMode::File => {
-            let dir = store.resolved_temp_dir();
-            let path = match write_private_secret_file(&dir, &secret) {
-                Ok(p) => p,
-                Err(_) => return error(500, "secret_file_write_failed"),
-            };
-            // Drop & zeroize plaintext immediately after flushing to the private file.
-            drop(secret);
-            let mut guard = store
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.entries.get_mut(id) else {
-                let _ = fs::remove_file(&path);
-                return error(404, "secret_request_not_found");
-            };
-            if !matches!(entry.state, EntryState::Pending) {
-                let _ = fs::remove_file(&path);
-                return error(409, "secret_request_not_pending");
-            }
-            entry.state = EntryState::FulfilledFile {
-                file_path: path.to_string_lossy().into_owned(),
-                resolved_at: Instant::now(),
-            };
-            store.cv.notify_all();
-            json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": true,
-                    "status": "submitted",
-                    "request_id": id,
-                    "delivery": DeliveryMode::File.as_str(),
-                }),
-            )
-        }
-        DeliveryMode::Token => {
-            let mut guard = store
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            SecretPromptStore::sweep_locked(&mut guard, Instant::now());
-            let Some(entry) = guard.entries.get_mut(id) else {
-                return error(404, "secret_request_not_found");
-            };
-            if !matches!(entry.state, EntryState::Pending) {
-                return error(409, "secret_request_not_pending");
-            }
-            entry.state = EntryState::FulfilledToken {
-                secret: Some(secret),
-                resolved_at: Instant::now(),
-            };
-            store.cv.notify_all();
-            json_response(
-                200,
-                &json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "ok": true,
-                    "status": "submitted",
-                    "request_id": id,
-                    "delivery": DeliveryMode::Token.as_str(),
-                }),
-            )
-        }
-    }
-}
-
-/// Handle `POST /v1/secrets/{id}/cancel`.
-pub(crate) fn respond_cancel(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
-    }
-    if let Err(code) = parse_optional_empty_body(head.body) {
-        return error(400, code);
-    }
-    let now_mono = Instant::now();
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
-    let Some(entry) = guard.entries.get_mut(id) else {
-        return error(404, "secret_request_not_found");
-    };
-    if !matches!(entry.state, EntryState::Pending) {
-        return error(409, "secret_request_not_pending");
-    }
-    entry.state = EntryState::Cancelled {
-        resolved_at: Instant::now(),
-    };
-    store.cv.notify_all();
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "status": "cancelled",
-            "request_id": id,
-        }),
-    )
-}
-
-/// Handle `POST /v1/secrets/{id}/consume` for non-blocking (`wait: false`) callers.
-pub(crate) fn respond_consume(head: &Head<'_>, id: &str, store: &SecretPromptStore) -> Response {
-    if head.query.is_some() {
-        return error(400, "unexpected_query");
-    }
-    if !is_valid_request_id(id) {
-        return error(400, "invalid_request_id");
-    }
-    if let Err(code) = parse_optional_empty_body(head.body) {
-        return error(400, code);
-    }
-    let now_mono = Instant::now();
-    let mut guard = store
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    SecretPromptStore::sweep_locked(&mut guard, now_mono);
-    let Some(entry) = guard.entries.get(id) else {
-        return error(404, "secret_request_not_found");
-    };
-    if matches!(entry.state, EntryState::Pending) {
-        return json_response(
-            200,
-            &json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": true,
-                "status": "pending",
-                "request_id": id,
-            }),
-        );
-    }
-    let removed = guard.entries.remove(id).expect("checked entry exists");
-    drop(guard);
-    entry_to_response(id, removed)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        http::{BearerToken, Snapshot, route_with_secrets_prompt},
-        storage::tests::temp_root,
-    };
-    use serde_json::Value;
-    use std::sync::Arc;
+mod tests;
 
-    const TEST_TOKEN: &str = "secrets-prompt-test-token-1234567890abcdef";
-
-    fn auth_post(path: &str, body: &str) -> Vec<u8> {
-        format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
-    }
-
-    fn auth_get(path: &str) -> Vec<u8> {
-        format!(
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
-        )
-        .into_bytes()
-    }
-
-    #[test]
-    fn file_delivery_writes_private_temp_file_and_pending_never_exposes_secret() {
-        let dir = temp_root("fw-secret-file-test");
-        let store = Arc::new(SecretPromptStore::with_temp_dir(dir.clone()));
-        let token = BearerToken::new(TEST_TOKEN).unwrap();
-        let empty = json!({});
-        let snap = Snapshot {
-            status: &empty,
-            providers: &empty,
-        };
-
-        // 1. Create non-blocking request with delivery=file
-        let create_resp = route_with_secrets_prompt(
-            &auth_post(
-                SECRETS_REQUEST_PATH,
-                r#"{"label":"Sudo password","hint":"Enter local sudo password","delivery":"file","timeout_secs":30,"wait":false}"#,
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(create_resp.status, 200);
-        let created: Value = serde_json::from_slice(&create_resp.body).unwrap();
-        assert_eq!(created["status"], "pending");
-        let req_id = created["request_id"].as_str().unwrap().to_owned();
-        assert!(is_valid_request_id(&req_id));
-
-        // 2. Pending endpoint returns metadata only
-        let pend_resp = route_with_secrets_prompt(
-            &auth_get(SECRETS_PENDING_PATH),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(pend_resp.status, 200);
-        let pend: Value = serde_json::from_slice(&pend_resp.body).unwrap();
-        assert_eq!(pend["count"], 1);
-        assert_eq!(pend["pending"][0]["request_id"], req_id);
-        assert_eq!(pend["pending"][0]["label"], "Sudo password");
-        assert!(pend["pending"][0].get("value").is_none());
-        assert!(pend["pending"][0].get("file_path").is_none());
-
-        // 3. Submit secret value
-        let secret_val = "s3cr3t-p@ssphrase-unit-test";
-        let submit_resp = route_with_secrets_prompt(
-            &auth_post(
-                &format!("/v1/secrets/{req_id}/submit"),
-                &json!({"value": secret_val}).to_string(),
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(submit_resp.status, 200);
-        let submit_raw = String::from_utf8(submit_resp.body.clone()).unwrap();
-        assert!(!submit_raw.contains(secret_val));
-        assert!(!submit_raw.contains("file_path"));
-
-        // 4. Pending list is now empty
-        let pend_after = route_with_secrets_prompt(
-            &auth_get(SECRETS_PENDING_PATH),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        let pend_after_json: Value = serde_json::from_slice(&pend_after.body).unwrap();
-        assert_eq!(pend_after_json["count"], 0);
-
-        // 5. Consume delivers file_path and removes entry (one-shot)
-        let consume_resp = route_with_secrets_prompt(
-            &auth_post(&format!("/v1/secrets/{req_id}/consume"), ""),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(consume_resp.status, 200);
-        let consumed: Value = serde_json::from_slice(&consume_resp.body).unwrap();
-        assert_eq!(consumed["status"], "fulfilled");
-        assert_eq!(consumed["delivery"], "file");
-        let file_path = PathBuf::from(consumed["file_path"].as_str().unwrap());
-        assert!(file_path.starts_with(&dir));
-        assert_eq!(fs::read_to_string(&file_path).unwrap(), secret_val);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        // Second consume fails with 404
-        let second = route_with_secrets_prompt(
-            &auth_post(&format!("/v1/secrets/{req_id}/consume"), ""),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(second.status, 404);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn token_delivery_is_one_shot_and_cancel_wakes_waiter() {
-        let store = Arc::new(SecretPromptStore::new());
-        let token = BearerToken::new(TEST_TOKEN).unwrap();
-        let empty = json!({});
-        let snap = Snapshot {
-            status: &empty,
-            providers: &empty,
-        };
-
-        // Token delivery blocking wait test across two threads
-        let store_waiter = Arc::clone(&store);
-        let waiter = std::thread::spawn(move || {
-            let empty_local = json!({});
-            let snap_local = Snapshot {
-                status: &empty_local,
-                providers: &empty_local,
-            };
-            let tok = BearerToken::new(TEST_TOKEN).unwrap();
-            route_with_secrets_prompt(
-                &auth_post(
-                    SECRETS_REQUEST_PATH,
-                    r#"{"label":"API pairing code","hint":"6-digit code","delivery":"token","timeout_secs":10,"wait":true}"#,
-                ),
-                &snap_local,
-                &store_waiter,
-                Some(&tok),
-                Utc::now(),
-            )
-        });
-
-        let req_id = loop {
-            let pending = store.list_pending();
-            if let Some(first) = pending.first() {
-                break first.request_id.clone();
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-
-        let submit = route_with_secrets_prompt(
-            &auth_post(
-                &format!("/v1/secrets/{req_id}/submit"),
-                r#"{"value":"PAIR-998877"}"#,
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(submit.status, 200);
-
-        let waiter_resp = waiter.join().unwrap();
-        assert_eq!(waiter_resp.status, 200);
-        let waiter_json: Value = serde_json::from_slice(&waiter_resp.body).unwrap();
-        assert_eq!(waiter_json["status"], "fulfilled");
-        assert_eq!(waiter_json["delivery"], "token");
-        assert_eq!(waiter_json["value"], "PAIR-998877");
-        assert!(store.list_pending().is_empty());
-
-        // Cancel flow
-        let create_cancel = route_with_secrets_prompt(
-            &auth_post(
-                SECRETS_REQUEST_PATH,
-                r#"{"label":"Deploy PIN","delivery":"token","wait":false}"#,
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        let cancel_id = serde_json::from_slice::<Value>(&create_cancel.body).unwrap()["request_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let cancel_resp = route_with_secrets_prompt(
-            &auth_post(&format!("/v1/secrets/{cancel_id}/cancel"), "{}"),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(cancel_resp.status, 200);
-        let consumed_cancel = route_with_secrets_prompt(
-            &auth_post(&format!("/v1/secrets/{cancel_id}/consume"), ""),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        let cc: Value = serde_json::from_slice(&consumed_cancel.body).unwrap();
-        assert_eq!(cc["ok"], false);
-        assert_eq!(cc["status"], "cancelled");
-    }
-
-    #[test]
-    fn an_expired_wait_swept_by_another_reader_reports_timed_out() {
-        let store = Arc::new(SecretPromptStore::new());
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Listing sweeps expired entries, so this usually removes the entry first.
-        let sweeper = std::thread::spawn({
-            let (store, done) = (Arc::clone(&store), Arc::clone(&done));
-            move || {
-                while !done.load(Ordering::Acquire) {
-                    store.list_pending();
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        });
-        let empty = json!({});
-        let response = route_with_secrets_prompt(
-            &auth_post(
-                SECRETS_REQUEST_PATH,
-                r#"{"label":"PIN","delivery":"token","timeout_secs":1,"wait":true}"#,
-            ),
-            &Snapshot { status: &empty, providers: &empty },
-            &store,
-            Some(&BearerToken::new(TEST_TOKEN).unwrap()),
-            Utc::now(),
-        );
-        done.store(true, Ordering::Release);
-        sweeper.join().unwrap();
-        let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!((&body["ok"], &body["status"]), (&json!(false), &json!("timed_out")));
-    }
-
-    #[test]
-    fn enforces_auth_validation_and_redacts_secret_in_metadata() {
-        let store = Arc::new(SecretPromptStore::new());
-        let token = BearerToken::new(TEST_TOKEN).unwrap();
-        let empty = json!({});
-        let snap = Snapshot {
-            status: &empty,
-            providers: &empty,
-        };
-
-        // Unauthenticated fails closed with 401
-        let unauth = route_with_secrets_prompt(
-            b"GET /v1/secrets/pending HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(unauth.status, 401);
-
-        // No token configured also fails closed with 401
-        let no_tok = route_with_secrets_prompt(
-            b"GET /v1/secrets/pending HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            &snap,
-            &store,
-            None,
-            Utc::now(),
-        );
-        assert_eq!(no_tok.status, 401);
-
-        // Invalid delivery mode rejected
-        let bad_delivery = route_with_secrets_prompt(
-            &auth_post(
-                SECRETS_REQUEST_PATH,
-                r#"{"label":"Key","delivery":"stdout","wait":false}"#,
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(bad_delivery.status, 400);
-
-        // Invalid ID rejected
-        let bad_id = route_with_secrets_prompt(
-            &auth_post("/v1/secrets/not-a-valid-id/submit", r#"{"value":"abc"}"#),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(bad_id.status, 400);
-
-        // Redacts accidental raw secret in label/hint metadata
-        let leaked = ["sk", "-ant-", "secretvalue1234567890abcdef"].concat();
-        let req_resp = route_with_secrets_prompt(
-            &auth_post(
-                SECRETS_REQUEST_PATH,
-                &json!({
-                    "label": format!("Replace {leaked}"),
-                    "hint": format!("Old key {leaked}"),
-                    "delivery": "file",
-                    "wait": false
-                })
-                .to_string(),
-            ),
-            &snap,
-            &store,
-            Some(&token),
-            Utc::now(),
-        );
-        assert_eq!(req_resp.status, 200);
-        let raw_text = String::from_utf8(req_resp.body).unwrap();
-        assert!(!raw_text.contains(&leaked));
-    }
-}
+include!("secrets_prompt/routes.rs");

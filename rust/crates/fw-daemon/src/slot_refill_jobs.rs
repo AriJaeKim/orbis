@@ -14,7 +14,7 @@ pub(super) fn heavy(name: &str, args: &[String]) -> bool {
     let has = |choices: &[&str]| args.iter().any(|arg| choices.contains(&arg.as_str()));
     match name {
         "rustc" | "cl" | "msbuild" | "ninja" | "cmake" | "nvcc" | "ffmpeg" | "llama-bench"
-        | "pytest" | "torchrun" => true,
+        | "pytest" | "torchrun" | "blender" => true,
         "cargo" | "cargo-clippy" => {
             has(&["build", "check", "test", "clippy", "bench", "run", "rustc"])
         }
@@ -88,7 +88,13 @@ pub(super) fn roots(rows: &HashMap<u32, (Option<u32>, bool)>) -> Option<usize> {
     Some(count)
 }
 
-pub(super) fn sample() -> Option<usize> {
+#[test]
+fn slot_refill_blender_is_heavy_even_without_arguments() {
+    assert!(heavy("blender", &[]));
+    assert!(!heavy("blender-launcher", &[]));
+}
+
+pub(crate) fn sample() -> Option<usize> {
     let mut system = System::new();
     let kind = ProcessRefreshKind::nothing().without_tasks();
     if system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind) == 0 {

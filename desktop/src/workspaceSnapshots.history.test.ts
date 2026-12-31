@@ -22,6 +22,18 @@ function initial(): WorkspaceHistory {
 }
 
 describe("bounded workspace history", () => {
+  it("replaces a real gap on retry and never keeps an expired older cursor", () => {
+    const loaded = extendHistory(applyHistoryPage(initial(), page(30, 49)), page(2, 29), false);
+    const gap = applyHistoryPage(loaded, page(60, 79));
+    expect(gap.pages.a.refreshNeeded).toBe(true);
+    expect(gap.workspace.threads.a.messages).toHaveLength(48);
+    const replaced = applyHistoryPage(gap, page(60, 79), true);
+    expect(replaced.workspace.threads.a.messages).toEqual(page(60, 79).thread.messages);
+    expect(replaced.pages.a).toEqual({ cursor: "before-60", hasMore: true, loading: false });
+    const expired = applyHistoryPage(loaded, page(32, 51), true);
+    expect(expired.pages.a.cursor).toBe("before-32");
+  });
+
   it("rolls automatic history only at an actual page boundary and retires persisted deltas", () => {
     let state = initial();
     for (let i = 1; i < 300; ++i) {

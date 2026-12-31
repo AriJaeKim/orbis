@@ -122,6 +122,11 @@ fn steer_key(id: &str) -> Cow<'_, str> {
     }
 }
 
+pub(super) fn traced_without_journal(cfg: &WebHostConfig, id: Option<&str>) -> bool {
+    cfg.journal.is_none()
+        && id.is_some_and(|id| cfg.prompt_trace_store.snapshot(id, Some(usize::MAX)).found)
+}
+
 /// Apply `delivery_mode` before the thread's prompt slot is taken. `Break` is the final
 /// answer. `Continue` starts a normal turn, with the thread lock when an interrupt won it.
 pub(super) fn deliver(
@@ -170,6 +175,10 @@ pub(super) fn deliver(
         return Break(refused);
     }
     let Some(running) = running else { return Continue(None) };
+    // A late retry must not steer or interrupt a different turn.
+    if traced_without_journal(cfg, prompt_id) {
+        return Break(error(409, "duplicate_request_id"));
+    }
     match mode {
         PromptDeliveryMode::Steer => {
             if has_unsupported_steer_options(req) {

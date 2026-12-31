@@ -177,7 +177,7 @@ fn pipe_reader_io_error_never_certifies_zero_tool_calls() {
     let id = "p_pipe_err";
     store.push_event(id, PromptTraceEvent::new("status", "Running codex CLI", "", "running", 0));
     store.cli_started(id);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = pipes::stdout_channel();
     let activity = std::sync::atomic::AtomicU64::new(0);
     let started = Instant::now();
     pump_stdout_pipe(FailingPipe(false), 64 * 1024, true, true, started, &activity, &tx);
@@ -383,5 +383,47 @@ fn fake_cli_runs_with_uncertain_tool_use_never_book_retry() {
             assert_ne!(last.tool_calls_attempted, Some(0), "{name} must not report Some(0)");
             assert_eq!(row.retry, None, "{name} must not book a retry");
         }
+    }
+}
+
+#[test]
+fn stdout_backpressure_preserves_order_and_releases_on_cancel() {
+    let (tx, rx) = pipes::stdout_channel();
+    for n in 0..pipes::STDOUT_QUEUE {
+        assert!(tx.try_send(StdoutMsg::Line(vec![n as u8])).is_ok());
+    }
+    assert!(matches!(tx.try_send(StdoutMsg::Repetition), Err(mpsc::TrySendError::Full(_))));
+    let producer = thread::spawn(move || {
+        tx.send(StdoutMsg::Repetition).is_ok() && (0..=pipes::STDOUT_QUEUE).any(|_| tx.send(StdoutMsg::Repetition).is_err())
+    });
+    for n in 0..pipes::STDOUT_QUEUE {
+        assert!(matches!(rx.recv(), Ok(StdoutMsg::Line(line)) if line == [n as u8]));
+    }
+    assert!(matches!(rx.recv(), Ok(StdoutMsg::Repetition)));
+    drop(rx);
+    assert!(producer.join().unwrap());
+}
+
+#[test]
+fn trace_context_cold_launch_replaces_stale_environment() {
+    use fw_core::trace_context::{Hop, Span, TraceContext, current};
+
+    for (state, expected) in [("vendor=one", "vendor=one"), ("bad", "")] {
+        let upstream = TraceContext::parse(&TraceContext::root().traceparent(), state).unwrap();
+        let worker = Span::start(Hop::Daemon, Some(upstream));
+        let mut cmd = Command::new("fixture");
+        cmd.env("TRACEPARENT", "stale").env("TRACESTATE", "stale=value");
+        let trace = cold_launch_trace(&mut cmd);
+        let value = |key: &str| {
+            cmd.get_envs().find(|(k, _)| *k == key).unwrap().1.unwrap().to_str().unwrap()
+        };
+        let parent = worker.context().traceparent();
+        let outbound = value("TRACEPARENT");
+        assert_eq!(outbound, trace.context().traceparent());
+        assert_eq!(outbound[3..35], parent[3..35]);
+        assert_ne!(outbound[36..52], parent[36..52]);
+        assert_eq!(value("TRACESTATE"), expected);
+        drop(trace);
+        assert_eq!(current().as_ref(), Some(worker.context()));
     }
 }

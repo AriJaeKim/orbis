@@ -333,6 +333,11 @@ fn provider_script_next_hint_offers_update_or_install_for_cli_providers() {
         let hint = provider_script_next_hint(provider, "not_installed").unwrap();
         assert!(hint.starts_with("Update or install"), "{provider}: {hint}");
     }
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    for (provider, package) in [("codex", "@openai/codex"), ("gemini", "@google/gemini-cli")] {
+        let hint = provider_script_next_hint(provider, "not_installed").unwrap();
+        assert!(hint.contains(&format!("({npm} install -g {package}@latest)")));
+    }
     assert!(
         provider_script_next_hint("claude", "auth_required")
             .unwrap()

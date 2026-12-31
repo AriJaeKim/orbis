@@ -441,7 +441,7 @@ fn recorded_auto_small_worker_keeps_receipt_and_omits_optional_project_memory() 
         let store = handle.lock().unwrap();
         crate::harness_api::recorded_history(
             &store, &store.get_thread(THREAD).unwrap(), &request, &command,
-            0, false, false, None, &mut pending, at(NOW),
+            None, false, false, None, &mut pending, at(NOW),
         ).unwrap().unwrap()
     };
     let Some(crate::harness_api::Pending::Projection { restore_receipt, .. }) = pending else { panic!() };
@@ -627,7 +627,6 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
         {"role": "assistant", "content": "ok"}
     ]));
     assert_eq!(ws_resp.status, 200, "{}", body(&ws_resp));
-    // 4. Matching persisted history plus an extra unverified ML turn fails closed (503).
     let ml_resp = send("Next note", Some("off"), json!([
         {"role": "assistant", "content": snap_content},
         {"role": "user", "content": "Summarize the weekly agenda notes"},
@@ -636,7 +635,8 @@ fn auto_delegate_browser_neutral_clear_preserves_verified_handoff_for_claude_onl
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "Fine-tune Qwen LoRA weights in Colab"}
     ]));
-    assert_eq!(ml_resp.status, 503, "{}", body(&ml_resp));
+    assert_eq!(ml_resp.status, 200, "{}", body(&ml_resp));
+    assert_eq!(body(&ml_resp)["model"], "claude-opus-5-6");
     assert!(stub.recorded_runs().is_empty());
 }
 

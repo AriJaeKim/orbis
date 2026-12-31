@@ -36,13 +36,27 @@ type Reading = { page?: ThreadPage; busy: boolean; error: string };
 
 export class ThreadHistory {
   readonly anchor = new MessageAnchor();
-  private value: Reading = { busy: true, error: '' };
+  private value: Reading;
   private listeners = new Set<() => void>();
   private running?: AbortController;
   private timer?: ReturnType<typeof setTimeout>;
   private active = false;
+  /** Counts synced tails, so a read that began before one can tell. */
+  private revision = 0;
 
-  constructor(private readonly read: DaemonClient['fetchThreadPage'], private readonly id: string) {}
+  constructor(private readonly read: DaemonClient['fetchThreadPage'], private readonly id: string,
+    cached?: ThreadPage | null) {
+    this.value = { page: cached ?? undefined, busy: true, error: '' };
+  }
+
+  /** Merge a tail committed by the background sync, without a request of its own. */
+  receive(tail: ThreadPage | null | undefined) {
+    if (!tail || (tail.olderCursor && !tail.messages.length)) return;
+    const page = refreshTail(this.value.page, tail);
+    if (page === this.value.page) return;
+    this.revision++;
+    this.publish({ ...this.value, page });
+  }
 
   snapshot = () => this.value;
   subscribe = (listener: () => void) => {
@@ -80,19 +94,23 @@ export class ThreadHistory {
     clearTimeout(this.timer);
     this.running?.abort();
     const controller = this.running = new AbortController();
+    const { revision } = this;
     if (kind !== 'poll') this.publish({ ...this.value, busy: true });
     try {
       const result = await this.read(this.id, cursor ?? undefined, controller.signal);
       if (controller.signal.aborted) return;
-      const page = cursor && current ? prepend(current, result) : refreshTail(current, result);
-      if (kind === 'poll' && page === current && !this.value.error) return;
-      if (cursor && current && page.messages.length > current.messages.length) this.anchor.capture();
+      // A synced tail can arrive during the request. Never overwrite it with an older copy.
+      const latest = this.value.page;
+      const page = cursor && latest ? (latest.olderCursor === cursor ? prepend(latest, result) : latest)
+        : revision === this.revision ? refreshTail(latest, result) : latest;
+      if (kind === 'poll' && page === latest && !this.value.error) return;
+      if (cursor && latest && page && page.messages.length > latest.messages.length) this.anchor.capture();
       this.publish({ page, busy: false, error: '' });
     } catch (error) {
       if (controller.signal.aborted) return;
       const expired = cursor && error instanceof DaemonError && error.status === 409;
       this.publish({
-        page: expired ? undefined : current, busy: false,
+        page: expired ? undefined : this.value.page, busy: false,
         error: expired ? 'Conversation changed. Pull to refresh.'
           : error instanceof Error ? error.message : 'Could not load messages.',
       });

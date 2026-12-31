@@ -1,5 +1,10 @@
 export { ApprovalInboxPanel, ApprovalInboxPanelView } from "./ApprovalInboxPanel";
 export type { ApprovalInboxPanelProps, ApprovalInboxPanelViewProps } from "./ApprovalInboxPanel";
+export { InteractionCard, ThreadInteractions } from "./InteractionCard";
+export type { InteractionCardProps } from "./InteractionCard";
+export { InteractionStore, interactionStore, ownerPendingLabel, useInteractions } from "./useInteractions";
+export type { InteractionSnapshot } from "./useInteractions";
+export type { Interaction, InteractionPhase, InteractionState } from "./approvalInteractionModel";
 export {
   APPROVAL_CATEGORIES,
   APPROVAL_RISKS,

@@ -153,6 +153,7 @@
             Object.assign(local, { id: copy.id, name: local.name + " (conflict copy)",
               revision: copy.revision, orchestrator_thread_id: copy.orchestrator_thread_id,
               mainThreadId: copy.orchestrator_thread_id || copy.mainThreadId, ragProjectId: copy.ragProjectId });
+            if (activeProjectId === local.id) renderPrompter(local);
             dirty.add(local.id);
             remote.set(copy.id, local);
             cacheProjects();

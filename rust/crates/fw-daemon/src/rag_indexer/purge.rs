@@ -1,6 +1,7 @@
 //! Remove only file-backed inventory. A bare project label with no path mapping
 //! is not proof that a document disappeared.
 use super::*;
+use crate::rag_rebuild::IndexKind;
 use crate::{rag_collections, rag_rebuild, rag_sqlite};
 use rusqlite::{Error, Result};
 use std::path::Component;
@@ -48,6 +49,19 @@ impl<'a> Policy<'a> {
             return Err(Error::InvalidQuery);
         }
         Ok(())
+    }
+
+    pub(super) fn digest(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        if let Ok(bytes) = serde_json::to_vec(&self.config) {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.visibility) {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+        h.finalize().to_hex().to_string()
     }
 }
 
@@ -157,7 +171,12 @@ pub(super) fn prune_vectors(
     let vectors = fw_dir
         .ok_or("vector_root_unavailable")?
         .join(crate::rag_vector_provider::VECTORS_SUBDIR);
-    rag_rebuild::write_immediate(path, deadline, "sync_timeout", symbols, |tx| {
+    let kind = if symbols {
+        IndexKind::Symbols
+    } else {
+        IndexKind::Docs
+    };
+    rag_rebuild::write_immediate(path, deadline, "sync_timeout", kind, |tx| {
         let (table, source, domain) = if symbols {
             ("symbols", "repo", "symbols")
         } else {
@@ -216,7 +235,7 @@ fn prune_shard(
     if !managed {
         return Ok(());
     }
-    rag_rebuild::write_immediate(shard, deadline, "sync_timeout", false, |db| {
+    rag_rebuild::write_immediate(shard, deadline, "sync_timeout", IndexKind::Vectors, |db| {
         db.execute_batch("CREATE TEMP TABLE forgotten(digest TEXT PRIMARY KEY)")?;
         let mut insert = db.prepare("INSERT INTO temp.forgotten VALUES(?)")?;
         for digest in rows {
@@ -263,7 +282,7 @@ pub(super) fn sync_documents(
     {
         return Ok(0);
     }
-    rag_rebuild::write_immediate(symbols, deadline, "sync_timeout", true, |tx| {
+    rag_rebuild::write_immediate(symbols, deadline, "sync_timeout", IndexKind::Symbols, |tx| {
         let repos = file_policy::registered_roots(tx, "repos")?;
         let result = documents(docs, &repos, removed, deadline, policy, fw_dir);
         if result.is_ok() && !removed.is_empty() {
@@ -287,7 +306,7 @@ pub(super) fn documents(
     if !storage::regular_exists_no_follow(path).map_err(|_| "unsafe_doc_index")? {
         return Ok(0);
     }
-    let (count, pending) = rag_rebuild::write_immediate(path, deadline, "sync_timeout", false, |tx| {
+    let (count, pending) = rag_rebuild::write_immediate(path, deadline, "sync_timeout", IndexKind::Docs, |tx| {
         // Project memories can precede the first document import. Only skip an
         // otherwise empty database, never a partial or broken document index.
         if tx.table_exists(None, crate::project_memory::TABLE)?
@@ -378,18 +397,7 @@ pub(super) fn documents(
         }
         let vectors = capture(tx, "chunks", chunks.0)?;
         if tx.table_exists(None, "chunks_fts")? {
-            let supported: bool = tx.query_row(
-                "SELECT sql FROM sqlite_schema WHERE name='chunks_fts'",
-                [],
-                |r| {
-                    let mut schema = r.get::<_, String>(0)?;
-                    schema.retain(|c| !c.is_ascii_whitespace());
-                    Ok(schema.eq_ignore_ascii_case(
-                        "CREATEVIRTUALTABLEchunks_ftsUSINGfts5(heading,body,path)",
-                    ))
-                },
-            )?;
-            if !supported {
+            if !rag_rebuild::supports_chunks(tx)? {
                 return Err(Error::InvalidQuery);
             }
             tx.execute(

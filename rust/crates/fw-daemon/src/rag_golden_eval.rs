@@ -812,4 +812,5 @@ fn trace_timings_keep_legacy_fields_and_add_mode_and_total() {
     assert_eq!(legacy.vector_mode, None);
 }
 
+mod eval_50_tests;
 mod hybrid_ab;

@@ -1,29 +1,8 @@
 use super::*;
 use crate::storage::verify_dir_no_reparse;
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectScope {
-    #[default]
-    Unscoped,
-    Project,
-}
-
-/// Per-query evidence only. No user-controlled text, project identifiers or paths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetrievalReceipt {
-    /// An index was available in scope, independently of matches and visibility filtering.
-    pub indexed_present: bool,
-    /// None means no embedding was checked against a chunk digest.
-    pub embedding_fresh: Option<bool>,
-    pub visibility_filtered_count: usize,
-    pub injected_count: usize,
-    pub stale_excluded_count: usize,
-    pub project_scope: ProjectScope,
-}
-
+pub use crate::ports::retrieval::{ProjectScope, RetrievalReceipt};
 impl RetrievalReceipt {
     pub(super) fn filter(
         &mut self,
@@ -59,6 +38,7 @@ impl RetrievalReceipt {
                 return true;
             }
             (hit.source == "thread_rag" && hit.path_or_id.starts_with("thread:"))
+                || hit.source.starts_with("external:")
                 || visibility.allows(&hit.source, &hit.path_or_id)
         });
         self.visibility_filtered_count += before - hits.len();
@@ -71,6 +51,46 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{path::PathBuf, sync::Arc, time::Duration};
+
+    #[test]
+    fn external_rag_hits_survive_local_file_disclosure() {
+        let dir = crate::storage::tests::TempDir::new("fw-receipt-external");
+        let cfg = RagPolicyConfig {
+            pc_indexing_enabled: true,
+            pc_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let mut hits = vec![
+            RagHitItem {
+                source: "external:qdrant".into(),
+                path_or_id: "remote/collection/doc-42".into(),
+                kind: "external".into(),
+                score: 0.92,
+                snippet: "External semantic match".into(),
+            },
+            RagHitItem {
+                source: "unregistered_local".into(),
+                path_or_id: "secret/local.rs".into(),
+                kind: "function".into(),
+                score: 0.50,
+                snippet: "Should be filtered out".into(),
+            },
+        ];
+        let mut receipt = RetrievalReceipt::default();
+        receipt
+            .filter(
+                &mut hits,
+                None,
+                None,
+                &cfg,
+                fw_core::file_policy::FilePolicy::default(),
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "external:qdrant");
+        assert_eq!(hits[0].path_or_id, "remote/collection/doc-42");
+        assert_eq!(receipt.visibility_filtered_count, 1);
+    }
 
     #[test]
     fn budget_counts_whole_citations_only() {

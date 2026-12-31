@@ -211,6 +211,35 @@ fn web_request() -> crate::web_host_routes::ResolvedPromptRequest {
 }
 
 #[test]
+fn frozen_recorded_history_keeps_prefix_across_item_limit() {
+    let (_dir, store, _, mut thread) = fixture("first");
+    store.set_context_policy(ContextPolicy::default()).unwrap();
+    let recent = thread.messages.last().unwrap().clone();
+    thread.messages.clear();
+    // A pin forces the recorded harness path and reserves one history slot.
+    let mut previous = Vec::new();
+    for i in 0..102 {
+        thread.messages.push(ThreadMessage {
+            id: format!("recent_{i}"),
+            content: format!("recent {i}"),
+            metadata: (i == 0).then(|| json!({"pinned":true})),
+            ..recent.clone()
+        });
+        if i < 100 {
+            continue;
+        }
+        let (history, _) = recorded_history(
+            &store, &thread, &web_request(), "next", Some(0), false, false, None, &mut None, Utc::now(),
+        ).unwrap().unwrap();
+        assert!(history[0].pinned);
+        assert_eq!(history[1].content, "recent 27");
+        assert_eq!(history.last().unwrap().content, format!("recent {i}"));
+        assert!(history.starts_with(&previous));
+        previous = history;
+    }
+}
+
+#[test]
 fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
     let (_dir, store, source, mut t) = fixture("first");
     store.set_context_policy(ContextPolicy::default()).unwrap();
@@ -223,7 +252,7 @@ fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
         })
         .collect();
     let request = web_request();
-    let (history, _) = recorded_history(&store, &t, &request, "next", 0, false, false, None, &mut None, Utc::now())
+    let (history, _) = recorded_history(&store, &t, &request, "next", None, false, false, None, &mut None, Utc::now())
         .unwrap()
         .unwrap();
     assert_eq!(history.len(), MAX_PROMPT_HISTORY_ITEMS);
@@ -235,7 +264,7 @@ fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
     // Dropping an old item from the wire must not bypass admission checks.
     t.messages[0].metadata = Some(json!({"project_id":"elsewhere"}));
     assert_eq!(
-        recorded_history(&store, &t, &request, "next", 0, false, false, None, &mut None, Utc::now())
+        recorded_history(&store, &t, &request, "next", None, false, false, None, &mut None, Utc::now())
             .unwrap_err()
             .status,
         403
@@ -350,7 +379,7 @@ fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
     let mut request = web_request();
     let command = format!("/receipt {} needle", source.id);
     let read = |req: &crate::web_host_routes::ResolvedPromptRequest| {
-        recorded_history(&store, &t, req, &command, 0, false, false, None, &mut None, Utc::now())
+        recorded_history(&store, &t, req, &command, None, false, false, None, &mut None, Utc::now())
     };
     let (messages, _) = read(&request).unwrap().unwrap();
     assert!(messages[0].content.contains("pruned_tool_output"));

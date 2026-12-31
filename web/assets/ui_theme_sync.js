@@ -7,6 +7,7 @@
 
   const LOCAL_STORAGE_KEY = "fw.uiTheme.v1";
   const STYLE_ELEMENT_ID = "fwUiThemeSidebarStyle";
+  const PATCH_TIMEOUT_MS = 15000;
   const POLL_INTERVAL_MS = 3000;
   const IDLE_POLL_INTERVAL_MS = 60000;
 
@@ -25,9 +26,10 @@
     "forest-calm",
     "amber-terminal",
     "sakura-anime",
-    "high-contrast"
+    "high-contrast",
+    "xreal-hud"
   ]);
-  const INTERFACE_STYLES = Object.freeze(["gallery", "instrument", "glass"]);
+  const INTERFACE_STYLES = Object.freeze(["gallery", "instrument", "glass", "material"]);
   const SIDEBAR_DENSITIES = Object.freeze(["compact", "comfortable", "spacious"]);
 
   const DEFAULT_SIDEBAR_ROWS = Object.freeze({
@@ -82,9 +84,7 @@
   function normalizeThemeState(raw) {
     const src = raw && typeof raw === "object" ? raw : {};
     return {
-      revision: typeof src.revision === "number" && Number.isFinite(src.revision)
-        ? src.revision
-        : 0,
+      revision: Number.isFinite(src.revision) ? src.revision : 0,
       updated_at: typeof src.updated_at === "string" ? src.updated_at : null,
       theme_preset: THEME_PRESETS.includes(src.theme_preset)
         ? src.theme_preset
@@ -134,11 +134,15 @@
     ensureSidebarStyle(doc);
 
     if (win && typeof win.__fwApplyTheme === "function") {
-      win.__fwApplyTheme(state.theme_preset, { skipUndo: true, skipSave: false });
+      const applyOpts = { skipUndo: true, skipSave: false };
+      if (raw && typeof raw === "object" && raw.tokens && typeof raw.tokens === "object") {
+        applyOpts.daemonTokens = raw.tokens;
+      }
+      win.__fwApplyTheme(state.theme_preset, applyOpts);
     } else if (doc && doc.documentElement) {
       const baseMode = state.theme_preset === "alabaster"
         ? "light"
-        : state.theme_preset === "high-contrast"
+        : (state.theme_preset === "high-contrast" || state.theme_preset === "xreal-hud")
           ? "high-contrast"
           : "dark";
       doc.documentElement.setAttribute("data-theme", baseMode);
@@ -147,8 +151,15 @@
 
     if (win && typeof win.__fwApplyDesignTheme === "function") {
       win.__fwApplyDesignTheme(state.interface_style, true);
-    } else if (doc && doc.documentElement) {
-      doc.documentElement.setAttribute("data-design-theme", state.interface_style);
+    }
+    // Older picker hooks may only set one attribute.
+    const root = doc && doc.documentElement;
+    if (root) {
+      for (const attr of ["data-design-theme", "data-interface-style"]) {
+        if (root.getAttribute?.(attr) !== state.interface_style) {
+          root.setAttribute(attr, state.interface_style);
+        }
+      }
     }
 
     applySidebarRows(state.sidebar_rows, doc);
@@ -175,6 +186,9 @@
     let lastSig = "";
     let timerHandle = null;
     let inFlight = false;
+    // Each choice supersedes earlier reads and writes, even while their JSON is still loading.
+    let writeGeneration = 0;
+    let writePending = false;
 
     function hydrateLocalSidebar() {
       ensureSidebarStyle(doc);
@@ -193,8 +207,9 @@
     const demoActive = () => Boolean(win && (win.fwDemoActive?.() || win.FW_DEMO));
 
     async function syncFromDaemon(syncOpts) {
-      if (!fetchFn || inFlight || demoActive()) return { ok: false, skipped: true };
+      if (!fetchFn || inFlight || writePending || demoActive()) return { ok: false, skipped: true };
       const force = Boolean(syncOpts && syncOpts.force);
+      const generation = writeGeneration;
       inFlight = true;
       try {
         const url = endpoint || (await loadV1Routes()).getUiTheme;
@@ -204,13 +219,15 @@
           credentials: "same-origin"
         });
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
-        const data = await res.json();
-        const state = normalizeThemeState(data);
+        const state = normalizeThemeState(await res.json());
+        if (generation !== writeGeneration || state.revision < lastRevision) {
+          return { ok: true, applied: false, state };
+        }
         const sig = stateSignature(state);
         const shouldApply = force
           || (state.revision > 0 && (!initialized || state.revision > lastRevision || sig !== lastSig));
         initialized = true;
-        lastRevision = Math.max(lastRevision, state.revision);
+        lastRevision = state.revision;
         if (shouldApply) {
           applyThemeState(state, { window: win, document: doc, storage });
           lastSig = sig;
@@ -225,34 +242,61 @@
       }
     }
 
-    async function patchDaemon(patch) {
-      if (demoActive()) return { ok: false, skipped: true };
+    // PATCHes run one at a time so the daemon receives them in click order.
+    let patchQueue = Promise.resolve();
+
+    function patchDaemon(patch) {
+      if (demoActive()) return Promise.resolve({ ok: false, skipped: true });
       if (!fetchFn || !patch || typeof patch !== "object") {
-        return { ok: false, error: "invalid_patch" };
+        return Promise.resolve({ ok: false, error: "invalid_patch" });
       }
+      const generation = ++writeGeneration;
+      writePending = true;
+      // sendPatch never rejects, so one failed write cannot block the next.
+      patchQueue = patchQueue.then(() => sendPatch(patch, generation));
+      return patchQueue;
+    }
+
+    async function sendPatch(patch, generation) {
+      let timer;
       try {
-        const url = endpoint || (await loadV1Routes()).patchUiTheme;
-        const res = await fetchFn(url, {
+        const controller = new AbortController();
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("patch_timeout"));
+          }, PATCH_TIMEOUT_MS);
+        });
+        const url = endpoint || (await Promise.race([(o.loadRoutes || loadV1Routes)(), deadline])).patchUiTheme;
+        const res = await Promise.race([fetchFn(url, {
           method: "PATCH",
           cache: "no-store",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch)
-        });
+          body: JSON.stringify(patch),
+          signal: controller.signal
+        }), deadline]);
         if (!res || !res.ok) return { ok: false, status: res ? res.status : 0 };
-        const data = await res.json();
+        const data = await Promise.race([res.json(), deadline]);
+        const normalized = normalizeThemeState(data);
+        // Serialized writes settle in order; record the server's new baseline even when superseded.
+        lastRevision = normalized.revision;
+        if (generation !== writeGeneration) return { ok: true, applied: false };
         const state = applyThemeState(data, { window: win, document: doc, storage });
         initialized = true;
-        lastRevision = Math.max(lastRevision, state.revision);
         lastSig = stateSignature(state);
         return { ok: true, state };
       } catch (_) {
         return { ok: false, error: "patch_failed" };
+      } finally {
+        clearTimeout(timer);
+        if (generation === writeGeneration) writePending = false;
       }
     }
 
     function bindUiControls() {
       if (!doc || typeof doc.addEventListener !== "function") return;
+      // Design theme buttons stop bubbling after applying the choice locally.
       doc.addEventListener("click", (event) => {
         if (demoActive()) return;
         const target = event && event.target;
@@ -272,7 +316,7 @@
             patchDaemon({ interface_style: style });
           }
         }
-      });
+      }, true);
     }
 
     function start() {

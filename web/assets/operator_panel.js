@@ -14,8 +14,9 @@
     node.addEventListener("click", action);
     return node;
   }
-  async function request(path, method = "GET", payload) {
+  async function request(path, method = "GET", payload, signal) {
     const options = {method, credentials: "same-origin", cache: "no-store", redirect: "error"};
+    if (signal) options.signal = signal;
     if (payload !== undefined) {
       options.headers = {"Content-Type": "application/json"};
       options.body = JSON.stringify(payload);

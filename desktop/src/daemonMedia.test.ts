@@ -117,7 +117,7 @@ describe("daemon media", () => {
   it.each([false, true])("rejects malformed receipts (Tauri %s)", async tauri => {
     ipc.isTauri.mockReturnValue(tauri);
     for (const raw of [{ upload_id: receipt.upload_id }, { ...receipt, bytes: -1 }, { ...receipt, upload_id: "att-../b" },
-      { ...receipt, mime: "image/svg+xml" }, { ...receipt, name: "private/file.png" }]) {
+      { ...receipt, mime: "image/tiff" }, { ...receipt, name: "private/file.png" }]) {
       if (tauri) ipc.invoke.mockResolvedValueOnce(raw);
       else fetchMock.mockResolvedValueOnce(Response.json(raw));
       await expect(uploadDaemonAttachment(dataUrl)).rejects.toMatchObject({ code: "malformed_response" });
@@ -180,4 +180,11 @@ describe("daemon media", () => {
     await vi.advanceTimersByTimeAsync(100);
     await result;
   });
+});
+
+it("detects SVG markup behind comments without backtracking blowup", async () => {
+  const { isSvgMarkup } = await import("./daemonMedia");
+  expect(isSvgMarkup('<?xml version="1.0"?><!-- a - b --><!---->\n<!DOCTYPE svg><svg>')).toBe(true);
+  expect(isSvgMarkup("<!-- <svg> --><p>")).toBe(false);
+  expect(isSvgMarkup("<!--" + "--><!--".repeat(5000))).toBe(false);
 });

@@ -74,6 +74,7 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
     )?;
     connection.execute_batch(
         "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;
+         PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
     )?;
     let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

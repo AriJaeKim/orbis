@@ -152,6 +152,9 @@ impl Backend for DeterministicHeuristicClassifier {
         }
         let tier = routing::resolve_rule(&routing::default_rules(), &q.prompt, &[], false).tier;
         let label = match tier {
+            routing::TaskTier::Trivial => "trivial",
+            routing::TaskTier::Deep => "deep",
+            routing::TaskTier::Critical => "critical",
             routing::TaskTier::Light => "light",
             routing::TaskTier::Standard => "standard",
             routing::TaskTier::Complex => "complex",

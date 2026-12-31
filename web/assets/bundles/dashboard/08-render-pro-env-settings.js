@@ -155,7 +155,7 @@
     renderCoreConnect();
     if (!silent) {
       showToast(state.coreConfig.mode === "bundled"
-        ? "Switched to Bundled Rust Core (fw-core)"
+        ? "Bundled Rust Core (fw-core) selected"
         : "Custom Core mode selected — enter endpoint to verify");
     }
   }
@@ -171,8 +171,10 @@
     });
     const seq = ++coreVerifySeq;
     const check = validateCoreEndpoint(rawVal);
+    state.coreConfig.verified = false;
+    state.coreConfig.livenessOnly = false;
+    state.coreConfig.note = "";
     if (!check.ok) {
-      state.coreConfig.verified = false;
       savePass3State();
       saveLivePrefs();
       statusEls.forEach((el) => {
@@ -185,8 +187,7 @@
     }
     state.coreConfig.mode = "custom";
     state.coreConfig.endpoint = check.value;
-    state.coreConfig.verified = false;
-    let verified = false, note = "";
+    let verified = false, livenessOnly = false, note = "";
     const isUrl = /^(https?|wss?):/i.test(check.value);
     if (!isUrl) {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Asking the daemon to check " + check.value + " …"; });
@@ -205,19 +206,36 @@
     } else {
       statusEls.forEach((el) => { el.className = "core-status-msg"; el.textContent = "Checking " + check.value + " …"; });
       try {
-        const res = await fetch(check.value.replace(/^ws/i, "http").replace(/\/+$/, "") + "/healthz", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+        const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
+        const origin = check.value.replace(/^ws/i, "http").replace(/\/+$/, "");
+        const signal = AbortSignal.timeout(4000);
+        // Across origins the daemon exposes only a credential-free liveness response.
+        const crossOrigin = new URL(origin).origin !== location.origin;
+        const res = await fetch(origin + V1_ROUTES.getHealth, {
+          cache: "no-store", signal, mode: "cors", credentials: "omit",
+          redirect: "error", referrerPolicy: "no-referrer",
+          headers: { Accept: crossOrigin ? "application/vnd.orbis.liveness+json" : "application/json" }
+        });
         const body = res.ok ? await res.json().catch(() => null) : null;
-        verified = !!(body && body.ok === true && typeof body.engine === "string");
-        note = verified ? "" : "Unverified: " + (res.ok ? "unexpected /healthz response" : "HTTP " + res.status);
-      } catch (_) { note = "Unverified: endpoint unreachable or blocked by the browser (CORS)."; }
+        verified = body?.ok === true && body.service === "fw-daemon";
+        livenessOnly = crossOrigin && res.status === 200 && body?.ok === true && Object.keys(body).length === 1;
+        const problem = res.ok ? "unexpected health response" : "HTTP " + res.status;
+        note = livenessOnly ? "Endpoint reachable. Service identity unverified. This page still uses its own daemon."
+          : verified ? "" : "Unverified: " + problem;
+      } catch (_) {
+        note = "Unverified: endpoint unreachable or blocked by the browser (another computer needs https).";
+      }
     }
     if (seq !== coreVerifySeq) return;
     state.coreConfig.verified = verified;
+    state.coreConfig.livenessOnly = livenessOnly;
     state.coreConfig.note = note;
     savePass3State();
     saveLivePrefs();
     renderCoreConnect();
-    showToast(verified ? (isUrl ? "Connected to " : "Daemon verified ") + check.value : note);
+    showToast(verified
+      ? "Verified " + check.value + ". This page still uses its own daemon."
+      : note);
   }
 
   function renderCoreConnect(preserveError) {
@@ -249,8 +267,11 @@
 
     const tagText = !isCustom
       ? "Bundled fw-core"
-      : (state.coreConfig.verified ? "Custom · Connected" : "Custom · Unverified");
-    const tagCls = !isCustom || state.coreConfig.verified ? "tag ok mono" : "tag amber mono";
+      : state.coreConfig.verified ? "Custom · Verified, not active"
+      : state.coreConfig.livenessOnly ? "Custom · Reachable" : "Custom · Unverified";
+    // Green is for the core this page uses. A verified custom core is reachable, not in use.
+    const customCls = state.coreConfig.verified ? "tag mono" : "tag amber mono";
+    const tagCls = isCustom ? customCls : "tag ok mono";
     statusTags.forEach((tag) => {
       tag.textContent = tagText;
       tag.className = tagCls;
@@ -263,50 +284,28 @@
       customStatuses.forEach((customStatus) => {
         if (state.coreConfig.verified && state.coreConfig.endpoint) {
           customStatus.className = "core-status-msg is-ok";
-          customStatus.textContent = "Connected · " + state.coreConfig.endpoint + " · " + (state.coreConfig.note || "/healthz confirmed");
+          customStatus.textContent = [
+            "Verified, not active",
+            state.coreConfig.endpoint,
+            state.coreConfig.note || "health check passed",
+            "This page still uses its own daemon."
+          ].join(" · ");
+        } else if (state.coreConfig.livenessOnly) {
+          customStatus.className = "core-status-msg";
+          customStatus.textContent = state.coreConfig.endpoint + " · " + state.coreConfig.note;
         } else {
           customStatus.className = "core-status-msg" + (state.coreConfig.note ? " is-error" : "");
-          customStatus.textContent = state.coreConfig.note || "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify & Connect.";
+          customStatus.textContent = state.coreConfig.note ||
+            "Enter a local daemon URL (http/ws/unix) or absolute binary path, then click Verify.";
         }
       });
     }
   }
 
-  function setEncryptionMode(nextMode, silent) {
+  function setEncryptionMode(nextMode) {
     if (!ENCRYPTION_META[nextMode]) return;
     state.encryptionMode = nextMode;
     savePass3State();
-    renderEncryptionPanel();
-    if (!silent) {
-      showToast(nextMode === "none"
-        ? "Warning: Local Plaintext selected (unencrypted at rest)"
-        : "Encryption-at-Rest set to " + ENCRYPTION_META[nextMode].label);
-    }
-  }
-
-  function renderEncryptionPanel() {
-    const mode = ENCRYPTION_META[state.encryptionMode] ? state.encryptionMode : "keychain";
-    const meta = ENCRYPTION_META[mode];
-    const tag = $("encActiveTag");
-    const led = $("encStatusLed");
-    const warn = $("encryptionNoneWarning");
-    if (tag) {
-      tag.textContent = meta.label;
-      tag.className = "tag mono " + meta.tagClass;
-    }
-    if (led) {
-      led.className = "led " + meta.ledClass;
-    }
-    if (warn) {
-      warn.classList.toggle("is-visible", mode === "none");
-    }
-    document.querySelectorAll("[data-enc-mode]").forEach((btn) => {
-      const m = btn.getAttribute("data-enc-mode");
-      const active = m === mode;
-      btn.classList.toggle("is-active", active && m !== "none");
-      btn.classList.toggle("is-danger-active", active && m === "none");
-      btn.setAttribute("aria-checked", String(active));
-    });
   }
 
   function getDelegationSummary() {
@@ -450,8 +449,9 @@
 
   const MAX_USAGE_STORAGE_KEY = "fw_demo_maximize_usage_v1";
   let maxUsageRevision = 0;
-  let pendingMaxUsage = null;
-  let maxUsageSaving = false;
+  let confirmedMaxUsage; // undefined until read, null for an absent daemon setting
+  let maxUsagePhase = "loading";
+  let maxUsageDeviceSaved = false;
 
   function maxUsageLive() {
     return !(window.fwDemoActive?.() || window.FW_DEMO || window.FWX_DEMO) && /^https?:$/.test(window.location.protocol);

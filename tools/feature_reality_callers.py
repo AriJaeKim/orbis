@@ -343,6 +343,21 @@ def web_callers(page, scripts, web=WEB):
     return scan.paths
 
 
+def peer_callers(owner, transport):
+    """Trace owner actions to direct route arguments in the peer transport."""
+    change = re.search(r"(?ms)^pub\(super\) fn change\(.*?^}", owner)
+    if not change or not re.search(r'\("POST",\s*None\)\s*=>\s*change\(', owner):
+        return set()
+    targets = set(re.findall(r"\btailnet_dispatch::(\w+)\s*\(", change[0]))
+    paths = set()
+    for function in re.finditer(r"(?ms)^pub\(crate\) fn (\w+)\(.*?^}", transport):
+        if function[1] in targets:
+            paths.update(re.findall(
+                r'\brequest\(\s*store,\s*endpoint,\s*"(/v1/[\w/-]+)(?:\?[^"]*)?"\s*,',
+                function[0]))
+    return paths
+
+
 def deadline_callers(source):
     """Trace a fallible Rust path builder into the native transport in its own function."""
     if "exchange_with_stage_deadline(" not in source:

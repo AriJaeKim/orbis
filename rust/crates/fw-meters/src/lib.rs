@@ -3,6 +3,9 @@
 //! Provider probes accept explicit inputs. The normalized output carries no paths,
 //! account identifiers, credentials, or provider error bodies.
 
+// Unify features across the workspace builds managed by Hakari.
+use fw_workspace_hack as _;
+
 pub mod antigravity_usage_limits;
 mod byok;
 pub mod claude_usage_limits;

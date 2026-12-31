@@ -65,15 +65,15 @@ fn slot_refill_scales_up_on_low_ram_and_cpu_and_exposes_effective_slots() {
         super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(55.8)).unwrap(),
         Outcome::Published
     );
-    assert_eq!(runner.recorded_runs().len(), 3);
+    assert_eq!(runner.recorded_runs().len(), 2); // A third stream must be read-only.
     let s = summary(&dir);
     assert_eq!(s["dispatch_status"], "launched");
     assert_eq!(s["min_active_streams"], 2);
     assert_eq!(s["effective_slots"], 3);
     assert_eq!(s["effective_target_slots"], 3);
     assert_eq!(s["resource_headroom_slots"], 1);
-    assert_eq!(s["active_slots"], 3);
-    assert_eq!(s["open_slots"], 0);
+    assert_eq!(s["active_slots"], 2);
+    assert_eq!(s["open_slots"], 1);
 }
 
 #[test]
@@ -133,10 +133,11 @@ fn slot_refill_steps_down_near_ram_or_cpu_cap_and_guards_over_cpu() {
     assert_eq!(summary(&dir)["effective_slots"], 0);
     assert!(runner.recorded_runs().is_empty());
 
-    // RAM at 86% vs 90% (4% headroom) with base 3 -> steps down to 1 slot
+    // The pool steps down to one slot, but 86% RAM cannot start a build.
     rt.sample_cpu = || Some(20.0);
     super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(86.0)).unwrap();
-    assert_eq!(runner.recorded_runs().len(), 1);
+    assert!(runner.recorded_runs().is_empty());
+    assert_eq!(summary(&dir)["dispatch_status"], "ram_guard");
     assert_eq!(summary(&dir)["min_active_streams"], 3);
     assert_eq!(summary(&dir)["effective_slots"], 1);
     assert_eq!(summary(&dir)["resource_headroom_slots"], 0);
@@ -167,7 +168,7 @@ fn slot_refill_tick_samples_cpu_once() {
 
     super::super::tick(&mut rt, &normal(), Some(epoch_now()), || Some(0), Some(&svc), || Some(55.8)).unwrap();
     // Launches reach the mid-tick recheck and the refresh, which must not sample again.
-    assert_eq!(runner.recorded_runs().len(), 3);
+    assert_eq!(runner.recorded_runs().len(), 2);
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(published(&dir)["snapshot"]["current_cpu_pct"], 25.0);
 }

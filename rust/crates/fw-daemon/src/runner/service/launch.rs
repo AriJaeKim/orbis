@@ -1,13 +1,14 @@
 //! Starts a stored delegate: builds its completion sink, waits for its route, then launches.
 use super::super::cancel_watch::CancelWatch;
+use super::super::execution::LaunchDisposition;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::outage_sink::{MayRun, OutageSink, Replay};
 use super::super::structured::{Corrector, StructuredSink};
 use super::super::{
     AgentRunner, CommandPlan, CompletionEvent, CompletionSink, DelegateWorktrees,
-    ProvisionedWorktree, RunRequest, RunnerPermit, ServiceError,
+    ProvisionedWorktree, RunRequest, RunnerError, RunnerPermit, ServiceError,
 };
-use super::dispatch::authorized_mode;
+use super::dispatch::{LaunchReservation, authorized_mode};
 use super::{CoordinatedSink, SessionService};
 use crate::dispatch_eval::EffortLevel;
 use crate::provider_outage::route_key;
@@ -30,7 +31,6 @@ pub(super) struct Prepared {
     pub(super) schema: Option<OutputSchema>,
     pub(super) permit: RunnerPermit,
     pub(super) provisioned: Option<ProvisionedWorktree>,
-    pub(super) refilled: bool,
 }
 
 /// Everything a launch needs once the caller has returned.
@@ -47,14 +47,34 @@ struct Launch {
 }
 
 impl Launch {
-    fn start(self, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
+    /// `reserve` is permanent, so the runner calls it after its last own check.
+    fn start(self, now: DateTime<Utc>, reserve: Option<LaunchReservation<'_>>) -> Result<Launched, ServiceError> {
         let Self { sink, run_sink, runner, worktrees, created, request, plan, permit, provisioned } = self;
-        let handle = match runner.start_reserved(&request, &plan, run_sink, permit) {
+        let intent = sink.store.lock()
+            .map_err(|_| ServiceError::Internal("store lock poisoned".into()))
+            .and_then(|store| store.record_launch_intent(&created.id).map_err(Into::into));
+        if let Err(err) = intent {
+            release_worktree(worktrees.as_ref(), provisioned.as_ref());
+            sink.launch_failed(&created, &err.to_string(), LaunchDisposition::Rejected, now);
+            return Err(err);
+        }
+        let mut refused = None;
+        let started = match reserve {
+            None => runner.start_reserved(&request, &plan, run_sink, permit),
+            Some(reserve) => runner.start_committed(&request, &plan, run_sink, permit, &mut || {
+                reserve().map_err(|e| {
+                    let shown = RunnerError::StartRejected(e.to_string());
+                    refused = Some(e);
+                    shown
+                })
+            }),
+        };
+        let handle = match started {
             Ok(handle) => handle,
             Err(err) => {
                 release_worktree(worktrees.as_ref(), provisioned.as_ref());
-                sink.launch_failed(&created, &err.to_string(), now);
-                return Err(ServiceError::Runner(err));
+                sink.launch_failed(&created, &err.to_string(), err.launch_disposition(), now);
+                return Err(refused.unwrap_or(ServiceError::Runner(err)));
             }
         };
         let final_run = {
@@ -77,35 +97,38 @@ impl Launch {
 
     /// Returns the delegate as `starting` and launches it after `wait`. It keeps its slot
     /// meanwhile, so a full runner refuses new work instead of queueing it here.
-    fn start_after(self, wait: Duration, watch: CancelWatch, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
+    fn start_after(self, wait: Duration, watch: CancelWatch, now: DateTime<Utc>, pending_write: Option<Arc<()>>) -> Result<Launched, ServiceError> {
         let id = self.created.id.clone();
         // A cancel that is already recorded stops the launch itself.
         let Ok(flag) = watch.begin(&id) else {
-            return self.start(now);
+            return self.start(now, None);
         };
         let answer = (self.created.clone(), self.plan.clone(), self.provisioned.clone());
         let (sink, worktrees) = (self.sink.clone(), self.worktrees.clone());
         let ending = watch.clone();
         let due = Instant::now() + wait;
+        let parent = fw_core::trace_context::current();
         let waiter = std::thread::Builder::new().name("delegate-prefix-wait".into()).spawn(move || {
+            let _trace = fw_core::trace_context::WorkerContext::enter(parent);
+            let _slot = pending_write;
             watch.wait_while(&flag, || Instant::now() < due);
             let ours = watch.end(&self.created.id);
             let stopping = watch.stopping();
             if ours && !stopping {
                 // A failure is stored and delivered to the parent by `start`.
-                let _ = self.start(Utc::now());
+                let _ = self.start(Utc::now(), None);
                 return;
             }
             release_worktree(self.worktrees.as_ref(), self.provisioned.as_ref());
             // A cancel reports its own ending.
             if ours {
-                self.sink.launch_failed(&self.created, "daemon_stopping", Utc::now());
+                self.sink.launch_failed(&self.created, "daemon_stopping", LaunchDisposition::Rejected, Utc::now());
             }
         });
         if waiter.is_err() {
             ending.end(&id);
             release_worktree(worktrees.as_ref(), answer.2.as_ref());
-            sink.launch_failed(&answer.0, "delegate_worker_unavailable", now);
+            sink.launch_failed(&answer.0, "delegate_worker_unavailable", LaunchDisposition::Rejected, now);
             return Err(ServiceError::Unavailable("delegate_worker_unavailable"));
         }
         Ok(answer)
@@ -130,9 +153,13 @@ impl SessionService {
         Ok(())
     }
 
-    pub(super) fn launch_prepared(&self, prepared: Prepared, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
-        let Prepared { runner, created, request, plan, effort, schema, permit, provisioned, refilled } = prepared;
-        let sink = self.coordinated_sink();
+    /// Only a launch from this daemon's own backlog brings a reservation.
+    pub(super) fn launch_prepared(
+        &self, prepared: Prepared, reserve: Option<LaunchReservation<'_>>, now: DateTime<Utc>,
+    ) -> Result<Launched, ServiceError> {
+        let Prepared { runner, created, request, plan, effort, schema, permit, provisioned } = prepared;
+        let refilled = reserve.is_some();
+        let sink = self.launch_sink(refilled);
         let may_run: MayRun = {
             let sink = sink.clone();
             Arc::new(move |request: &RunRequest| sink.may_run(request))
@@ -150,7 +177,7 @@ impl SessionService {
         };
         let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone(), self.admission.clone());
         // The backlog tracks one worker process for each refill and has its own retries.
-        if let Some(outages) = self.outages.clone().filter(|_| !refilled && !created.id.starts_with("refill-BL-")) {
+        if let Some(outages) = self.outages.clone().filter(|_| !refilled) {
             let replay = Replay { runner: runner.clone(), request: request.clone(), plan: plan.clone(), may_run };
             run_sink = Arc::new(OutageSink::new(run_sink, watch.clone(), outages, replay));
         }
@@ -165,9 +192,11 @@ impl SessionService {
         };
         // A refill holds a lease that a wait could outlive. It still delays what follows it.
         if wait.is_zero() || refilled {
-            launch.start(now)
+            launch.start(now, reserve)
         } else {
-            launch.start_after(wait, watch, now)
+            let pending = (launch.request.permission_mode != crate::runner::PermissionMode::ReadOnly)
+                .then(|| self.pending_writes.clone());
+            launch.start_after(wait, watch, now, pending)
         }
     }
 
@@ -204,7 +233,7 @@ impl SessionService {
     }
 
     pub(super) fn emit_launch_failure(&self, created: &DelegateRun, err: &str, now: DateTime<Utc>) {
-        self.coordinated_sink().launch_failed(created, err, now);
+        self.coordinated_sink().launch_failed(created, err, LaunchDisposition::Rejected, now);
     }
 }
 
@@ -223,7 +252,9 @@ impl CoordinatedSink {
             .is_ok_and(|allowed| allowed == mode)
     }
 
-    fn launch_failed(&self, created: &DelegateRun, err: &str, now: DateTime<Utc>) {
+    fn launch_failed(
+        &self, created: &DelegateRun, err: &str, disposition: LaunchDisposition, now: DateTime<Utc>,
+    ) {
         // Cancellation owns the terminal event even if it raced runner registration.
         if self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&created.id)
@@ -231,6 +262,12 @@ impl CoordinatedSink {
             return;
         }
         let summary = truncate_at_char_boundary(err, MAX_SUMMARY_BYTES).0.to_owned();
+        if disposition == LaunchDisposition::Rejected
+            && let Ok(store) = self.store.lock()
+            && let Err(error) = store.fail_delegate_start(&created.id, &summary, now)
+        {
+            eprintln!("could not record delegate launch rejection: {error}");
+        }
         self.emit(CompletionEvent {
             run_id: created.id.clone(),
             parent_thread_id: created.parent_thread_id.clone(),
@@ -241,5 +278,62 @@ impl CoordinatedSink {
             emitted_at: now.to_rfc3339(),
             survivors: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{CancelOutcome, RunHandle, StubAgentRunner, tests::{delegate_request, parent_thread}};
+    use crate::storage::tests::TempDir;
+    use crate::threads::ThreadStore;
+
+    struct Interrupted {
+        stub: StubAgentRunner,
+        restart: Option<ThreadStore>,
+    }
+
+    impl AgentRunner for Interrupted {
+        fn start(
+            &self, request: &RunRequest, plan: &CommandPlan, sink: Arc<dyn CompletionSink>,
+        ) -> Result<RunHandle, RunnerError> {
+            let handle = self.stub.start(request, plan, sink)?;
+            // The runner has accepted the prompt, but Launch::start hasn't
+            // received the handle and cannot yet have persisted Working.
+            if let Some(store) = &self.restart {
+                assert_eq!(store.get_delegate(&request.run_id).unwrap().state, DelegateState::Starting);
+                store.reconcile_interrupted_runs(Utc::now()).unwrap();
+                return Ok(handle);
+            }
+            Err(RunnerError::ExecutionFailed("monitor install failed".into()))
+        }
+
+        fn cancel(&self, id: &str) -> Result<CancelOutcome, RunnerError> {
+            self.stub.cancel(id)
+        }
+    }
+
+    #[test]
+    fn restart_or_monitor_failure_after_acceptance_cannot_authorize_another_launch() {
+        for restart in [true, false] {
+            let root = TempDir::new("fw-launch-interruption");
+            let open = || ThreadStore::open(root.path()).unwrap();
+            let runner = Arc::new(Interrupted {
+                stub: StubAgentRunner::new(),
+                restart: restart.then(open),
+            });
+            let svc = SessionService::new(open(), runner.clone());
+            parent_thread(&svc, "parent");
+            let result = svc.create_delegate(delegate_request("child", "parent"), Utc::now());
+            assert_eq!(result.is_ok(), restart);
+            assert_eq!(runner.stub.recorded_runs().len(), 1);
+            let store = open();
+            for _ in 0..2 {
+                store.reconcile_interrupted_runs(Utc::now()).unwrap();
+                let (run, rejected) = store.delegate_launch_status("child").unwrap();
+                assert_eq!(run.state, DelegateState::Failed);
+                assert!(!rejected);
+            }
+        }
     }
 }

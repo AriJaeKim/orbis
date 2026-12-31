@@ -12,7 +12,7 @@ use super::git::{
 };
 use super::lifecycle::{
     create_worktree_with_timeout, registered_worktree_metadata,
-    remove_worktree_with_options_and_timeout, resolve_registered_worktree_git_dir,
+    resolve_registered_worktree_git_dir,
 };
 use super::redaction::redact_output_bytes;
 use super::validation::{
@@ -245,37 +245,41 @@ impl WorktreeService {
 
     /// Create a new worktree under `self.worktree_root` for an allowlisted repository.
     pub fn create(
-        &self,
-        worktree_id: &str,
-        branch_name: &str,
-        base_ref: Option<&str>,
-        repo_path: Option<&Path>,
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
     ) -> Result<WorktreeInfo, WorktreeError> {
-        self.checkout_branch(worktree_id, branch_name, Some(base_ref.unwrap_or("HEAD")), repo_path)
+        self.create_with_options(worktree_id, branch_name, Some(base_ref.unwrap_or("HEAD")), repo_path, true)
     }
 
     pub(super) fn checkout_branch(
-        &self,
-        worktree_id: &str,
-        branch_name: &str,
-        base_ref: Option<&str>,
-        repo_path: Option<&Path>,
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
+    ) -> Result<WorktreeInfo, WorktreeError> {
+        self.create_with_options(worktree_id, branch_name, base_ref, repo_path, false)
+    }
+
+    fn create_with_options(
+        &self, worktree_id: &str, branch_name: &str, base_ref: Option<&str>, repo_path: Option<&Path>,
+        acquire_cargo_target_slot: bool,
     ) -> Result<WorktreeInfo, WorktreeError> {
         let (canonical_root, resolved_repo) = self.resolve_repository(repo_path)?;
         let _mutation = DiffCacheMutation::begin(&self.diff_cache);
         create_worktree_with_timeout(
-            &resolved_repo,
-            &canonical_root,
-            worktree_id,
-            branch_name,
-            base_ref,
-            self.bridge_db.as_deref(),
-            self.git_timeout,
+            &resolved_repo, &canonical_root, worktree_id, branch_name, base_ref,
+            self.bridge_db.as_deref(), self.git_timeout, acquire_cargo_target_slot,
         )
     }
 
-    /// Quarantine the selected checkout and retire only its verified Git registration.
+    /// Quarantine the selected checkout, unregister its verified Git admin metadata,
+    /// and drain the quarantined checkout asynchronously via the graveyard pool.
     pub fn remove(&self, worktree_id: &str, force: bool) -> Result<WorktreeRemoval, WorktreeError> {
+        #[cfg(test)]
+        let force_registry_probe = super::LIST_BYTES_OVERRIDE.with(std::cell::Cell::get).is_some();
+        #[cfg(not(test))]
+        let force_registry_probe = false;
+
+        if !force_registry_probe {
+            return self.remove_fast(worktree_id, force);
+        }
+
         if self.cleanup.shared() {
             return Err(WorktreeError::Conflict(
                 "only the primary daemon can remove worktrees".into(),
@@ -354,6 +358,335 @@ impl VerifyBackend for WorktreeService {
     ) -> Result<VerifyReceipt, WorktreeError> {
         WorktreeService::verify(self, worktree_id, head_sha, max_bytes, timeout)
     }
+}
+
+/// Remove a clean linked checkout under the managed root.
+pub fn remove_worktree(
+    repo_path: &Path,
+    worktree_root: &Path,
+    worktree_id: &str,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    remove_worktree_with_options(repo_path, worktree_root, worktree_id, false)
+}
+
+/// Allow dirty files only on explicit request, after containment verification.
+pub fn remove_worktree_with_options(
+    repo_path: &Path,
+    worktree_root: &Path,
+    worktree_id: &str,
+    force: bool,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    remove_worktree_with_options_and_timeout(
+        repo_path,
+        worktree_root,
+        worktree_id,
+        force,
+        None,
+        DEFAULT_GIT_TIMEOUT,
+    )
+}
+
+pub(in crate::worktrees) fn remove_worktree_with_options_and_timeout(
+    repo_path: &Path,
+    worktree_root: &Path,
+    worktree_id: &str,
+    force: bool,
+    bridge_db: Option<&Path>,
+    timeout: Duration,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    validate_worktree_id(worktree_id)?;
+    let canonical_root = crate::worktrees::validation::validate_removal_root(worktree_root)?;
+    let canonical_repo = validate_repo_path(repo_path, &canonical_root)?;
+    let candidate = canonical_root.join(worktree_id);
+    verify_direct_child(&canonical_root, &candidate, worktree_id)?;
+    crate::worktrees::lifecycle::with_lifecycle_workspace(
+        &canonical_repo,
+        &candidate,
+        bridge_db,
+        || {
+            remove_worktree_locked(
+                &canonical_repo,
+                &canonical_root,
+                &candidate,
+                worktree_id,
+                force,
+                timeout,
+            )
+        },
+    )
+}
+
+pub(in crate::worktrees) fn remove_worktree_locked(
+    canonical_repo: &Path,
+    canonical_root: &Path,
+    candidate: &Path,
+    worktree_id: &str,
+    force: bool,
+    timeout: Duration,
+) -> Result<WorktreeRemoval, WorktreeError> {
+    inspection::remove_worktree_locked_with_admin(
+        canonical_repo,
+        canonical_root,
+        candidate,
+        worktree_id,
+        force,
+        timeout,
+        None,
+    )
+}
+
+/// Fast single-pass reparse/symlink check.
+/// On Windows uses `FindFirstFileExW(FindExInfoBasic, LARGE_FETCH)` for zero per-file syscalls.
+/// When `sync_budget` is `Some(limit)`, returns `Ok(false)` once `limit` clean entries have been
+/// verified so huge forced teardowns stay O(1) synchronously while `remove_tree` unlinks any
+/// deeper nested symlinks/junctions safely without following their targets.
+pub(in crate::worktrees) fn verify_tree_no_reparse_fast(
+    root: &Path,
+    max_entries: usize,
+    max_depth: usize,
+    force: bool,
+    sync_budget: Option<usize>,
+) -> Result<bool, WorktreeError> {
+    let root_meta = fs::symlink_metadata(root)?;
+    if is_reparse_or_symlink(&root_meta) {
+        return Err(WorktreeError::ForbiddenPath(
+            "worktree root entry is a symlink or reparse point".into(),
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(WorktreeError::InvalidInput(
+            "worktree target is not a directory".into(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        crate::volume::verify_tree_no_reparse_win32(
+            root, max_entries, max_depth, !force, sync_budget,
+        )
+        .map_err(|err| match err {
+            crate::volume::ReparseScanFailure::Forbidden(msg) => WorktreeError::ForbiddenPath(msg),
+            crate::volume::ReparseScanFailure::NestedGit => {
+                WorktreeError::Conflict("nested Git metadata".into())
+            }
+            crate::volume::ReparseScanFailure::Io(e) => WorktreeError::Io(e),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut stack = vec![(root.to_path_buf(), 0usize)];
+        let mut seen = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            #[cfg(unix)]
+            {
+                let parent = dir
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing directory parent"))?;
+                crate::unix_dir::same_mount(
+                    &crate::unix_dir::probe(parent)?,
+                    &crate::unix_dir::probe(&dir)?,
+                )?;
+            }
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                seen += 1;
+                if seen > max_entries {
+                    return Err(WorktreeError::ForbiddenPath(format!(
+                        "worktree exceeds maximum safe entry count ({max_entries})"
+                    )));
+                }
+                if sync_budget.is_some_and(|limit| seen > limit) {
+                    return Ok(false);
+                }
+                let ft = entry.file_type()?;
+                if ft.is_symlink() {
+                    return Err(WorktreeError::ForbiddenPath(
+                        "worktree contains a symlink or reparse point".into(),
+                    ));
+                }
+                if !force && depth > 0 && entry.file_name().eq_ignore_ascii_case(".git") {
+                    return Err(WorktreeError::Conflict("nested Git metadata".into()));
+                }
+                if ft.is_dir() {
+                    if depth >= max_depth {
+                        return Err(WorktreeError::ForbiddenPath(format!(
+                            "worktree exceeds maximum safe directory depth ({max_depth})"
+                        )));
+                    }
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(in crate::worktrees) const GRAVEYARD_WORKERS: usize = 4;
+const GRAVEYARD_QUEUE_BOUND: usize = 64;
+
+struct GraveyardJob {
+    root: PathBuf,
+    record: crate::worktrees::lifecycle::Record,
+    ticket: Option<PathBuf>,
+    admin_removed: bool,
+    _guard: crate::worktrees::cleanup::QuarantineGuard,
+}
+
+struct GraveyardState {
+    queue: std::collections::VecDeque<GraveyardJob>,
+    in_flight: usize,
+    workers: usize,
+}
+
+struct GraveyardPool {
+    state: Mutex<GraveyardState>,
+    cvar: std::sync::Condvar,
+}
+
+struct InFlightGuard<'a>(&'a GraveyardPool);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        self.0.cvar.notify_all();
+    }
+}
+
+struct WorkerGuard<'a>(&'a GraveyardPool);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.workers = state.workers.saturating_sub(1);
+        self.0.cvar.notify_all();
+    }
+}
+
+fn graveyard_pool() -> &'static std::sync::Arc<GraveyardPool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<GraveyardPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = std::sync::Arc::new(GraveyardPool {
+            state: Mutex::new(GraveyardState {
+                queue: std::collections::VecDeque::new(),
+                in_flight: 0,
+                workers: 0,
+            }),
+            cvar: std::sync::Condvar::new(),
+        });
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            for idx in 0..GRAVEYARD_WORKERS {
+                let worker_pool = std::sync::Arc::clone(&pool);
+                match std::thread::Builder::new()
+                    .name(format!("fw-worktree-graveyard-{idx}"))
+                    .spawn(move || graveyard_worker(worker_pool))
+                {
+                    Ok(_) => state.workers += 1,
+                    Err(err) => eprintln!("fw-worktree-graveyard-{idx} spawn failed: {err}"),
+                }
+            }
+        }
+        pool
+    })
+}
+
+fn run_graveyard_job(job: GraveyardJob) {
+    let res = match &job.ticket {
+        Some(ticket) => crate::worktrees::lifecycle::drain_graveyard_ticket(
+            &job.root,
+            &job.record,
+            ticket,
+            job.admin_removed,
+        ),
+        None => crate::worktrees::lifecycle::resume_quarantine(&job.root, &job.record),
+    };
+    if let Err(err) = res {
+        eprintln!(
+            "fw-worktree-graveyard failed for {}: {err}",
+            job.record.hidden.display()
+        );
+    }
+    drop(job);
+}
+
+fn graveyard_worker(pool: std::sync::Arc<GraveyardPool>) {
+    let _worker = WorkerGuard(&pool);
+    loop {
+        let job = {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.queue.is_empty() {
+                state = pool.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.in_flight += 1;
+            state.queue.pop_front().expect("non-empty graveyard queue")
+        };
+        let _in_flight = InFlightGuard(&pool);
+        let hidden = job.record.hidden.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_graveyard_job(job))).is_err()
+        {
+            eprintln!("fw-worktree-graveyard panicked for {}", hidden.display());
+        }
+    }
+}
+
+/// Enqueue a quarantined worktree onto the bounded 4-worker `fw-worktree-graveyard` pool.
+/// Falls back synchronously if no workers spawned or the queue is at its hard bound.
+pub(in crate::worktrees) fn enqueue_graveyard_ticket(
+    root: PathBuf,
+    record: crate::worktrees::lifecycle::Record,
+    ticket: Option<PathBuf>,
+    admin_removed: bool,
+    guard: crate::worktrees::cleanup::QuarantineGuard,
+) {
+    let pool = graveyard_pool();
+    let job = GraveyardJob {
+        root,
+        record,
+        ticket,
+        admin_removed,
+        _guard: guard,
+    };
+    let fallback = {
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.workers > 0 && state.queue.len() < GRAVEYARD_QUEUE_BOUND {
+            state.queue.push_back(job);
+            pool.cvar.notify_one();
+            None
+        } else {
+            Some(job)
+        }
+    };
+    if let Some(job) = fallback {
+        run_graveyard_job(job);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::worktrees) fn wait_for_graveyard_idle(timeout: Duration) -> bool {
+    let pool = graveyard_pool();
+    let deadline = Instant::now() + timeout;
+    let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.queue.is_empty() || state.in_flight > 0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        let (next, res) = pool
+            .cvar
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if res.timed_out() && (!state.queue.is_empty() || state.in_flight > 0) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(in crate::worktrees) fn graveyard_worker_count() -> usize {
+    let pool = graveyard_pool();
+    pool.state.lock().unwrap_or_else(|e| e.into_inner()).workers
 }
 
 #[path = "inspection.rs"]

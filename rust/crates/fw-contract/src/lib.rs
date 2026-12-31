@@ -3,15 +3,20 @@
 //! intended consumer, not an access control decision.
 
 pub mod backlog_claims;
+pub mod capabilities;
 pub mod delegation_contract;
 pub mod delivery;
 pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
-pub mod token_efficiency;
+pub mod merge_train;
+pub mod onboarding;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
+pub mod peer_identity;
+pub mod media;
+pub mod preview;
 pub mod project_memory;
 pub mod schedule_incidents;
 pub mod schedule_state;
@@ -21,7 +26,9 @@ pub mod thread_api;
 pub mod thread_bookmark;
 pub mod thread_lifecycle;
 pub mod thread_profile;
+pub mod token_efficiency;
 pub mod tool_profile;
+pub mod trace_history;
 pub mod turn_events;
 pub mod turn_settlement;
 pub mod work;
@@ -59,6 +66,8 @@ const GET: &str = "GET";
 const POST: &str = "POST";
 pub const AUTH_STATUS: &str = "/v1/auth/status";
 pub const AUTH_INIT: &str = "/v1/auth/init";
+pub const APPROVAL_RESPOND: &str = "/v1/approvals/{id}/respond";
+pub const APPROVAL_CHECK: &str = "/v1/approvals/{id}/check";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
 pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DISCONNECT, PAIRING_SESSIONS};
@@ -69,9 +78,11 @@ const T3_STATUS: &str = "/v1/integrations/t3";
 /// One T3 message image, served from T3 userdata by attachment ID.
 pub const T3_ATTACHMENT: &str = "/v1/integrations/t3/attachments/{id}";
 pub const ROUTE_MEDIA_LOCAL: &str = "/v1/media/local";
+pub const ROUTE_WORKSPACE_FILE: &str = "/v1/workspace/file";
 const FILE_POLICY: &str = "/v1/file-policy";
 const MEMORY_FILES: &str = "/v1/memory-files";
 const FEATURE_REQUESTS: &str = "/v1/feature-requests";
+pub const HYGIENE_RUN: &str = "/v1/hygiene/run";
 const WORKTREES_PRUNE: &str = "/v1/worktrees/prune";
 const COACH_TICK: &str = "/v1/coach/tick";
 const COACH_LESSONS: &str = "/v1/coach/lessons";
@@ -100,6 +111,9 @@ const fn route(
 /// Canonical static paths only. Legacy web aliases and implicit HEAD are omitted.
 #[rustfmt::skip]
 pub const CANONICAL_V1_ROUTES: &[Route] = &[
+    route(GET, "/v1/hygiene/status", Operator, "Read build cleanup policy, disk space and last sweep", true),
+    route(POST, HYGIENE_RUN, Operator, "Preview or run build cleanup", true),
+    route("PATCH", "/v1/hygiene/config", Operator, "Update build cleanup roots and thresholds", true),
     route("GET", "/v1/estop", Operator, "Read the global emergency stop", true),
     route("POST", "/v1/estop", Operator, "Pause new work without interrupting existing runs", true),
     route("DELETE", "/v1/estop", Operator, "Resume admission of new work", true),
@@ -107,9 +121,20 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/ready", Operator, "Check snapshot readiness", true),
     route("GET", "/v1/status", Ui, "Read daemon status", true),
     route("GET", "/v1/live", Ui, "Read live fleet state", true),
+    route("GET", "/v1/fleet/threads", Ui, "Read live threads grouped by computer", true),
     route("GET", "/v1/fleet/peers", Ui, "Read fleet peers", true),
     route("GET", "/v1/peers", Ui, "Read linked computers, workers, roles and config sync status", true),
+    route("POST", "/v1/peers/estop", Internal, "Engage the local emergency stop from a signed linked peer", true),
+    route("GET", "/v1/peers/identity", Ui, "Read this computer's public signing identity and pinned peers", true),
+    route("POST", "/v1/peers/identity/host", Ui, "Create or rotate this computer's signing key", true),
+    route("POST", "/v1/peers/identity/pin", Ui, "Pin a linked computer's public key", true),
+    route("POST", "/v1/peers/identity/rotate", Ui, "Rotate a pinned key with a bounded overlap", true),
+    route("POST", "/v1/peers/identity/revoke", Ui, "Revoke a pinned computer or one of its keys", true),
     route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
+    route("GET", onboarding::ONBOARDING_DISCOVER, Ui, "Read what this computer can run and share", true),
+    route("POST", onboarding::ONBOARDING_PLAN, Ui, "Review a computer setup without changing it", true),
+    route("POST", onboarding::ONBOARDING_APPLY, Ui, "Apply a reviewed computer setup", true),
+    route("POST", onboarding::ONBOARDING_VERIFY, Ui, "Check a linked computer can accept a handoff without starting work", true),
     route("POST", "/v1/peers", Ui, "Manage peer links, roles and config sync, and submit scoped work", true),
     route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
     route("GET", "/v1/slot-refill/pools", Ui, "Read live worker budgets for each project", true),
@@ -154,7 +179,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, thread_api::T3_MESSAGE, Ui, "Expand one T3 message", true),
     route(GET, thread_api::T3_OUTPUTS, Ui, "Page through recent T3 outputs", true),
     route(GET, T3_ATTACHMENT, Ui, "Read one T3 message image attachment", true),
-    route(GET, ROUTE_MEDIA_LOCAL, Ui, "Read a local raster image by path", true),
+    route(GET, media::ROUTE_MEDIA_PROBE, Ui, "Inspect local media metadata from up to 8 KiB", true),
+    route(GET, ROUTE_MEDIA_LOCAL, Ui, "Read verified local media by path", true),
+    route(GET, ROUTE_WORKSPACE_FILE, Ui, "Read a bounded, redacted workspace file preview", true),
     route(GET, FILE_POLICY, Ui, "Read the file access policy", true),
     route(POST, FILE_POLICY, Ui, "Update the file access policy", true),
     route(GET, MEMORY_FILES, Ui, "List memory files", true),
@@ -171,6 +198,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/contents", Ui, "Read RAG index metadata and files", true),
     route("GET", "/v1/approvals", Ui, "List pending approvals", true),
     route("POST", "/v1/approvals/{id}/decide", Operator, "Decide a pending approval", true),
+    route("POST", APPROVAL_RESPOND, Ui, "Answer one T3 request as the signed-in owner", true),
+    route("POST", APPROVAL_CHECK, Ui, "Check what happened to one earlier T3 reply without sending it again", true),
     route("GET", "/v1/runtime-requests", Ui, "List runtime requests waiting for input", true),
     route("POST", "/v1/runtime-requests", Operator, "Create a durable runtime request", true),
     route("POST", "/v1/runtime-requests/{id}/cancel", Operator, "Cancel a runtime request", true),
@@ -197,6 +226,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/models/drift", Operator, "Read model drift telemetry", true),
     route("PATCH", "/v1/models/drift/config", Operator, "Update drift thresholds", true),
     route("POST", "/v1/models/drift/outcome", Operator, "Record an observed turn", true),
+    route("GET", "/v1/models/drift/catalog", Operator, "Read catalog new-model and schema drift alerts", true),
+    route("POST", "/v1/models/drift/catalog/ack", Operator, "Acknowledge catalog drift alerts", true),
     route("GET", "/v1/colab/status", Ui, "Read Colab status", true),
     route("GET", "/v1/colab/pacing", Operator, "Read Colab usage pacing", true),
     route("GET", "/v1/threads", Ui, "List threads", true),
@@ -217,6 +248,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", delivery::LOOP_GUARD, Operator, "Read mailbox loop limits and active holds", true),
     route("PUT", delivery::LOOP_GUARD, Operator, "Replace mailbox loop limits", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
+    route("GET", "/v1/analytics/fleet-scorecard", Operator, "Read the local fleet scorecard", true),
+    route("GET", "/v1/analytics/export", Operator, "Export the fleet scorecard as JSON or CSV", true),
+    route("GET", "/v1/analytics/digest/weekly", Operator, "Read the weekly fleet digest in Markdown", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
     route("GET", "/v1/prs", Operator, "List watched pull requests", true),
     route("PUT", "/v1/prs/settings", Operator, "Enable or disable PR polling", true),
@@ -226,6 +260,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("DELETE", "/v1/prs/links/{id}", Operator, "Remove a thread pull request link", true),
     route("GET", "/v1/prs/{id}/ci-logs", Operator, "Read failed check logs", true),
     route("POST", "/v1/prs/{id}/ci-rerun", Operator, "Rerun failed jobs", true),
+    route("POST", "/v1/merge-train/plan", Operator, "Plan a conflict-free merge train", true),
+    route("POST", "/v1/merge-train/build", Operator, "Build and check a merge train without merging it", true),
     route("GET", "/v1/license", Ui, "Read daemon license status", true),
     route("POST", "/v1/license/import", Operator, "Import a signed license file", true),
     route("GET", "/v1/updater/status", Ui, "Read updater status", true),
@@ -288,12 +324,16 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", thread_bookmark::BOOKMARK, Ui, "Save and verify a dual JSON and Markdown thread bookmark", true),
     route("POST", thread_lifecycle::EVALUATE, Ui, "Evaluate a thread lifecycle observation without committing an action", true),
     route("POST", thread_bookmark::RESTORE, Ui, "Return a verified bookmark restore bundle and record restore state", true),
+    route(POST, thread_api::CONTEXT, Ui, "Start a fresh native or T3 context with or without a handoff", true),
     route(POST, thread_api::CLEAR, Ui, "Clear a native thread with a handoff summary", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),
     route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
+    route("POST", "/v1/backlog/propose", Operator, "Submit a backlog proposal for review", true),
+    route("POST", "/v1/backlog/{id}/promote", Operator, "Promote a proposal to runnable work", true),
+    route("POST", "/v1/backlog/{id}/dismiss", Operator, "Dismiss a proposal with a reason", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
     route("POST", "/v1/backlog/split-slice", Operator, "Split a slice into child tasks", true),
     route("POST", "/v1/backlog/claim-next", Operator, "Lease the next open backlog task", true),
@@ -310,6 +350,11 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(GET, turn_settlement::TURN_SETTLEMENT, Ui, "Read whether a thread or turn may settle and what it waits on", true),
     route("GET", "/v1/ui/theme", Ui, "Read UI theme and sidebar row preferences", true),
     route("PATCH", "/v1/ui/theme", Ui, "Update UI theme and sidebar row preferences", true),
+    route("GET", "/v1/traces", Ui, "List stored tool-call and subagent traces without output", true),
+    route("DELETE", "/v1/traces", Operator, "Delete stored trace history, for one thread or all", true),
+    route("GET", "/v1/traces/{id}", Ui, "Read one stored trace with a page of its output", true),
+    route("GET", "/v1/traces/policy", Ui, "Read the trace retention policy", true),
+    route("PUT", "/v1/traces/policy", Operator, "Save the trace retention policy and apply it", true),
     route("GET", "/v1/cores", Ui, "List Core instructions", true),
     route("GET", "/v1/cores/template", Ui, "Read the Core template", true),
     route("POST", "/v1/cores", Ui, "Create a Core", true),
@@ -327,6 +372,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PUT", "/v1/schedules/blueprints/{id}", Ui, "Replace a custom blueprint", true),
     route("DELETE", "/v1/schedules/blueprints/{id}", Ui, "Delete a custom blueprint", true),
     route("POST", "/v1/schedules/blueprints/{id}/instantiate", Ui, "Create a schedule from a blueprint", true),
+    route("POST", preview::PREVIEW_SNAPSHOT, Operator, "Extract readable DOM text from a public URL in an isolated headless browser", true),
+    route("POST", media::ROUTE_PREVIEW_HTML_PREPARE, Ui, "Prepare inline, workspace or artifact HTML for a sandboxed srcdoc frame", true),
+    route("POST", preview::PREVIEW_FETCH, Operator, "Fetch and extract readable text from a public HTTP or HTTPS URL", true),
     route("GET", "/v1/prompt/budget", Ui, "Read the size of daemon-added prompt parts", true),
     route("GET", "/v1/prompt/history", Ui, "Read recent prompt history", true),
     route("GET", "/v1/prompt/steer", Ui, "Read pending prompt steering", true),
@@ -350,3 +398,6 @@ fn canonical_operations_are_unique_and_auth_is_explicit() {
     assert!(seen.contains(&(GET, "/v1/health")));
     assert!(seen.contains(&(POST, AUTH_LOGOUT)));
 }
+
+pub mod environment;
+pub mod permission;

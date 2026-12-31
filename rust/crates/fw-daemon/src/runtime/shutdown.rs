@@ -12,7 +12,7 @@ use crate::{
     colab_keepwarm::ColabKeepWarmWorker, feature_requests::FeatureRequestDispatcherWorker,
     hook_timers::HookTimerWorker, http::LoopbackServer, rag_indexer::AutoSyncWorker,
     runner::SessionService, schedules::SchedulerWorker,
-    service::{STOP_MARKER_FILE, relaunch},
+    service::{STOP_MARKER_FILE, relaunch, supervisor},
     storage::regular_exists_no_follow,
     web_host_routes::{AgySessions, durable_turn::Journal},
 };
@@ -21,14 +21,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
 };
 
-// Overlaps the one-second peer RPC with worker shutdown.
-const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
+/// How long shutdown waits for the lease handoff. A renewal already under way has
+/// to finish first (peer and witness calls, each bounded), and the drain, its
+/// acknowledgment and the lost-reply recovery need up to three more peer calls.
+const HANDOFF_BUDGET: Duration = Duration::from_secs(15);
 /// How long a restart waits for its workers. The process then exits anyway, long before the
 /// relaunch helper gives up.
 const RESTART_JOIN_BUDGET: Duration = Duration::from_secs(20);
@@ -36,7 +38,8 @@ const RESTART_JOIN_BUDGET: Duration = Duration::from_secs(20);
 const DETACHED_BUDGET: Duration = Duration::from_secs(3);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
 const _: () = assert!(
-    RESTART_JOIN_BUDGET.as_secs() + DETACHED_BUDGET.as_secs() < relaunch::RELAUNCH_WAIT_S / 2
+    RESTART_JOIN_BUDGET.as_secs() + DETACHED_BUDGET.as_secs() + HANDOFF_BUDGET.as_secs()
+        < relaunch::RELAUNCH_WAIT_S / 2
 );
 
 /// Background workers of the loop, stopped in field order.
@@ -121,21 +124,28 @@ pub(super) struct Exit<'a> {
     pub(super) gate: &'a AdmissionGate,
     pub(super) sessions: Option<&'a Arc<SessionService>>,
     pub(super) http: Option<&'a Arc<LoopbackServer>>,
-    pub(super) handoff: Option<Receiver<()>>,
+    pub(super) handoff: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
 }
 
 /// Ends the run. `server.announce_shutdown` is the terminal event for clients, so it is
 /// sent only here, once the process is certain to exit.
 pub(super) fn finish<T: Send + 'static>(
     exit: Exit<'_>,
-    // The coach worker, then the HTTP dispatch pool; tuples drop in that order.
+    // Join refill, then Coach, then the HTTP dispatch pool, in tuple drop order.
     serving: T,
     workers: Workers,
 ) -> RunOutcome {
-    let deadline = Instant::now() + HANDOFF_BUDGET;
+    let _trial_stop = if !exit.restarting && exit.stop.load(Ordering::Acquire) {
+        supervisor::announce_trial_stop(exit.dir)
+    } else {
+        None
+    };
     if !exit.restarting {
         relaunch::withdraw(exit.dir);
     }
+    // Closed before the serving pool drops, or a due schedule could still start
+    // while the lease is renewed for work admitted earlier.
+    exit.gate.close(Duration::ZERO);
     if let Some(server) = exit.http {
         server.announce_shutdown();
     }
@@ -143,25 +153,45 @@ pub(super) fn finish<T: Send + 'static>(
         drop(serving);
         workers.shutdown();
     };
-    if exit.restarting {
-        let sessions = exit.sessions;
-        let cancel = || {
-            if let Some(sessions) = sessions {
-                sessions.cancel_all_running();
-            }
-        };
-        let settled = || {
-            exit.gate.held_work() == 0
-                && sessions.is_none_or(|sessions| sessions.drain_delegate_count() == Some(0))
-                && exit.http.is_none_or(|server| server.running_work().0 == Some(0))
-        };
-        interrupt_and_join(exit.gate, RESTART_JOIN_BUDGET, cancel, work);
-        wait_until(DETACHED_BUDGET, settled);
-    } else {
-        work();
-    }
-    if let Some(done) = exit.handoff {
-        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // Keep renewing during joins, including when the serving pool is slow
+    // to drop. Disconnect wakes the poller immediately before handoff.
+    let (stop_polling, stopped) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        if let Some(balancer) = &exit.handoff {
+            scope.spawn(move || {
+                let interval = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(10) };
+                loop {
+                    balancer.poll_lease();
+                    if stopped.recv_timeout(interval) != Err(RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+            });
+        }
+        let _stop_polling = stop_polling;
+        if exit.restarting {
+            let sessions = exit.sessions;
+            let cancel = || {
+                if let Some(sessions) = sessions {
+                    sessions.cancel_all_running();
+                }
+            };
+            let settled = || {
+                exit.gate.held_work() == 0
+                    && sessions.is_none_or(|sessions| sessions.drain_delegate_count() == Some(0))
+                    && exit.http.is_none_or(|server| server.running_work().0 == Some(0))
+            };
+            interrupt_and_join(exit.gate, RESTART_JOIN_BUDGET, cancel, work);
+            wait_until(DETACHED_BUDGET, settled);
+        } else {
+            work();
+        }
+    });
+    // Keep the lease through the scheduler's final commit and retry flush.
+    if let Some(done) = exit.handoff.and_then(|b| b.drain_lease())
+        && done.recv_timeout(HANDOFF_BUDGET) == Err(RecvTimeoutError::Timeout)
+    {
+        eprintln!("fw-daemon: failover handoff timed out; the peer may have to wait for the lease to expire");
     }
     outcome(exit.restarting, exit.stop, exit.dir)
 }

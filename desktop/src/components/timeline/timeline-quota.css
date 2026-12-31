@@ -157,13 +157,13 @@
 }
 
 .fw-hw-toggle[aria-checked="true"] {
-  background: var(--fw-tl-ok-soft);
-  border-color: var(--fw-tl-ok-line);
+  background: var(--fw-tl-accent-soft);
+  border-color: var(--fw-tl-accent-line);
 }
 
 .fw-hw-toggle[aria-checked="true"]::after {
   transform: translateX(16px);
-  background: var(--fw-tl-ok);
+  background: var(--fw-tl-accent);
 }
 
 .maxu-live-pill {

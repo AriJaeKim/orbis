@@ -98,6 +98,35 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     };
     let (a, b) = ("100.64.0.1", "100.64.0.2");
     let (first, second) = (session(a), session(b));
+    let fleet = |ip, id: &str| send(&get(crate::live_routes::fleet_threads::LOCAL_PATH, &(proxy(ip) + id))).status;
+    let inspect = |ip, session: &str| send(&post("/v1/peers?scope=thread_inspect",
+        &(proxy(ip) + session), br#"{"source":"daemon","thread_id":"remote-chat"}"#));
+    assert_eq!(inspect(a, &first).status, 403);
+    assert_eq!(fleet(a, &first), 403); // A login alone is not a reciprocal link.
+    balancer.simulated_named_link("alpha", a);
+    balancer.simulated_named_link("beta", b);
+    assert_eq!(fleet(a, &first), 200);
+    assert_eq!(fleet(b, &first), 401);
+    assert_eq!(inspect(b, &first).status, 401);
+    assert_eq!(send(&post("/v1/peers?scope=thread_proxy", &(proxy(a) + &first), b"{}")).status, 403);
+    assert_eq!(send(&post("/v1/peers?scope=thread_send", &auth(&format!("Bearer {TOKEN}")), b"{}")).status, 403);
+    let store = svc.thread_store();
+    store.lock().unwrap().create_thread(crate::threads::NewThread {
+        id: Some("remote-chat".into()), title: "Remote".into(), provider: "codex".into(),
+        model: "gpt-5".into(), project_id: None,
+    }, Utc::now()).unwrap();
+    store.lock().unwrap().append_message("remote-chat", crate::threads::NewMessage {
+        id: Some("question".into()), role: "user".into(), content: "hello".into(),
+        finish_reason: None, partial: false,
+    }, Utc::now()).unwrap();
+    let detail = inspect(a, &first);
+    assert_eq!(detail.status, 200);
+    assert_eq!(body(&detail)["messages"], json!([{"role":"user","content":"hello","truncated":false}]));
+    let attempt = br#"{"source":"t3","thread_id":"remote-chat","message":"go","client_request_id":"reply1"}"#;
+    assert_eq!(send(&post("/v1/peers?scope=thread_inspect", &(proxy(a) + &first), attempt)).status, 400);
+    assert_eq!(send(&post("/v1/peers?scope=thread_send", &(proxy(a) + &first), attempt)).status, 503);
+    assert_eq!(svc.get_thread("remote-chat").unwrap().messages.len(), 1);
+    assert_eq!(send(&get("/v1/fleet/threads", &(proxy(a) + &first))).status, 401);
     let read = |ip, id: &str| send(&get("/v1/peers?scope=local", &(proxy(ip) + id))).status;
     assert_eq!(read(a, &first), 200);
     assert_eq!(read(b, &second), 200);
@@ -123,6 +152,15 @@ fn route_pipeline_peers_behind_serve_keep_distinct_sessions_and_overrides() {
     );
     assert_eq!(read(a, &first), 200);
     assert_eq!(read(b, &second), 403);
+    assert_eq!(fleet(b, &second), 403);
+    assert_eq!(inspect(b, &second).status, 403);
+    assert_eq!(send(&json_request("PATCH", "/v1/toggles", &auth(&format!("Bearer {TOKEN}")),
+        br#"{"peer_verify_mode":"require"}"#)).status, 200);
+    for denied in [inspect(a, &first),
+        send(&post("/v1/peers?scope=thread_send", &(proxy(a) + &first), attempt))] {
+        assert_eq!(denied.status, 403);
+        assert_eq!(code(&denied), "peer_signature_missing");
+    }
 }
 
 #[test]

@@ -73,7 +73,7 @@ describe("App landmarks and tablist", () => {
 
   it("uses nav and main landmarks", () => {
     expect(html).toMatch(/<nav class="nav" aria-label="Orbis">/);
-    expect(html).toMatch(/<main class="content" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">/);
+    expect(html).toMatch(/<main class="content" id="panel-home" role="tabpanel" aria-labelledby="tab-home" tabindex="0">/);
   });
 
   it("renders the views as a labelled tablist with one tab per view", () => {
@@ -82,16 +82,16 @@ describe("App landmarks and tablist", () => {
   });
 
   it("selects only the active tab and keeps only it in the Tab order (roving tabindex)", () => {
-    expect(html).toContain('id="tab-overview" aria-selected="true" aria-controls="panel-overview" tabindex="0"');
+    expect(html).toContain('id="tab-home" aria-selected="true" aria-controls="panel-home" tabindex="0"');
     for (const v of VIEWS.slice(1)) {
       expect(html).toContain(`id="tab-${v.id}" aria-selected="false" aria-controls="panel-${v.id}" tabindex="-1"`);
     }
   });
 
   it("moves selection when another tab is active", () => {
-    const nav = renderToStaticMarkup(<NavTabs tabs={VIEWS} active="updates" onSelect={() => undefined} label="Sections" />);
-    expect(nav).toContain('id="tab-updates" aria-selected="true"');
-    expect(nav).toContain('id="tab-overview" aria-selected="false"');
+    const nav = renderToStaticMarkup(<NavTabs tabs={VIEWS} active="fleet" onSelect={() => undefined} label="Sections" />);
+    expect(nav).toContain('id="tab-fleet" aria-selected="true"');
+    expect(nav).toContain('id="tab-home" aria-selected="false"');
     expect(nav.match(/tabindex="0"/g)).toHaveLength(1);
   });
 });

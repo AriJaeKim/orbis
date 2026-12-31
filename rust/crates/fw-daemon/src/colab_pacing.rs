@@ -14,6 +14,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MONTHLY_BANKED_CU: f64 = 2974.0;
+pub(crate) const DEFAULT_T4_CAP_CU: f64 = 10.0;
 pub const AT_CAP_PCT: f64 = 98.0;
 pub const BUDGET_LABEL: &str = "fleet_watch_planning_budget";
 
@@ -36,7 +37,7 @@ impl Default for ColabPacingConfig {
     fn default() -> Self {
         Self {
             monthly_banked_cu: DEFAULT_MONTHLY_BANKED_CU,
-            per_session_cap_cu: 50.0,
+            per_session_cap_cu: DEFAULT_T4_CAP_CU,
         }
     }
 }
@@ -196,6 +197,21 @@ pub fn default_budget_paths() -> Vec<PathBuf> {
         return Vec::new();
     };
     default_budget_paths_in(&PathBuf::from(home).join(".fleet-watch"))
+}
+
+/// This month's settled and committed CU for token economics. Balances that no
+/// readable current-period ledger reports stay unknown.
+pub(crate) fn cu_attribution(paths: &[PathBuf], now: DateTime<Utc>) -> serde_json::Value {
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let snapshot = read_budget_snapshot(&refs, &period_id_utc(now));
+    let known = !snapshot.sources_included.is_empty();
+    serde_json::json!({
+        "period_id": snapshot.period_id,
+        "used_cu": known.then_some(snapshot.used_cu),
+        "committed_cu": (known && snapshot.commitment_coverage_complete)
+            .then_some(snapshot.committed_cu),
+        "coverage_complete": snapshot.coverage_complete,
+    })
 }
 
 /// Read budget files (or [`default_budget_paths`] when `paths` is `None`) and evaluate pacing.

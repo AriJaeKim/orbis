@@ -10,6 +10,7 @@
 //! (tools/delegate_task_tool.py, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
+use crate::logging::LogThrottle;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -122,6 +123,8 @@ struct BatchGroup {
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_dispatch: Option<AccountDispatch>,
     completed_batch_runs: Vec<String>,
 }
 
@@ -175,6 +178,7 @@ impl InboxState {
                 payload,
             },
             applied_to_prompt: false,
+            account_dispatch: None,
             completed_batch_runs,
         });
     }
@@ -260,12 +264,14 @@ impl InboxState {
 pub struct WakeInbox {
     disk: Option<durable::Disk>,
     unavailable: bool,
+    refresh_log: LogThrottle,
+    batch_log: LogThrottle,
     state: Mutex<InboxState>,
     adapter: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 mod account;
-pub(crate) use account::{PendingAccountThread, wake_queued_run};
+pub(crate) use account::{AccountDispatch, PendingAccountThread, wake_queued_run};
 mod durable;
 pub mod loop_chain;
 pub mod mailbox;
@@ -293,14 +299,17 @@ impl WakeInbox {
 
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
         let mut state = self.lock_state();
-        if let Err(e) = self.refresh_if_changed(&mut state) {
-            eprintln!("wake inbox refresh failed: {e}");
-        }
+        self.refresh_log
+            .report("wake inbox refresh", self.refresh_if_changed(&mut state).err());
         let now = Instant::now();
-        if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
-            && let Err(e) = self.update(&mut state, |_| ()) {
-            eprintln!("completion batch persistence failed: {e}");
-        }
+        // Another producer can also flush the expired batch between polls.
+        let expired = state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now));
+        let error = if expired {
+            self.update(&mut state, |_| ()).err()
+        } else {
+            None
+        };
+        self.batch_log.report("completion batch persistence", error);
         state
     }
 
@@ -491,7 +500,8 @@ impl WakeInbox {
         let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
-            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
+            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id
+                && !matches!(record.account_dispatch, Some(AccountDispatch::Worker { .. })))
             .map(|record| record.event.clone())
             .chain(state.messages.iter().filter_map(|m| {
                 if m.to.starts_with("t3:") || m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)

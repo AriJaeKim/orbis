@@ -1,6 +1,8 @@
 """Synthetic provider and ledgers. Never import the installed warm server or invoke its CLI."""
 import contextlib
 import datetime
+import io
+import subprocess
 import sys
 import json
 import tempfile
@@ -106,7 +108,9 @@ def fake_runner(root, provider, profile, rate):
                         load_ledger=lambda p: read(p / "budget.json"),
                         save_ledger=lambda p, data: put(p / "budget.json", data),
                         service_lock=lambda p: contextlib.nullcontext(p.mkdir(exist_ok=True)))
-    pool.install(w, 100., 2, "build")
+    default = 10. if profile == pool.STANDING else 25.
+    pool.install(w, 100., 2, "build", default, default)
+    w.Warm.module = w
     return w.Warm(w.Colab())
 
 
@@ -139,6 +143,24 @@ class PoolTests(unittest.TestCase):
         self.assertTrue(self.api.lock)
         self.assertTrue(read(self.worker.root / "budget.json")["active"])
         self.assertNotIn(self.pin.transport.pilot.NAME, self.api.stops)
+
+    def test_interrupted_meter_commit_preserves_exact_ledger_debit(self):
+        self.api.balance = 197.
+        meter = self.root / "colab-pool" / "meter.json"
+
+        def interrupt(path, doc):
+            if path == meter and "pending" not in doc:
+                raise OSError("meter write interrupted")
+            put(path, doc)
+
+        with patch.object(self.worker.module, "_save_json", interrupt), self.assertRaises(OSError):
+            self.worker.settle()
+        self.assertEqual(read(meter)["balance"], 200.)
+        self.assertEqual(read(meter)["pending"], dict(directory=self.worker.root.name,
+                         lease_id=self.worker.lease, spent=3., charge=3.))
+        self.assertIsNone(read(self.worker.root / "budget.json")["active"])
+        with self.assertRaises(ValueError):
+            self.pin.sample()
 
     def test_concurrent_limit_rechecked_under_lock(self):
         third = fake_runner(self.root, self.api, "a100-abliterated", 350)
@@ -188,7 +210,7 @@ class PoolTests(unittest.TestCase):
 
     def test_stop_requires_auth_before_lease_lookup(self):
         w = SimpleNamespace(Handler=object, Warm=object, Colab=object)
-        pool.install(w, 100., 2, "test")
+        pool.install(w, 100., 2, "test", 10., 10.)
         handler = w.Handler()
         handler.server = SimpleNamespace(key="synthetic")
         handler.path = "/stop/stale"
@@ -196,14 +218,148 @@ class PoolTests(unittest.TestCase):
         handler.reply = lambda code, body: code
         self.assertEqual(handler.do_POST(), 401)
 
+    def test_failure_detail_is_bounded_and_redacted_on_disk_and_stderr(self):
+        server = SimpleNamespace(ROOT=self.root, PROFILE_NAME="worker", _guard_root=lambda _: None)
+        with patch.dict(sys.modules, qwen4_colab_warm_server=server), patch.object(
+                sys, "argv", ["pool", "script", "start", "worker"]), contextlib.redirect_stderr(io.StringIO()) as err:
+            pool.report_error(ValueError("bad roster token=SECRET " + "x" * 500))
+        detail = (self.root / "last-error.txt").read_text()
+        self.assertEqual(detail, err.getvalue().strip())
+        self.assertIn("ValueError: bad roster", detail)
+        self.assertNotIn("SECRET", detail)
+        self.assertLessEqual(len(detail), 240)
+
+    def test_report_error_removes_temp_file_on_write_or_replace_failure(self):
+        server = SimpleNamespace(ROOT=self.root, PROFILE_NAME="worker", _guard_root=lambda _: None)
+        previous = self.root / "last-error.txt"
+        previous.write_text("previous", encoding="utf8")
+        before = set(self.root.iterdir())
+        with patch.dict(sys.modules, qwen4_colab_warm_server=server), patch.object(
+                sys, "argv", ["pool", "script", "start", "worker"]), contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(pool.os, "replace", side_effect=OSError("replace failed")) as replace:
+                pool.report_error(ValueError("bad roster"))
+                replace.assert_called_once()
+            self.assertEqual(set(self.root.iterdir()), before)
+            # An unpaired surrogate makes the real UTF-8 temporary file write fail.
+            pool.report_error(ValueError("bad roster \ud800"))
+            self.assertEqual(set(self.root.iterdir()), before)
+            self.assertEqual(previous.read_text(encoding="utf8"), "previous")
+
+    def test_single_worker_override_and_reset_are_rechecked(self):
+        w = self.worker.module
+        config = read(w.RUST_TOGGLES_PATH)
+        pacing = config["provider_pacing"]["colab"]
+        del pacing["max_concurrent_runtimes"]
+        pacing["per_runtime_cu_cap"] = 13.
+        put(w.RUST_TOGGLES_PATH, config)
+        pool.settings(w, 100., 1, 13., 25.)
+        del pacing["per_runtime_cu_cap"]
+        put(w.RUST_TOGGLES_PATH, config)
+        with self.assertRaises(ValueError):
+            pool.settings(w, 100., 1, 13., 25.)
+        pool.settings(w, 100., 1, 25., 25.)
+
+    def test_write_failures_leave_memory_equal_to_disk(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+        w = self.worker.module
+        save = w.save_ledger
+        for fail_at in [1, 2]:
+            writes = 0
+
+            def fail(root, data):
+                nonlocal writes
+                writes += 1
+                if writes == fail_at:
+                    raise OSError("failed write")
+                save(root, data)
+
+            with patch.object(w, "save_ledger", fail), self.assertRaises(OSError):
+                self.worker.reserve()
+            self.assertEqual(self.worker.ledger, read(self.worker.root / "budget.json"))
+        self.worker.settle()
+        self.pin.sample()
+
+    def test_remote_probe_requires_idle_pilot_and_returns_balance(self):
+        with patch.object(pool, "warm_server", return_value=self.worker.module), patch.object(
+                subprocess, "run", side_effect=AssertionError("unexpected PATH lookup")):
+            with self.assertRaises(ValueError):
+                pool.check_sessions()
+            self.api.sessions = {"unrelated": 0}
+            with self.assertRaises(ValueError):
+                pool.check_sessions()
+            self.api.sessions.clear()
+            self.api.extra_ticks = 1
+            with self.assertRaises(ValueError):
+                pool.check_sessions()
+            self.api.extra_ticks = 0
+            self.assertEqual(pool.check_sessions(), self.api.balance)
+
+    def test_failed_new_after_allocation_stops_and_charges_remote(self):
+        self.worker.settle()
+        self.pin.settle()
+        self.worker.phase = "starting"
+        original = self.worker.transport.allocate
+
+        def rejected(before_launch):
+            original(before_launch)
+            self.api.balance -= 0.5
+            return subprocess.CompletedProcess(["colab.exe", "new"], 1)
+
+        with patch.object(self.worker.transport, "allocate", rejected), self.assertRaises(subprocess.CalledProcessError):
+            self.worker.reserve()
+        name = self.worker.transport.pilot.NAME
+        self.assertIn(name, self.api.sessions)
+        self.worker.settle()
+        self.assertEqual(self.api.stops[-1], name)
+        self.assertFalse(self.api.sessions)
+        self.assertEqual(self.worker.ledger["daily_spent"], 0.5)
+        self.assertIsNone(self.worker.ledger["active"])
+        self.assertIsNone(self.api.lock)
+
+    def test_cli_stderr_is_safe_and_bounded(self):
+        for reason in [b"quota exceeded\xff token=PRIVATE", "quota exceeded " + "x" * 500]:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                pool.report_error(subprocess.CalledProcessError(1, ["new", "PRIVATE"], stderr=reason))
+            self.assertIn("quota exceeded", err.getvalue())
+            self.assertNotIn("PRIVATE", err.getvalue())
+            self.assertLessEqual(len(err.getvalue().strip()), 240)
+
+    def test_ready_removes_previous_failure(self):
+        error = self.worker.root / "last-error.txt"
+        error.write_text("old failure")
+        self.worker.phase = "ready"
+        self.worker.publish()
+        self.assertFalse(error.exists())
+
+    def test_rejected_new_after_recheck_releases_last_lock(self):
+        self.worker.settle()
+        self.pin.settle()
+        self.worker.phase = "starting"
+
+        def rejected(before_launch):
+            before_launch()
+            raise subprocess.CalledProcessError(1, ["colab.exe", "new"])
+
+        with patch.object(self.worker.transport, "allocate", rejected), self.assertRaises(subprocess.CalledProcessError):
+            self.worker.reserve()
+        self.worker.settle()
+        self.assertIsNone(read(self.worker.root / "budget.json")["active"])
+        self.assertEqual(read(self.worker.root / "status.json")["status"], "stopped")
+        self.assertIsNone(self.api.lock)
+
+    def test_reservations_respect_each_runtime_ceiling(self):
+        self.assertEqual(self.pin.ledger["active"]["committed_cu"], 10.)
+        self.assertEqual(self.worker.ledger["active"]["committed_cu"], 25.)
+
     def test_timeout_with_no_observed_session_keeps_reservation(self):
         self.worker.settle()
         self.worker.phase = "starting"
 
         def timeout(before_launch):
             before_launch()
-            raise TimeoutError
-        with patch.object(self.worker.transport, "allocate", timeout), self.assertRaises(TimeoutError):
+            raise subprocess.TimeoutExpired("colab.exe new", 30)
+        with patch.object(self.worker.transport, "allocate", timeout), self.assertRaises(subprocess.TimeoutExpired):
             self.worker.reserve()
         with self.assertRaises(ValueError):
             self.worker.settle()
