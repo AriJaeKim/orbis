@@ -134,7 +134,7 @@ impl LoopbackServer {
         }
     }
 
-    fn mark_shutdown(&self) -> bool {
+    pub(super) fn signal_shutdown(&self) -> bool {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -142,24 +142,11 @@ impl LoopbackServer {
         self.secrets_prompt.notify_all();
         true
     }
-
-    pub(super) fn signal_shutdown(&self) {
-        if self.mark_shutdown() {
-            for tls in self.listeners() {
-                let listener = tls.map_or(&self.listener, |t| &t.socket);
-                // Wake blocking accept on both Windows and Unix. A full backlog
-                // is already readable, so never wait for it to drain.
-                if let Ok(addr) = listener.local_addr() {
-                    let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(25));
-                }
-            }
-        }
-    }
 }
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
         // Dispatch holds an Arc while accepting. No acceptors remain at final drop.
-        self.mark_shutdown();
+        self.signal_shutdown();
     }
 }

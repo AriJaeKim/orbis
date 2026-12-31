@@ -17,7 +17,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -204,11 +204,22 @@ impl Listener {
         })
     }
 
+    #[cfg(test)]
     pub fn handshake(
         &self,
-        mut socket: TcpStream,
+        socket: TcpStream,
         mode: Mode,
         timeout: Duration,
+    ) -> io::Result<HttpStream> {
+        self.handshake_with_shutdown(socket, mode, timeout, &Arc::default())
+    }
+
+    pub(crate) fn handshake_with_shutdown(
+        &self,
+        socket: TcpStream,
+        mode: Mode,
+        timeout: Duration,
+        shutdown: &Arc<AtomicBool>,
     ) -> io::Result<HttpStream> {
         let config = match mode {
             Mode::HybridPreferred => &self.preferred,
@@ -217,29 +228,32 @@ impl Listener {
         };
         let mut conn = ServerConnection::new(config.clone()).map_err(io::Error::other)?;
         let until = Instant::now() + timeout;
+        let mut socket = DeadlineSocket::new(socket);
+        socket.limit = Some(ReadLimit { until, idle: timeout });
+        socket.attach_shutdown(shutdown);
         while conn.is_handshaking() {
-            socket.set_read_timeout(Some(until.saturating_duration_since(Instant::now())))?;
             let n = conn.read_tls(&mut socket)?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             let result = conn.process_new_packets();
             while conn.wants_write() {
-                socket.set_write_timeout(Some(until.saturating_duration_since(Instant::now())))?;
-                conn.write_tls(&mut socket)?;
+                #[cfg(not(windows))]
+                socket.socket.set_write_timeout(Some(until.saturating_duration_since(Instant::now())))?;
+                if conn.write_tls(&mut socket)? == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
             }
             result.map_err(io::Error::other)?;
         }
         let group = negotiated_group(&conn);
-        let tls_socket = socket.try_clone()?;
-        tls_socket.set_read_timeout(None)?;
-        tls_socket.set_write_timeout(Some(timeout))?;
-        let tls = BufReader::new(StreamOwned::new(
-            conn,
-            DeadlineSocket::new(tls_socket),
-        ));
+        socket.limit = None;
+        socket.socket.set_read_timeout(None)?;
+        socket.socket.set_write_timeout(Some(timeout))?;
+        let transport = DeadlineSocket::new(socket.socket.try_clone()?);
+        let tls = BufReader::new(StreamOwned::new(conn, socket));
         Ok(HttpStream {
-            transport: DeadlineSocket::new(socket),
+            transport,
             tls: Some(Arc::new(Mutex::new(tls))),
             group,
             response_headers: Vec::new(),
@@ -272,7 +286,7 @@ struct DeadlineSocket {
     socket: TcpStream,
     limit: Option<ReadLimit>,
     #[cfg(windows)]
-    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl DeadlineSocket {
@@ -285,32 +299,59 @@ impl DeadlineSocket {
         }
     }
 
+    fn attach_shutdown(&mut self, _shutdown: &Arc<AtomicBool>) {
+        #[cfg(windows)]
+        {
+            self.shutdown = Some(_shutdown.clone());
+        }
+    }
+
     fn receive(&self, mut read: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
         let Some(limit) = self.limit else {
             return read(&self.socket);
         };
-        // Winsock may leave an in-flight recv blocked after shutdown on a duplicate.
-        // Slice only active request reads. Restart the idle budget on actual TCP
-        // progress, including a partial TLS record, never on a cancellation check.
         #[cfg(windows)]
         if let Some(stop) = &self.shutdown {
-            let deadline = Instant::now().checked_add(limit.idle)
+            // Only a successful socket read (including a partial TLS record) starts
+            // another idle allowance. Retries share this deadline.
+            let deadline = Instant::now()
+                .checked_add(limit.idle)
                 .map_or(limit.until, |idle| idle.min(limit.until));
-            let slice = ReadLimit { until: deadline, idle: Duration::from_millis(100) };
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
-                slice.arm(&self.socket)?;
-                match read(&self.socket) {
-                    Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-                        && Instant::now() < deadline => continue,
-                    result => return result,
-                }
-            }
+            return self.interruptible(stop, deadline, read);
         }
         limit.arm(&self.socket)?;
         read(&self.socket)
+    }
+
+    // Winsock cannot safely resume a blocking recv after SO_RCVTIMEO. Keep
+    // WouldBlock local to this operation and restore blocking mode for replies.
+    #[cfg(windows)]
+    fn interruptible(
+        &self,
+        stop: &AtomicBool,
+        deadline: Instant,
+        mut operation: impl FnMut(&TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        const POLL: Duration = Duration::from_millis(2);
+        self.socket.set_nonblocking(true)?;
+        let result = loop {
+            if stop.load(Ordering::Acquire) {
+                break Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
+            match operation(&self.socket) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(POLL.min(remaining));
+                }
+                result => break result,
+            }
+        };
+        self.socket.set_nonblocking(false)?;
+        result
     }
 }
 
@@ -322,6 +363,11 @@ impl Read for DeadlineSocket {
 
 impl Write for DeadlineSocket {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        if let (Some(stop), Some(limit)) = (&self.shutdown, self.limit) {
+            // Negotiation can stall on either half of the socket.
+            return self.interruptible(stop, limit.until, |mut socket| socket.write(b));
+        }
         self.socket.write(b)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -380,12 +426,10 @@ impl HttpStream {
             None => f(&self.transport.socket),
         }
     }
-    #[cfg(windows)]
-    pub(crate) fn cancel_reads_on(&mut self, shutdown: Arc<std::sync::atomic::AtomicBool>) {
-        match &self.tls {
-            Some(tls) => tls.lock().unwrap().get_mut().sock.shutdown = Some(shutdown),
-            None => self.transport.shutdown = Some(shutdown),
-        }
+    pub(crate) fn plain_with_shutdown(socket: TcpStream, shutdown: &Arc<AtomicBool>) -> Self {
+        let mut stream = Self::from(socket);
+        stream.transport.attach_shutdown(shutdown);
+        stream
     }
 
     /// End the reads that follow at `until`, or sooner after `idle` without a byte. Plain TCP
@@ -394,8 +438,13 @@ impl HttpStream {
         let limit = ReadLimit { until, idle };
         if let Some(tls) = &self.tls {
             let mut guard = tls.lock().unwrap();
-            guard.get_mut().sock.limit = Some(limit);
-            return limit.arm(&guard.get_ref().sock.socket);
+            let sock = &mut guard.get_mut().sock;
+            sock.limit = Some(limit);
+            #[cfg(windows)]
+            if sock.shutdown.is_some() {
+                return Ok(());
+            }
+            return limit.arm(&sock.socket);
         }
         self.transport.limit = Some(limit);
         Ok(())
@@ -595,14 +644,17 @@ mod tests {
             assert!(!guard.get_ref().sock.socket.nodelay().unwrap());
         }
 
-        // 2. set_read_deadline arms SO_RCVTIMEO on DeadlineSocket, and clear_read_deadline clears both limit and SO_RCVTIMEO.
+        // 2. Only blocking reads arm SO_RCVTIMEO. Clearing resets both limits.
         server
             .set_read_deadline(Instant::now() + Duration::from_millis(500), Duration::from_millis(120))
             .unwrap();
         {
             let guard = server.tls.as_ref().unwrap().lock().unwrap();
             assert!(guard.get_ref().sock.limit.is_some());
-            assert!(guard.get_ref().sock.socket.read_timeout().unwrap().is_some());
+            assert_eq!(
+                guard.get_ref().sock.socket.read_timeout().unwrap().is_some(),
+                !cfg!(windows)
+            );
         }
         server.clear_read_deadline();
         {

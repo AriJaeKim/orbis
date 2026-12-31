@@ -22,6 +22,7 @@ pub(super) struct TestConfig {
     accept_attempts: AtomicUsize,
     accepted: Option<mpsc::Sender<Instant>>,
     fail_next_spawn: AtomicBool,
+    fail_next_wake: AtomicBool,
     header_timeout: Option<Duration>,
     before_estop_reserve: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -125,8 +126,7 @@ impl Dispatch {
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
-        self.server.signal_shutdown();
-        self.capacity.notify();
+        self.capacity.shutdown(&self.server);
         if let Some(handle) = self.acceptor.take() {
             let _ = handle.join();
         }
@@ -351,15 +351,19 @@ impl LoopbackServer {
     ) -> Option<(Request, bool)> {
         let Socket { stream, peer, slot } = socket;
         stream.set_nonblocking(false).ok()?;
+        #[cfg(not(windows))]
         stream.set_read_timeout(Some(IO_DEADLINE)).ok()?;
         stream.set_write_timeout(Some(IO_DEADLINE)).ok()?;
         let mut stream = if let Some(tls) = tls {
-            tls.handshake(stream, self.tls_policy()?, IO_DEADLINE).ok()?
+            #[cfg(test)]
+            let handshake_timeout = self.dispatch_test.header_timeout.unwrap_or(IO_DEADLINE);
+            #[cfg(not(test))]
+            let handshake_timeout = IO_DEADLINE;
+            tls.handshake_with_shutdown(stream, self.tls_policy()?, handshake_timeout, &self.shutdown)
+                .ok()?
         } else {
-            stream.into()
+            crate::tls::HttpStream::plain_with_shutdown(stream, &self.shutdown)
         };
-        #[cfg(windows)]
-        stream.cancel_reads_on(self.shutdown.clone());
         let timeout = if slot.is_some() {
             IO_DEADLINE
         } else {
