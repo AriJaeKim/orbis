@@ -433,7 +433,7 @@ Tab IDs · `home`, `chats`, `work`, `fleet`, `usage`
 
 ### Desktop Tauri views, panels & components
 
-Navigation · `Home`, `Chats`, `Work`, `Fleet`, `Usage`, `Settings`
+Navigation · `Now`, `Chat`, `Work`, `System`
 
 The desktop view inventory counts legacy views separately from navigation destinations.
 
