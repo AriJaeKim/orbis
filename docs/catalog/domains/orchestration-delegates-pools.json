@@ -257,6 +257,34 @@
       ]
     },
     {
+      "id": "peer-metadata-reconciliation",
+      "status": "Live & Wired",
+      "summary": "**Peer metadata reconciliation** · {status}. Linked computers that share a project reconcile read-only backlog metadata over signed `POST /v1/peers/reconcile`, an alias of `POST /v1/peers?scope=reconcile`. Service sharing and a shared project are required. When a range is too dense for one sketch, the initiator requests SHA-256 fingerprints of both halves and skips halves that match, within 8,192 rounds. Peers whose endpoint rejects the probe fall back to sketches. Each record is validated by key. The reserved `orbis.toggle.v1` namespace accepts only the signed JUnit merge receipt and mutation/drift canary toggles, with boolean or tombstone values. Toggle winners stay in the metadata replica and never change local policy. See [ranges.rs](../rust/crates/fw-daemon/src/peer_reconcile/ranges.rs).",
+      "title": "Peer metadata reconciliation",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/head.rs",
+          "head.query = Some(\"scope=reconcile\");"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peer_reconciliation.rs",
+          "add_shared_toggles(&mut rows"
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile.rs",
+          "ranges::fingerprints(self, frame)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile.rs",
+          "preferences::valid("
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile/ranges.rs",
+          "exchange(&range.probe())"
+        ]
+      ]
+    },
+    {
       "id": "peer-config-sync",
       "status": "Live & Wired",
       "summary": "**Main and backup configuration** · {status}. Choose Main, Backup or Worker for each computer in Peer computers on the web or Fleet settings on desktop. Main shares auto routing rules, safety guardrails, slot refill and provider pacing with linked peers. Credentials, account data and local paths are never included. Followers reject changed, stale or conflicting snapshots. Backup serves its last verified copy while Main is offline. Use POST /v1/peers with `set_role` or `sync_config`. GET /v1/peers reports the revision and sync status. See [Main and backup configuration](PEER_NODES.md).",

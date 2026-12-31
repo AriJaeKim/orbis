@@ -60,6 +60,12 @@
           "if (result?.ok !== true || result.aborted)"
         ]
       ]
+    },
+    {
+      "id": "collab-blackboard-store",
+      "status": "Built / Unwired",
+      "summary": "**Collab blackboard store (Wave 2.4)** · Built / Unwired. [`collab_blackboard`](../rust/crates/fw-daemon/src/collab_blackboard/mod.rs) is a SQLite WAL store (`blackboard.sqlite3`) for multi-agent posts. It caps retained rows at 1,000 per topic and 10,000 overall, expires posts after 24 hours by default (30 days maximum) and limits field sizes. A 64-bit 3-gram SimHash loop breaker rejects a post when it and at least two of the same author's last six posts in the topic differ by 12 bits or fewer. Database maintenance covers the store. No `/v1` route, MCP tool or client calls it yet, and the existing collab tools still use `team_collab.json`. The API route and caller wiring are planned for v0.10.0.",
+      "title": "Collab blackboard store"
     }
   ],
   "order": 30,

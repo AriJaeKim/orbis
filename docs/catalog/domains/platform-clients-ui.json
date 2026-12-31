@@ -338,6 +338,58 @@
           "function applyThemePaletteVars(themeObj)"
         ]
       ]
+    },
+    {
+      "id": "desktop-event-channel",
+      "status": "Live & Wired",
+      "summary": "**Desktop push event stream** · {status}. Desktop subscribes to daemon events through the `daemon_stream_events` Tauri command and a Tauri `Channel`. A [background worker](../desktop/src-tauri/src/daemon_client/event_channel.rs) holds one loopback SSE connection and pushes event batches, end-of-stream or sanitized errors to the webview. A new stream cancels the previous one, and `daemon_close_events` stops it. After an error or end-of-stream, the app reconnects with backoff from the last applied event ID. `stream_reset`, `lagged` and `resnapshot_required` trigger a fresh thread and delegate snapshot. A hidden window closes the stream unless a reply is still arriving. `daemon_poll_events` remains registered for existing callers.",
+      "title": "Desktop push event stream",
+      "wiring_checks": [
+        [
+          "desktop/src-tauri/src/lib.rs",
+          "daemon_client::event_channel::daemon_stream_events,"
+        ],
+        [
+          "desktop/src-tauri/src/daemon_client/event_channel.rs",
+          "pub enum EventStreamMessage"
+        ],
+        [
+          "desktop/src/daemonEvents.ts",
+          "invoke<void>(\"daemon_stream_events\""
+        ],
+        [
+          "desktop/src/daemonEventChannel.ts",
+          "backoffDelayMs(attempt++)"
+        ],
+        [
+          "desktop/src/App.tsx",
+          "startDaemonEventChannelStream({"
+        ]
+      ]
+    },
+    {
+      "id": "mobile-draft-recovery",
+      "status": "Live & Wired",
+      "summary": "**Mobile drafts & outbox** · {status}. Expo Mobile saves each thread's unsent draft, including uploaded file IDs, to local SQLite for the current host. Drafts survive restarts and host switches. A draft is removed when it is cleared or queued, or when its host is removed or the host address changes. Queuing a message deletes its draft in the same transaction. If a message cannot be queued, the thread keeps a recovery notice with the original text. Every message is written to SQLite before the first request, and only one prompt and one ordered steer are in flight per thread. Reconnecting starts a new delivery epoch, so a delayed message cannot steer a later turn. See [threadOutbox.ts](../mobile/src/screens/threadOutbox.ts).",
+      "title": "Mobile drafts & outbox",
+      "wiring_checks": [
+        [
+          "mobile/src/components/hostController.ts",
+          "new ThreadOutbox(threadId, {"
+        ],
+        [
+          "mobile/src/screens/threadOutbox.ts",
+          "this.durable.drafts?.save("
+        ],
+        [
+          "mobile/src/screens/threadOutbox.ts",
+          "item.probeEpoch === this.epoch"
+        ],
+        [
+          "mobile/src/storage/durableOutbox.ts",
+          "if (draftId) await db.runAsync('DELETE FROM drafts WHERE id=? AND threadId=?', draftId, threadId);"
+        ]
+      ]
     }
   ],
   "order": 40,

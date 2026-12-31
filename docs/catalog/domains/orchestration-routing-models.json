@@ -175,6 +175,38 @@
       "status": "Live & Wired",
       "summary": "Custom core verification checks an HTTP health endpoint, connects to a Unix socket or checks for an executable binary without launching it.",
       "title": "Custom core verification"
+    },
+    {
+      "id": "windows-colibri-local-llm",
+      "status": "Live & Wired",
+      "summary": "**Windows Colibri Local LLM** · {status}. On Windows, when the Local LLM settings are at their defaults, the [daemon](../rust/crates/fw-daemon/src/local_llm/colibri.rs) uses the installed Colibri profile (`qwen4-35b-a3b-colibri`) instead of llama.cpp. Before reporting it, the daemon checks the manager script, the `colibri-gguf-v1` model link and both GGUF shards. An incomplete installation returns 409 `colibri_unavailable`, and a missing Python returns `python_unavailable`. `QWEN4_BACKEND=llama` forces llama.cpp, and custom settings always use llama.cpp. Start launches the manager in the foreground under the shared model-runtime environment policy. The web Local LLM card shows the Colibri model label, shows `Managed by Colibri` in place of a binary path, disables Start when the status reports `can_start: false`, and offers **Reset to defaults**.",
+      "title": "Windows Colibri Local LLM",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/local_llm/lifecycle.rs",
+          "colibri::profile(root, &config)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/local_llm/lifecycle.rs",
+          "\"can_start\": stopped && launch.is_ok()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/local_llm/colibri.rs",
+          "link[\"format\"] != \"colibri-gguf-v1\""
+        ],
+        [
+          "web/assets/bundles/dashboard/57-fetch-live.js",
+          "snapshot?.can_start === false"
+        ],
+        [
+          "web/assets/bundles/dashboard/57-fetch-live.js",
+          "\"Managed by Colibri\""
+        ],
+        [
+          "web/index.html",
+          "id=\"localLlmReset\""
+        ]
+      ]
     }
   ],
   "order": 20,
