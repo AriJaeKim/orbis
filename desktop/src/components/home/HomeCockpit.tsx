@@ -215,7 +215,7 @@ export function HomeCockpit({
                       </div>
                       {width !== null && (
                         <div className="home-pulse__meter-track" aria-hidden="true">
-                          <div className="home-pulse__meter-fill" data-tone={tone} style={{ width: `${width}%` }} />
+                          <div className="home-pulse__meter-fill" data-tone={tone} style={{ transform: `scaleX(${width / 100})` }} />
                         </div>
                       )}
                     </li>

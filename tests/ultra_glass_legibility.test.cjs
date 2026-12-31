@@ -6,19 +6,23 @@ const { join } = require("node:path");
 const html = ["a", "b"]
   .map(s => readFileSync(join(__dirname, `../web/assets/styles/theme-surface-parity-20261211-${s}.css`), "utf8"))
   .join("");
+test("only wide, fine-pointer glass dialogs get paired backdrop blur", () => {
+  const perf = readFileSync(join(__dirname, "../web/assets/bundles/perf-p4.css"), "utf8");
+  const media = perf.split("@media (min-width: 769px) and (pointer: fine) {")[1].split("}")[0];
+  assert.match(media, /^\s*:root\[data-design-theme="glass"\] body > dialog:modal:not\(#orchPageOverlay\)\s*\{\s*-webkit-backdrop-filter: blur\(8px\);\s*backdrop-filter: blur\(8px\);\s*$/);
+  assert.doesNotMatch(perf.replace(media, ""), /backdrop-filter:\s*blur\(/);
+});
+
 const ultra = ':root[data-fw-surface="ultra_clear"]';
 const layer = html.split("@layer ultra-overlays {")[1]?.split("@layer appearance-dialogs {")[0];
 
-test("Ultra Clear overlay fills stay frosted and legible in dark and light", () => {
+test("Ultra Clear overlay fills stay legible without blur in dark and light", () => {
   for (const [theme, rgb, floor] of [["", "15, 20, 32", 0.88], ['[data-theme="light"]', "255, 255, 255", 0.86]]) {
     const tokens = html.split(ultra + theme + " {").map(s => s.split("}")[0])
       .find(s => s.includes("--u-overlay:"));
     const [, color, alpha] = tokens.match(/--u-overlay: rgba\(([\d, ]+), ([\d.]+)\);\r\n/);
     assert.equal(color, rgb);
     assert.ok(Number(alpha) >= floor && Number(alpha) < 1);
-    // Pointer devices keep the 22px frost; coarse-pointer touch devices may swap it for --fw-touch-filter
-    // (blur off for scroll performance), where the opaque --u-overlay floor above keeps text legible.
-    if (!theme) assert.match(tokens, /--u-surface-blur: (?:var\(--fw-touch-filter, )?blur\(22px\)/);
   }
 });
 
@@ -35,8 +39,6 @@ test("Ultra Clear prioritizes drawers and Side Chat without covering the main ch
     assert.ok(!targets.includes(canvas), canvas);
   }
   assert.match(declarations, /background: var\(--u-overlay\) !important/);
-  for (const prefix of ["", "-webkit-"]) {
-    assert.ok(declarations.includes(" " + prefix + "backdrop-filter: var(--u-surface-blur) !important"));
-  }
+  assert.doesNotMatch(layer, /backdrop-filter/);
   assert.match(layer.split(ultra + " body #sideToggle {")[1], /border: 1px solid color-mix\(in srgb, var\(--ink\) 40%, transparent\) !important/);
 });

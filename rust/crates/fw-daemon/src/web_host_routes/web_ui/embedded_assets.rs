@@ -24,6 +24,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/notify_bubble_prefs.js"),
     ),
     (
+        "styles/minimalist-tokens.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/minimalist-tokens.css"),
+    ),
+    (
         "styles/model-sheet-and-mobile-fix.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/model-sheet-and-mobile-fix.css"),
@@ -763,14 +768,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_assets_include_dispatch_preview() {
-        assert!(EMBEDDED_WEB_UI_ASSETS.iter().any(|(path, mime, bytes)|
-            *path == "dispatch_preview.js" && *mime == WEB_UI_CONTENT_TYPE_JS && !bytes.is_empty()
-        ));
-    }
-
-    #[test]
-    fn embedded_assets_include_rich_text_markdown_js() {
+    fn embedded_assets_include_dispatch_preview_and_markdown() {
+        assert_script("dispatch_preview.js");
         assert_script("rich_text_markdown.js");
     }
 
