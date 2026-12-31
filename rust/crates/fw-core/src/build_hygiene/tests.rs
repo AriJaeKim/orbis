@@ -698,6 +698,9 @@ fn git_read_linked_private_and_remote_refs_are_bounded() {
     let linked = f.checkout();
     let repo = crate::git_read::Repository::open(&linked).unwrap();
     let oid = repo.head().unwrap();
+    for name in ["HEAD", "main", "refs/heads/topic"] {
+        assert_eq!(repo.hot_commit(name), Some(oid.clone()), "{name}");
+    }
     let admin = repo.git_dir();
     assert_ne!(
         admin.canonicalize().unwrap(),

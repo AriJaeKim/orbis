@@ -123,8 +123,11 @@ impl Repository {
     /// Probe inputs are simple validated ref names or hex OIDs. Leave revision
     /// expressions and unusual symbolic refs to the Git fallback.
     pub fn hot_commit(&self, name: &str) -> Option<String> {
+        // gix can retain the linked worktree's relative "../.." spelling.
+        let common = self.common_dir().canonicalize().ok()?;
+        let admin = self.git_dir().canonicalize().ok()?;
         if name == "HEAD" {
-            check_head(self.git_dir(), self.common_dir(), false)?;
+            check_head(&admin, &common, false)?;
         } else {
             if !name.is_ascii()
                 || name.starts_with("worktrees/")
@@ -136,9 +139,6 @@ impl Repository {
                 return None;
             }
             gix::validate::reference::name_partial(name.as_bytes().as_bstr()).ok()?;
-            // gix can retain the linked worktree's relative "../.." spelling.
-            let common = self.common_dir().canonicalize().ok()?;
-            let admin = self.git_dir().canonicalize().ok()?;
             // gix omits the leading refs/ when the input already looks full.
             let prefix = if name.starts_with("refs/") {
                 ""
