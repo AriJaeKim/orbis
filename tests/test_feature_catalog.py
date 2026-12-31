@@ -531,14 +531,15 @@ class FeatureCatalogTests(unittest.TestCase):
     def test_manifest_rejects_unsafe_notes(self):
         for char in "|\n\r[]<>`":
             gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
-                       note="Check" + char + "fallback.", source="web/index.html", route="/v1/threads")
+                       note="Check" + char + "fallback.", source="web/assets/bundles/network.js",
+                       route="/v1/threads")
             with self.subTest(char=char), self.assertRaises(ValueError):
                 reality.apply_gaps({"Web tabs": {"chats": reality.LIVE}}, [gap], {"/v1/threads"})
 
     def test_manifest_rejects_stale_and_duplicate_evidence(self):
         matrix = {"Web tabs": {"chats": reality.LIVE}}
         gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
-                   note="Check fallback.", source="web/index.html", route="/v1/threads")
+                   note="Check fallback.", source="web/assets/bundles/network.js", route="/v1/threads")
         registered = reality.handlers()
         for update in ({"items": ["gone"]}, {"route": "/v1/missing-handler"}, {"source": "gone.rs"},
                        {"items": ["chats", "chats"]}, {"note": ""}, {"status": reality.LIVE}):
