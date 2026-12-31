@@ -235,8 +235,8 @@ pub(crate) fn once_per_prompt(
     if conversation.is_empty() {
         return None;
     }
-    let key = format!("{module}:{:x}", Sha256::digest(conversation.as_bytes()));
-    if claim_prompt(skill?, key, digest) == Some(true) {
+    let key = prompt_key(module, conversation);
+    if update_prompt(skill?, key, PromptChange::Claim(digest)) == Some(true) {
         evaluate()
     } else {
         // A concurrent shim or an unavailable state store must not duplicate
@@ -245,7 +245,28 @@ pub(crate) fn once_per_prompt(
     }
 }
 
-fn claim_prompt(skill: &Path, key: String, digest: &Value) -> Option<bool> {
+fn prompt_key(module: &str, conversation: &str) -> String {
+    format!("{module}:{:x}", Sha256::digest(conversation.trim().as_bytes()))
+}
+
+enum PromptChange<'a> {
+    Claim(&'a Value),
+    Forget(Option<&'a Value>),
+}
+
+/// On failed delivery, only release the claim if no newer prompt replaced it.
+/// A fresh session context invalidates the previous claim unconditionally.
+pub(crate) fn forget_prompt(
+    skill: &Path,
+    module: &str,
+    conversation: &str,
+    expected: Option<&Value>,
+) {
+    let key = prompt_key(module, conversation);
+    let _ = update_prompt(skill, key, PromptChange::Forget(expected));
+}
+
+fn update_prompt(skill: &Path, key: String, change: PromptChange<'_>) -> Option<bool> {
     use crate::core_compat::storage::lock_sidecar;
     use crate::registry::DAEMON_DIR_NAME;
     use std::time::Duration;
@@ -255,6 +276,9 @@ fn claim_prompt(skill: &Path, key: String, digest: &Value) -> Option<bool> {
     const MAX_ENTRIES: usize = 512;
     let root = fw_core::storage::open_verified_dir(skill).ok()?;
     let daemon = skill.join(DAEMON_DIR_NAME);
+    if matches!(change, PromptChange::Forget(_)) && !daemon.join(FILE).is_file() {
+        return None;
+    }
     let dir = match root.open_subdir(DAEMON_DIR_NAME) {
         // A lesson store can live directly under the skill directory.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -277,16 +301,26 @@ fn claim_prompt(skill: &Path, key: String, digest: &Value) -> Option<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(_) => return None,
     };
-    if seen.get(&key) == Some(digest) {
-        return Some(false);
+    match change {
+        PromptChange::Claim(digest) => {
+            if seen.get(&key) == Some(digest) {
+                return Some(false);
+            }
+            // preserve_order keeps the most recently changed conversations last.
+            seen.shift_remove(&key);
+            if seen.len() == MAX_ENTRIES {
+                let oldest = seen.keys().next()?.clone();
+                seen.shift_remove(&oldest);
+            }
+            seen.insert(key, digest.clone());
+        }
+        PromptChange::Forget(expected) => {
+            if expected.is_some_and(|digest| seen.get(&key) != Some(digest)) {
+                return Some(false);
+            }
+            seen.shift_remove(&key)?;
+        }
     }
-    // preserve_order keeps the most recently changed conversations last.
-    seen.shift_remove(&key);
-    if seen.len() == MAX_ENTRIES {
-        let oldest = seen.keys().next()?.clone();
-        seen.shift_remove(&oldest);
-    }
-    seen.insert(key, digest.clone());
     let bytes = serde_json::to_vec(&seen).ok()?;
     if bytes.len() > MAX_BYTES {
         return None;

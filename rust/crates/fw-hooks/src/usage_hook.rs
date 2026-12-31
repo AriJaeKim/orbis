@@ -472,6 +472,8 @@ where
         me.insert("warned".to_owned(), json!(now));
     }
 
+    // RAG history is independent of the usage compaction and dedup switches.
+    let rag_refreshed = force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some();
     let refreshed = force_refresh
         && cfg.compact
         && cfg.dedup
@@ -497,6 +499,7 @@ where
     let prev_id = me.get("id").and_then(Value::as_str);
     let last_seen = number(me.get("seen"), Some(0.0));
     let dirty = sess.len() >= MAX_SESSIONS
+        || rag_refreshed
         || refreshed
         || !out.is_empty()
         || prev_off_int != Some(off)
@@ -556,6 +559,13 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     // An anonymous event cannot establish continuity with a previous caller.
     let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
     let raw_text = compute_cfg_refresh(skill, &sid, cfg, force_refresh);
+    if event == "SessionStart" {
+        let conversation = data
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&sid);
+        inject::forget_prompt(skill, crate::rag_inject::MODULE_NAME, conversation, None);
+    }
     if !EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
         return;
     }

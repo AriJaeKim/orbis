@@ -513,11 +513,25 @@ pub fn load_local_api(skill_dir: &Path) -> Option<LocalApiEndpoint> {
     Some(LocalApiEndpoint { addr, token })
 }
 
-/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
+/// Preview an envelope. Only the I/O entry point can confirm delivery and commit history.
 ///
 /// Fails open (returns `None`) on disabled config, wrong hook event, trivial/short prompt,
 /// missing/non-loopback `local-api.json`, offline daemon, timeout, or empty hit set.
 pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
+    prepare_event(event, cfg, &session::repo_scope(event)).map(|p| p.envelope)
+}
+
+struct Prepared<'a> {
+    envelope: Value,
+    history: Option<session::History<'a>>,
+    lines: Vec<String>,
+}
+
+fn prepare_event<'a>(
+    event: &'a Value,
+    cfg: &RagInjectConfig,
+    scope: &'a str,
+) -> Option<Prepared<'a>> {
     if !cfg.enabled {
         return None;
     }
@@ -539,7 +553,7 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS));
     let mut lines = query_lines(&endpoint, &query, cfg, timeout)?;
     let session_id = obj.get("session_id").and_then(Value::as_str);
-    let history = session::History::open(skill_dir, session_id, cfg.dedup_ttl);
+    let history = session::History::open(skill_dir, session_id, scope, cfg.dedup_ttl);
     if let Some(state) = &history {
         state.filter(&mut lines);
     }
@@ -557,11 +571,11 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
     let overhead = to_python_json_compact(&build_hook_envelope(String::new())).len() + 1 - 2;
     let budget = cfg.max_bytes.min(MAX_CONTEXT_BYTES).checked_sub(overhead)?;
     crate::output_spill::fit_context(&mut envelope, budget)?;
-    if let Some(state) = history {
-        let delivered = envelope["hookSpecificOutput"]["additionalContext"].as_str()?;
-        state.record(&lines, delivered);
-    }
-    Some(envelope)
+    Some(Prepared {
+        envelope,
+        history,
+        lines,
+    })
 }
 
 fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
@@ -746,7 +760,7 @@ pub fn run_io(
     config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     stdin: impl Read,
-    mut stdout: impl Write,
+    stdout: impl Write,
 ) {
     let cfg = load_config(config_path, skill_dir);
     if !cfg.enabled {
@@ -754,17 +768,13 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
+        .ok()
+        .and_then(crate::event::decode)
+    else {
         return;
     };
-    let skill = cfg.skill_dir.as_deref();
-    let evaluate = || evaluate_event(&event, &cfg);
-    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
-        let encoded = to_python_json_compact(&wire.reply(envelope));
-        let _ = stdout.write_all(encoded.as_bytes());
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
-    }
+    session::deliver(&cfg, wire, event, stdout);
 }
 
 /// Binary entry point. Advisory `UserPromptSubmit` hook: always fails open and exits 0.
