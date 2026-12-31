@@ -185,6 +185,8 @@ export const V1_ROUTES = Object.freeze({
   deletePrsWatchId: "/v1/prs/watch/{id}",
   getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
   postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
+  postPushRegister: "/v1/push/register",
+  postPushUnregister: "/v1/push/unregister",
   getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
   getRagEngine: "/v1/rag/engine",
@@ -391,6 +393,10 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postProvidersPacingMode); },
   async postProvidersTest<T>(request: Request<"POST", typeof V1_ROUTES.postProvidersTest, T>) {
     return request("POST", V1_ROUTES.postProvidersTest); },
+  async postPushRegister<T>(request: Request<"POST", typeof V1_ROUTES.postPushRegister, T>) {
+    return request("POST", V1_ROUTES.postPushRegister); },
+  async postPushUnregister<T>(request: Request<"POST", typeof V1_ROUTES.postPushUnregister, T>) {
+    return request("POST", V1_ROUTES.postPushUnregister); },
   async getRuntimeRequests<T>(request: Request<"GET", typeof V1_ROUTES.getRuntimeRequests, T>) {
     return request("GET", V1_ROUTES.getRuntimeRequests); },
   async postRuntimeRequests<T>(request: Request<"POST", typeof V1_ROUTES.postRuntimeRequests, T>) {

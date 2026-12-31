@@ -68,6 +68,9 @@ pub(super) fn respond_preflighted(
         snap
     };
     match res {
+        Resource::PushRegister | Resource::PushUnregister => {
+            return push_routes::respond(res, head, rw, token);
+        }
         Resource::McpConfigs | Resource::McpServers => {
             return crate::mcp_manager::respond(head, None);
         }
@@ -171,7 +174,7 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_)
         | Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
-        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
+        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry, rw.and_then(|r| r.push.as_ref()));
     }
     if matches!(res, Resource::Blackboard | Resource::BlackboardAck) {
         return blackboard_routes::respond(res, head, panel_dir(), now.timestamp_millis(), event_bus);

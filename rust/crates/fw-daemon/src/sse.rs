@@ -264,6 +264,7 @@ struct BusInner {
 #[derive(Clone)]
 pub struct EventBus {
     inner: Arc<BusInner>,
+    pub(crate) push: std::sync::Weak<crate::push_notify::PushSender>,
     pub(crate) last_estop: Arc<Mutex<bool>>,
     pub(crate) on_estop: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }

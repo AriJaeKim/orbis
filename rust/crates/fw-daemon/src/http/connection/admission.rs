@@ -49,7 +49,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
             return None;
         }
         // Reads, settings, and requests that end or feed running work.
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::ApprovalCheck(_) | Resource::RuntimeRequests
+        Resource::PushRegister | Resource::PushUnregister
+        | Resource::Approvals | Resource::ApprovalDecide(_) | Resource::ApprovalCheck(_) | Resource::RuntimeRequests
         | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks
         | Resource::Skills | Resource::UiTheme | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
         | Resource::RagTelemetry | Resource::TeamRoster

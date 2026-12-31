@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**74 API families / 320 paths / 408 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**75 API families / 322 paths / 410 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -305,6 +305,8 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/prs | `/v1/prs/watch/{id}` | DELETE |
 | /v1/prs | `/v1/prs/{id}/ci-logs` | GET |
 | /v1/prs | `/v1/prs/{id}/ci-rerun` | POST |
+| /v1/push | `/v1/push/register` | POST |
+| /v1/push | `/v1/push/unregister` | POST |
 | /v1/rag | `/v1/rag/collections` | GET, POST |
 | /v1/rag | `/v1/rag/contents` | GET |
 | /v1/rag | `/v1/rag/document` | POST |
@@ -1093,6 +1095,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
 | `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
 | `provider-outages.sqlite3` | state_dir | CanonicalSqlite | `provider_outage::store` |
+| `push_registrations.json` | state_dir | CanonicalJson | `push_notify::registry` |
+| `push_registrations.lock` | state_dir | LockOrLog | `push_notify::registry` |
 | `rag-engine.json` | state_dir | CanonicalJson | `modular_choices::store` |
 | `reconcile.sqlite3` | state_dir | CanonicalSqlite | `http::peer_reconciliation` |
 | `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |

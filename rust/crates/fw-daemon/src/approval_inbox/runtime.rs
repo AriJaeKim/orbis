@@ -229,9 +229,7 @@ impl ApprovalInboxStore {
             }
         }
         let record = Self::new_record(&items, new, binding, now_ms)?;
-        items.push(record.clone());
-        self.save(items)?;
-        Ok(record)
+        self.save_new(items, record)
     }
 
     /// Requests matching `filter`, oldest first.

@@ -21,6 +21,25 @@ const status = { schema_version: 1, status: { meters: {
 const response = (data: unknown, status = 200) =>
   ({ status, ok: status >= 200 && status < 300, json: async () => data });
 
+test('push operations use authenticated JSON and reject a missing confirmation', async () => {
+  const endpoint = 'https://push.example.org/topic';
+  const calls: unknown[] = [];
+  const api = createDaemonClient(connection, async (url, init) => {
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers.Authorization, 'Bearer ' + connection.token);
+    assert.equal(init.headers['Content-Type'], 'application/json');
+    calls.push([url, JSON.parse(init.body!)]);
+    return response({ ok: calls.length <= 2 });
+  });
+  await api.registerPush(endpoint, 'private');
+  await api.unregisterPush();
+  assert.deepEqual(calls, [
+    [tailnetOrigin + '/v1/push/register', { device_id: 'self', endpoint_url: endpoint, token: 'private' }],
+    [tailnetOrigin + '/v1/push/unregister', { device_id: 'self' }],
+  ]);
+  await assert.rejects(api.unregisterPush());
+});
+
 test('thread history and prompt replies preserve the text and identify local raster references', async () => {
   const content = [
     'Check these images.',

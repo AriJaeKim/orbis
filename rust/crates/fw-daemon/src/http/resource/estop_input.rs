@@ -15,6 +15,12 @@ fn stop_identity(query: &str) -> Option<(String, String)> {
     Some((decode_query_component(at).ok()?, decode_query_component(by).ok()?))
 }
 
+/// Releasing already claimed steers adds no work, so ESTOP leaves it available.
+/// The handler refuses an `ack_ids` body that also carries a message.
+pub(super) fn steer_ack(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|body| body["ack_ids"].is_array())
+}
+
 pub(super) fn parse(resource: Resource<'_>, head: &Head<'_>) -> Result<EstopInput, Response> {
     let invalid = || error(400, "invalid_estop_request");
     let expected = match (resource, head.method, head.query) {

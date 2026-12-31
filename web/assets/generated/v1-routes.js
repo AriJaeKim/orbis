@@ -179,6 +179,8 @@ export const V1_ROUTES = Object.freeze({
   deletePrsWatchId: "/v1/prs/watch/{id}",
   getPrsIdCiLogs: "/v1/prs/{id}/ci-logs",
   postPrsIdCiRerun: "/v1/prs/{id}/ci-rerun",
+  postPushRegister: "/v1/push/register",
+  postPushUnregister: "/v1/push/unregister",
   getRagContents: "/v1/rag/contents",
   postRagDocument: "/v1/rag/document",
   getRagEngine: "/v1/rag/engine",

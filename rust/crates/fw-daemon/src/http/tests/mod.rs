@@ -51,6 +51,7 @@ include!("linked_renewal.rs");
 mod device_restart_tests {
     use super::*;
     include!("device_restart.rs");
+    include!("push_notify.rs");
 }
 include!("peer_reconciliation.rs");
 include!("../route_pipeline_tests.rs");

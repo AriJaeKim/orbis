@@ -195,6 +195,8 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         }
         ("GET", TURN_EVENTS) => read(content::<TurnEventsResponse>(schemas)),
         ("GET", TURN_SETTLEMENT) => read(content::<TurnSettlementResponse>(schemas)),
+        ("POST", "/v1/push/register") => write(content::<PushRegister>(schemas), content::<PushResponse>(schemas)),
+        ("POST", "/v1/push/unregister") => write(content::<PushUnregister>(schemas), content::<PushResponse>(schemas)),
         ("GET" | "DELETE", "/v1/estop") => read(content::<EstopStatus>(schemas)),
         ("GET", "/v1/peers") => read(json!({"application/json": {"schema": {"anyOf": [
             schemas.subschema_for::<PeerReadinessView>(), {"type": "object", "additionalProperties": true}

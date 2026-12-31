@@ -22,6 +22,8 @@ pub(super) enum Resource<'a> {
     GlassesHud,
     Health,
     Capabilities,
+    PushRegister,
+    PushUnregister,
     Estop,
     PeerEstop,
     WakeStatus,
@@ -368,12 +370,6 @@ impl EstopStore<'_> {
     }
 }
 
-/// Releasing already claimed steers adds no work, so ESTOP leaves it available.
-/// The handler refuses an `ack_ids` body that also carries a message.
-fn steer_ack(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).is_ok_and(|body| body["ack_ids"].is_array())
-}
-
 impl Resource<'_> {
     // Both the socket server (including its short-circuit handlers) and the
     // in-process router call this after authentication and body preflight.
@@ -402,7 +398,7 @@ impl Resource<'_> {
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
                 | Self::MergeTrainPlan | Self::MergeTrainBuild
-        ) || (self == Self::PromptSteer && !steer_ack(head.body)));
+        ) || (self == Self::PromptSteer && !estop_input::steer_ack(head.body)));
         if !matches!(self, Self::Estop | Self::PeerEstop) && !admission {
             return None;
         }

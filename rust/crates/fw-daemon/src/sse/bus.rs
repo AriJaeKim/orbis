@@ -24,6 +24,7 @@ impl EventBus {
         Ok(Self {
             last_estop: Arc::new(Mutex::new(false)),
             on_estop: Arc::default(),
+            push: Default::default(),
             inner: Arc::new(BusInner {
                 epoch: generate_bus_epoch(),
                 config,

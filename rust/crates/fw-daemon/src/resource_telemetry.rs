@@ -151,15 +151,28 @@ pub(crate) struct ResourceTelemetry {
     worker: Option<JoinHandle<()>>,
 }
 
+pub(crate) fn memory_alert(
+    critical: &mut bool,
+    pressure: crate::host::MemoryPressure,
+    push: &std::sync::Weak<crate::push_notify::PushSender>,
+) {
+    let emergency = pressure == crate::host::MemoryPressure::Critical;
+    if emergency && !*critical && let Some(sender) = push.upgrade() {
+        sender.alert(crate::push_notify::Severity::Critical);
+    }
+    *critical = emergency;
+}
+
 impl ResourceTelemetry {
-    pub(crate) fn spawn() -> Self {
-        Self::spawn_with_analytics(None, "local".to_owned(), 100)
+    pub(crate) fn spawn(push: std::sync::Weak<crate::push_notify::PushSender>) -> Self {
+        Self::spawn_with_analytics(None, "local".to_owned(), 100, push)
     }
 
     pub(crate) fn spawn_with_analytics(
         analytics: Option<AnalyticsEmitter>,
         node_label: String,
         weight_bp: i64,
+        push: std::sync::Weak<crate::push_notify::PushSender>,
     ) -> Self {
         let published = Arc::new(Publication::default());
         let (stop, receiver) = mpsc::channel();
@@ -170,8 +183,13 @@ impl ResourceTelemetry {
             .name("fw-resource-telemetry".into())
             .spawn(move || {
                 let mut sampler = None;
+                let mut critical = false;
                 while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    let ram_pct = crate::host::sample_memory().map(|sample| sample.used_percent);
+                    let memory = crate::host::sample_memory();
+                    if let Some(sample) = memory {
+                        memory_alert(&mut critical, sample.pressure, &push);
+                    }
+                    let ram_pct = memory.map(|sample| sample.used_percent);
                     let ram_sampled_at = ram_pct.map(|_| std::time::Instant::now());
                     let cpu_reading = crate::host::sample_cpu_reading();
                     let (cpu_pct, cpu_sampled_at) = match cpu_reading {

@@ -116,6 +116,10 @@ function threadSummary(value: unknown): ThreadSummary {
 }
 export const DEVICE_KEY = /^orb_d1_[a-f0-9]{64}$/;
 
+export function parsePushResponse(value: unknown): void {
+  if (object(value).ok !== true) throw new InvalidDaemonResponse();
+}
+
 export function parseDeviceKey(value: unknown): string {
   const key = string(object(value).token);
   if (!DEVICE_KEY.test(key)) throw new InvalidDaemonResponse();

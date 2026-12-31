@@ -379,9 +379,9 @@ where
                 options.token_economics_rates.clone(),
             )
             .with_workload_balancer(dir.to_path_buf())
-            .with_resource_telemetry()
             .with_license_config(license)
             .with_rw_options(dir.to_path_buf(), skill_dir)
+            .with_resource_telemetry()
             .with_live_services(live_services)
             .with_schedules(schedule_access.clone())
             .with_wake_router(wake_router)

@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct RwOptions {
     pub(super) daemon_dir: PathBuf,
     pub(super) skill_dir: PathBuf,
+    pub(super) push: Option<Arc<crate::push_notify::PushSender>>,
     pub(super) restart: Arc<crate::runtime::restart::RestartControl>,
 }
 

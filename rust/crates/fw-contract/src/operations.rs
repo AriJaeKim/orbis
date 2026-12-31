@@ -18,6 +18,25 @@ pub struct FleetScorecardResponse {
     pub breakdown: Vec<Value>,
 }
 
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushRegister {
+    pub device_id: String,
+    pub endpoint_url: String,
+    pub token: String,
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushUnregister {
+    pub device_id: String,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+pub struct PushResponse {
+    pub ok: bool,
+}
+
 #[derive(Default, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EstopRequest {

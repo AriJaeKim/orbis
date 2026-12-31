@@ -21,6 +21,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
     let read = matches!(method, "GET" | "HEAD");
     match res {
         Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig => &[],
+        Resource::PushRegister | Resource::PushUnregister => &[],
         Resource::Estop => &[AdminEstop],
         Resource::UpdaterStatus | Resource::UpdaterCheck | Resource::UpdaterRemove
         | Resource::UpdaterRestore | Resource::UpdaterRestart(_) => &[AdminDeploy],
@@ -131,7 +132,8 @@ pub(super) fn preflight_head<'a>(
     }
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
-    if matches!(res, Resource::Estop | Resource::HooksRepair | Resource::EfficiencyStatus
+    if matches!(res, Resource::PushRegister | Resource::PushUnregister
+        | Resource::Estop | Resource::HooksRepair | Resource::EfficiencyStatus
         | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
         | Resource::EfficiencyApply | Resource::EfficiencyRollback | Resource::Onboarding(_)
         | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke)
@@ -153,6 +155,7 @@ pub(super) fn preflight_head<'a>(
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
             | Resource::ReviewProcess(_)
+            | Resource::PushRegister | Resource::PushUnregister
             | Resource::Estop
             | Resource::WakePoll
             | Resource::WakeDelivery

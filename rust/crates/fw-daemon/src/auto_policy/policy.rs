@@ -279,6 +279,7 @@ pub(crate) struct DelegatePolicyInput<'a> {
 /// Atomic, fail-closed store for `<state_dir>/auto-policy.json`.
 #[derive(Debug, Clone)]
 pub struct AutoPolicyStore {
+    pub(crate) approvals: crate::approval_inbox::ApprovalInboxStore,
     state_dir: PathBuf,
     security: FrozenSecurityFlags,
     breaker: Arc<Mutex<ConsecutiveDenialBreaker>>,
@@ -295,6 +296,7 @@ impl AutoPolicyStore {
         let state_dir = state_dir.into();
         let security = FrozenSecurityFlags::capture(Self::load_from_disk(&state_dir));
         Self {
+            approvals: crate::approval_inbox::ApprovalInboxStore::new(&state_dir),
             state_dir,
             security,
             breaker: Arc::default(),
@@ -370,7 +372,7 @@ impl AutoPolicyStore {
             }
             breaker.record_denial(session, AUTO_DELEGATE_ACTOR);
             drop(breaker);
-            let result = ApprovalInboxStore::new(&self.state_dir)
+            let result = self.approvals
                 .request_delegate_review_digest(session, &digest, Utc::now().timestamp_millis());
             result.map_err(|err| match err {
                 ApprovalError::QueueFull => (429, "approval_inbox_full"),

@@ -142,7 +142,7 @@ impl LoopbackServer {
 
     pub(crate) fn with_resource_telemetry(mut self) -> Self {
         if self.token.is_some() {
-            let telemetry = Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn());
+            let telemetry = Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn(self.events.push.clone()));
             if let Some(balancer) = &self.workload_balancer {
                 balancer.bind_pressure(telemetry.pressure.clone());
             }
@@ -184,6 +184,13 @@ impl LoopbackServer {
         self.license = Some(license);
         self
     }
+    pub(super) fn bind_push(&mut self, sender: &Arc<crate::push_notify::PushSender>) {
+        self.events.push = Arc::downgrade(sender);
+        if let Some(policy) = &mut self.auto_policy {
+            policy.approvals.push = Arc::downgrade(sender);
+        }
+    }
+
     pub(crate) fn with_rw_options(mut self, daemon_dir: PathBuf, skill_dir: PathBuf) -> Self {
         if self.feature_requests.is_none() {
             self.feature_requests = Some(Arc::new(FeatureRequestStore::new(&daemon_dir)));
@@ -233,7 +240,16 @@ impl LoopbackServer {
             self.dispatch_ledger =
                 Some(DispatchLedgerStore::new(&daemon_dir).with_skill_dir(skill_dir.clone()));
         }
+        let push = self.token.as_ref().and_then(|_| {
+            crate::push_notify::PushSender::for_daemon(&daemon_dir, self.environment)
+                .map_err(|_| eprintln!("fw-daemon: push registrations unavailable"))
+                .ok().map(Arc::new)
+        });
+        if let Some(sender) = &push {
+            self.bind_push(sender);
+        }
         self.rw_options = Some(RwOptions {
+            push,
             daemon_dir,
             skill_dir,
             restart: Arc::default(),

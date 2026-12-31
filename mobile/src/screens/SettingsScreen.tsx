@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { randomUUID } from 'expo-crypto';
 import { Alert, View } from 'react-native';
 import type { Connection } from '../api/connection';
 import type { DaemonClient } from '../api/daemonClient';
@@ -44,11 +45,45 @@ export function SettingsScreen({ hosts, controller, test, loadSaved, theme, setT
         <Button label="XREAL HUD" selected={theme === 'xreal-hud'} onPress={() => setTheme('xreal-hud')} />
       </View>
     </DisclosureRow>
+    {active && foreground && <DisclosureRow title="Push alerts">
+      <PushAlerts key={active.key} client={active.client} />
+    </DisclosureRow>}
     {/* Preserve edits on collapse, but never carry a draft into a different session. */}
     <DisclosureRow key={active?.key} title="Standing Grants" keepMounted>
       {active ? <GrantsEditor key={active.key} client={active.client} /> : disconnected}
     </DisclosureRow>
   </Page>;
+}
+
+function PushAlerts({ client }: { client: DaemonClient }) {
+  const [endpoint, setEndpoint] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function update(enable: boolean) {
+    if (busy) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      if (enable) await client.registerPush(endpoint.trim(), randomUUID());
+      else await client.unregisterPush();
+      setEndpoint('');
+      setNotice(enable ? 'Endpoint registered for this host.' : 'Push alerts disabled for this host.');
+    } catch {
+      setNotice('Could not update push alerts. Check the pairing for this phone and try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <>
+    <Copy tone="muted">Use a private HTTPS endpoint from your push distributor. The relay sees alert severity, timing and a random event ID.</Copy>
+    <Field label="Push endpoint" value={endpoint} onChangeText={setEndpoint} secureTextEntry
+      autoComplete="off" editable={!busy} maxLength={4096} />
+    <View style={styles.row}>
+      <Button label="Register endpoint" disabled={busy || !endpoint.trim().startsWith('https://')} onPress={() => void update(true)} />
+      <Button label="Turn off" disabled={busy} onPress={() => void update(false)} />
+    </View>
+    {!!notice && <Copy>{notice}</Copy>}
+  </>;
 }
 
 function GrantsEditor({ client }: { client: DaemonClient }) {

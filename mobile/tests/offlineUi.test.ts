@@ -132,7 +132,7 @@ test('Now and System own pull-to-refresh and only expanded System sections need 
   for (const name of ['Fleet', 'Approvals']) assert.doesNotMatch(screen(name), /<Page|label="Refresh/);
   const system = screen('Settings');
   assert.deepEqual(Array.from(system.matchAll(/<DisclosureRow[^>]*title="([^"]+)"/g), match => match[1]),
-    ['Usage', 'Fleet', 'Hosts & Appearance', 'Standing Grants']);
+    ['Usage', 'Fleet', 'Hosts & Appearance', 'Push alerts', 'Standing Grants']);
   assert.match(system, /<DisclosureRow key=\{active\?\.key\} title="Standing Grants" keepMounted>/);
   assert.doesNotMatch(system, /title="Standing Grants"[^>]*initiallyOpen/);
 });
