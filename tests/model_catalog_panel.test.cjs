@@ -189,6 +189,8 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
     });
     return controls.get(id);
   }
+  assert.match(html, /id="localLlmReset"/);
+  let savedConfig;
   let managed = false;
   let profile = {model_name:"qwen4-35b-a3b-colibri", model_label:"Qwen4 35B A3B · Colibri", port:8096};
   let pollFn = null;
@@ -197,6 +199,7 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
   let busyOnce = false;
   let bearerValue = "scoped";
   const fetch = async (url, options = {}) => {
+    if (url === V1_ROUTES.putLocalLlmConfig) savedConfig = JSON.parse(options.body);
     calls.push([url, options.method, options.headers?.Authorization, options.headers?.["Content-Type"]]);
     if (busyOnce) {
       busyOnce = false;
@@ -241,6 +244,18 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
     assert.deepEqual(calls.at(-2), ["/v1/local-llm/" + action, "POST", "Bearer scoped", undefined]);
     assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
   }
+  const automatic = profile;
+  profile = {config:{extra_args:[], alias:"custom", host:"127.0.0.1", port:8096, dflash2:{enabled:true}}};
+  pollFn();
+  await settle();
+  form.submit({preventDefault() {}});
+  await settle();
+  assert.deepEqual(savedConfig.dflash2, {enabled:true});
+  profile = automatic;
+  await byId("localLlmReset").click();
+  await settle();
+  assert.deepEqual(savedConfig, {});
+  assert.equal(summary.title, automatic.model_name);
   profile = {can_start:false, message:"Incomplete Colibri installation."};
   form.submit({preventDefault() {}});
   await settle();

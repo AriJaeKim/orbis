@@ -85,16 +85,16 @@ impl Profile {
             "colibri_unavailable",
             UNAVAILABLE,
         ))?;
-        self.command_in(&home)
+        self.command_in(&home, std::env::var_os("PATH").as_deref())
     }
 
-    fn command_in(&self, home: &Path) -> Result<Command, ApiError> {
+    fn command_in(&self, home: &Path, path: Option<&std::ffi::OsStr>) -> Result<Command, ApiError> {
         use crate::web_host_routes::{ResolvedCliTarget, resolve_cli_target};
         let unavailable = || ApiError(409, "colibri_unavailable", UNAVAILABLE);
         if self.manager != home.join(MANAGER) {
             return Err(unavailable());
         }
-        let target = resolve_cli_target("python", std::env::var_os("PATH").as_deref());
+        let target = resolve_cli_target("python", path);
         let Some(ResolvedCliTarget::Direct(python)) = target else {
             return Err(ApiError(
                 409,
@@ -163,8 +163,10 @@ mod tests {
         let auto = snapshot(Config::default(), Probe::Closed);
         assert_eq!(auto["model_name"], "qwen4-35b-a3b-colibri");
         assert_eq!(auto["runtime"], "Colibri");
-        assert_eq!(auto["model_label"], "Qwen4 35B A3B · Colibri");
+        assert_eq!(auto["model_label"], "Qwen4 35B A3B Â· Colibri");
         assert_eq!(auto["status"], "stopped");
+        assert_eq!(auto["can_start"], false);
+        assert_eq!(auto["message"], UNAVAILABLE);
         assert_eq!(auto["port"], 8096);
         assert_eq!(auto["resolved_model_path"], json!(linked));
         assert_eq!(
@@ -212,6 +214,24 @@ mod tests {
     }
 
     #[test]
+    fn launch_requires_default_manager_and_python() {
+        let root = temp_root("fw-local-llm-launch");
+        let profile = Profile {
+            manager: root.join(MANAGER),
+            model: root.join("unused"),
+        };
+        assert_eq!(
+            profile.command_in(&root.join("other"), None).unwrap_err().1,
+            "colibri_unavailable"
+        );
+        assert_eq!(
+            profile.command_in(&root, None).unwrap_err().1,
+            "python_unavailable"
+        );
+        assert_eq!(parse_config(b"{}").unwrap(), Config::default());
+    }
+
+    #[test]
     fn foreground_manager_keeps_its_child_in_the_orbis_job() {
         let root = temp_root("fw-local-llm-owner");
         fs::create_dir_all(root.join("tools")).unwrap();
@@ -249,8 +269,9 @@ time.sleep(15)"""
         child = subprocess.Popen(cmd, creationflags=flags)
     return {"status":"started", "pid":child.pid}
 "#).unwrap();
-        assert!(profile.command_in(&root.join("other")).is_err());
-        let mut command = profile.command_in(&root).unwrap();
+        let mut command = profile
+            .command_in(&root, std::env::var_os("PATH").as_deref())
+            .unwrap();
         let mut child = ChildGuard::spawn_in_tree(&mut command).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         while !ready.exists() && Instant::now() < deadline {

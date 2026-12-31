@@ -332,6 +332,7 @@
     const summary = $("localLlmSummary");
     const feedback = $("localLlmFeedback");
     const form = $("localLlmForm");
+    const reset = $("localLlmReset");
     const save = form.querySelector("[type=submit]");
     const fields = form.elements;
     const STATUS_POLL_MS = 2500;
@@ -359,7 +360,7 @@
       toggle.title = external ? "Started outside Orbis. Stop it in the app that started it." : "";
       externalHelp.textContent = toggle.title;
       externalHelp.hidden = !external;
-      save.disabled = busy || !bearer || managed;
+      reset.disabled = save.disabled = busy || !bearer || managed;
       const details = [];
       if (snapshot?.model_name) details.push(snapshot.model_label || snapshot.model_name);
       summary.title = snapshot?.model_name || "";
@@ -443,6 +444,7 @@
     }
 
     toggle.addEventListener("click", () => change(snapshot?.managed_pid != null ? "stop" : "start"));
+    reset.addEventListener("click", () => change("config", {}));
     form.closest("details").addEventListener("toggle", render);
     form.addEventListener("input", () => { dirty = true; });
     form.addEventListener("submit", event => {

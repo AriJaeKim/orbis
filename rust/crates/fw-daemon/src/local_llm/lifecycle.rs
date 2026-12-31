@@ -204,7 +204,16 @@ fn status(
         ),
     };
     let stopped = status == "stopped";
-    let message = if stopped && let Err(ApiError(_, _, reason)) = &selected {
+    let launch = selected
+        .as_ref()
+        .map_err(|error| error.2)
+        .and_then(|profile| {
+            if stopped && let Some(profile) = profile {
+                profile.command().map_err(|error| error.2)?;
+            }
+            Ok(())
+        });
+    let message = if stopped && let Err(reason) = &launch {
         Some(*reason)
     } else {
         message
@@ -232,7 +241,7 @@ fn status(
         "model_name": model_name,
         "runtime": runtime,
         "model_label": (runtime == Some(colibri::RUNTIME)).then_some("Qwen4 35B A3B · Colibri"),
-        "can_start": stopped && selected.is_ok(),
+        "can_start": stopped && launch.is_ok(),
         "binary_configured": binary_configured,
         "model_configured": model_configured,
         "resolved_binary_path": files.binary,
