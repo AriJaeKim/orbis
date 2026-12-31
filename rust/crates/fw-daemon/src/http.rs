@@ -85,6 +85,7 @@ pub use bearer::BearerToken;
 use bearer::ct_eq_32;
 pub(crate) use bodies::*;
 pub use fw_http_proto::*;
+pub use head::parse_head;
 use head::*;
 use hook_timer_routes::*;
 use list_queries::*;

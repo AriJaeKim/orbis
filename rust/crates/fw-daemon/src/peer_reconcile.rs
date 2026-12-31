@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 mod persistence;
+mod preferences;
+mod ranges;
 use fw_core::replica_clock::ReplicaClock;
 pub(crate) use persistence::{database, maintain_store};
 use sha2::{Digest, Sha256};
@@ -75,6 +77,7 @@ fn record(id: u128, c: ReplicaClock, value: u8) -> Record {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Projection(BTreeMap<u128, u8>);
 
 impl Projection {
@@ -132,7 +135,7 @@ impl View {
         };
         replica.clock.replica = u16::from_be_bytes(Sha256::digest(origin)[..2].try_into().unwrap());
         for r in saved.winners {
-            if r[28] > TOMBSTONE
+            if !preferences::valid(key(&r), r[28])
                 || stamp(&r) > replica.clock
                 || replica.records.insert(key(&r), r).is_some()
             {
@@ -142,7 +145,9 @@ impl View {
         if saved
             .local
             .iter()
-            .any(|(k, &v)| v >= TOMBSTONE || !replica.records.contains_key(k))
+            .any(|(k, &v)| {
+                v >= TOMBSTONE || !preferences::valid(*k, v) || !replica.records.contains_key(k)
+            })
         {
             return Err(Error::Storage);
         }
@@ -374,7 +379,7 @@ impl Replica {
             let id = key(r);
             let remote = stamp(r);
             if !(range.start..=range.end()).contains(&id)
-                || r[28] > TOMBSTONE
+                || !preferences::valid(id, r[28])
                 || !seen.insert(id)
                 || remote.millis > now.saturating_add(SKEW)
                 || self.records.get(&id).is_some_and(|old| {
@@ -423,6 +428,9 @@ impl Replica {
     /// Respond to one bounded binary request. Reconstruct and check the
     /// sender's range before accepting any changes to the in-memory view.
     pub fn respond(&mut self, frame: &[u8]) -> Result<Vec<u8>, Error> {
+        if frame.first() == Some(&ranges::PROBE) {
+            return ranges::fingerprints(self, frame);
+        }
         if frame.len() != HEADER + ROOT + CELLS * CELL || frame[0] > 128 {
             return Err(Error::InvalidFrame);
         }
@@ -476,52 +484,6 @@ impl Replica {
             }
         }
         Ok(out)
-    }
-
-    /// One callback per round trip. Retry dense ranges as disjoint halves.
-    /// Absence is not deletion. Conflicts resolve by clock then value.
-    pub fn reconcile(
-        &mut self,
-        mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>, Error>,
-    ) -> Result<(), Error> {
-        let mut pending = vec![Range::default()];
-        let mut budget = 8192;
-        while let Some(range) = pending.pop() {
-            if budget == 0 {
-                return Err(Error::Capacity);
-            }
-            budget -= 1;
-            let reply = exchange(&range.request(self))?;
-            if reply == [0] && range.bits < 128 {
-                // Keep the single-trip fast path for matching roots. On dense
-                // divergence near capacity, partition by the first nibble.
-                // Never evict tombstones to make room for a stale peer.
-                if range.bits == 0 && self.records.len() >= MAX_RECORDS * 7 / 8 {
-                    pending.extend((0u128..16).rev().map(|p| Range { start: p << 124, bits: 4 }));
-                    continue;
-                }
-                let bits = range.bits + 1;
-                pending.push(Range {
-                    start: range.start | (1 << (128 - bits)),
-                    bits,
-                });
-                pending.push(Range {
-                    start: range.start,
-                    bits,
-                });
-                continue;
-            }
-            if reply.first() != Some(&1)
-                || reply.len() < 1 + ROOT
-                || reply.len() > 1 + ROOT + CELLS * SIZE
-                || !(reply.len() - 1 - ROOT).is_multiple_of(SIZE)
-            {
-                return Err(Error::InvalidFrame);
-            }
-            let records = reply[1 + ROOT..].as_chunks::<SIZE>().0;
-            self.receive(range, &[], records, &reply[1..1 + ROOT], true, now())?;
-        }
-        Ok(())
     }
 }
 

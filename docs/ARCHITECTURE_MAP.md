@@ -400,6 +400,12 @@ The second command reads `docs/openapi.v1.json` and writes the web route table a
 clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
 `V1Responses` by operation name. Callers still validate incoming data at runtime.
 
+`POST /v1/peers/reconcile` aliases `POST /v1/peers?scope=reconcile` before preflight.
+Sign the actual request target. Both use the legacy reply signature target and require a
+verified link, explicit service sharing and a shared project. Binary range probes compare
+SHA-256 fingerprints. Per-key winners for signed JUnit receipts and mutation canaries
+stay in the metadata replica and never change local policy.
+
 ## CLI & MCP Surface
 
 | Binary | Under rust/crates | Commands or options |
