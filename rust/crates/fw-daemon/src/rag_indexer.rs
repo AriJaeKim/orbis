@@ -347,8 +347,17 @@ pub(crate) fn auto_sync_interval(config: &Value, env: Option<&str>) -> Option<Du
 }
 
 impl SyncJob {
-    pub(crate) fn bind_background(&self, background: crate::resource_telemetry::Background) {
-        lock(&self.1).background = background;
+    /// Only share admission when a worker will retry blocked project changes.
+    pub(crate) fn prepare_worker(
+        &self,
+        shared_state: bool,
+        background: &crate::resource_telemetry::Background,
+    ) -> bool {
+        if shared_state {
+            return false;
+        }
+        lock(&self.1).background = background.clone();
+        true
     }
 
     /// Sets the live period (`None` = off), reports it from `GET /v1/rag/sync` and wakes the

@@ -277,7 +277,7 @@ where
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));
         }
-        // The worker always runs (idle while off) so `POST /v1/rag/sync/config` can retune it live.
+        // The owner runs a worker (idle while off) so `POST /v1/rag/sync/config` can retune it live.
         if let Some(path) = local_rag_backend
             .as_deref()
             .and_then(crate::live_routes::RagBackend::sync_path)
@@ -447,8 +447,7 @@ where
         })
         .transpose()?;
     let rag_auto_sync_worker = rag_auto_sync_plan
-        .inspect(|(state, _)| state.bind_background(background.clone()))
-        .filter(|_| !options.shared_state)
+        .filter(|(state, _)| state.prepare_worker(options.shared_state, &background))
         .map(|(state, path)| {
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
