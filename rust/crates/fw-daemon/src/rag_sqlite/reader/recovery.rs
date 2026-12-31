@@ -115,6 +115,48 @@ mod tests {
     use storage::tests::TempDir;
 
     #[test]
+    fn wal_schema_corruption_rebuilds_after_shared_memory_probe() {
+        let dir = TempDir::new("rag-wal-page");
+        let path = dir.path().join("symbols.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t(x);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO t VALUES(1);",
+        )
+        .unwrap();
+        let wal = dir.path().join("symbols.sqlite3-wal");
+        let frames = fs::read(&wal).unwrap();
+        assert!(!frames.is_empty());
+        db.close().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes[19], 2);
+        bytes[100] = 0xff;
+        fs::write(&path, &bytes).unwrap();
+        fs::write(&wal, &frames).unwrap();
+
+        rebuild(dir.path(), &path).unwrap();
+        let snapshot = fs::read_dir(dir.path().join("quarantine/symbols.sqlite3"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(snapshot.join("symbols.sqlite3")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(snapshot.join("symbols.sqlite3-wal")).unwrap(),
+            frames
+        );
+        assert!(
+            Connection::open(&path)
+                .unwrap()
+                .table_exists(None, "symbols_fts")
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn damaged_symbol_header_recovers_once_and_supports_normal_index_sync() {
         let dir = TempDir::new("rag-recover");
         let path = dir.path().join("symbols.sqlite3");
@@ -153,6 +195,8 @@ mod tests {
             fs::read(snapshot.join("symbols.sqlite3-shm")).unwrap(),
             b"old shm"
         );
+        // Operators may purge private snapshots before reconciliation runs.
+        fs::remove_dir_all(dir.path().join("quarantine")).unwrap();
         let source = crate::rag_indexer::Fixture::new();
         fs::write(source.0.join("example.rs"), "pub fn restored_symbol() {}").unwrap();
         fs::write(

@@ -51,7 +51,9 @@ fn run(
     let reconcile = path.ends_with("symbols.sqlite3")
         && storage::regular_exists_no_follow(&marker).map_err(|_| "unsafe_reconcile_marker")?;
     let _recovery = if reconcile {
-        let lock = path.with_file_name("quarantine").join(".recovery.lock");
+        let quarantine = path.with_file_name("quarantine");
+        storage::private_dir(&quarantine, true).map_err(|_| "recovery_lock_failed")?;
+        let lock = quarantine.join(".recovery.lock");
         Some(storage::lock(&lock).map_err(|_| "recovery_lock_failed")?.ok_or("recovery_busy")?)
     } else {
         None

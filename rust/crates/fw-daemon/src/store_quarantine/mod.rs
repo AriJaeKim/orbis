@@ -174,7 +174,7 @@ impl<'a> Recovery<'a> {
         }
         // Refuse unsafe links before creating any directories, then recheck
         // the same file identities once competing recoveries are excluded.
-        let files = checked_files(parent, name)?;
+        let mut files = checked_files(parent, name)?;
         storage::private_dir(&quarantine, true)?;
         let lock = storage::lock(&quarantine.join(".recovery.lock"))?
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
@@ -190,13 +190,30 @@ impl<'a> Recovery<'a> {
             } else {
                 corruption(path)
             };
-            if detected != reason {
+            // SQLite may initialize or rewrite the WAL index even on a read-only
+            // probe. Pin the database and WAL throughout, then freeze all three.
+            let probed = checked_files(parent, name)?;
+            let shm = parent.join(format!("{name}-shm"));
+            if detected != reason
+                || files
+                    .iter()
+                    .filter(|f| f.path != shm)
+                    .ne(probed.iter().filter(|f| f.path != shm))
+                || files
+                    .iter()
+                    .any(|f| f.path == shm && !probed.iter().any(|g| g.path == shm && g.id == f.id))
+            {
                 return Err(QuarantineRefused::NotCorrupt);
             }
+            files = probed;
         } else if !files.is_empty() || !has_snapshot(path)? {
             return Err(QuarantineRefused::NotCorrupt);
         }
         storage::private_dir(&store, true)?;
+        // No current replacement exists yet. A later sweep would race our own build.
+        if let Err(err) = sweep_staging(&store, ".fresh-", "fresh.sqlite3") {
+            eprintln!("event=quarantine_sweep_failed error={err}");
+        }
         Ok(Self {
             _lock: lock,
             store,
@@ -245,7 +262,7 @@ pub(crate) fn has_snapshot(path: &Path) -> io::Result<bool> {
     if storage::regular_exists_no_follow(&path.with_file_name(RECONCILE))? {
         for item in fs::read_dir(store)? {
             let item = item?;
-            if is_pending(&item)
+            if is_stage(&item, ".pending-")
                 && item.file_type()?.is_dir()
                 && storage::verify_dir_no_reparse(&item.path()).is_ok()
                 && storage::regular_exists_no_follow(&item.path().join("symbols.sqlite3"))?
@@ -398,7 +415,7 @@ fn publish_snapshot(
             eprintln!("event=quarantine_eviction_failed error={err}");
         }
     }
-    if let Err(err) = sweep_pending(store, name) {
+    if let Err(err) = sweep_staging(store, ".pending-", name) {
         eprintln!("event=quarantine_sweep_failed error={err}");
     }
     Ok(snapshot)
@@ -414,24 +431,38 @@ fn remove_snapshot(dir: &Path, name: &str) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
-fn is_pending(item: &fs::DirEntry) -> bool {
+fn is_stage(item: &fs::DirEntry, prefix: &str) -> bool {
     item.file_name()
         .to_str()
-        .and_then(|k| k.strip_prefix(".pending-"))
+        .and_then(|k| k.strip_prefix(prefix))
         .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn sweep_pending(store: &Path, name: &str) -> io::Result<()> {
+fn sweep_staging(store: &Path, prefix: &str, name: &str) -> io::Result<()> {
     // The per-store recovery lock excludes any live publisher.
     for item in fs::read_dir(store)? {
         let item = item?;
-        if is_pending(&item)
-            && let Err(err) = remove_snapshot(&item.path(), name)
+        if is_stage(&item, prefix)
+            && let Err(err) = remove_stage(&item.path(), prefix, name)
         {
-            eprintln!("event=quarantine_pending_cleanup_failed error={err}");
+            eprintln!("event=quarantine_staging_cleanup_failed error={err}");
         }
     }
     Ok(())
+}
+
+fn remove_stage(dir: &Path, prefix: &str, name: &str) -> io::Result<()> {
+    storage::verify_dir_no_reparse(dir)?;
+    if prefix == ".fresh-" {
+        storage::remove_if_present(&dir.join("fresh.sqlite3-journal"))?;
+    } else if !storage::regular_exists_no_follow(&dir.join(name))?
+        && storage::regular_exists_no_follow(&dir.join(format!("{name}-wal")))?
+    {
+        // A crash before the main rename can strand the only WAL here.
+        // A later successful publication does not make those frames redundant.
+        return Ok(());
+    }
+    remove_snapshot(dir, name)
 }
 
 fn snapshots(store: &Path, name: &str) -> io::Result<Vec<(u128, PathBuf)>> {

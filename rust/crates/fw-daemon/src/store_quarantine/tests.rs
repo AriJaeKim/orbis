@@ -281,10 +281,33 @@ fn sweep_removes_stale_staging_files_but_preserves_unknown_contents() {
     let stale = store.join(format!(".pending-{}", storage::nonce().unwrap()));
     fs::create_dir_all(&stale).unwrap();
     damage(&stale, NAME);
+    let fresh = store.join(format!(".fresh-{}", storage::nonce().unwrap()));
+    fs::create_dir(&fresh).unwrap();
+    damage(&fresh, "fresh.sqlite3");
+    fs::write(fresh.join("fresh.sqlite3-journal"), b"journal").unwrap();
     let other = store.join(format!(".pending-{}", storage::nonce().unwrap()));
     fs::create_dir(&other).unwrap();
     fs::write(other.join("keep"), b"unknown").unwrap();
     quarantine_corrupt_store(dir.path(), &damage(dir.path(), NAME), RAG, BAD).unwrap();
     assert!(!stale.exists());
+    assert!(!fresh.exists());
     assert_eq!(fs::read(other.join("keep")).unwrap(), b"unknown");
+}
+
+#[test]
+fn interrupted_sidecar_move_survives_later_publication() {
+    let dir = TempDir::new("stranded-wal");
+    let path = damage(dir.path(), NAME);
+    let stage = dir
+        .path()
+        .join("quarantine")
+        .join(NAME)
+        .join(format!(".pending-{}", storage::nonce().unwrap()));
+    fs::create_dir_all(&stage).unwrap();
+    for file in ["symbols.sqlite3-wal", "symbols.sqlite3-shm"] {
+        fs::rename(dir.path().join(file), stage.join(file)).unwrap();
+    }
+    quarantine_corrupt_store(dir.path(), &path, RAG, BAD).unwrap();
+    assert_eq!(fs::read(stage.join("symbols.sqlite3-wal")).unwrap(), b"wal");
+    assert_eq!(fs::read(stage.join("symbols.sqlite3-shm")).unwrap(), b"shm");
 }
