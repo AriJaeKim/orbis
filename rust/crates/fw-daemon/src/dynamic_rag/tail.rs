@@ -118,7 +118,10 @@ pub(super) fn format_hits_for_tail(
         // Keep both the directory prefix and any trailing line range visible.
         if metadata_only && loc.len() > MAX_POINTER_BYTES {
             let half = (MAX_POINTER_BYTES - '…'.len_utf8()) / 2;
-            let start = loc.ceil_char_boundary(loc.len() - half);
+            let mut start = loc.len() - half;
+            while !loc.is_char_boundary(start) {
+                start += 1;
+            }
             loc = format!("{}…{}", truncate_utf8_bytes(&loc, half), &loc[start..]);
         }
         let kind = sanitize_single_line(&hit.kind);
