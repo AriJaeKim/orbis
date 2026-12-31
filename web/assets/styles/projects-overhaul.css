@@ -42,7 +42,7 @@
 }
 .fw-proj-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
   gap: 12px;
 }
 .fw-proj-card {
@@ -54,16 +54,20 @@
   border: 1px solid var(--line);
   background: var(--bg-card);
   cursor: pointer;
-  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  transition: transform 150ms ease, border-color 150ms ease;
 }
 :root[data-design-theme="glass"] .fw-proj-card,
 :root[data-design-theme="glass"] .fw-proj-detail-card,
 :root[data-design-theme="glass"] .fw-ov-pin-card {
-  background: linear-gradient(155deg, rgba(255,255,255,0.085) 0%, rgba(255,255,255,0.03) 100%);
-  border-color: rgba(255,255,255,0.14);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
-  box-shadow: 0 10px 28px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.12);
+  background: linear-gradient(
+    155deg,
+    color-mix(in srgb, var(--bg-card) 82%, var(--accent) 7%) 0%,
+    color-mix(in srgb, var(--bg-card) 66%, transparent) 100%
+  );
+  border-color: var(--line-strong);
+  backdrop-filter: var(--fw-glass-blur, blur(18px) saturate(145%));
+  -webkit-backdrop-filter: var(--fw-glass-blur, blur(18px) saturate(145%));
+  box-shadow: var(--fw-glass-shadow, 0 10px 28px rgba(0, 0, 0, 0.22)), var(--fw-glass-edge, inset 0 1px 0 rgba(255, 255, 255, 0.12));
 }
 .fw-proj-card:hover,
 .fw-ov-pin-card:hover {
@@ -87,16 +91,16 @@
   cursor: pointer;
   border-radius: 999px;
   font: 800 12px var(--mono);
-  background: rgba(96, 165, 250, 0.18);
+  background: var(--accent-soft, rgba(96, 165, 250, 0.18));
   color: var(--accent);
-  border: 1px solid rgba(96, 165, 250, 0.35);
+  border: 1px solid var(--accent-line, rgba(96, 165, 250, 0.35));
 }
 .fw-proj-prio:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .fw-proj-prio option { background: Canvas; color: CanvasText; }
-.fw-proj-prio.is-urgent { background: var(--accent); color: var(--bg); }
+.fw-proj-prio.is-urgent { background: var(--accent); color: var(--accent-ink, var(--bg)); }
 .fw-proj-prio.is-low { color: var(--ink-3); background: transparent; border-color: currentColor; }
 .fw-proj-prio.is-high {
-  background: rgba(245, 158, 11, 0.2);
+  background: var(--amber-soft, rgba(245, 158, 11, 0.2));
   color: var(--amber, #f59e0b);
   border-color: rgba(245, 158, 11, 0.45);
 }
@@ -182,7 +186,7 @@
 }
 .fw-proj-detail-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 12px;
 }
 .fw-proj-detail-card {
@@ -350,7 +354,7 @@
 }
 .fw-ov-pins-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
   gap: 10px;
   margin-top: 8px;
 }

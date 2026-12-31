@@ -1,0 +1,15 @@
+/* Match the important menu layer so the mobile rule also wins in ultra-clear mode. */
+@layer menu-surfaces {
+  @media (max-width: 820px), (pointer: coarse) {
+    :root body #orchToolsMenu.orch-t3-quick-bar,
+    :root body #composerToolsMenu.fw-ov-tools-menu {
+      --sheet-paper: var(--menu-paper, #20232b);
+      --sheet-blur: blur(32px);
+      background: var(--sheet-paper) !important;
+      background: color-mix(in srgb, var(--sheet-paper) 99%, transparent) !important;
+      -webkit-backdrop-filter: var(--sheet-blur) !important;
+      backdrop-filter: var(--sheet-blur) !important;
+      opacity: 1 !important;
+    }
+  }
+}

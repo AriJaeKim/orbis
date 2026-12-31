@@ -2,7 +2,8 @@
 // layered SVG with keyboard-focusable nodes and an inspector listing the selected node's metrics, links and
 // backlinks. Pure React + SVG; the graph and layout rules live in fleetGraph.ts.
 
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { lazyPanel } from "./lazyPanels";
+import { Suspense, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { LoadState } from "./App";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import type { DataSource } from "./daemonApi";
@@ -10,6 +11,7 @@ import {
   HEADER_H, KIND_LABEL, NODE_H, NODE_W, PAD, STATUS_LABEL, buildFleetGraph, edgePath, findNode, layoutGraph,
   nodeKeyTarget, nodeNeighbors, type FleetGraph, type GraphLayout, type GraphNode,
 } from "./fleetGraph";
+import { useReducedMapMotion } from "./components/orbit/mapMotion";
 import type { DashboardSnapshot } from "./types";
 
 /// Characters of a node label drawn on the canvas before it is cut with an ellipsis (the full label stays in
@@ -37,7 +39,33 @@ export interface FleetGraphPanelProps {
   initialSelected?: string | null;
 }
 
-export function FleetGraphPanel({ snap, source, initialSelected = null }: FleetGraphPanelProps) {
+const { Panel: LiveOrbitMap } = lazyPanel(() => import("./components/orbit/LiveOrbitMap"));
+
+export function FleetGraphPanel(props: FleetGraphPanelProps) {
+  const [requested, setRequested] = useState("topology");
+  const reduced = useReducedMapMotion();
+  const mode = reduced && requested === "3d" ? "2d" : requested;
+  return (
+    <>
+      <label className="fw-map-mode">
+        Map
+        <select value={mode} onChange={(event) => setRequested(event.target.value)}>
+          <option value="topology">Topology</option>
+          <option value="2d">Orbit 2D</option>
+          <option value="3d" disabled={reduced}>Orbit 3D</option>
+        </select>
+        {reduced && <span className="muted">Reduced motion uses 2D for Orbit.</span>}
+      </label>
+      {mode === "topology" ? <Topology {...props} /> : (
+        <Suspense fallback={<p className="muted" role="status">Loading Map…</p>}>
+          <LiveOrbitMap perspective={mode === "3d"} />
+        </Suspense>
+      )}
+    </>
+  );
+}
+
+function Topology({ snap, source, initialSelected = null }: FleetGraphPanelProps) {
   const [selected, setSelected] = useState<string | null>(initialSelected);
   const nodeRefs = useRef(new Map<string, SVGGElement>());
   const graph = useMemo(() => buildFleetGraph(snap?.data ?? null, source), [snap, source]);

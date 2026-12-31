@@ -24,11 +24,11 @@ Standalone Tauri v2 desktop shell (Rust + React + TypeScript) for Orbis.
 | `get_dashboard_snapshot` | `fleet-watch status --json --skill-dir <dir>` | Schema `1`, 15 s timeout, 1 MiB stdout cap |
 | `get_provider_config` | `config.json` (`meters`, `burn_mode` only) + env key presence | 1 MiB file cap; values never read |
 | `get_providers_pacing` | `config.json` `providers` (schema v1, strict loader: duplicate keys refused) + env key presence | 1 MiB file cap; validated natively in Rust; invalid registry returns `ok: false` with no providers; key values never read |
-| `set_provider_pacing_mode` | `{ providerId, mode }` with `mode` = `normal` / `catch_up` / `burn` / `hold` | Session-only override in window memory; `config.json` is never written; unknown or blocked id → `unknown_provider` |
+| `set_provider_pacing_mode` | `{ providerId, mode }` with `mode` = `auto` / `normal` / `catch_up` / `slow` / `burn` / `hold` | Persisted through the daemon; unknown or blocked id → `unknown_provider` |
 | `get_license_status` | `fleet-watch license --license-file <dir>/license.json --json` when enforcement is enabled | 10 s timeout, 64 KiB stdout cap |
 | `export_diagnostics_bundle` | `fleet-watch diagnostics --skill-dir <dir> --export <dest> --json` | 60 s timeout, 256 KiB stdout cap; saves to `~/Downloads` (or home) and returns only file name and folder label |
 
-> **Note (`fw-daemon` HTTP route vs Tauri command):** The desktop Tauri command `set_provider_pacing_mode` above only holds a session override in window memory. Headless/daemon clients that persist overrides use `fw-daemon` `POST /v1/providers/pacing-mode`, which locks `config.json.lock`, validates `provider_id` against `config.json` `providers` (`400 unknown_provider` when unknown or invalid), fails closed when `config.json` is missing (`503 config_unavailable`), and updates `provider_pacing_modes` atomically.
+> **Note (`fw-daemon` HTTP route vs Tauri command):** The desktop Tauri command `set_provider_pacing_mode` and headless clients persist overrides using `fw-daemon` `POST /v1/providers/pacing-mode`, which locks `config.json.lock`, validates `provider_id` against `config.json` `providers` (`400 unknown_provider` when unknown or invalid), fails closed when `config.json` is missing (`503 config_unavailable`), and updates `provider_pacing_modes` atomically.
 
 ### Environment Overrides
 

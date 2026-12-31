@@ -214,13 +214,17 @@ def process_options(g, name, opts, cwd, *, inherits_env, fork):
 
 
 def processes(g, name, ts):
+    inherited_environment(g, ts)
+    imports = {i for i, t in enumerate(ts) if literal([t]) in CHILD_PROCESS}
+    if imports:
+        g.visit(child_processes, name, ts, imports)
+
+
+def child_processes(g, name, ts, imports):
     from .reachability_shell import scan
     from .reachability_js import static_path
 
-    inherited_environment(g, ts)
-    imports = {i for i, t in enumerate(ts) if literal([t]) in CHILD_PROCESS}
-    if not imports:
-        return
+    imports = imports.copy()  # bindings consumes recognized imports on each traversal
     sites = writes(ts)
     methods, receivers, executables, bound = bindings(g, ts, imports, sites)
     declared = {ts[i+1] for i, word in enumerate(ts) if isinstance(word, FunctionDeclaration)

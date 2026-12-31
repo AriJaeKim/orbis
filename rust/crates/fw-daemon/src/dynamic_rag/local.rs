@@ -1,39 +1,40 @@
 use super::{
-    MAX_QUERY_TERMS, MAX_THREAD_RAG_DELEGATES, MIN_TERM_LEN, RAG_STAGE_WORKER_THREAD_NAME,
-    RagEngineKind, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
-    RagVectorProvider, VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch,
-    elapsed_ms,
-    retrieval::{fuse, rank_hits},
+    MAX_THREAD_RAG_DELEGATES, RAG_STAGE_WORKER_THREAD_NAME, RagEngineKind, RagHitItem,
+    RagRetrievalOutcome, RagRetriever, RagStageTimings, RagVectorProvider,
+    VECTOR_STAGE_TIMEOUT_MS, VectorFallbackReason, VectorMode, VectorSearch, elapsed_ms,
+    intent::fuse_for_query,
+    retrieval::rank_hits,
+    tokenize::extract_query_terms,
 };
 use crate::{
     live_routes::RagBackend,
-    thread_rag::{MIN_SUBSTANTIVE_TERM_CHARS, ThreadRagQuery, is_rag_stopword, search_records},
-    threads::ThreadStore,
+    thread_rag::{ThreadRagQuery, search_records},
+    threads::{StoreError, ThreadStore},
 };
 use std::{
-    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicUsize, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-const SCORE_FALLBACK_PROBE: f64 = 1.0;
+mod thread_search;
+use super::cancel::{Cancel, cancelled};
 
-const STOP_WORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what", "when", "where",
-    "which", "have", "does", "should", "could", "would", "please", "help", "can", "you", "are",
-    "was", "were", "will", "just", "only", "also", "then", "than", "your", "our", "their",
-];
+const SCORE_FALLBACK_PROBE: f64 = 1.0;
 
 /// Production pure-Rust local retriever combining [`ThreadStore`] conversation RAG
 /// and an optional read-only [`RagBackend`] (`symbols.sqlite3` / `docs.sqlite3`).
 #[derive(Clone)]
 pub struct CompositeLocalRagRetriever {
     thread_state_dir: Option<PathBuf>,
+    store: Arc<std::sync::OnceLock<ThreadStore>>,
+    snippets: Arc<thread_search::Snippets>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
+    thread_workers: Arc<AtomicUsize>,
+    vector_workers: Arc<AtomicUsize>,
     #[cfg(test)]
     vector_stage_timeout: Duration,
     federated: Option<Arc<dyn RagRetriever>>,
@@ -56,8 +57,12 @@ impl CompositeLocalRagRetriever {
     pub fn new() -> Self {
         Self {
             thread_state_dir: None,
+            store: Default::default(),
+            snippets: Default::default(),
             rag_backend: None,
             vectors: None,
+            thread_workers: Default::default(),
+            vector_workers: Default::default(),
             #[cfg(test)]
             vector_stage_timeout: Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS),
             federated: None,
@@ -68,6 +73,8 @@ impl CompositeLocalRagRetriever {
     #[must_use]
     pub fn with_thread_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.thread_state_dir = Some(dir.into());
+        self.snippets = Default::default();
+        self.store = Default::default();
         self
     }
 
@@ -106,21 +113,56 @@ impl CompositeLocalRagRetriever {
         project: Option<&str>,
         max_hits: usize,
         metadata_only: bool,
-    ) -> Option<Vec<RagHitItem>> {
-        let dir = self.thread_state_dir.as_deref()?;
-        let store = ThreadStore::open(dir).ok()?;
-        let threads = store.list_threads().ok()?;
-        let delegates = store
-            .list_delegates()
-            .map(|mut items| {
-                items.truncate(MAX_THREAD_RAG_DELEGATES);
-                items
-            })
-            .unwrap_or_default();
-        if threads.is_empty() && delegates.is_empty() {
-            return None;
+    ) -> Result<Option<Vec<RagHitItem>>, StoreError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(dir) = self.thread_state_dir.as_deref() else {
+            return Ok(None);
+        };
+        let store = if let Some(store) = self.store.get() {
+            store
+        } else {
+            let opened = ThreadStore::open(dir)?;
+            opened.enable_search_cache();
+            self.store.get_or_init(|| opened)
+        };
+        let scope = project.map(str::trim).filter(|p| !p.is_empty());
+        // Filter thread scope from lightweight metadata before loading any `.jsonl` message logs.
+        let mut key = blake3::Hasher::new();
+        serde_json::to_writer(&mut key, &(query, project, max_hits, metadata_only))
+            .map_err(std::io::Error::other)?;
+        let metadata = store.list_metadata()?;
+        let mut threads = Vec::new();
+        for meta in metadata {
+            if cancelled() {
+                return Ok(None);
+            }
+            if meta.project_id.as_deref() != scope {
+                continue;
+            }
+            match store.search_record(&meta.id, &mut key) {
+                Ok(thread) if thread.project_id.as_deref() == scope => threads.push(thread),
+                Ok(_) | Err(StoreError::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        // An empty project is available (the unfiltered store always includes Main Console).
+        let delegates = if threads.is_empty() {
+            Vec::new()
+        } else {
+            store.latest_delegates(MAX_THREAD_RAG_DELEGATES)?
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        serde_json::to_writer(&mut key, &delegates).map_err(std::io::Error::other)?;
+        let key = key.finalize();
+        if let Some(hits) = self.snippets.get(key) {
+            return Ok(Some(hits));
         }
         let req = ThreadRagQuery {
+            source: None,
             query: query.to_owned(),
             project_id: project.map(str::to_owned),
             thread_id: None,
@@ -128,8 +170,10 @@ impl CompositeLocalRagRetriever {
             limit: Some(max_hits.max(1)),
             include_delegates: Some(true),
         };
-        let res = search_records(&threads, &delegates, &req).ok()?;
-        let hits = res
+        let Ok(res) = search_records(&threads, &delegates, &req) else {
+            return Ok(None);
+        };
+        let hits: Vec<_> = res
             .hits
             .into_iter()
             .map(|h| {
@@ -147,7 +191,8 @@ impl CompositeLocalRagRetriever {
                 }
             })
             .collect();
-        Some(hits)
+        self.snippets.insert(key, &hits);
+        Ok(Some(hits))
     }
 
     fn query_tree(
@@ -180,6 +225,14 @@ impl CompositeLocalRagRetriever {
                 })
                 .collect(),
         )
+    }
+
+    // A successful probe can be empty even when the project is indexed.
+    fn index_present(&self, project: Option<&str>, engine: RagEngineKind) -> bool {
+        let Some(db) = self.index_path() else {
+            return project.is_none();
+        };
+        crate::rag_sqlite::project_scope::has_rows(db, project, engine)
     }
 
     fn query_index_probe(
@@ -260,31 +313,50 @@ impl RagRetriever for CompositeLocalRagRetriever {
     ) -> (RagRetrievalOutcome, RagStageTimings) {
         let mut times = RagStageTimings::default();
         let started = Instant::now();
-        let outcome = match engine {
-            RagEngineKind::TreeIndex => {
+        let outcome = match (engine, self.federated.as_deref()) {
+            (RagEngineKind::TreeIndex, _) => {
                 let hits = self.query_tree(query, project, max_hits, metadata_only);
                 times.lexical_ms = Some(elapsed_ms(started));
-                times.retrieval.indexed_present = hits.as_ref().is_some_and(|h| !h.is_empty());
+                times.retrieval.indexed_present = hits.as_ref().is_some_and(|rows| {
+                    !rows.is_empty() || self.index_present(project, engine)
+                });
                 hits.map_or(RagRetrievalOutcome::Unavailable, RagRetrievalOutcome::Hits)
             }
-            RagEngineKind::None => RagRetrievalOutcome::Hits(Vec::new()),
-            RagEngineKind::SymbolAst => {
+            (RagEngineKind::None, _) => RagRetrievalOutcome::Hits(Vec::new()),
+            (RagEngineKind::SymbolAst, _) => {
                 match self.query_index_probe(query, max_hits, true, project) {
-                    Some(hits) => RagRetrievalOutcome::Hits(hits),
+                    Some(hits) => {
+                        times.retrieval.indexed_present = !hits.is_empty() || self.index_present(project, engine);
+                        RagRetrievalOutcome::Hits(hits)
+                    }
                     None => RagRetrievalOutcome::Unavailable,
                 }
             }
-            RagEngineKind::DocThread => {
+            (RagEngineKind::DocThread, _) => {
                 match self.query_threads(query, project, max_hits, metadata_only) {
-                    Some(hits) => RagRetrievalOutcome::Hits(hits),
-                    None => RagRetrievalOutcome::Unavailable,
+                    Ok(Some(hits)) => RagRetrievalOutcome::Hits(hits),
+                    Ok(None) | Err(_) => RagRetrievalOutcome::Unavailable,
                 }
             }
-            RagEngineKind::Hybrid => {
+            (RagEngineKind::Federated, Some(peer)) => {
+                peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
+            }
+            (RagEngineKind::Hybrid | RagEngineKind::Federated, _) => 'hybrid: {
+                // A configured peer may have no transport. Never expose local contents
+                // to a caller expecting a federated result in that case.
+                let fallback = engine == RagEngineKind::Federated;
+                let metadata_only = metadata_only || fallback;
+                // Scan conversations in parallel and keep healthy sources if that scan fails.
+                let pending = self.start_thread_search(query, project, max_hits, metadata_only);
                 let probe = self.query_index_probe(query, max_hits, false, project);
-                let threads = self.query_threads(query, project, max_hits, metadata_only);
                 let tree = self.query_tree(query, project, max_hits, metadata_only);
-                let available = probe.is_some() || threads.is_some() || tree.is_some();
+                let budget = (timeout * 3 / 4).saturating_sub(started.elapsed());
+                let threads = pending.finish(budget).unwrap_or_else(|()| {
+                    times.threads_degraded = true;
+                    None
+                });
+                let lexical_available = tree.is_some() || probe.is_some();
+                let mut available = lexical_available || threads.is_some();
                 let mut hits = tree.unwrap_or_default();
                 for hit in probe.unwrap_or_default() {
                     if !hits.iter().any(|h| {
@@ -295,7 +367,8 @@ impl RagRetriever for CompositeLocalRagRetriever {
                         hits.push(hit);
                     }
                 }
-                times.retrieval.indexed_present = !hits.is_empty();
+                times.retrieval.indexed_present = !hits.is_empty()
+                    || (lexical_available && self.index_present(project, RagEngineKind::Hybrid));
                 hits.extend(threads.unwrap_or_default());
                 rank_hits(&mut hits);
                 if self.rag_backend.is_some() || self.thread_state_dir.is_some() {
@@ -307,10 +380,17 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     let cap = Duration::from_millis(VECTOR_STAGE_TIMEOUT_MS);
                     #[cfg(test)]
                     let cap = self.vector_stage_timeout;
-                    let budget = cap.min(timeout.saturating_sub(started.elapsed()));
+                    let budget = cap.min((timeout * 9 / 10).saturating_sub(started.elapsed()));
                     let top_k = max_hits.max(1);
-                    let result =
-                        run_vector_stage(provider, query, project, metadata_only, top_k, budget);
+                    let result = run_vector_stage(
+                        &self.vector_workers,
+                        provider,
+                        query,
+                        project,
+                        metadata_only,
+                        top_k,
+                        budget,
+                    );
                     if let VectorSearch::Verified { hits, stale } = &result {
                         times.retrieval.stale_excluded_count = *stale;
                         if *stale > 0 || !hits.is_empty() {
@@ -321,12 +401,13 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     match result {
                         VectorSearch::Hits(vectors)
                         | VectorSearch::Verified { hits: vectors, .. } => {
+                            available = true;
                             times.vector_ms = Some(elapsed_ms(vector_start));
                             times.vector_mode = Some(VectorMode::HybridRrf);
                             if !vectors.is_empty() {
                                 times.retrieval.indexed_present = true;
                                 let fusion_start = Instant::now();
-                                hits = fuse(hits, vectors);
+                                hits = fuse_for_query(query, hits, vectors);
                                 times.fusion_ms = Some(elapsed_ms(fusion_start));
                             }
                         }
@@ -341,17 +422,17 @@ impl RagRetriever for CompositeLocalRagRetriever {
                     times.total_ms = Some(elapsed_ms(started));
                 }
                 if !available && hits.is_empty() && !times.retrieval.indexed_present {
-                    return (RagRetrievalOutcome::Unavailable, times);
+                    break 'hybrid RagRetrievalOutcome::Unavailable;
                 }
+                super::tail::dedup_hits(&mut hits, metadata_only);
                 hits.truncate(max_hits.max(1));
+                if fallback {
+                    for hit in &mut hits {
+                        hit.snippet.clear();
+                    }
+                }
                 RagRetrievalOutcome::Hits(hits)
             }
-            RagEngineKind::Federated => match self.federated.as_deref() {
-                Some(peer) => {
-                    peer.retrieve(engine, query, project, max_hits, metadata_only, timeout)
-                }
-                None => RagRetrievalOutcome::Unavailable,
-            },
         };
         if (engine == RagEngineKind::SymbolAst && self.rag_backend.is_some())
             || (engine == RagEngineKind::DocThread && self.thread_state_dir.is_some())
@@ -363,8 +444,32 @@ impl RagRetriever for CompositeLocalRagRetriever {
     }
 }
 
+// An uncooperative third-party provider may outlive its receiver. Charge
+// admission until the actual worker exits, including panic and spawn failure.
+const MAX_WORKERS_PER_STAGE: usize = 8;
+pub(super) struct WorkerSlot(Arc<AtomicUsize>);
+
+impl WorkerSlot {
+    pub(super) fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, VectorFallbackReason> {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
+        active
+            .fetch_update(Relaxed, Relaxed, |n| {
+                (n < MAX_WORKERS_PER_STAGE).then_some(n + 1)
+            })
+            .map(|_| Self(Arc::clone(active)))
+            .map_err(|_| VectorFallbackReason::WorkerSaturated)
+    }
+}
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Run one vector search on a worker so a slow embedder or shard scan cannot stall the turn.
 fn run_vector_stage(
+    active: &Arc<AtomicUsize>,
     provider: &Arc<dyn RagVectorProvider>,
     query: &str,
     project: Option<&str>,
@@ -372,23 +477,39 @@ fn run_vector_stage(
     top_k: usize,
     budget: Duration,
 ) -> VectorSearch {
-    if budget.is_zero() {
+    if budget.is_zero() || cancelled() {
         return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
     }
+    let deadline = Instant::now() + budget;
+    let slot = match WorkerSlot::acquire(active) {
+        Ok(slot) => slot,
+        Err(reason) => return VectorSearch::Fallback(reason),
+    };
     let (tx, rx) = mpsc::channel();
     let provider = Arc::clone(provider);
     let (query, project) = (query.to_owned(), project.map(str::to_owned));
+    let cancel = Cancel::default();
+    let install = cancel.worker();
     let spawned = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let _ = tx.send(provider.search(&query, project.as_deref(), metadata_only, top_k));
+            let _slot = slot;
+            install();
+            if cancelled() {
+                return;
+            }
+            let result =
+                provider.search_until(&query, project.as_deref(), metadata_only, top_k, deadline);
+            let _ = tx.send(result);
         });
     if spawned.is_err() {
         return VectorSearch::Fallback(VectorFallbackReason::ProviderFailed);
     }
-    match rx.recv_timeout(budget) {
-        Ok(result) => result,
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) => VectorSearch::Fallback(VectorFallbackReason::StageTimeout),
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.signal();
             VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -397,50 +518,230 @@ fn run_vector_stage(
     }
 }
 
-/// Extract bounded, normalized lowercase search terms from a prompt for index probing.
-#[must_use]
-pub fn extract_query_terms(prompt: &str) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut terms = Vec::new();
-    let mut current = String::new();
-    let push_term = |raw: &str, seen: &mut BTreeSet<String>, terms: &mut Vec<String>| {
-        let trimmed = raw.trim_matches(|c| c == '_' || c == '-' || c == '.');
-        let min_chars = MIN_TERM_LEN.max(MIN_SUBSTANTIVE_TERM_CHARS);
-        if trimmed.chars().count() < min_chars
-            || STOP_WORDS.contains(&trimmed)
-            || is_rag_stopword(trimmed)
-        {
-            return;
-        }
-        if (trimmed.contains('-') || trimmed.contains('_'))
-            && !trimmed.split(['-', '_', '.']).any(|part| {
-                part.chars().count() >= min_chars
-                    && !STOP_WORDS.contains(&part)
-                    && !is_rag_stopword(part)
-            })
-        {
-            return;
-        }
-        if terms.len() < MAX_QUERY_TERMS && seen.insert(trimmed.to_owned()) {
-            terms.push(trimmed.to_owned());
-        }
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for ch in prompt.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
-        } else if !current.is_empty() {
-            push_term(&current, &mut seen, &mut terms);
-            current.clear();
-            if terms.len() >= MAX_QUERY_TERMS {
-                break;
-            }
+    #[test]
+    fn eight_busy_workers_report_saturation_without_charging_a_ninth_slot() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let retriever = CompositeLocalRagRetriever::new();
+        let active = &retriever.vector_workers;
+        let mut workers: Vec<_> = (0..8)
+            .map(|_| WorkerSlot::acquire(active).unwrap())
+            .collect();
+        assert!(matches!(
+            WorkerSlot::acquire(&retriever.clone().vector_workers),
+            Err(VectorFallbackReason::WorkerSaturated)
+        ));
+        assert_eq!(active.load(Relaxed), 8);
+        let other = CompositeLocalRagRetriever::new();
+        assert!(WorkerSlot::acquire(&other.vector_workers).is_ok());
+        workers.pop();
+        assert!(WorkerSlot::acquire(active).is_ok());
+        drop(workers);
+        assert_eq!(active.load(Relaxed), 0);
+    }
+
+    fn probe_retriever(dir: &Path) -> CompositeLocalRagRetriever {
+        let db = dir.join("symbols.sqlite3");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE symbols(id INTEGER PRIMARY KEY, path TEXT, name TEXT);
+                 CREATE INDEX names ON symbols(name);
+                 INSERT INTO symbols VALUES(1, 'probe.rs', 'turboprobe');",
+            )
+            .unwrap();
+        CompositeLocalRagRetriever::new()
+            .with_rag_backend(Arc::new(crate::live_routes::LocalRagBackend::new(db)))
+    }
+
+    #[test]
+    fn wearable_without_peer_returns_local_metadata_only() {
+        use crate::dynamic_rag::{DeviceTier, DynamicRagStage, RagPolicyConfig, RagRouteInput};
+        let dir = crate::storage::tests::TempDir::new("rag-peer-fallback");
+        let retriever = probe_retriever(dir.path());
+        let config = RagPolicyConfig {
+            rag_auto_inject: true,
+            device_tier: DeviceTier::ThinWearable,
+            federated_peer_available: true,
+            ..Default::default()
+        };
+        let stage = DynamicRagStage::with_static_policy(config, Some(Arc::new(retriever)));
+        let prompt = "Explain the architecture of the turboprobe module";
+        let result = stage.execute(&RagRouteInput::for_prompt(prompt), prompt);
+        assert_eq!(result.decision.engine, RagEngineKind::Federated);
+        assert_eq!(result.trace.rag_status, "ok");
+        assert!(result.prompt.contains("probe.rs"));
+        assert!(!result.prompt.contains("est_tokens="));
+    }
+
+    #[test]
+    fn warmed_thread_search_reports_delegate_directory_failure() {
+        let dir = crate::storage::tests::temp_root("warm-delegate-error");
+        let retriever = probe_retriever(&dir).with_thread_state_dir(&dir);
+        let query = |engine| {
+            retriever.retrieve(
+                engine,
+                "turboprobe",
+                None,
+                10,
+                false,
+                Duration::from_secs(1),
+            )
+        };
+        assert!(matches!(
+            query(RagEngineKind::DocThread),
+            RagRetrievalOutcome::Hits(_)
+        ));
+        assert!(
+            matches!(query(RagEngineKind::Hybrid), RagRetrievalOutcome::Hits(h) if !h.is_empty())
+        );
+        let delegates = retriever.store.get().unwrap().delegates_dir();
+        std::fs::remove_dir(delegates).unwrap();
+        std::fs::write(delegates, b"not a directory").unwrap();
+        assert!(
+            matches!(query(RagEngineKind::SymbolAst), RagRetrievalOutcome::Hits(h) if !h.is_empty())
+        );
+        assert!(matches!(
+            query(RagEngineKind::DocThread),
+            RagRetrievalOutcome::Unavailable
+        ));
+        let (hybrid_outcome, hybrid_times) = retriever.retrieve_timed(
+            RagEngineKind::Hybrid,
+            "turboprobe",
+            None,
+            10,
+            false,
+            Duration::from_secs(1),
+        );
+        assert!(matches!(hybrid_outcome, RagRetrievalOutcome::Hits(h) if !h.is_empty()));
+        assert!(hybrid_times.threads_degraded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn query_threads_filters_scope_before_loading_jsonl_logs() {
+        use crate::threads::{NewMessage, NewThread};
+        let dir = crate::storage::tests::temp_root("scope-before-load");
+        let store = ThreadStore::open(&dir).unwrap();
+        let retriever = CompositeLocalRagRetriever::new().with_thread_state_dir(&dir);
+        let now = chrono::Utc::now();
+        for project in ["alpha", "bravo"] {
+            store
+                .create_thread(
+                    NewThread {
+                        id: Some(project.into()),
+                        title: project.into(),
+                        provider: "codex".into(),
+                        model: "m".into(),
+                        project_id: Some(project.into()),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .append_message(
+                    project,
+                    NewMessage {
+                        id: Some("first".into()),
+                        role: "user".into(),
+                        content: "turboprobe scoped payload".into(),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now,
+                )
+                .unwrap();
         }
+        // Corrupt bravo's JSONL log; out-of-scope queries must never read it.
+        let bravo_log = store.threads_dir().join("bravo.messages.jsonl");
+        std::fs::write(&bravo_log, b"{not valid jsonl\n").unwrap();
+
+        let alpha_hits = retriever
+            .query_threads("turboprobe", Some("alpha"), 10, false)
+            .expect("alpha query must not load bravo log")
+            .unwrap();
+        assert_eq!(alpha_hits.len(), 1);
+        assert_eq!(alpha_hits[0].path_or_id, "thread:alpha");
+
+        let unscoped_hits = retriever
+            .query_threads("turboprobe", None, 10, false)
+            .expect("unscoped query must not load project logs")
+            .unwrap();
+        assert!(unscoped_hits.is_empty());
+
+        assert!(
+            retriever
+                .query_threads("turboprobe", Some("bravo"), 10, false)
+                .is_err(),
+            "in-scope corrupt log must still fail"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
-    if !current.is_empty() && terms.len() < MAX_QUERY_TERMS {
-        push_term(&current, &mut seen, &mut terms);
+
+    #[test]
+    fn warm_thread_search_tracks_edits_scope_and_deletion() {
+        use crate::threads::{NewMessage, NewThread};
+        let dir = crate::storage::tests::temp_root("warm-scope");
+        let store = ThreadStore::open(&dir).unwrap();
+        let retriever = CompositeLocalRagRetriever::new().with_thread_state_dir(&dir);
+        let now = chrono::Utc::now();
+        for project in ["alpha", "bravo"] {
+            store
+                .create_thread(
+                    NewThread {
+                        id: Some(project.into()),
+                        title: project.into(),
+                        provider: "codex".into(),
+                        model: "m".into(),
+                        project_id: Some(project.into()),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .append_message(
+                    project,
+                    NewMessage {
+                        id: Some("first".into()),
+                        role: "user".into(),
+                        content: "turboprobe turboprobe".into(),
+                        finish_reason: None,
+                        partial: false,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        let query = |scope, metadata_only| {
+            retriever
+                .query_threads("turboprobe", Some(scope), 10, metadata_only)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(retriever.query_threads("turboprobe", None, 10, false).unwrap().unwrap().is_empty());
+        let hits = query("alpha", false);
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h.path_or_id == "thread:alpha"));
+        let store_cache = retriever.store.get().unwrap();
+        let parsed = store_cache.search_parse_count();
+        assert_eq!(hits, query("alpha", false));
+        assert_eq!(store_cache.search_parse_count(), parsed);
+        assert!(!query("alpha", true)[0].snippet.contains("turboprobe"));
+        let path = store.threads_dir().join("alpha.messages.jsonl");
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, bytes.replace("turboprobe", "otherprobe")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert!(query("alpha", false).is_empty());
+        store.delete_thread("bravo").unwrap();
+        assert!(query("bravo", false).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
-    terms
 }
+
+#[cfg(test)]
+#[path = "local/hotpath_tests.rs"]
+mod hotpath;

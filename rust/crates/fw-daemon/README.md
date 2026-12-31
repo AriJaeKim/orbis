@@ -19,6 +19,12 @@ Set `"meter_poll": true` in the skill's `config.json` and include Claude in `met
 
 Use `live_status` for live, read-only JSON access. For other languages, read `local-api.json` from the user's private state directory. Connect to its port on IPv4 loopback and send a single line of UTF-8 JSON `{"status":"<token>"}` with a newline. Verify the response's `instance` matches the local endpoint record and use its `status` object. Keep the endpoint file private.
 
+## Local configuration
+
+Save `config.json` as a UTF-8 JSON object. A single leading byte order mark is accepted and counts toward the file size limit. Missing optional settings use defaults quietly. If a file cannot be read or parsed, the daemon and the pace and update status commands warn on stderr before using defaults. An explicit `--config` still requires a valid file.
+
+Environment switches accept 1, true, yes or on and 0, false, no or off, ignoring surrounding whitespace and ASCII case. Setting `ORBIS_TRACE_HISTORY=off` stops recording. An affirmative value leaves a saved opt-out in force.
+
 ## Loopback HTTP v1 read API
 
 `fw_daemon::http` serves read-only JSON over HTTP/1.1 for Tauri and headless clients. It is off by default; set `"daemon_http": {"enabled": true, "port": 0}` in the skill's `config.json` to have the runtime serve it (only the JSON value `true` enables it; `port` 0 picks a free port). Embedders call `LoopbackServer::bind(port, Some(token))`, which binds only `127.0.0.1`. `http::route` is a pure function of the request bytes and a `Snapshot`, so it is testable without sockets.
@@ -56,11 +62,17 @@ and POST accept strict JSON and use the existing 256 KiB HTTP body limit.
   `auto_clear_enabled`, `auto_clear_trigger`, and `context_window_k_tokens`
   (8–2000 or `null` for the model limit). The trigger is
   `"after_task_handoff"`, `"at_95_full"`, `{"after_idle_minutes":30}` (positive
-  minutes), or `"manual_only"`. Both automation switches default to off.
+  minutes), or `"manual_only"`. Both automation switches default to on.
   The envelope also supplies editable task `presets`, `min_tokens`, `max_tokens`
   and `max_profiles`. Set `auto_compact_threshold_tokens` and/or
   `auto_clear_threshold_tokens` globally or in `threshold_overrides` selected by
-  model, task and effort. Clear must exceed compact after inheritance. Explicit
+  model, task and effort. Clearing runs first: after inheritance, the clear limit
+  plus 40,000 tokens must not exceed the compact limit, and
+  `auto_clear_threshold_pct` must be below `auto_compact_threshold_pct`. A write
+  that breaks either rule returns 400, as does one whose clear limit, including
+  the per-provider default, leaves less than 40,000 tokens before a provider's
+  own configured compaction limit. Saving the first version 3 policy also
+  upgrades older thread overrides on disk. Explicit
   `auto_select_window: false` pauses overrides without losing them. Omission
   keeps legacy overrides active. True also sizes unpinned windows automatically.
   Threaded `POST /v1/harness/prompt` accepts optional `task`, `effort`,

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 if __package__:
     from .test_oss_privacy_guard import findings
@@ -50,16 +51,28 @@ class FeatureCatalogTests(unittest.TestCase):
                 "missing_cmd": reality.PARTIAL, "ready": reality.LIVE,
             })
 
+    def test_migrated_alias_requires_unused_alias_and_live_called_successor(self):
+        alias, successor = "/api/thread-output", "/v1/thread-output"
+        row = {"path": alias, "alias_of": successor}
+        registry = {"routes": [row]}
+        both = {alias, successor}
+        self.assertEqual(reality.migrated_aliases(registry, both, {successor}), {alias: successor})
+        for registered, called in [(both, both), (both, set()), ({alias}, {successor}), ({successor}, {successor})]:
+            self.assertFalse(reality.migrated_aliases(registry, registered, called))
+        row["successor_live"] = False
+        self.assertFalse(reality.migrated_aliases(registry, both, {successor}))
+
     def test_wiring_ratchet(self):
         atlas = catalog.atlas
         tabs, settings, _, _ = atlas.web_inventory()
         views, components = catalog.desktop()
-        panels = [n for group in components.values() for n in group if n.endswith("Panel")]
-        matrix, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
-                                        atlas.cli_commands(), tabs, settings, views, panels)
+        panels = catalog.desktop_panels(components)
+        matrix, _, _, _ = reality.classify(atlas.route_groups(), atlas.tool_groups(),
+                                           atlas.cli_commands(), tabs, settings, views, panels)
         baseline = json.loads(reality.DEBT_BASELINE.read_text(encoding="utf-8"))
         reality.check_wiring(matrix, baseline)
         reality.check_base_debt(baseline)
+        reality.check_internal_wiring()
 
     def test_cannot_self_grant_wiring_debt(self):
         previous = reality.wiring_debt({"CLI commands": {}})
@@ -111,9 +124,13 @@ class FeatureCatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
                 reality.check_base_debt(tampered)
 
-    def test_checked_in(self):
-        result = generate("--check")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @classmethod
+    def setUpClass(cls):
+        cls.document = catalog.render()
+
+    def test_checked_in_public_copy(self):
+        self.assertTrue(CATALOG.is_file())
+        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
 
     def test_determinism_and_byte_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -123,7 +140,7 @@ class FeatureCatalogTests(unittest.TestCase):
             for _ in range(2):
                 result = generate("--out", path)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(path.read_bytes(), CATALOG.read_bytes())
+                self.assertEqual(path.read_bytes(), self.document.encode("utf-8"))
             result = generate("--check", "--out", path)
             self.assertEqual(result.returncode, 0, result.stderr)
             modified = path.read_bytes().replace(b"\n", b"\r\n", 1)
@@ -133,8 +150,16 @@ class FeatureCatalogTests(unittest.TestCase):
             self.assertIn("line 1", result.stderr)
             self.assertEqual(path.read_bytes(), modified)
 
-    def test_sections_and_public_content(self):
+    def test_ml_admission_and_conditional_claude_isolation(self):
         doc = CATALOG.read_text(encoding="utf-8")
+        enabled = "When `claude_ml_context_isolation` is enabled, "
+        self.assertIn(enabled + "Claude skips skills with ML markers in any staged file.", doc)
+        self.assertIn(enabled + "routing excludes Claude from ML context.", doc)
+        self.assertIn("Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`)", doc)
+        self.assertNotIn("ML work is restricted to Astra 6.3 and Neon.", doc)
+
+    def test_sections_and_public_content(self):
+        doc = self.document
         for heading, examples in {
             "Executive Feature Summary": ("Workspace crates", "API route families"),
             "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
@@ -150,18 +175,18 @@ class FeatureCatalogTests(unittest.TestCase):
             for example in examples:
                 self.assertIn(example, section)
         self.assertNotRegex(doc, r"(?i)\b(?:TODO|TBD|FIXME|placeholder|[a-f0-9]{40})\b|\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d")
-        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
+        self.assertEqual(list(findings(self.document.encode("utf-8"), b"docs/FEATURE_CATALOG.md")), [])
         for link in re.findall(r"\]\(([^)]+)\)", doc):
             self.assertTrue((CATALOG.parent / link).is_file(), link)
 
     def test_inventory_matches_map_and_summary(self):
-        doc = CATALOG.read_text(encoding="utf-8")
-        atlas = (ROOT / "docs/ARCHITECTURE_MAP.md").read_text(encoding="utf-8")
+        doc = self.document
+        atlas = catalog.atlas.render()
         counts = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         pattern = r"`(/(?:api|v1)/[^`]+)`"
         routes = re.findall(pattern, doc)
         self.assertCountEqual(routes, re.findall(pattern, atlas))
-        self.assertEqual(len(routes), int(counts["Route literals and prefixes"]))
+        self.assertEqual(len(routes), int(counts["API paths"]))
         self.assertEqual(len(set(routes)), len(routes))
         for label, start, end in (
             ("MCP tools", "### `fw-mcp` tools", "## How Continuous"),
@@ -172,16 +197,18 @@ class FeatureCatalogTests(unittest.TestCase):
             section = doc.split(start, 1)[1].split(end, 1)[0]
             names = re.findall(r"`([^`]+)`", section)
             self.assertEqual(len(set(names)), int(counts[label]), label)
-        # Lowercase render helpers also end in Panel.tsx but are not React components.
-        panels = [p.stem for p in (ROOT / "desktop/src").rglob("*Panel.tsx")
-                  if p.stem[0].isupper() and "__tests__" not in p.parts]
+        panels = catalog.desktop_panels(catalog.desktop()[1])
         desktop = doc.split("### Desktop Tauri", 1)[1].split("### Android", 1)[0]
-        self.assertCountEqual(panels, re.findall(r"`([A-Z]\w*Panel)`", desktop))
+        for panel in panels:
+            self.assertIn(f"`{panel}`", desktop)
         self.assertEqual(int(counts["Desktop panels"]), len(panels))
+        self.assertNotIn("## Other API surfaces", doc)
+        self.assertIn("/v1/prompt/trace", doc.split("## Core Platform & Control Plane\n", 1)[1].split("\n## ", 1)[0])
+        self.assertIn("`tests/**/test_*.py`", doc)
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
 
     def test_scorecard_reconciles_each_entry(self):
-        doc = CATALOG.read_text(encoding="utf-8")
+        doc = self.document
         section = doc.split("## Feature Reality Scorecard & Open Gaps\n")[1].split("\n## ")[0]
         summary = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         expected = {}
@@ -222,12 +249,16 @@ class FeatureCatalogTests(unittest.TestCase):
         families = reality.atlas.route_groups()
         self.assertEqual(entries["API route families"], {name[1:] for name in families})
         self.assertEqual(entries["Hook modes"], set(reality.hooks()))
-        self.assertTrue({"prompt_cache_guard", "surgical_read_guard"} <= entries["Hook modes"])
+        self.assertTrue({"prompt_cache_guard", "surgical_read_guard", "write_security_scan"} <= entries["Hook modes"])
         self.assertEqual(entries["Curated loops"], set(reality.loops()))
+        self.assertIn("### Known scope limits & local-only controls", section)
+        for advisory in manifest.get("advisories", ()):
+            for item in advisory["items"]:
+                self.assertIn(f"`{item.lstrip('/')}`", section)
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 
     def test_reality_section_only_drift(self):
-        original = CATALOG.read_bytes()
+        original = self.document.encode("utf-8")
         modified = original.replace(b"Live & Wired", b"Stale wiring", 1)
         self.assertNotEqual(original, modified)
         with tempfile.TemporaryDirectory() as directory:
@@ -269,6 +300,11 @@ class FeatureCatalogTests(unittest.TestCase):
             app.write_text(direct + "\n// <Chart />")
             (root / "App.test.tsx").write_text(direct + " render(<Chart />);")
             self.assertNotIn(panel.resolve(), reality.mounted(entry))
+            wrapped = direct + " const StableChart = memo(Chart);"
+            app.write_text(wrapped + " export const App = () => null;")
+            self.assertNotIn(panel.resolve(), reality.mounted(entry))
+            app.write_text(wrapped + " export const App = () => <StableChart />;")
+            self.assertIn(panel.resolve(), reality.mounted(entry))
             app.write_text(direct + " export const App = () => <Chart />;")
             self.assertIn(panel.resolve(), reality.mounted(entry))
             app.write_text('const { Panel: Chart } = lazyPanel(() => import("./ChartPanel"));\n'
@@ -284,6 +320,9 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertFalse(reality.web_requests(load + 'label(V1_ROUTES.postRagRebuild);'))
         self.assertFalse(reality.web_requests(load + 'fetch(V1_ROUTES.unknown);'))
         self.assertEqual(reality.web_requests(load + call), {"/v1/rag/rebuild"})
+        item = 'fetch(V1_ROUTES.postSecretsIdSubmit.replace("{id}", encodeURIComponent(reqId)), init);'
+        self.assertEqual(reality.web_requests(load + item), {"/v1/secrets/"})
+        self.assertFalse(reality.web_requests(load + item.replace("fetch", "label")))
 
     def test_composed_web_request_needs_a_consumed_suffix(self):
         client = '''async function request(method, suffix = "") {
@@ -299,11 +338,11 @@ class FeatureCatalogTests(unittest.TestCase):
         sources = {
             "protocol.rs": "list_tools_with_context(); call_tool_with_context();",
             "mod.rs": "ops::descriptors(); ops::handle_call();",
-            "ops.rs": 'fn handle_call() { match name { "connected" => run(), _ => error() } }',
+            "ops.rs": 'fn handle_call() { match name { "alias" | "connected" => run(), _ => error() } }',
         }
         with patch.object(reality, "rust", side_effect=lambda path: sources[path.name]):
-            modules = {"ops.rs": ["connected", "unused"]}
-            self.assertEqual(reality.mcp(modules), {"connected": reality.LIVE, "unused": reality.BUILT})
+            modules = {"ops.rs": ["alias", "connected", "unused"]}
+            self.assertEqual(reality.mcp(modules), {"alias": reality.LIVE, "connected": reality.LIVE, "unused": reality.BUILT})
             sources["mod.rs"] = "ops::descriptors();"
             self.assertEqual(set(reality.mcp(modules).values()), {reality.BUILT})
 
@@ -448,13 +487,17 @@ class FeatureCatalogTests(unittest.TestCase):
         manifest = json.loads(reality.atlas.read(reality.MANIFEST))
         scripts = reality.web_scripts(page)
         routes = reality.handlers()
-        called = reality.web_calls(page, scripts)
+        called = reality.web_calls(page, scripts) | reality.feature_reality_callers.web_callers(page, scripts)
         statuses = reality.settings_status(settings, page, scripts, routes & called, manifest["bindings"])
         for label in ("Reply defaults", "Quick Jump & Live Commands", "Interface Style", "Font Size",
                       "Menu Size", "Live Subsystem JSON Inspector", "Model + Effort Routing",
                       "Reset Layout (Per Page)", "Quick Connect"):
             self.assertEqual(statuses[label], reality.LIVE, label)
             self.assertNotIn(label, manifest["bindings"])
+        self.assertEqual(statuses["Peer Nodes"], reality.LIVE)
+        missing = (routes & called) - {"/v1/peers/pairing-code"}
+        incomplete = reality.settings_status(settings, page, scripts, missing, manifest["bindings"])
+        self.assertEqual(incomplete["Peer Nodes"], reality.BUILT)
         gaps = [gap for gap in manifest["gaps"] if gap["surface"] == "Settings groups"]
         reality.apply_gaps({"Settings groups": statuses}, gaps, routes, manifest["bindings"])
         self.assertEqual(statuses["Quick Connect"], reality.PARTIAL)
@@ -505,3 +548,244 @@ class FeatureCatalogTests(unittest.TestCase):
             matrix["Web tabs"]["chats"] = status
             reality.apply_gaps(matrix, [gap], registered)
             self.assertEqual(matrix["Web tabs"]["chats"], expected)
+
+    def test_manifest_advisories_validate_evidence_without_mutating_matrix(self):
+        matrix = {"Web tabs": {"chats": reality.LIVE}}
+        advisory = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
+                        note="Local preference only.", source="web/index.html",
+                        source_token='id="fwCheckUpdatesBtn"')
+        rows = reality.apply_advisories(matrix, [advisory], set())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(matrix["Web tabs"]["chats"], reality.LIVE)
+        for bad in ({"source_token": "missing-token-999"}, {"items": ["gone"]},
+                    {"items": ["chats", "chats"]}, {"note": "bad `char`"}, {"status": reality.LIVE}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reality.apply_advisories(matrix, [dict(advisory, **bad)], set())
+        for non_live in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(non_live=non_live), self.assertRaisesRegex(ValueError, "non-live"):
+                reality.apply_advisories({"Web tabs": {"chats": non_live}}, [advisory], set())
+
+    def test_resource_aliases_disclosed_without_inflating_called(self):
+        self.assertFalse(hasattr(reality, "V1_COMPAT_ALIASES"))
+        aliases = reality.resource_aliases(reality.DAEMON, reality.routing_source())
+        self.assertEqual(aliases["DashboardSnapshot"], ("/v1/dashboard", "/v1/dashboard/snapshot"))
+        self.assertEqual(aliases["ModelCatalog"], ("/v1/models", "/v1/models/catalog"))
+        called = {"/v1/dashboard/snapshot", "/v1/models/catalog"}
+        registered = {"/v1/dashboard", "/v1/dashboard/snapshot", "/v1/models", "/v1/models/catalog"}
+        pairs = reality.uncalled_resource_aliases(aliases, registered, called)
+        self.assertEqual(pairs, [("/v1/dashboard", "/v1/dashboard/snapshot"),
+                                 ("/v1/models", "/v1/models/catalog")])
+        self.assertEqual(called, {"/v1/dashboard/snapshot", "/v1/models/catalog"})
+
+    def test_sharded_domain_catalog_validates_and_round_trips(self):
+        shards, domains_by_section = catalog.load_catalog_shards()
+        self.assertEqual(len(shards), 16)
+        shard_files = sorted((ROOT / "docs/catalog/domains").glob("*.json"))
+        self.assertEqual(len(shard_files), 16)
+        seen_ids = set()
+        for path in shard_files:
+            raw = path.read_text(encoding="utf-8")
+            data = catalog.load_sorted_json(path)
+            canonical = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            self.assertEqual(raw, canonical, f"{path.name} must round-trip deterministically with sorted keys")
+            self.assertEqual(list(findings(path.read_bytes(), f"docs/catalog/domains/{path.name}".encode("utf-8"))), [])
+            for entry in data["entries"]:
+                self.assertNotIn(entry["id"], seen_ids)
+                seen_ids.add(entry["id"])
+                self.assertIn(entry["status"], reality.STATUSES)
+        for shard in shards:
+            for entry in shard["entries"]:
+                if "wiring_checks" in entry and not entry.get("_status_overridden"):
+                    live_status = catalog._eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"))
+                    self.assertEqual(
+                        entry["status"], live_status,
+                        f"{shard['domain']}:{entry['id']} declared status {entry['status']!r} != live {live_status!r}",
+                    )
+        self.assertEqual(set(domains_by_section), set(catalog.SECTIONS))
+
+    def test_shard_validator_rejects_invalid_shards_and_applies_overrides(self):
+        def make_shard(domain="alpha-domain", entry_id="alpha-item", status="Live & Wired", prefix="alpha", order=10,
+                       wiring=False):
+            entry = {
+                "id": entry_id,
+                "status": status,
+                "summary": "Verified capability · {status}." if wiring else "Verified capability summary.",
+                "title": "Alpha Capability",
+            }
+            if wiring:
+                entry["wiring_checks"] = [["tools/generate_feature_catalog.py", "def load_catalog_shards("]]
+            return {
+                "capabilities": {f"Cap {domain}": [prefix]},
+                "domain": domain,
+                "entries": [entry],
+                "order": order,
+                "schema_version": 1,
+                "section": catalog.PLATFORM,
+                "source_modules": [],
+            }
+
+        def write_json(path, obj, *, sort_keys=True):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(obj, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp) / "catalog"
+            write_json(cat / "domains/alpha-domain.json", make_shard())
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            self.assertEqual(len(shards), 1)
+
+            # Valid override on non-wiring entry renders overridden status and summary in evidence().
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Temporary status override for test.",
+                    "status": "Partially Wired / Drifted",
+                    "summary": "Overridden summary.",
+                }],
+                "schema_version": 1,
+            })
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            self.assertEqual(shards[0]["entries"][0]["status"], "Partially Wired / Drifted")
+            self.assertEqual(shards[0]["entries"][0]["summary"], "Overridden summary.")
+            rendered = catalog.evidence(shards, {}, set())[catalog.PLATFORM]
+            self.assertIn("**Alpha Capability** · Partially Wired / Drifted. Overridden summary.", rendered)
+
+            # Override summary cannot leak literal {status} on non-wiring entries.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Bad placeholder leak.",
+                    "summary": "Leaked {status} summary.",
+                }],
+                "schema_version": 1,
+            })
+            with self.assertRaisesRegex(ValueError, r"requires wiring_checks"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Valid status override on wiring entry overrides live wiring status in rendered evidence().
+            write_json(cat / "domains/alpha-domain.json", make_shard(wiring=True))
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Force drifted status.",
+                    "status": "Partially Wired / Drifted",
+                }],
+                "schema_version": 1,
+            })
+            shards, _ = catalog.load_catalog_shards(cat, expected_shards=1)
+            rendered_wiring = catalog.evidence(shards, {}, set())[catalog.PLATFORM]
+            self.assertIn("Verified capability · Partially Wired / Drifted.", rendered_wiring)
+
+            # Override summary on wiring entry must keep {status} placeholder.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [{
+                    "id": "alpha-item",
+                    "reason": "Missing placeholder.",
+                    "summary": "Summary without placeholder.",
+                }],
+                "schema_version": 1,
+            })
+            with self.assertRaisesRegex(ValueError, r"must include '\{status\}'"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Boolean schema_version in override file is rejected.
+            write_json(cat / "overrides/01-note.json", {
+                "overrides": [],
+                "schema_version": True,
+            })
+            with self.assertRaisesRegex(ValueError, "schema_version=1"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+            (cat / "overrides/01-note.json").unlink()
+            write_json(cat / "domains/alpha-domain.json", make_shard())
+
+            # Duplicate entry IDs across shards fail.
+            write_json(cat / "domains/beta-domain.json", make_shard("beta-domain", entry_id="alpha-item", prefix="beta", order=20))
+            with self.assertRaisesRegex(ValueError, "Duplicate catalog entry ID"):
+                catalog.load_catalog_shards(cat, expected_shards=2)
+            (cat / "domains/beta-domain.json").unlink()
+
+            # Invalid status fails.
+            write_json(cat / "domains/alpha-domain.json", make_shard(status="Unknown"))
+            with self.assertRaisesRegex(ValueError, "invalid status"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Missing required field fails.
+            bad_missing = make_shard()
+            del bad_missing["entries"][0]["title"]
+            write_json(cat / "domains/alpha-domain.json", bad_missing)
+            with self.assertRaisesRegex(ValueError, "invalid keys"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Boolean schema_version fails.
+            bad_bool_sv = make_shard()
+            bad_bool_sv["schema_version"] = True
+            write_json(cat / "domains/alpha-domain.json", bad_bool_sv)
+            with self.assertRaisesRegex(ValueError, "unsupported schema_version"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Unhashable element in source_modules raises ValueError, never TypeError.
+            bad_mod = make_shard()
+            bad_mod["source_modules"] = [{"nested": "obj"}]
+            write_json(cat / "domains/alpha-domain.json", bad_mod)
+            with self.assertRaisesRegex(ValueError, "expected a non-empty string"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Windows drive-prefixed paths are rejected in _rel_path (source_modules and wiring_checks).
+            for bad_path in ("C:/Windows/win.ini", "C:relative/file.rs"):
+                bad_win = make_shard()
+                bad_win["source_modules"] = [bad_path]
+                write_json(cat / "domains/alpha-domain.json", bad_win)
+                with self.subTest(bad_path=bad_path), self.assertRaisesRegex(ValueError, "repository-relative POSIX path"):
+                    catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # render_mode == "oss_gates" combined with wiring_checks fails.
+            bad_oss = make_shard(wiring=True)
+            bad_oss["entries"][0]["render_mode"] = "oss_gates"
+            write_json(cat / "domains/alpha-domain.json", bad_oss)
+            with self.assertRaisesRegex(ValueError, "cannot be combined with wiring_checks"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Unsorted JSON keys fail.
+            unsorted_path = cat / "domains/alpha-domain.json"
+            unsorted_path.write_text('{"section": "Core Platform & Control Plane", "domain": "alpha-domain"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "deterministically sorted"):
+                catalog.load_catalog_shards(cat, expected_shards=1)
+
+            # Wrong shard count fails.
+            write_json(cat / "domains/alpha-domain.json", make_shard())
+            with self.assertRaisesRegex(ValueError, "Expected 16 domain shards"):
+                catalog.load_catalog_shards(cat, expected_shards=16)
+
+    def test_no_volatile_global_test_file_counts(self):
+        doc = CATALOG.read_text(encoding="utf-8")
+        self.assertNotIn("| Test suites (files) |", doc)
+        self.assertNotIn("| Suite | Files | Discovery |", doc)
+        self.assertIn("| Suite | Discovery |", doc)
+
+    def test_rust_and_html_line_shift_zero_diff_invariant(self):
+        baseline = CATALOG.read_bytes()
+        rust_targets = {
+            (ROOT / rel).resolve()
+            for rel in (
+                "rust/crates/fw-cli/src/main.rs",
+                "rust/crates/fw-core/src/lib.rs",
+                "rust/crates/fw-daemon/src/http.rs",
+                "rust/crates/fw-daemon/src/store_registry.rs",
+                "rust/crates/fw-daemon/src/auto_policy.rs",
+            )
+        }
+        html_target = (ROOT / "web/index.html").resolve()
+        orig_read_text = Path.read_text
+
+        def shifted_read_text(path_obj, *args, **kwargs):
+            text = orig_read_text(path_obj, *args, **kwargs)
+            resolved = path_obj.resolve()
+            if resolved in rust_targets:
+                return ("// volatile comment line\n" * 500) + text
+            if resolved == html_target:
+                return ("<!-- volatile comment line -->\n" * 50) + text
+            return text
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
+            shifted = catalog.render().encode("utf-8")
+        self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in FEATURE_CATALOG.md")

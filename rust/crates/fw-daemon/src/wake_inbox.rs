@@ -3,13 +3,14 @@
 //! Delegate completions and PR/CI watch transitions push structured wake events here so a
 //! parent orchestrator thread wakes up with the child's (or PR's) status without polling the
 //! underlying resource. Consumers read with `GET /v1/wake/inbox?thread_id=..&since=..`.
-//! The inbox is in-memory and bounded to [`MAX_INBOX_EVENTS`]; the oldest event is dropped
-//! first and `discarded_through` reports the highest dropped sequence so a reader can detect
-//! a gap.
+//! Unacknowledged terminal PR wakes are exempt from the history limit.
+//! History drops oldest first. `discarded_through` reports the highest dropped
+//! sequence so a reader can detect a gap.
 //! Grouped result delivery inspired by NousResearch/hermes-agent
 //! (tools/delegate_task_tool.py, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
+use crate::logging::LogThrottle;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -18,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum events retained across all threads.
+/// Maximum history events retained across all threads.
 pub const MAX_INBOX_EVENTS: usize = 512;
 /// Default and maximum events returned by one [`WakeInbox::poll`].
 pub const DEFAULT_POLL_LIMIT: usize = 50;
@@ -40,6 +41,8 @@ pub const KIND_DELEGATE_COMPLETION: &str = "delegate_completion";
 pub const KIND_DELEGATE_COMPLETION_BATCH: &str = "delegate_completion_batch";
 /// Wake kind emitted when a watched PR's checks, reviews or lifecycle change.
 pub const KIND_PR_UPDATE: &str = "pr_update";
+/// Wake kind emitted for a new item from a watched account's sanctioned feed.
+pub const KIND_ACCOUNT_WATCH_ITEM: &str = "account_watch_item";
 
 /// One structured wake event addressed to a thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +123,8 @@ struct BatchGroup {
 struct RetainedEvent {
     event: InboxEvent,
     applied_to_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_dispatch: Option<AccountDispatch>,
     completed_batch_runs: Vec<String>,
 }
 
@@ -128,8 +133,17 @@ struct InboxState {
     sequence: u64,
     discarded_through: u64,
     events: VecDeque<RetainedEvent>,
+    mailbox_discarded_through: u64,
+    mailbox_unavailable: bool,
+    account_unavailable: bool,
+    pr_unavailable: bool,
+    messages: VecDeque<mailbox::MessageEnvelope>,
+    bot_loops: crate::wake_router::BotLoopGuard,
+    loop_chain: loop_chain::ChainGuard,
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
+    last_account_batch: Option<String>,
+    disk_stamps: Option<(Instant, [Option<crate::storage::FileStamp>; 5])>,
 }
 
 impl InboxState {
@@ -141,10 +155,20 @@ impl InboxState {
         emitted_at: String,
         completed_batch_runs: Vec<String>,
     ) -> u64 {
+        self.append(thread_id, kind, payload, emitted_at, completed_batch_runs);
+        self.trim_history();
+        self.sequence
+    }
+
+    fn append(
+        &mut self,
+        thread_id: &str,
+        kind: &str,
+        payload: Value,
+        emitted_at: String,
+        completed_batch_runs: Vec<String>,
+    ) {
         self.sequence = self.sequence.saturating_add(1);
-        if self.events.len() >= MAX_INBOX_EVENTS {
-            self.evict_oldest();
-        }
         self.events.push_back(RetainedEvent {
             event: InboxEvent {
                 sequence: self.sequence,
@@ -154,18 +178,32 @@ impl InboxState {
                 payload,
             },
             applied_to_prompt: false,
+            account_dispatch: None,
             completed_batch_runs,
         });
-        self.sequence
     }
 
-    fn evict_oldest(&mut self) {
-        if let Some(evicted) = self.events.pop_front() {
-            self.discarded_through = evicted.event.sequence;
-            for id in evicted.completed_batch_runs {
-                self.completed_batch_runs.remove(&id);
-            }
+    fn trim_history(&mut self) {
+        let overflow = durable::pending_overflow(&self.events);
+        if self.events.len() <= MAX_INBOX_EVENTS && overflow.is_empty() {
+            return;
         }
+        let history = |row: &RetainedEvent| row.applied_to_prompt || !durable::is_durable(row);
+        let count = self.events.iter().filter(|row| history(row)).count();
+        let mut excess = count.saturating_sub(MAX_INBOX_EVENTS);
+        self.events.retain(|row| {
+            if !overflow.contains(&row.event.sequence) {
+                if excess == 0 || !history(row) {
+                    return true;
+                }
+                excess -= 1;
+            }
+            self.discarded_through = self.discarded_through.max(row.event.sequence);
+            for id in &row.completed_batch_runs {
+                self.completed_batch_runs.remove(id);
+            }
+            false
+        });
     }
 
     fn publish_batch(&mut self, key: (String, String), group: BatchGroup, timed_out: bool) {
@@ -226,10 +264,27 @@ impl InboxState {
 pub struct WakeInbox {
     disk: Option<durable::Disk>,
     unavailable: bool,
+    refresh_log: LogThrottle,
+    batch_log: LogThrottle,
     state: Mutex<InboxState>,
+    adapter: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
+mod account;
+pub(crate) use account::{AccountDispatch, PendingAccountThread, wake_queued_run};
 mod durable;
+pub mod loop_chain;
+pub mod mailbox;
+pub(crate) mod delivery_adapter;
+
+pub use mailbox::{
+    AckOutcome, KIND_MAILBOX_MESSAGE, MAX_MAILBOX_BODY_BYTES, MAX_MAILBOX_FILE_BYTES,
+    MAX_MAILBOX_MESSAGES, MAX_MESSAGES_PER_RECIPIENT, MailboxError, MessageEnvelope, MessageKind,
+    MessagePage, MessageState, MessageUrgency, NewMessage, SendOutcome,
+};
+
+#[cfg(test)]
+mod mailbox_tests;
 
 impl WakeInbox {
     pub fn new() -> Self {
@@ -244,15 +299,21 @@ impl WakeInbox {
 
     fn ready_state(&self) -> MutexGuard<'_, InboxState> {
         let mut state = self.lock_state();
+        self.refresh_log
+            .report("wake inbox refresh", self.refresh_if_changed(&mut state).err());
         let now = Instant::now();
-        if state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now))
-            && let Err(e) = self.update(&mut state, |_| ()) {
-            eprintln!("completion batch persistence failed: {e}");
-        }
+        // Another producer can also flush the expired batch between polls.
+        let expired = state.batches.values().any(|group| group.deadline.is_some_and(|at| at <= now));
+        let error = if expired {
+            self.update(&mut state, |_| ()).err()
+        } else {
+            None
+        };
+        self.batch_log.report("completion batch persistence", error);
         state
     }
 
-    /// Append a wake event and return its sequence, or zero if storage failed.
+    /// Account items require a durable batch ID. Other producers get zero if storage failed.
     pub fn push(
         &self,
         thread_id: &str,
@@ -260,6 +321,9 @@ impl WakeInbox {
         payload: Value,
         emitted_at: impl Into<String>,
     ) -> u64 {
+        if kind == KIND_ACCOUNT_WATCH_ITEM {
+            return 0;
+        }
         self.update(&mut self.lock_state(), |state| {
             state.push(thread_id, kind, payload, emitted_at.into(), Vec::new())
         }).unwrap_or_else(|e| {
@@ -396,30 +460,60 @@ impl WakeInbox {
     pub fn poll(&self, thread_id: Option<&str>, since: u64, limit: usize) -> InboxPage {
         let limit = limit.clamp(1, MAX_POLL_LIMIT);
         let state = self.ready_state();
-        let mut matching = state
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
             .map(|record| &record.event)
-            .filter(|e| e.sequence > since && thread_id.is_none_or(|id| e.thread_id == id));
-        let events: Vec<InboxEvent> = matching.by_ref().take(limit).cloned().collect();
-        let has_more = matching.next().is_some();
-        let next_since = events.last().map_or(since, |e| e.sequence);
+            .filter(|e| e.sequence > since && thread_id.is_none_or(|id| e.thread_id == id))
+            .cloned()
+            .chain(state.messages.iter().filter_map(|m| {
+                if m.seq <= since {
+                    return None;
+                }
+                let ev = mailbox::to_wake_event(m)?;
+                thread_id.is_none_or(|id| ev.thread_id == id).then_some(ev)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        let has_more = combined.len() > limit;
+        combined.truncate(limit);
+        let next_since = combined.last().map_or(since, |e| e.sequence);
         InboxPage {
-            events,
+            events: combined,
             latest_sequence: state.sequence,
-            discarded_through: state.discarded_through,
+            discarded_through: state.discarded_through.max(state.mailbox_discarded_through),
             next_since,
             has_more,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.ready_state()
+        self.pending_for_target(thread_id, "", None, true)
+    }
+
+    pub(crate) fn pending_for_target(
+        &self, thread_id: &str, provider: &str, model: Option<&str>, ml_isolation: bool,
+    ) -> Vec<InboxEvent> {
+        let allow_ml = !ml_isolation || mailbox::verified_binding(provider, model.unwrap_or_default());
+        let state = self.ready_state();
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
-            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id)
+            .filter(|record| !record.applied_to_prompt && record.event.thread_id == thread_id
+                && !matches!(record.account_dispatch, Some(AccountDispatch::Worker { .. })))
             .map(|record| record.event.clone())
-            .collect()
+            .chain(state.messages.iter().filter_map(|m| {
+                if m.to.starts_with("t3:") || m.state != MessageState::Queued || (m.ml_tainted && !allow_ml)
+                    || mailbox::wake_thread_id(&m.to) != thread_id
+                {
+                    return None;
+                }
+                mailbox::to_prompt_event(m)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        combined
     }
 
     pub(crate) fn mark_applied_to_prompt(&self, sequences: &HashSet<u64>) {
@@ -427,11 +521,7 @@ impl WakeInbox {
             return;
         }
         if let Err(e) = self.update(&mut self.lock_state(), |state| {
-            for record in &mut state.events {
-                if sequences.contains(&record.event.sequence) {
-                    record.applied_to_prompt = true;
-                }
-            }
+            account::apply_prompt_ack(state, sequences);
         }) {
             eprintln!("completion acknowledgement persistence failed: {e}");
         }
@@ -444,13 +534,20 @@ impl WakeInbox {
 
     /// All retained events for one thread, oldest first.
     pub fn events_for(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.ready_state()
+        let state = self.ready_state();
+        let mut combined: Vec<InboxEvent> = state
             .events
             .iter()
             .map(|record| &record.event)
             .filter(|e| e.thread_id == thread_id)
             .cloned()
-            .collect()
+            .chain(state.messages.iter().filter_map(|m| {
+                let ev = mailbox::to_wake_event(m)?;
+                (ev.thread_id == thread_id).then_some(ev)
+            }))
+            .collect();
+        combined.sort_by_key(|e| e.sequence);
+        combined
     }
 }
 
@@ -516,6 +613,26 @@ mod tests {
 
     fn complete(inbox: &WakeInbox, thread: &str, run: &str) {
         inbox.complete_delegate(thread, run, json!({"run_id": run}), "now".into()).unwrap();
+    }
+
+    #[test]
+    fn pending_batch_survives_history_pressure_until_applied() {
+        let inbox = WakeInbox::new();
+        let group = batch("pressure", 2);
+        for id in ["one", "two"] {
+            register(&inbox, "parent", &group, id).unwrap();
+        }
+        for id in ["one", "two"] {
+            complete(&inbox, "parent", id);
+        }
+        for _ in 0..=MAX_INBOX_EVENTS {
+            inbox.push("other", KIND_PR_UPDATE, json!({}), "now");
+        }
+        let pending = inbox.pending_for_prompt("parent");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
+        inbox.mark_applied_to_prompt(&HashSet::from([pending[0].sequence]));
+        assert!(inbox.events_for("parent").is_empty());
     }
 
     #[test]

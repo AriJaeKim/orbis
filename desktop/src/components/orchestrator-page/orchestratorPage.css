@@ -284,7 +284,29 @@
   color: var(--muted, #8b97ad);
 }
 
+.orch-files {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+.orch-files li {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius, 12px);
+  background: var(--panel-2, #182032);
+  padding: 4px;
+}
+.orch-files img { object-fit: contain; border-radius: 6px; }
+.orch-files span { max-width: min(36vw, 180px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .orch-input-row { display: flex; align-items: flex-end; gap: 8px; }
+.orch-queue { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+.orch-queue[role="alert"] { color: var(--bad, #f2686b); }
+.orch-queue-text { max-width: min(32ch, 100%); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .orch-textarea {
   flex: 1;
   min-width: 0;

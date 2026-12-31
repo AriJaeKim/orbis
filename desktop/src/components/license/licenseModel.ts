@@ -5,7 +5,7 @@
 // This module only SCREENS a pasted file (strict JSON + field shape). It cannot check the Ed25519
 // signature, so a screened license is always `unverified` until the Rust verifier says otherwise.
 //
-// Pricing rule (Ariel): a one-time purchase never locks local features. Expired updates fall back to
+// Pricing rule (owner): a one-time purchase never locks local features. Expired updates fall back to
 // the perpetual license, and an unverified or invalid file only loses the commercial edition label.
 
 /// `LICENSE_SCHEMA_VERSION` in license.rs.

@@ -1,25 +1,30 @@
 use super::{
-    CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS, PIPE_DRAIN_GRACE_MS,
+    CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS,
+    PIPE_DRAIN_GRACE_MS,
+    agy_verify::verified_agy,
     build_std_command,
     capture::{
-        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, StreamCapture, StreamOutput,
-        count_in_flight, format_failure_summary, format_success_summary, format_timeout_summary,
-        truncate_summary, truncate_utf8_str,
+        ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
+        StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
+        format_failure_summary, format_timeout_summary, truncate_summary, truncate_utf8_str,
+        with_survivor_note,
     },
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
     lifecycle::{SubprocessAgentRunner, abort_reserved_run, monitor_child},
-    redaction::LineSanitizer,
+    prepare_delegate_env,
+    redaction::{LineSanitizer, collect_child_secret_values},
 };
+use crate::runner::PermissionModeExt;
 use crate::{
     runner::{
-        AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, OutputStream,
-        PermissionMode, RunHandle, RunRequest, RunnerError, RunnerPermit,
+        AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, LaunchCommit,
+        OutputStream, PermissionMode, RunHandle, RunRequest, RunnerError, RunnerPermit,
     },
     threads::{DelegateState, validate_id},
 };
 use chrono::Utc;
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, kill_slot_and_report};
 use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -32,7 +37,143 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct ExitedContext<'a> {
+    run_id: &'a str,
+    program: &'static str,
+    success: bool,
+    code: Option<i32>,
+    stdout: &'a str,
+    stdout_truncated: bool,
+    stderr: &'a str,
+    /// Both streams were read to their end and nothing was cut.
+    complete: bool,
+    survivors: fw_meters::Survivors,
+}
+
+fn resolve_exited_outcome(
+    ctx: ExitedContext<'_>,
+    sink: &dyn CompletionSink,
+) -> (DelegateState, Option<i32>, Option<String>, String) {
+    if ctx.success {
+        match extract_provider_success_output(ctx.program, ctx.stdout, ctx.stdout_truncated) {
+            ProviderSuccessOutcome::Reply {
+                summary,
+                reply_text,
+            } => {
+                let state = if ctx.stdout_truncated {
+                    DelegateState::Completed
+                } else {
+                    sink.successful_state(ctx.program, &reply_text)
+                };
+                (
+                    state,
+                    ctx.code,
+                    Some(with_survivor_note(&summary, ctx.survivors)),
+                    reply_text,
+                )
+            }
+            ProviderSuccessOutcome::Failed(reason) => (
+                DelegateState::Failed,
+                ctx.code,
+                Some(with_survivor_note(&reason, ctx.survivors)),
+                String::new(),
+            ),
+        }
+    } else {
+        if ctx.complete
+            && let Some(wait) =
+                crate::runner::replayable_outage(ctx.program, ctx.code, ctx.stdout, ctx.stderr)
+        {
+            sink.provider_outage(wait);
+        }
+        let summary = if ctx.run_id.starts_with("sched-") {
+            // Preserve machine-read cli_failed {json} receipts intact; survivors are
+            // recorded on RunOutput.survivors and logged to stderr.
+            // Pass actual stdout so the classifier refuses replay after output.
+            crate::web_host_routes::captured_exit_failure(
+                ctx.program,
+                ctx.code,
+                ctx.stderr.as_bytes(),
+                ctx.stdout.as_bytes(),
+                ctx.complete,
+            )
+            .to_string()
+        } else {
+            with_survivor_note(
+                &format_failure_summary(ctx.code, ctx.stderr, ctx.stdout),
+                ctx.survivors,
+            )
+        };
+        (
+            DelegateState::Failed,
+            ctx.code,
+            Some(summary),
+            String::new(),
+        )
+    }
+}
+
+fn scheduled_reply(
+    run_id: &str,
+    state: DelegateState,
+    stdout: &str,
+    wanted: bool,
+) -> Option<String> {
+    ((wanted || run_id.starts_with("sched-")) && state.has_reply()).then(|| stdout.to_owned())
+}
+
+/// Holds one slot for work that follows a run. Taken before the run frees its own, so the
+/// two never exceed the limit.
+fn reserve_follow_up(
+    runs: &std::sync::Weak<Mutex<super::config::RunsState>>,
+    owner: u64,
+) -> Option<RunnerPermit> {
+    let runs = runs.upgrade()?;
+    runs.lock().ok()?.reserved_slots += 1;
+    Some(RunnerPermit::for_owner(owner, move || {
+        if let Ok(mut state) = runs.lock() {
+            state.reserved_slots = state.reserved_slots.saturating_sub(1);
+        }
+    }))
+}
+
 impl AgentRunner for SubprocessAgentRunner {
+    fn supports_program(&self, program: &str) -> bool {
+        self.config.allowed_programs.iter().any(|p| p == program)
+            && (program != "agy"
+                || super::env::resolve_program(program, &self.config)
+                    .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
+    }
+
+    fn run_timeout(&self) -> Option<Duration> {
+        (self.config.timeout_ms > 0).then(|| Duration::from_millis(self.config.timeout_ms))
+    }
+
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        self.config
+            .child_checkpoint_tokens
+            .or_else(|| self.config.hook_checkpoint_tokens())
+    }
+
+    fn prefix_stagger_ms(&self) -> u64 {
+        self.config.prefix_stagger_ms
+    }
+
+    fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        let pending = runs.reserved_slots.checked_sub(usize::from(own_permit))?;
+        persisted.max(count_in_flight(&runs)).checked_add(pending)
+    }
+
+    fn cancel_all(&self) {
+        self.request_cancel_all();
+    }
+
+    fn active_write_count(&self) -> Option<usize> {
+        let runs = self.runs.lock().ok()?;
+        Some(super::capture::count_matching(&runs, true))
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)
@@ -89,395 +230,20 @@ impl AgentRunner for SubprocessAgentRunner {
         request: &RunRequest,
         plan: &CommandPlan,
         sink: Arc<dyn CompletionSink>,
-        mut permit: RunnerPermit,
+        permit: RunnerPermit,
     ) -> Result<RunHandle, RunnerError> {
-        if self.config.timeout_ms == 0 {
-            return Err(RunnerError::InvalidInput(
-                "timeout_ms must be greater than 0".into(),
-            ));
-        }
-        validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
-        let plan_env = normalized_plan_env(&plan.env)?;
-        if let Some(raw_mode) = plan_env.get("FW_PERMISSION_MODE") {
-            let plan_mode = PermissionMode::parse(raw_mode)?;
-            if plan_mode.exceeds(request.permission_mode) {
-                return Err(RunnerError::InvalidInput(format!(
-                    "plan FW_PERMISSION_MODE '{plan_mode}' exceeds request permission_mode '{}'",
-                    request.permission_mode
-                )));
-            }
-        }
-        let (resolved_program, shim_script) = validate_plan_for_spawn(plan, &self.config)?;
-        let workspace = if let Some(cwd) = &plan.cwd {
-            let reservation = crate::workspace_lease::GLOBAL_COORDINATOR
-                .reserve(cwd, crate::workspace_lease::ReservationKind::Delegate);
-            if let Some(db) = &self.bridge_db {
-                crate::t3_integration::check_idle(
-                    db,
-                    cwd,
-                    &request.parent_thread_id,
-                    &["delegate"],
-                )
-                .map_err(|reason| RunnerError::ExecutionFailed(reason.into()))?;
-            }
-            Some(reservation)
-        } else {
-            None
-        };
+        self.spawn_reserved(request, plan, sink, permit, None)
+    }
 
-        let mut generation = [0; 16];
-        getrandom::fill(&mut generation).map_err(|err| {
-            RunnerError::ExecutionFailed(format!("log capture generation: {err}"))
-        })?;
-
-        // Reserve or promote the run slot under one lock BEFORE spawning to prevent duplicate-run races.
-        // Note: `permit` lives in the outer scope so any early error drops `runs` before `permit`.
-        let (seq, entry, consumed_release) = {
-            let mut runs = self.runs.lock().map_err(|_| {
-                RunnerError::ExecutionFailed("subprocess runner lock poisoned".into())
-            })?;
-            if let Some(existing) = runs.entries.get(&request.run_id)
-                && existing.control.lock().map(|c| !c.done).unwrap_or(false)
-            {
-                return Err(RunnerError::InvalidInput(format!(
-                    "duplicate active run_id: {}",
-                    request.run_id
-                )));
-            }
-            let consumed_release = permit.consume_for_owner(self.instance_id);
-            if consumed_release.is_some() {
-                runs.reserved_slots = runs.reserved_slots.saturating_sub(1);
-            } else {
-                self.check_capacity(&runs)?;
-            }
-            runs.finished_order.retain(|(id, _)| id != &request.run_id);
-            let seq = runs.next_seq;
-            runs.next_seq = runs.next_seq.wrapping_add(1);
-            let entry = Arc::new(ActiveRun {
-                seq,
-                provider: request.provider,
-                has_session_id: has_persisted_session_id(plan),
-                last_activity: Mutex::new(Instant::now()),
-                log_tail: Mutex::new(crate::runner::DelegateLogTail::new(u128::from_be_bytes(
-                    generation,
-                ))),
-                child: Mutex::new(None),
-                control: Mutex::new(ControlState {
-                    cancel_requested: false,
-                    terminal_state: None,
-                    output: None,
-                    done: false,
-                }),
-                cvar: Condvar::new(),
-            });
-            runs.entries
-                .insert(request.run_id.clone(), Arc::clone(&entry));
-            (seq, entry, consumed_release)
-        };
-        drop(consumed_release);
-
-        let mut cmd = build_std_command(
-            &resolved_program,
-            shim_script.as_deref(),
-            plan,
-            plan_env.as_ref(),
-            request.permission_mode,
-        );
-        if let Err(e) = sink.worker_launching(&request.run_id) {
-            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!("worker launch: {e}")));
-        }
-        let mut child_guard = match ChildGuard::spawn_in_tree(&mut cmd) {
-            Ok(guard) => guard,
-            Err(err) => {
-                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                return Err(RunnerError::ExecutionFailed(format!(
-                    "failed to spawn {}: {err}",
-                    plan.program
-                )));
-            }
-        };
-
-        if let Err(e) = sink.worker_started(&request.run_id, child_guard.child_mut().id()) {
-            drop(child_guard);
-            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!("worker ownership: {e}")));
-        }
-        let stdin_pipe = child_guard.child_mut().stdin.take();
-        let stdout_pipe = child_guard.child_mut().stdout.take();
-        let stderr_pipe = child_guard.child_mut().stderr.take();
-
-        {
-            let Ok(mut slot) = entry.child.lock() else {
-                drop(child_guard);
-                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                return Err(RunnerError::ExecutionFailed("child lock poisoned".into()));
-            };
-            *slot = Some(child_guard);
-        }
-
-        let effective_prompt = effective_stdin_prompt(plan);
-        if let (Some(mut stdin), Some(prompt)) = (stdin_pipe, effective_prompt)
-            && let Err(err) = thread::Builder::new()
-                .name(format!(
-                    "fw-subproc-in-{}",
-                    truncate_utf8_str(&request.run_id, 16)
-                ))
-                .spawn(move || {
-                    let _ = stdin.write_all(prompt.as_bytes());
-                    let _ = stdin.flush();
-                    drop(stdin);
-                })
-        {
-            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!(
-                "failed to spawn stdin writer thread: {err}"
-            )));
-        }
-
-        let max_capture = self.config.max_capture_bytes;
-        let (output_tx, output_rx) = mpsc::sync_channel(OUTPUT_QUEUE_CHUNKS);
-        let (drained_tx, drained_rx) = mpsc::channel();
-        let stop_output = Arc::new(AtomicBool::new(false));
-        let max_dispatch_threads = self.config.max_concurrent_runs.saturating_mul(2).max(4);
-        let dispatch_reserved = {
-            let mut active = self.live_output_threads.load(Ordering::Acquire);
-            loop {
-                if active >= max_dispatch_threads {
-                    break false;
-                }
-                match self.live_output_threads.compare_exchange_weak(
-                    active,
-                    active + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break true,
-                    Err(observed) => active = observed,
-                }
-            }
-        };
-        if dispatch_reserved {
-            let dispatch_guard = OutputDispatchGuard(Arc::clone(&self.live_output_threads));
-            let dispatch_stop = Arc::clone(&stop_output);
-            let output_sink = Arc::clone(&sink);
-            if let Err(err) = thread::Builder::new()
-                .name(format!(
-                    "fw-subproc-events-{}",
-                    truncate_utf8_str(&request.run_id, 16)
-                ))
-                .spawn(move || {
-                    let _guard = dispatch_guard;
-                    for chunk in output_rx {
-                        if dispatch_stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let _ = catch_unwind(AssertUnwindSafe(|| output_sink.emit_output(chunk)));
-                    }
-                    let _ = drained_tx.send(());
-                })
-            {
-                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                return Err(RunnerError::ExecutionFailed(format!(
-                    "failed to spawn output dispatch thread: {err}"
-                )));
-            }
-        } else {
-            // Bounded best-effort: too many output dispatch threads are still stuck in
-            // blocking callbacks, so drop live chunks for this run instead of leaking
-            // unbounded dispatch threads.
-            drop(output_rx);
-            let _ = drained_tx.send(());
-        }
-        let stream_output = |stream| StreamOutput {
-            tx: output_tx.clone(),
-            run_id: request.run_id.clone(),
-            parent_thread_id: request.parent_thread_id.clone(),
-            stream,
-            remaining: max_capture.min(MAX_CAPTURE_BYTES),
-            truncated: false,
-            text_remaining: max_capture.min(MAX_CAPTURE_BYTES),
-            sanitizer: LineSanitizer::default(),
-            log_sanitizer: LineSanitizer::default(),
-            entry: Arc::clone(&entry),
-        };
-
-        let stdout_capture = Arc::new(StreamCapture::new());
-        if let Some(pipe) = stdout_pipe {
-            let cap = Arc::clone(&stdout_capture);
-            let output = stream_output(OutputStream::Stdout);
-            if let Err(err) = thread::Builder::new()
-                .name(format!(
-                    "fw-subproc-out-{}",
-                    truncate_utf8_str(&request.run_id, 16)
-                ))
-                .spawn(move || cap.pump(pipe, max_capture, output))
-            {
-                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                return Err(RunnerError::ExecutionFailed(format!(
-                    "failed to spawn stdout reader thread: {err}"
-                )));
-            }
-        } else {
-            stdout_capture.mark_eof();
-        }
-
-        let stderr_capture = Arc::new(StreamCapture::new());
-        if let Some(pipe) = stderr_pipe {
-            let cap = Arc::clone(&stderr_capture);
-            let output = stream_output(OutputStream::Stderr);
-            if let Err(err) = thread::Builder::new()
-                .name(format!(
-                    "fw-subproc-err-{}",
-                    truncate_utf8_str(&request.run_id, 16)
-                ))
-                .spawn(move || cap.pump(pipe, max_capture, output))
-            {
-                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-                return Err(RunnerError::ExecutionFailed(format!(
-                    "failed to spawn stderr reader thread: {err}"
-                )));
-            }
-        } else {
-            stderr_capture.mark_eof();
-        }
-
-        drop(output_tx);
-
-        let run_id = request.run_id.clone();
-        let parent_thread_id = request.parent_thread_id.clone();
-        let provider = request.provider.as_str().to_owned();
-        let model = request.model.clone();
-        let timeout_ms = self.config.timeout_ms;
-        let max_retained_finished_runs = self.config.max_retained_finished_runs;
-        let runs_weak = Arc::downgrade(&self.runs);
-
-        // Keep a second reference until monitor startup succeeds or abort reaps the child.
-        let workspace = Arc::new(workspace);
-        let monitor_workspace = Arc::clone(&workspace);
-        let monitor_entry = Arc::clone(&entry);
-        let monitor_spawn = thread::Builder::new()
-            .name(format!("fw-subproc-mon-{}", truncate_utf8_str(&run_id, 16)))
-            .spawn(move || {
-                let _completion_guard = MonitorCompletionGuard {
-                    run_id: run_id.clone(),
-                    seq,
-                    entry: Arc::clone(&monitor_entry),
-                    runs: runs_weak,
-                    max_retained_finished_runs,
-                };
-
-                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                let reason = monitor_child(&monitor_entry, deadline);
-
-                let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
-                let (stdout, stdout_truncated) =
-                    stdout_capture.wait_and_snapshot(drain_deadline, max_capture);
-                let (stderr, stderr_truncated) =
-                    stderr_capture.wait_and_snapshot(drain_deadline, max_capture);
-
-                // Drop ChildGuard immediately on completion (releases handle and terminates
-                // any surviving grandchildren in the Windows Job Object / Unix process group).
-                // Drop the mutex guard before dropping ChildGuard (which runs kill_and_wait).
-                let guard = monitor_entry
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                drop(guard);
-                drop(monitor_workspace);
-
-                let (state, exit_code, timed_out, cancelled, summary) = match reason {
-                    ExitReason::Cancelled => (
-                        DelegateState::Cancelled,
-                        None,
-                        false,
-                        true,
-                        Some("cancelled".to_owned()),
-                    ),
-                    ExitReason::IdleReaped(idle_secs) => (
-                        DelegateState::Cancelled,
-                        None,
-                        false,
-                        true,
-                        Some(format!("idle reaped after {idle_secs}s")),
-                    ),
-                    ExitReason::TimedOut => {
-                        let detail = format_timeout_summary(timeout_ms, &stderr);
-                        (DelegateState::Failed, None, true, false, Some(detail))
-                    }
-                    ExitReason::WaitError(err) => (
-                        DelegateState::Failed,
-                        None,
-                        false,
-                        false,
-                        Some(truncate_summary(&format!("wait failed: {err}"))),
-                    ),
-                    ExitReason::Exited(status) => {
-                        let code = status.code();
-                        if status.success() {
-                            let summary = format_success_summary(&stdout, stdout_truncated);
-                            (DelegateState::Completed, code, false, false, Some(summary))
-                        } else {
-                            let summary = format_failure_summary(code, &stderr, &stdout);
-                            (DelegateState::Failed, code, false, false, Some(summary))
-                        }
-                    }
-                };
-
-                // wait_and_snapshot already redacted stdout. Keep the normal
-                // 32 KiB delegate summary independent of scheduled output.
-                let reply = (state == DelegateState::Completed && run_id.starts_with("sched-"))
-                    .then(|| stdout.clone());
-                let run_output = RunOutput {
-                    run_id: run_id.clone(),
-                    state,
-                    exit_code,
-                    stdout,
-                    stderr,
-                    stdout_truncated,
-                    stderr_truncated,
-                    timed_out,
-                    cancelled,
-                };
-
-                let event = CompletionEvent {
-                    run_id,
-                    parent_thread_id,
-                    provider,
-                    model,
-                    state,
-                    summary,
-                    emitted_at: Utc::now().to_rfc3339(),
-                };
-
-                if let Ok(mut ctrl) = monitor_entry.control.lock() {
-                    ctrl.terminal_state = Some(state);
-                    ctrl.output = Some(run_output);
-                }
-
-                // Emit outside any lock to prevent deadlocks if a subscriber queries the runner.
-                // `_completion_guard` guarantees `done = true`, `cvar.notify_all()`, ChildGuard
-                // drop, and finished-run pruning even if `sink.emit` panics.
-                let _ = drained_rx
-                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-                stop_output.store(true, Ordering::Release);
-                sink.emit_with_reply(event, reply.as_deref());
-            });
-
-        if let Err(err) = monitor_spawn {
-            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
-            return Err(RunnerError::ExecutionFailed(format!(
-                "failed to spawn monitor thread: {err}"
-            )));
-        }
-
-        Ok(RunHandle {
-            run_id: request.run_id.clone(),
-            state: DelegateState::Working,
-            plan: plan.clone(),
-            summary: None,
-        })
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        self.spawn_reserved(request, plan, sink, permit, Some(commit))
     }
 
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {
@@ -509,17 +275,11 @@ impl AgentRunner for SubprocessAgentRunner {
             return Ok(CancelOutcome::AlreadyTerminal(state));
         }
 
-        // Terminate the entire process tree immediately so child & grandchildren exit promptly;
-        // the monitor thread reaps via wait() and drops ChildGuard.
-        if let Ok(mut slot) = entry.child.lock()
-            && let Some(guard) = slot.as_mut()
-        {
-            guard.terminate_tree();
-        }
-
-        // Wait up to CANCEL_WAIT_DEADLINE_MS until the monitor thread has reaped the child and
-        // emitted the terminal event.
-        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        // The monitor thread owns the stop: graceful request, grace period, tree kill, survivor
+        // check. Wait up to CANCEL_WAIT_DEADLINE_MS for its terminal event.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        let mut force_at = Some(started + Duration::from_millis(CANCEL_FORCE_AFTER_MS));
         let mut ctrl = entry
             .control
             .lock()
@@ -529,7 +289,22 @@ impl AgentRunner for SubprocessAgentRunner {
             if now >= deadline {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            if force_at.is_some_and(|at| now >= at) {
+                force_at = None;
+                // Never hold the control lock while taking the child lock.
+                drop(ctrl);
+                if let Ok(mut slot) = entry.child.lock()
+                    && let Some(guard) = slot.as_mut()
+                {
+                    guard.terminate_tree();
+                }
+                ctrl = entry
+                    .control
+                    .lock()
+                    .map_err(|_| RunnerError::ExecutionFailed("control lock poisoned".into()))?;
+                continue;
+            }
+            let remaining = force_at.unwrap_or(deadline).saturating_duration_since(now);
             let (guard, _) = entry
                 .cvar
                 .wait_timeout(ctrl, remaining)
@@ -543,4 +318,29 @@ impl AgentRunner for SubprocessAgentRunner {
             None => Ok(CancelOutcome::Cancelled),
         }
     }
+}
+
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod tests;
+
+mod spawn;
+
+fn checked_environment<'a>(
+    request: &RunRequest,
+    plan: &'a CommandPlan,
+) -> Result<std::borrow::Cow<'a, std::collections::BTreeMap<String, String>>, RunnerError> {
+    validate_id(&request.run_id).map_err(|e| RunnerError::InvalidInput(e.to_string()))?;
+    plan.verify_agy(request)?;
+    let plan_env = normalized_plan_env(&plan.env)?;
+    if let Some(raw_mode) = plan_env.get("FW_PERMISSION_MODE") {
+        let plan_mode = PermissionMode::parse(raw_mode)?;
+        if plan_mode.exceeds(request.permission_mode) {
+            return Err(RunnerError::InvalidInput(format!(
+                "plan FW_PERMISSION_MODE '{plan_mode}' exceeds request permission_mode '{}'",
+                request.permission_mode
+            )));
+        }
+    }
+    Ok(plan_env)
 }

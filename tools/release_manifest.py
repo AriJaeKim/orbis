@@ -1,4 +1,5 @@
 """Offline primitives for signed release manifests and licenses."""
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -13,14 +14,8 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 MAX_MANIFEST_BYTES = 1 << 20
-
-
 MAX_JSON_DEPTH = 128
-
-
 PATCH_JSON = 'patch.json'
-
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 
@@ -120,19 +115,27 @@ def decode_json(text):
     return value
 
 
-_SEMVER = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$')
+_SEMVER = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?', re.ASCII)
+
+
+def version_number(part):
+    # The native updater represents both core and numeric prerelease fields as u64.
+    value = int(part)
+    if (len(part) > 1 and part.startswith('0')) or value >= 1 << 64:
+        raise ValueError('not a version: invalid numeric identifier %r' % part)
+    return value
 
 
 def version_key(s):
     """A sortable key for 'X.Y.Z' or 'X.Y.Z-pre.1' (semver 2.0 ordering); ValueError otherwise."""
-    m = _SEMVER.match(str(s).strip()) if isinstance(s, str) else None
+    m = _SEMVER.fullmatch(s) if isinstance(s, str) else None
     if not m:
         raise ValueError('not a version (X.Y.Z): %r' % (s,))
-    nums = tuple(int(m.group(i)) for i in (1, 2, 3))
+    nums = tuple(version_number(m.group(i)) for i in (1, 2, 3))
     pre = m.group(4)
     if pre is None:
         return (nums, 1, ())
-    ids = tuple((0, int(x)) if x.isdigit() else (1, x) for x in pre.split('.'))
+    ids = tuple((0, version_number(x)) if x.isdigit() else (1, x) for x in pre.split('.'))
     return (nums, 0, ids)
 
 
@@ -354,24 +357,6 @@ def sign_images(files, profile, seed, pub, identity):
     return files[GOLDEN_FILE]
 
 
-def golden_profile(spec, entries=None, zip_bytes=None):
-    # Keep the old reference sizes separate from measured per-release sizes.
-    fp = spec['footprint']
-    spec['components'].extend(GOLDEN_BINS[1:])
-    fp['reference_before_golden'] = {key: fp.pop(key) for key in (
-        'uncompressed_mb', 'exact_core_mb', 'zip_mb', 'total_with_addons_mb',
-        'uncompressed', 'binary_sizes_mb')}
-    fp['uncompressed'] = 'See signed release for measured core binary sizes'
-    fp['binary_sizes_bytes'] = {b: None for b in spec['binaries']}
-    fp['zip_bytes'] = zip_bytes
-    if entries is not None:
-        for b in spec['binaries']:
-            name = b if b in entries else b + '.exe'
-            fp['binary_sizes_bytes'][b] = len(entries[name][1])
-        fp['uncompressed'] = '%d bytes of core binaries' % sum(fp['binary_sizes_bytes'].values())
-    return spec
-
-
 NATIVE_TARGETS = {
     'x86_64-unknown-linux-gnu': 'linux-x86_64',
     'x86_64-pc-windows-msvc': 'windows-x86_64',
@@ -436,38 +421,55 @@ def native_archive(root, output, seed):
     suffix = '.exe' if '-windows-' in target else ''
     names = [b + suffix for b in (*GOLDEN_BINS, 'fleet-watch', 'fw-hook-shim', 'fw-mcp')]
     files = {}
+    other_hashes = {}
     for name in names:
         staged = read_bytes(regular(root / name), name, MAX_IMAGE_BYTES)
         if not staged or staged != read_bytes(regular(binaries / name), name, MAX_IMAGE_BYTES):
             raise Refused('staged binary differs from build output')
         if name.removesuffix('.exe') in GOLDEN_BINS:
             files[name] = staged
+        else:
+            other_hashes[name] = sha256_bytes(staged)
     for name in ('LICENSE', 'NOTICE'):
         regular(root / name)
     pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
     sidecar = sign_images(files, 'full', seed, pub, raw)
     del files, staged
-    with (root / GOLDEN_FILE).open('xb') as stream:
-        stream.write(sidecar)
     names.extend([GOLDEN_FILE, 'LICENSE', 'NOTICE'])
     dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
     dest.parent.mkdir(exist_ok=True)
     regular(dest.parent, directory=True)
-    if suffix:
-        with zipfile.ZipFile(dest, 'x', zipfile.ZIP_DEFLATED) as z:
-            for name in names:
-                z.write(root / name, root.name + '/' + name)
-        with zipfile.ZipFile(dest) as z:
-            files = {n: z.read(root.name + '/' + n) for n in names}
-    else:
-        with tarfile.open(dest, 'x:gz') as tar:
-            for name in names:
-                tar.add(root / name, root.name + '/' + name, recursive=False)
-        with tarfile.open(dest) as tar:
-            files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
-    verify_golden(files, 'full', pub)
-    with Path(str(dest) + '.sha256').open('x', encoding='ascii') as checksum:
-        checksum.write(sha256_file(dest) + '  ' + dest.name + '\n')
+    with ExitStack() as rollback:
+        with tempfile.TemporaryDirectory(dir=dest.parent) as work, tempfile.TemporaryDirectory(dir=root) as metadata:
+            archive = Path(work) / dest.name
+            checksum = Path(work) / (dest.name + '.sha256')
+            signed = Path(metadata) / GOLDEN_FILE
+            signed.write_bytes(sidecar)
+            sources = {n: signed if n == GOLDEN_FILE else root / n for n in names}
+            if suffix:
+                with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
+                    for name, source in sources.items():
+                        z.write(source, root.name + '/' + name)
+                with zipfile.ZipFile(archive) as z:
+                    files = {n: z.read(root.name + '/' + n) for n in names}
+            else:
+                with tarfile.open(archive, 'x:gz') as tar:
+                    for name, source in sources.items():
+                        tar.add(source, root.name + '/' + name, recursive=False)
+                with tarfile.open(archive) as tar:
+                    files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
+            verify_golden(files, 'full', pub)
+            if any(sha256_bytes(files[n]) != digest for n, digest in other_hashes.items()):
+                raise Refused('archived executable differs from build output')
+            checksum.write_text(sha256_file(archive) + '  ' + dest.name + '\n', encoding='ascii')
+            # Publish only complete files. Never overwrite a concurrent winner.
+            promote = os.rename if os.name == 'nt' else os.link
+            outputs = (root / GOLDEN_FILE, dest.with_name(checksum.name), dest)
+            for source, final in zip((signed, checksum, archive), outputs):
+                promote(source, final)
+                rollback.callback(final.unlink)
+        rollback.pop_all()
+        return outputs
 
 
 def sign_native():
@@ -479,8 +481,11 @@ def sign_native():
     if not stages:
         raise Refused('missing native staging directory')
     output = clean_export()
-    for directory in stages:
-        native_archive(directory, output, key)
+    with ExitStack() as rollback:
+        for directory in stages:
+            for path in native_archive(directory, output, key):
+                rollback.callback(path.unlink)
+        rollback.pop_all()
 
 
 if __name__ == '__main__':

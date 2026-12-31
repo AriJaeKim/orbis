@@ -4,9 +4,10 @@ use super::{
 };
 use crate::{
     runner::{AgentProvider, CommandPlan},
+    storage::{read, verify_dir_no_reparse},
     threads::DelegateState,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, Survivors};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
@@ -51,7 +52,10 @@ pub(super) fn has_persisted_session_id(plan: &CommandPlan) -> bool {
 /// Configuration for [`SubprocessAgentRunner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubprocessRunnerConfig {
-    /// Maximum wall-clock duration in milliseconds before a run is killed and failed.
+    /// T3 instance selectors shared with model discovery and metering.
+    pub t3_quota: Option<crate::t3_quota::T3QuotaConfig>,
+    /// Maximum wall-clock duration in milliseconds before a run is killed and failed
+    /// (`0` = unlimited / no wall-clock timeout).
     pub timeout_ms: u64,
     /// Hard byte cap per stream (stdout and stderr).
     pub max_capture_bytes: usize,
@@ -67,11 +71,21 @@ pub struct SubprocessRunnerConfig {
     /// Also sizes the separate limit on reservations and runs awaiting monitor cleanup,
     /// with a minimum of two and enough room for `max_concurrent_runs`.
     pub max_retained_finished_runs: usize,
+    /// Gap between delegate launches that share a provider route, in milliseconds (`0` = off).
+    pub prefix_stagger_ms: u64,
+    /// Context tokens at which a delegated child checkpoints and a fresh one takes over.
+    /// `None` leaves the choice to `child_checkpoint_hooks`.
+    pub child_checkpoint_tokens: Option<u64>,
+    /// Directory of the `hooks-config.json` that decides when `child_checkpoint_tokens` is
+    /// `None`. It is read at each launch, so a hook toggle reaches a running daemon.
+    /// `None` disables checkpoint relaunches.
+    pub child_checkpoint_hooks: Option<PathBuf>,
 }
 
 impl Default for SubprocessRunnerConfig {
     fn default() -> Self {
         Self {
+            t3_quota: Some(Default::default()),
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_capture_bytes: MAX_CAPTURE_BYTES,
             allowed_programs: DEFAULT_ALLOWED_PROGRAMS
@@ -81,11 +95,25 @@ impl Default for SubprocessRunnerConfig {
             program_paths: BTreeMap::new(),
             max_concurrent_runs: 8,
             max_retained_finished_runs: MAX_RETAINED_FINISHED_RUNS,
+            prefix_stagger_ms: 0,
+            child_checkpoint_tokens: None,
+            child_checkpoint_hooks: None,
         }
     }
 }
 
 impl SubprocessRunnerConfig {
+    /// The threshold in the hook settings as they are now. An unreadable file means off,
+    /// as it does for the hook.
+    pub(super) fn hook_checkpoint_tokens(&self) -> Option<u64> {
+        let dir = self.child_checkpoint_hooks.as_deref()?;
+        let limits = fw_core::json::Limits::default();
+        verify_dir_no_reparse(dir).ok()?;
+        let bytes = read(&dir.join("hooks-config.json"), limits.max_bytes).ok()?;
+        let config = fw_core::json::parse_config(&bytes, limits).ok()?;
+        fw_core::child_checkpoint::hook_threshold(&config)
+    }
+
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
         self
@@ -151,6 +179,8 @@ pub struct RunOutput {
     pub stderr_truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// What was left of the process tree after cleanup.
+    pub survivors: Survivors,
 }
 
 pub(super) struct ControlState {
@@ -161,6 +191,7 @@ pub(super) struct ControlState {
 }
 
 pub(super) struct ActiveRun {
+    pub(super) write: bool,
     pub(super) seq: u64,
     pub(super) provider: AgentProvider,
     pub(super) has_session_id: bool,

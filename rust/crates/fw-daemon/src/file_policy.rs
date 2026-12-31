@@ -1,11 +1,8 @@
 //! Visibility rules only narrow the permissions of the calling subsystem.
 #![forbid(unsafe_code)]
-use crate::{
-    http::{Head, Response, error, json_response},
-    storage,
-    workspace_routes::is_windows_device_name,
-};
+use crate::{storage, workspace_routes::is_windows_device_name};
 use fw_core::file_policy::{FileAccessDecision, FilePolicy, Mode};
+use fw_http_proto::{Head, Response, error, json_response};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -157,12 +154,14 @@ pub(crate) fn evaluate(path: &Path, p: &FilePolicy) -> FileAccessDecision {
 
 // Readers fail closed on I/O errors. A destructive sync must roll back instead.
 fn try_evaluate(path: &Path, p: &FilePolicy) -> io::Result<FileAccessDecision> {
-    let deny = |reason, rule: Option<&String>| Ok(FileAccessDecision {
-        mode: p.mode,
-        allowed: false,
-        reason,
-        matched_rule: rule.cloned(),
-    });
+    let deny = |reason, rule: Option<&String>| {
+        Ok(FileAccessDecision {
+            mode: p.mode,
+            allowed: false,
+            reason,
+            matched_rule: rule.cloned(),
+        })
+    };
     if p.mode == Mode::Specific && p.allowed_roots.is_empty() {
         return deny("mode:specific (no allowed folders)", None);
     }
@@ -260,6 +259,19 @@ fn try_evaluate(path: &Path, p: &FilePolicy) -> io::Result<FileAccessDecision> {
     })
 }
 
+/// A policy replaced during a personal scan must not authorize disclosure.
+pub(crate) fn revision(dir: Option<&Path>) -> io::Result<Option<storage::FileStamp>> {
+    let Some(dir) = dir else { return Ok(None) };
+    storage::verify_dir_no_reparse(dir)?;
+    let path = dir.join(FILE);
+    if !storage::regular_exists_no_follow(&path)? {
+        return Ok(None);
+    }
+    storage::file_stamp(&path)
+        .map(Some)
+        .ok_or_else(|| storage::invalid("file policy changed during scan"))
+}
+
 pub(crate) fn load(dir: Option<&Path>) -> io::Result<FilePolicy> {
     let Some(dir) = dir else {
         return Ok(FilePolicy::default());
@@ -350,6 +362,11 @@ pub(crate) fn respond(head: &Head<'_>, dir: Option<&Path>, check: bool) -> Respo
     }
     json_response(200, &json!(p))
 }
+
+pub(crate) const RULES_ACCESS: crate::agent_rules::Visibility = crate::agent_rules::Visibility {
+    load,
+    visible: visible_path,
+};
 
 #[cfg(test)]
 mod tests {

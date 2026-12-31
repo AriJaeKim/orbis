@@ -79,8 +79,14 @@ pub(super) fn provider_script_next_hint(provider: &str, status: &str) -> Option<
         "claude" => Some(
             "Update or install the Claude CLI (claude update when installed), sign in, or set ANTHROPIC_API_KEY.",
         ),
+        "codex" if cfg!(windows) => Some(
+            "Update or install the Codex CLI (npm.cmd install -g @openai/codex@latest), sign in, or set OPENAI_API_KEY.",
+        ),
         "codex" => Some(
             "Update or install the Codex CLI (npm install -g @openai/codex@latest), sign in, or set OPENAI_API_KEY.",
+        ),
+        "gemini" if cfg!(windows) => Some(
+            "Update or install the Gemini/Antigravity CLI (npm.cmd install -g @google/gemini-cli@latest), sign in, or set GEMINI_API_KEY.",
         ),
         "gemini" => Some(
             "Update or install the Gemini/Antigravity CLI (npm install -g @google/gemini-cli@latest), sign in, or set GEMINI_API_KEY.",
@@ -163,7 +169,7 @@ pub(crate) fn respond_rag_contents(
         None => RagContentsReport::unavailable(),
     };
     if report.available {
-        populate_vector_stats(&mut report, live.and_then(|s| s.fw_dir.as_deref()));
+        populate_vector_stats(&mut report, live.and_then(LiveServices::rag_root));
     }
     let db = live
         .and_then(|s| s.rag.as_deref())
@@ -192,7 +198,7 @@ pub(crate) fn respond_rag_probe(
     live: Option<&LiveServices>,
     policy_dir: Option<&Path>,
 ) -> Response {
-    let raw_query = match parse_rag_probe_query(head.query) {
+    let (raw_query, project) = match parse_rag_probe_query(head.query) {
         Ok(q) => q,
         Err(resp) => return resp,
     };
@@ -204,7 +210,10 @@ pub(crate) fn respond_rag_probe(
         return json_response(200, &json!(RagProbeReport::unavailable(terms)));
     }
     let mut report = match live.and_then(|s| s.rag.as_ref()) {
-        Some(rag) => rag.probe(&terms),
+        Some(rag) => match project {
+            Some(id) => rag.probe_project(&terms, &id, true),
+            None => rag.probe(&terms),
+        },
         None => RagProbeReport::unavailable(terms),
     };
     let db = live
@@ -225,13 +234,14 @@ pub(crate) fn respond_rag_probe(
     json_response(200, &json!(report))
 }
 
-fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
+fn parse_rag_probe_query(query: Option<&str>) -> Result<(String, Option<String>), Response> {
     let Some(q) = query else {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     };
     if q.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
+    let mut project = None;
     let mut out = String::new();
     for pair in q.split('&') {
         if pair.is_empty() {
@@ -240,12 +250,22 @@ fn parse_rag_probe_query(query: Option<&str>) -> Result<String, Response> {
         let Some((k, v)) = pair.split_once('=') else {
             return Err(error(400, "invalid_query"));
         };
+        if k == "project" && project.is_none() {
+            project = Some(
+                percent_decode(v)
+                    .filter(|v| {
+                        !v.trim().is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| error(400, "invalid_project"))?,
+            );
+            continue;
+        }
         if k != "q" {
             return Err(error(400, "unknown_query_param"));
         }
         out = percent_decode(v).ok_or_else(|| error(400, "invalid_query_encoding"))?;
     }
-    Ok(out)
+    Ok((out, project))
 }
 
 fn percent_decode(input: &str) -> Option<String> {

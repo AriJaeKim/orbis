@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const script = html.match(/const RAG_TRACE_UI = [\s\S]*?window\.fwCreateRagTraceCard = fwCreateRagTraceCard;/)[0];
 
 function createElement(tag) {
@@ -37,7 +37,8 @@ test("lexical fallback translates reasons and preserves zero while skipping miss
   for (const [code, reason] of Object.entries({
     no_query_embedding: "no query embedding", embedder_unavailable: "embedder offline",
     no_collection: "no vector index", search_failed: "vector search failed",
-    stage_timeout: "stage timeout", provider_failed: "provider failed"
+    stage_timeout: "stage timeout", provider_failed: "provider failed",
+    worker_saturated: "workers saturated"
   })) {
     const lines = render({ vector_mode: "lexical_fallback", vector_fallback_reason: code,
       lexical_ms: 0, vector_ms: null, fusion_ms: -1, total_ms: 4 });
@@ -55,4 +56,28 @@ test("legacy and invalid telemetry leave the existing details intact", () => {
   const unknown = render({ vector_mode: "lexical_fallback", vector_fallback_reason: "<img>" });
   assert.ok(unknown.includes("Lexical fallback"));
   assert.doesNotMatch(unknown.join(" "), /<img>|Stages:/);
+});
+
+test("skipped traces retain the exact reason in the summary", () => {
+  const card = window.fwCreateRagTraceCard({ rag_engine: "none", rag_status: "skipped",
+    rag_hits: 0, rag_latency_ms: 0, rag_reason: "casual_chat_no_repo_cue" });
+  assert.match(card.children[0].children[0].children[1].textContent, /casual_chat_no_repo_cue/);
+});
+
+test("Copy Trace keeps the retrieval mode and measured stage times", () => {
+  let copied = "";
+  const context = { window: {}, navigator: { clipboard: { writeText: (t) => { copied = t; return Promise.resolve(); } } } };
+  context.window.setTimeout = () => {};
+  const clicks = [];
+  context.document = { createElement: (tag) => Object.assign(createElement(tag), { addEventListener(name, fn) { if (name === "click") clicks.push(fn); } }) };
+  vm.runInNewContext(script, context);
+  const copy = (stage_timings) => {
+    context.window.fwCreateRagTraceCard({ engine: "local", status: "ok", stage_timings });
+    clicks.at(-1)({ stopPropagation() {} });
+    return copied.split("\n");
+  };
+  const lines = copy({ vector_mode: "lexical_fallback", vector_fallback_reason: "stage_timeout", lexical_ms: 0, total_ms: 9 });
+  assert.ok(lines.includes("retrieval_mode=Lexical fallback (stage timeout)"));
+  assert.ok(lines.includes("stages: lexical 0ms · total 9ms"));
+  assert.doesNotMatch(copy(undefined).join("\n"), /retrieval_mode|stages:/);
 });

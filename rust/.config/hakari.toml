@@ -1,0 +1,28 @@
+hakari-package = "fw-workspace-hack"
+resolver = "2"
+dep-format-version = "4"
+exact-versions = true
+
+platforms = [
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+]
+
+[traversal-excludes]
+workspace-members = [
+  "fw-ml-onnx",
+  "fw-auth",
+  "fw-cli",
+  "fw-mcp",
+  "fw-hooks",
+  "fw-core",
+  "fw-contract",
+]
+
+third-party = [
+  { name = "ort", version = "=2.0.0-rc.12" },
+  { name = "ort-sys", version = "=2.0.0-rc.12" },
+  { name = "tokenizers" },
+]

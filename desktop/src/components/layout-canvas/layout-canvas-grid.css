@@ -24,7 +24,7 @@
   border: 1px solid var(--line, #243049);
   border-radius: var(--radius, 12px);
   overflow: hidden;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+  transition: border-color 0.14s ease, opacity 0.14s ease;
 }
 
 .lc-tile.is-minimized {

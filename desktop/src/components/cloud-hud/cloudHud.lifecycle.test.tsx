@@ -67,7 +67,7 @@ import type { HostAuthReceipt, PooledProviderQuota } from "./cloudHudState";
 
 const VALID_RECEIPT: HostAuthReceipt = {
   authenticated: true,
-  actorId: "owner-ariel",
+  actorId: "owner-example",
   confirmedAtIso: "2026-12-06T23:00:00Z",
 };
 
@@ -185,7 +185,7 @@ describe("Slice 8: TeamCloudCollaborationPanel lifecycle (live pooledQuotas sync
     expect(view.inviteStatus).toContain("Invited Jordan Lee as Reviewer");
     expect(view.state.roster).toHaveLength(initialRosterLen + 1);
     expect(view.hostAuthReceipt?.authenticated).toBe(true);
-    expect(view.hostAuthReceipt?.actorId).toBe("owner-ariel");
+    expect(view.hostAuthReceipt?.actorId).toBe("owner-example");
 
     // 3. Unauthenticated role receipt does NOT change role and clears HostAuthReceipt
     view.onRoleChange("tm-ops", "Owner");
@@ -200,7 +200,7 @@ describe("Slice 8: TeamCloudCollaborationPanel lifecycle (live pooledQuotas sync
     await flushMicrotasks();
     view = renderTeamPanel(props);
     expect(view.roleError).toBeNull();
-    expect(view.roleStatus).toContain("Applied: Maya Chen approval role updated to Owner");
+    expect(view.roleStatus).toContain("Applied: Demo Maintainer approval role updated to Owner");
     expect(view.state.roster.find((m) => m.id === "tm-ops")?.role).toBe("Owner");
     expect(view.state.roster.find((m) => m.id === "tm-ops")?.syncStatus).toBe("host_effective");
     expect(view.hostAuthReceipt?.authenticated).toBe(true);

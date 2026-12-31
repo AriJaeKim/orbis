@@ -45,12 +45,19 @@ function make(over: Partial<TokenEconomicsInput> = {}): TokenEconomicsInput {
 }
 
 describe("computeTokenEconomics", () => {
+  it("reports the same hit rate as the daemon for the same turn", () => {
+    // 20 uncached, 60 read, 20 written: the daemon reports 60% for this turn.
+    const turn: TokenCounts = { input: 20, cacheRead: 60, cacheWrite: 20, output: 40, reasoning: 10 };
+    const e = computeTokenEconomics(make({ tokens: turn }));
+    expect(e.cacheHitPct).toBe(60);
+  });
+
   it("computes KPIs for fresh telemetry", () => {
     const e = computeTokenEconomics(make());
     expect(e.known).toBe(true);
     expect(e.processedTokens).toBe(10_700_000);
     expect(e.cachedInputTokens).toBe(9_000_000);
-    expect(e.cacheHitPct).toBeCloseTo((9 / 10) * 100, 5);
+    expect(e.cacheHitPct).toBeCloseTo((9 / 10.5) * 100, 5);
     expect(e.uncachedAndOutputTokens).toBe(1_200_000);
     expect(e.cacheSavingsUsd).toBeCloseTo(9 * 2.7, 5);
     // cost = 3 + 2.7 + 1.875 + 3 = 10.575
@@ -1225,5 +1232,55 @@ describe("net prompt-cache savings after cache writes", () => {
       );
       expect(econ.netCacheSavingsUsd).toBeNull();
     }
+  });
+});
+
+describe("daemon flat totals and by_range summaries", () => {
+  const totals = (processed: number, cost: number | null) => ({
+    uncached_input_tokens: processed / 10, cached_input_tokens: processed / 2, cache_write_tokens: 0,
+    output_tokens: processed / 10, reasoning_tokens: 0, processed_tokens: processed, cache_hit_pct: 80,
+    cost_complete: cost !== null, unpriced_tokens: cost === null ? 100 : 0, unpriced_pct: cost === null ? 10 : 0,
+    total_cost_usd: cost, cache_savings_usd: cost,
+  });
+  const scope = (processed: number, cost: number | null) => ({
+    totals: totals(processed, cost),
+    cost_by_type: null,
+    by_provider: [{ provider: "claude", totals: totals(processed, cost) }],
+    by_model: [{ provider: "claude", model: "claude-opus-5-5", totals: totals(processed, cost) }],
+    daily: [],
+  });
+  const all = scope(1000, 12.5);
+  const payload = {
+    schema_version: 1,
+    available: true,
+    window: { since_day: "2026-11-01", until_day: "2026-12-20", read_at: "2026-12-20T12:00:00Z" },
+    ...all.totals,
+    by_provider: all.by_provider,
+    by_model: all.by_model,
+    by_range: { all, "7d": scope(600, null) },
+  };
+
+  it("reads the flat headline totals and nested breakdown rows", () => {
+    const e = fromLivePayload(payload);
+    expect(e.available).toBe(true);
+    expect(e.processedTokens).toBe(1000);
+    expect(e.totalCostUsd).toBe(12.5);
+    expect(e.providers[0]).toMatchObject({ name: "Claude", processedTokens: 1000, sharePct: 100, costUsd: 12.5 });
+    expect(e.models[0]).toMatchObject({ name: "claude-opus-5-5", processedTokens: 1000, cacheHitPct: 80 });
+  });
+
+  it("scopes by range and provider, leaving unreported ranges and unpriced cost Unknown", () => {
+    const e = fromLivePayload(payload);
+    const week = selectEconomics(e, "7d", "all");
+    expect(week.metrics.processedTokens).toBe(600);
+    expect(week.metrics.totalCostUsd).toBeNull();
+    expect(selectEconomics(e, "7d", "claude").metrics.processedTokens).toBe(600);
+    expect(selectEconomics(e, "24h", "all").missing).toBe(true);
+    expect(selectEconomics(e, "24h", "all").metrics.processedTokens).toBeNull();
+    expect(selectEconomics(e, "all", "codex").metrics.processedTokens).toBeNull();
+  });
+
+  it("keeps a payload with neither totals shape unavailable", () => {
+    expect(fromLivePayload({ available: true, by_range: {} }).available).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 use super::{
     AgentProvider, AgentRunner, CancelOutcome, CommandPlan, CompletionEvent, CompletionSink,
-    RunHandle, RunRequest, RunnerError,
+    LaunchCommit, RunHandle, RunRequest, RunnerError, RunnerPermit,
 };
 use crate::threads::DelegateState;
 use chrono::Utc;
@@ -17,7 +17,7 @@ pub enum StubBehavior {
     CompleteImmediately { summary: String },
     /// Immediately emit a [`DelegateState::Failed`] event during `start()`.
     FailImmediately { summary: String },
-    /// Fail `start()` with [`RunnerError::ExecutionFailed`].
+    /// Fail `start()` with [`RunnerError::StartRejected`].
     FailStart { message: String },
 }
 
@@ -34,6 +34,7 @@ pub struct RecordedRun {
 }
 
 struct StubEntry {
+    write: bool,
     record: RecordedRun,
     sink: Arc<dyn CompletionSink>,
 }
@@ -97,7 +98,36 @@ impl StubAgentRunner {
         run_id: &str,
         summary: impl Into<String>,
     ) -> Result<CompletionEvent, RunnerError> {
-        self.finish_terminal(run_id, DelegateState::Completed, Some(summary.into()))
+        self.finish_success_inner(run_id, summary.into(), None)
+    }
+
+    /// Deterministically complete an active stub run with structured survivor state.
+    #[cfg(test)]
+    pub(crate) fn finish_success_with_survivors(
+        &self,
+        run_id: &str,
+        summary: impl Into<String>,
+        survivors: fw_meters::Survivors,
+    ) -> Result<CompletionEvent, RunnerError> {
+        self.finish_success_inner(run_id, summary.into(), Some(survivors))
+    }
+
+    fn finish_success_inner(
+        &self,
+        run_id: &str,
+        summary: String,
+        survivors: Option<fw_meters::Survivors>,
+    ) -> Result<CompletionEvent, RunnerError> {
+        // The sink can read settings. Never call it while holding the runs lock.
+        let (provider, sink) = {
+            let runs = self.runs.lock()
+                .map_err(|_| RunnerError::ExecutionFailed("stub runner lock poisoned".into()))?;
+            let entry = runs.get(run_id)
+                .ok_or_else(|| RunnerError::NotFound(run_id.to_owned()))?;
+            (entry.record.provider, entry.sink.clone())
+        };
+        let state = sink.successful_state(provider.as_str(), &summary);
+        self.finish_terminal(run_id, state, Some(summary), survivors)
     }
 
     /// Deterministically fail an active stub run and emit its parent wakeup event.
@@ -106,7 +136,7 @@ impl StubAgentRunner {
         run_id: &str,
         summary: impl Into<String>,
     ) -> Result<CompletionEvent, RunnerError> {
-        self.finish_terminal(run_id, DelegateState::Failed, Some(summary.into()))
+        self.finish_terminal(run_id, DelegateState::Failed, Some(summary.into()), None)
     }
 
     fn finish_terminal(
@@ -114,6 +144,7 @@ impl StubAgentRunner {
         run_id: &str,
         state: DelegateState,
         summary: Option<String>,
+        survivors: Option<fw_meters::Survivors>,
     ) -> Result<CompletionEvent, RunnerError> {
         let (event, sink) = {
             let mut runs = self
@@ -136,15 +167,26 @@ impl StubAgentRunner {
                 state,
                 summary,
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors,
             };
             (event, entry.sink.clone())
         };
-        sink.emit(event.clone());
+        let reply = event.summary.as_deref().filter(|_| sink.wants_full_reply());
+        sink.emit_with_reply(event.clone(), reply);
         Ok(event)
     }
 }
 
 impl AgentRunner for StubAgentRunner {
+    fn supports_program(&self, _: &str) -> bool {
+        true // This runner only records plans.
+    }
+
+    fn active_write_count(&self) -> Option<usize> {
+        Some(self.runs.lock().ok()?.values()
+            .filter(|entry| entry.write && !entry.record.state.is_terminal()).count())
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(
@@ -167,13 +209,13 @@ impl AgentRunner for StubAgentRunner {
             .clone();
 
         if let StubBehavior::FailStart { message } = behavior {
-            return Err(RunnerError::ExecutionFailed(message));
+            return Err(RunnerError::StartRejected(message));
         }
 
         let (state, summary, emit_now) = match behavior {
             StubBehavior::StayWorking => (DelegateState::Working, None, false),
             StubBehavior::CompleteImmediately { summary } => {
-                (DelegateState::Completed, Some(summary), true)
+                (sink.successful_state(request.provider.as_str(), &summary), Some(summary), true)
             }
             StubBehavior::FailImmediately { summary } => {
                 (DelegateState::Failed, Some(summary), true)
@@ -192,6 +234,8 @@ impl AgentRunner for StubAgentRunner {
         };
 
         {
+            let _guard = sink.launch_guard(request)
+                .map_err(|e| RunnerError::ExecutionFailed(format!("worker launch: {e}")))?;
             let mut runs = self
                 .runs
                 .lock()
@@ -203,6 +247,7 @@ impl AgentRunner for StubAgentRunner {
             runs.insert(
                 request.run_id.clone(),
                 StubEntry {
+                    write: request.permission_mode != super::PermissionMode::ReadOnly,
                     record: record.clone(),
                     sink: sink.clone(),
                 },
@@ -219,6 +264,7 @@ impl AgentRunner for StubAgentRunner {
                 state,
                 summary: summary.clone(),
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors: None,
             });
         }
 
@@ -228,6 +274,21 @@ impl AgentRunner for StubAgentRunner {
             plan: plan.clone(),
             summary,
         })
+    }
+
+    fn start_committed(
+        &self,
+        request: &RunRequest,
+        plan: &CommandPlan,
+        sink: Arc<dyn CompletionSink>,
+        permit: RunnerPermit,
+        commit: LaunchCommit<'_>,
+    ) -> Result<RunHandle, RunnerError> {
+        // `FailStart` stands for a refused preflight check.
+        if !matches!(self.behavior.lock().as_deref(), Ok(StubBehavior::FailStart { .. })) {
+            commit()?;
+        }
+        self.start_reserved(request, plan, sink, permit)
     }
 
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {
@@ -252,6 +313,7 @@ impl AgentRunner for StubAgentRunner {
                 state: DelegateState::Cancelled,
                 summary: entry.record.summary.clone(),
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors: None,
             };
             (event, entry.sink.clone())
         };

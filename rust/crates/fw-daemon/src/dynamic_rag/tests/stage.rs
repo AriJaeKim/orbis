@@ -15,11 +15,17 @@ fn kv_cache_safety_never_mutates_system_prefix_and_enforces_byte_cap() {
 
     let mut messages = vec![
         ChatMessage {
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
             role: ChatRole::System,
             content: static_system.to_owned(),
         },
         ChatMessage::user(prior_user),
         ChatMessage {
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
             role: ChatRole::Assistant,
             content: prior_assistant.to_owned(),
         },
@@ -311,6 +317,7 @@ fn stage_copy_pastable_injects_zero_threads_while_domain_recall_stays_precise() 
         );
         assert_eq!(res.decision.engine, RagEngineKind::None);
         assert_eq!(res.trace.rag_status, "skipped");
+        assert_eq!(res.trace.rag_reason, "meta_conversation_prompt");
         assert_eq!(res.trace.rag_hits, 0);
         assert_eq!(res.trace.injected_bytes, 0);
         assert_eq!(res.prompt, meta_prompt);

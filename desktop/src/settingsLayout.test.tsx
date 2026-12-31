@@ -11,7 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { AutoTaskRoutingSettings } from "./components/auto-task-routing/AutoTaskRoutingSettings";
-import type { RoutingRule, RoutingSettings } from "./components/auto-task-routing/autoTaskRoutingClient";
+import type { StoredRule, RoutingSettings } from "./components/auto-task-routing/autoTaskRoutingClient";
 import { SettingRow, SettingsGroup, SettingsPage } from "./SettingsPrimitives";
 import { demoUpdateCheck, demoUpdateStatus } from "./updatesApi";
 import { UpdatesView } from "./UpdatesPanel";
@@ -109,7 +109,7 @@ describe("Auto-Mode Task Routing layout", () => {
       },
       auto_routing_models: { light: ["auto"], standard: ["auto"], complex: ["auto"] },
     };
-    return { load: vi.fn(async () => settings), save: vi.fn(async (rules: RoutingRule[]) => ({ ...settings, toggles: { auto_routing_rules: rules } })) };
+    return { load: vi.fn(async () => settings), save: vi.fn(async (rules: StoredRule[]) => ({ ...settings, toggles: { auto_routing_rules: rules } })) };
   }
 
   it("renders toggles, a danger delete action and right-aligned actions without losing accessible names", async () => {

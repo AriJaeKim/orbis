@@ -24,7 +24,8 @@ LICENSE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'license_key.pub')
 LIVE_LANE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'live_lane_key.pub')  # trusted when present
 DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
-                'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
+                'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md',
+                'docs/licenses/Apache-2.0-security-guidance.txt')
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
@@ -33,7 +34,7 @@ with _sibling_imports(globals(),
                       'release_gates', 'live_lane_receipt'):
     from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
         DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
-        archive_filename, patch_filename, _patch_matches_profile, cmd_profiles)
+        archive_filename, patch_filename, cmd_profiles)
     from .release_archives import (write_text, utc_now, zip_entries, build_patch, file_entry,
         load_old_manifest, check_archive_identity, promote_release, verify_archive_set)
     from .release_license import (LICENSE_SCHEMA_VERSION, MAX_LICENSE_BYTES, read_seed,
@@ -120,10 +121,13 @@ def build_full_zip(stage, version, root, profile, sidecar):
             if not os.path.isfile(source) or os.path.islink(source):
                 raise Stop('missing or linked release file: ' + name)
             with open(source, 'rb') as stream:
-                info = zipfile.ZipInfo(TOP + '/' + name)
-                info.create_system = 3
-                info.external_attr = (0o100000 | mode) << 16
-                archive.writestr(info, stream.read(), compress_type=zipfile.ZIP_DEFLATED)
+                data = stream.read()
+            if mode == 0o755 and not data:
+                raise Stop('empty release executable: ' + name)
+            info = zipfile.ZipInfo(TOP + '/' + name)
+            info.create_system = 3
+            info.external_attr = (0o100000 | mode) << 16
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
     return dest
 
 
@@ -165,14 +169,10 @@ def cmd_build(a):
                    'Use the matching seed, or keygen --write-pub --replace-pub for a new key' % (PUBKEY_FILE, a.key))
     out = os.path.abspath(a.out or DEFAULT_OUT)
     os.makedirs(out, exist_ok=True)
-    old = load_old_manifest(out, profile=profile)
-    if isinstance(old.get('latest'), str):
-        try:
-            if UU.cmp_version(old['latest'], version) > 0:
-                print('warning: the previous manifest published %s, newer than %s' % (old['latest'], version))
-        except ValueError:
-            pass
-    oldest = a.min_supported or (old.get('min_supported') if isinstance(old.get('min_supported'), str) else None) or '0.0.0'
+    old = load_old_manifest(out, pkg_pub, profile)
+    if old and UU.cmp_version(old['latest'], version) > 0:
+        print('warning: the previous manifest published %s, newer than %s' % (old['latest'], version))
+    oldest = a.min_supported or old.get('min_supported', '0.0.0')
     try:
         UU.version_key(oldest)
     except ValueError as e:
@@ -180,31 +180,19 @@ def cmd_build(a):
     if UU.cmp_version(oldest, version) > 0:
         raise Stop('--min-supported %s is newer than the version being built' % oldest)
 
-    old_patches = old.get('patches')
-    if not isinstance(old_patches, list):
-        old_patches = []
-    kept = []
-    for p in old_patches:
-        if not isinstance(p, dict) or p.get('to') == version or not isinstance(p.get('file'), str):
-            continue
-        if not os.path.isfile(os.path.join(out, p['file'])):
-            continue
-        if not _patch_matches_profile(p['file'], profile):
-            continue
-        try:
-            UU._check_entry(p, 'patches')
-            UU.version_key(p.get('from'))
-            UU.version_key(p.get('to'))
-        except (UU.UpdateError, ValueError):
-            continue
-        kept.append({'from': p['from'], 'to': p['to'], 'file': p['file'], 'sha256': p['sha256'], 'size': p['size']})
-
-    return build_signed(a, out, old, version, oldest, kept, froms, seed, a.artifacts, profile=profile)
+    return build_signed(a, out, old, version, oldest, froms, seed, a.artifacts, profile=profile)
 
 
-def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=DEFAULT_PROFILE):
+def build_signed(a, out, old, version, oldest, froms, seed, root, profile=DEFAULT_PROFILE):
     manifest_name = manifest_filename(profile)
-    old_patches = old.get('patches') if isinstance(old.get('patches'), list) else []
+    old_patches = old.get('patches', [])
+    kept = [p for p in old_patches if not (p['to'] == version and p['from'] in froms)]
+    # Preserve signed identities for --from even after the latest version advances.
+    bases = dict(old.get('previous_full', {}))
+    if old:
+        bases[old['latest']] = old['full']
+    if version not in bases and any(version in (p['from'], p['to']) for p in kept):
+        raise Stop('cannot retain patches involving %s without its signed full archive identity' % version)
     with tempfile.TemporaryDirectory(prefix='release-', dir=out) as stage:
         sidecar = UU.sign_golden(root, profile, seed, UU.load_public_key(PUBKEY_FILE), a.commit)
         full_zip = build_full_zip(stage, version, root, profile, sidecar)
@@ -214,7 +202,7 @@ def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=
         print('full   %s  (%d files, %s bytes)' % (full['file'], len(new_entries), format(full['size'], ',')))
         new_patches = []
         for prev in froms:
-            dest, changed, deleted = build_patch(out, stage, prev, version, new_entries, profile=profile)
+            dest, changed, deleted = build_patch(out, stage, prev, version, new_entries, bases.get(prev), profile)
             entry = {'from': prev, 'to': version, **file_entry(dest)}
             new_patches.append(entry)
             print('patch  %s  (%d changed, %d deleted, %s bytes)' % (entry['file'], len(changed), len(deleted),
@@ -226,11 +214,12 @@ def build_signed(a, out, old, version, oldest, kept, froms, seed, root, profile=
         patches = sorted(kept + new_patches, key=lambda p: (UU.version_key(p['from']), UU.version_key(p['to'])))
         m = {'schema': 1, 'latest': version, 'published': utc_now(), 'notes': a.notes or '', 'min_supported': oldest,
              'profile': profile_info, 'full': full, 'patches': patches}
+        m['previous_full'] = {v: entry for v, entry in bases.items() if v != version}
         m['signature'] = ED.to_hex(ED.sign(seed, UU.canonical_json(m)))
         write_text(os.path.join(stage, manifest_name), json.dumps(m, indent=2, sort_keys=True) + '\n')
         if verify_releases(stage, retained_out=out, profile=profile):
             raise Stop('the staged release does not verify')
-        promote_release(stage, out, [full, *new_patches], [old.get('full'), *old_patches], profile=profile)
+        promote_release(stage, out, [full, *new_patches], [*bases.values(), *old_patches], profile=profile)
 
     print('wrote  %s  (profile %s, latest %s, min_supported %s, %d patch entries)'
           % (manifest_name, profile, version, oldest, len(patches)))

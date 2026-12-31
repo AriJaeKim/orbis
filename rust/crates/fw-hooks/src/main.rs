@@ -1,162 +1,27 @@
-use fw_hooks::guards::{self, GuardCli, BRANCHES, COMMANDS, PATHS};
+use fw_hooks::child_checkpoint;
+use fw_hooks::cli::{Mode, parse_cli};
+use fw_hooks::guards;
 use fw_hooks::handoff_snapshot;
 use fw_hooks::lesson_prompt_inject;
 use fw_hooks::rag_inject;
 use fw_hooks::usage_hook;
 use fw_hooks::usage_statusline;
-use fw_hooks::{auto_refill, dispatch_gate_hook, prompt_cache_guard, surgical_read_guard};
+use fw_hooks::{auto_refill, dispatch_gate_hook};
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::path::PathBuf;
-
-enum Mode {
-    Guard(GuardCli),
-    UsageHook {
-        skill_dir: PathBuf,
-        compact: bool,
-    },
-    UsageStatusline {
-        skill_dir: PathBuf,
-        quiet: bool,
-        wrap: bool,
-        compact: bool,
-    },
-    DispatchGateHook {
-        skill_dir: PathBuf,
-    },
-    AutoRefill {
-        skill_dir: PathBuf,
-    },
-    RagInject {
-        config: Option<PathBuf>,
-        skill_dir: Option<PathBuf>,
-    },
-    LessonPromptInject {
-        config: Option<PathBuf>,
-        skill_dir: Option<PathBuf>,
-    },
-    HandoffSnapshot {
-        config: Option<PathBuf>,
-        skill_dir: Option<PathBuf>,
-    },
-}
-
-fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Mode> {
-    let mut config: Option<PathBuf> = None;
-    let mut module: Option<String> = None;
-    let mut skill_dir: Option<PathBuf> = None;
-    let mut quiet = false;
-    let mut wrap = false;
-    let mut compact = false;
-
-    let mut iter = args.into_iter();
-    while let Some(flag) = iter.next() {
-        match flag.to_str()? {
-            "--config" if config.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                config = Some(value.into());
-            }
-            "--module" if module.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                module = Some(value.into_string().ok()?);
-            }
-            "--skill-dir" if skill_dir.is_none() => {
-                let value = iter.next().filter(|v| !v.is_empty())?;
-                skill_dir = Some(value.into());
-            }
-            "--quiet" => quiet = true,
-            "--wrap" => wrap = true,
-            "--compact" => compact = true,
-            _ => return None,
-        }
-    }
-
-    let module = module?;
-    match module.as_str() {
-        PATHS
-        | BRANCHES
-        | COMMANDS
-        | prompt_cache_guard::MODULE_NAME
-        | surgical_read_guard::MODULE_NAME => {
-            if skill_dir.is_some() || quiet || wrap || compact {
-                return None;
-            }
-            Some(Mode::Guard(GuardCli {
-                config: config?,
-                module,
-            }))
-        }
-        "usage_hook" => {
-            if config.is_some() || quiet || wrap {
-                return None;
-            }
-            Some(Mode::UsageHook {
-                skill_dir: skill_dir?,
-                compact,
-            })
-        }
-        "usage_statusline" => {
-            if config.is_some() {
-                return None;
-            }
-            Some(Mode::UsageStatusline {
-                skill_dir: skill_dir?,
-                quiet,
-                wrap,
-                compact,
-            })
-        }
-        "dispatch_gate_hook" => {
-            if config.is_some() || quiet || wrap || compact {
-                return None;
-            }
-            Some(Mode::DispatchGateHook {
-                skill_dir: skill_dir?,
-            })
-        }
-        "auto_refill" => {
-            if config.is_some() || quiet || wrap || compact {
-                return None;
-            }
-            Some(Mode::AutoRefill {
-                skill_dir: skill_dir?,
-            })
-        }
-        rag_inject::MODULE_NAME => {
-            if quiet || wrap || compact {
-                return None;
-            }
-            if config.is_none() && skill_dir.is_none() {
-                return None;
-            }
-            Some(Mode::RagInject { config, skill_dir })
-        }
-        lesson_prompt_inject::MODULE_NAME => {
-            if quiet || wrap || compact {
-                return None;
-            }
-            if config.is_none() && skill_dir.is_none() {
-                return None;
-            }
-            Some(Mode::LessonPromptInject { config, skill_dir })
-        }
-        handoff_snapshot::MODULE_NAME => {
-            if quiet || wrap || compact {
-                return None;
-            }
-            if config.is_none() && skill_dir.is_none() {
-                return None;
-            }
-            Some(Mode::HandoffSnapshot { config, skill_dir })
-        }
-        _ => None,
-    }
-}
 
 fn write_stdout_safe(mut out: impl Write, bytes: &[u8]) {
     let _ = out.write_all(bytes);
     let _ = out.flush();
+}
+
+fn is_handoff_snapshot_invocation(args: &[std::ffi::OsString]) -> bool {
+    args.windows(2).any(|pair| {
+        pair[0] == OsStr::new("--module") && pair[1] == OsStr::new(handoff_snapshot::MODULE_NAME)
+    }) || args
+        .iter()
+        .any(|arg| arg == OsStr::new("--module=handoff_snapshot"))
 }
 
 fn main() {
@@ -166,7 +31,11 @@ fn main() {
         write_stdout_safe(io::stdout().lock(), line.as_bytes());
         return;
     }
-    match parse_cli(args) {
+    let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
+    match parse_cli(args).map(|(_, mode)| mode) {
+        Some(Mode::PostBuildHygiene { config, skill_dir }) => {
+            fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
+        }
         Some(Mode::Guard(cli)) => {
             let output = guards::run(&cli);
             write_stdout_safe(io::stdout().lock(), output.as_bytes());
@@ -186,7 +55,14 @@ fn main() {
             dispatch_gate_hook::run(&skill_dir);
         }
         Some(Mode::AutoRefill { skill_dir }) => {
-            if let Some(output) = auto_refill::advisory(&skill_dir) {
+            if let Some(mut output) = auto_refill::advisory(&skill_dir) {
+                fw_hooks::output_spill::spill_hook_envelope_context(
+                    &mut output,
+                    None,
+                    "auto_refill",
+                    Some(&skill_dir),
+                );
+                let output = auto_refill::host_reply(output, io::stdin().lock());
                 write_stdout_safe(io::stdout().lock(), output.to_string().as_bytes());
             }
         }
@@ -199,20 +75,26 @@ fn main() {
         Some(Mode::HandoffSnapshot { config, skill_dir }) => {
             handoff_snapshot::run(config.as_deref(), skill_dir.as_deref());
         }
+        Some(Mode::ChildCheckpoint { config, skill_dir }) => {
+            child_checkpoint::run(config.as_deref(), skill_dir.as_deref());
+        }
         None => {
             let _ = writeln!(
                 io::stderr().lock(),
                 "usage:\n  \
-                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands|prompt_cache_guard|surgical_read_guard\n  \
+                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands|prompt_cache_guard|surgical_read_guard|write_security_scan\n  \
                  fw-hook-shim --module usage_hook --skill-dir DIR [--compact]\n  \
                  fw-hook-shim --module usage_statusline --skill-dir DIR [--quiet] [--wrap] [--compact]\n  \
                  fw-hook-shim --module dispatch_gate_hook --skill-dir DIR\n  \
                  fw-hook-shim --module auto_refill --skill-dir DIR\n  \
                  fw-hook-shim --module rag_inject [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module lesson_prompt_inject [--config PATH] [--skill-dir DIR]\n  \
-                 fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]"
+                 fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]\n  \
+                 fw-hook-shim --module child_checkpoint [--config PATH] [--skill-dir DIR]"
             );
-            std::process::exit(2);
+            // Claude Code treats exit 2 on PreCompact as a compaction block; never exit 2
+            // on CLI usage errors when invoked for handoff_snapshot.
+            std::process::exit(if is_handoff_snapshot { 1 } else { 2 });
         }
     }
 }
@@ -236,5 +118,22 @@ mod tests {
     #[test]
     fn write_stdout_safe_ignores_broken_pipe() {
         write_stdout_safe(BrokenPipeWriter, b"{}\n");
+    }
+
+    #[test]
+    fn handoff_snapshot_invocation_detection_matches_separate_and_equals_forms() {
+        let os = |items: &[&str]| items.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert!(is_handoff_snapshot_invocation(&os(&[
+            "--module",
+            "handoff_snapshot",
+            "--bogus"
+        ])));
+        assert!(is_handoff_snapshot_invocation(&os(&[
+            "--module=handoff_snapshot"
+        ])));
+        assert!(!is_handoff_snapshot_invocation(&os(&[
+            "--module",
+            "guard_commands"
+        ])));
     }
 }

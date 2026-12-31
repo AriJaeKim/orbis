@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "fw-cli"
 version.workspace = true
 edition = "2021"
@@ -12,18 +13,18 @@ path = "src/main.rs"
 
 [features]
 default = ["host-auth"]
-host-auth = ["dep:fw-daemon"]
+host-auth = ["dep:fw-auth"]
 
 [dependencies]
-fw-daemon = { path = "../fw-daemon", optional = true }
+fw-auth = { path = "../fw-auth", optional = true }
 caseless.workspace = true
 chrono = "=0.4.45"
 crc32fast = "=1.5.6"
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
-fw-core = { path = "../fw-core" }
+fw-core = { path = "../fw-core", features = ["daemon-fs"] }
 fw-hooks = { path = "../fw-hooks" }
-flate2 = "=1.1.11"
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 hex.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
@@ -37,3 +38,7 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"

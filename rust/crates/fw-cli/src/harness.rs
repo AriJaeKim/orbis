@@ -291,13 +291,39 @@ pub(crate) fn request(
     body: &str,
     timeout: Duration,
 ) -> Result<Value, Failure> {
+    match exchange(port, token, method, route, body, timeout, false)?.1 {
+        value if value["schema_version"].as_u64() == Some(1) => Ok(value),
+        _ => Err(Failure::Response),
+    }
+}
+
+/// `keep_refusals` also returns the JSON body of an error status. Without it, that body is never read.
+pub(crate) fn exchange(
+    port: u16,
+    token: &str,
+    method: &str,
+    route: &str,
+    body: &str,
+    timeout: Duration,
+    keep_refusals: bool,
+) -> Result<(u16, Value), Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|_| Failure::Unreachable)?;
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|_| Failure::Transport)?;
-    write!(stream, "{method} {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n")
+    let text_media = match (method, route) {
+        ("GET", "/v1/analytics/digest/weekly") => Some("text/markdown"),
+        ("GET", "/v1/analytics/export?format=csv") => Some("text/csv"),
+        _ => None,
+    };
+    use fw_core::trace_context::{Hop, Span};
+    let mut trace = Span::outbound(Hop::Cli);
+    trace.set_success(false);
+    let trace_headers = trace.context().headers();
+    let accept = text_media.unwrap_or("application/json");
+    write!(stream, "{method} {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: {accept}\r\n{trace_headers}Connection: close\r\n")
         .map_err(|_| Failure::Transport)?;
     if !body.is_empty() {
         write!(
@@ -311,10 +337,17 @@ pub(crate) fn request(
         .write_all(b"\r\n")
         .and_then(|()| stream.write_all(body.as_bytes()))
         .map_err(|_| Failure::Transport)?;
-    read_response(&mut stream, Instant::now() + timeout)
+    let response = read_response(&mut stream, Instant::now() + timeout, keep_refusals, text_media);
+    trace.set_success(response.as_ref().is_ok_and(|(status, _)| *status < 400));
+    response
 }
 
-fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Failure> {
+fn read_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    keep_refusals: bool,
+    text_media: Option<&str>,
+) -> Result<(u16, Value), Failure> {
     let mut received = Vec::new();
     let header_end = loop {
         if let Some(start) = received.windows(4).position(|part| part == b"\r\n\r\n") {
@@ -340,13 +373,20 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Fai
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|&code| (100..=599).contains(&code))
         .ok_or(Failure::Response)?;
-    // Never read, relay, or follow error bodies or Location headers.
-    if !(200..300).contains(&status) {
+    // Never follow Location headers.
+    let refusal = keep_refusals && (400..600).contains(&status);
+    if !(200..300).contains(&status) && !refusal {
         return Err(Failure::Http(status));
     }
     let mut length = None;
+    let mut media = None;
     for line in lines {
         let (key, value) = line.split_once(':').ok_or(Failure::Response)?;
+        if key.eq_ignore_ascii_case("content-type") && text_media.is_some()
+            && media.replace(value.split(';').next().unwrap_or_default().trim()).is_some()
+        {
+            return Err(Failure::Response);
+        }
         if key.eq_ignore_ascii_case("transfer-encoding") {
             return Err(Failure::Response);
         }
@@ -364,6 +404,10 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Fai
             }
         }
     }
+    let text_media = text_media.filter(|_| status == 200);
+    if text_media.is_some_and(|expected| !media.is_some_and(|mime| mime.eq_ignore_ascii_case(expected))) {
+        return Err(Failure::Response);
+    }
     let end = header_end + length.ok_or(Failure::Response)?;
     if received.len() > end {
         return Err(Failure::Response);
@@ -372,12 +416,13 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Fai
         let remaining = end - received.len();
         read_more(stream, deadline, &mut received, remaining)?;
     }
+    if text_media.is_some() {
+        let text = std::str::from_utf8(&received[header_end..end]).map_err(|_| Failure::Response)?;
+        return Ok((status, Value::String(text.to_owned())));
+    }
     let value =
         json_strict::parse_strict(&received[header_end..end]).map_err(|_| Failure::Response)?;
-    if value["schema_version"].as_u64() != Some(1) {
-        return Err(Failure::Response);
-    }
-    Ok(value)
+    Ok((status, value))
 }
 
 fn read_more(

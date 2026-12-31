@@ -9,9 +9,7 @@
 use crate::{
     auto_task_routing::{AutoRoutingRule, default_rules, model_choices, validate_rules},
     http::{Head, Response, SCHEMA_VERSION, error, error_with_allow, json_response},
-    storage::{
-        atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
-    },
+    storage::{ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
@@ -24,10 +22,16 @@ use std::{
     sync::Mutex,
 };
 
+#[cfg(test)]
+use crate::storage::atomic;
 mod approval;
+mod config_hub;
+mod context_mirror;
+pub(crate) use context_mirror::ContextWrite;
 mod providers;
 mod routes;
-mod sharing;
+mod safety_guardrails;
+mod sharing_patch;
 mod state;
 mod store;
 #[cfg(test)]
@@ -37,19 +41,41 @@ pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
 };
+#[cfg(test)]
+pub(crate) use config_hub::DISK_READS;
+pub(crate) use config_hub::{ConfigHub, ConfigListener};
+pub(crate) use providers::validate_pacing_mode;
 pub use providers::{
     ProviderPacingPatch, ProviderPacingSettings, ProviderTogglePatch, ProviderToggleSettings,
 };
-pub(crate) use routes::{pace_models, respond_toggles};
-pub use sharing::{
+pub(crate) use routes::{map_toggle_error, pace_models, respond_toggles};
+pub use safety_guardrails::{SafetyGuardrailsConfig, SafetyGuardrailsPatch};
+pub use sharing_patch::{
     FleetCapability, FleetSharingConfig, FleetSharingPatch, PeerSharingOverrides,
-    PeerSharingOverridesPatch,
+    PeerSharingOverridesPatch, LEASE_LEADER, LOCAL_MAIN,
 };
 pub use state::{
     AutoDelegationSettings, MaximizeUsageModules, MaximizeUsageSettings, PaceGoal, TogglePatch,
     ToggleState,
 };
+pub(crate) use store::config_sync::SyncableConfigSnapshot;
 pub use store::{ToggleError, ToggleStore};
+
+/// Fail-closed check of `safety_guardrails.claude_ml_context_isolation`.
+/// Returns `false` only when `toggles.json` loads cleanly and explicitly disables the guard.
+#[must_use]
+pub(crate) fn ml_isolation_enabled(state_dir: &Path) -> bool {
+    ToggleStore::new(state_dir)
+        .load()
+        .ok()
+        .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+}
+
+/// Off unless `toggles.json` loads cleanly and turns warm `agy` sessions on.
+#[must_use]
+pub(crate) fn agy_warm_sessions_enabled(state_dir: &Path) -> bool {
+    ToggleStore::new(state_dir).load().is_ok_and(|state| state.agy_warm_sessions_enabled)
+}
 
 /// Route path for reading and updating live daemon/provider toggles.
 pub const TOGGLES_PATH: &str = "/v1/toggles";
@@ -73,8 +99,10 @@ pub const MAX_DAILY_CU_CAP: f64 = 3000.0;
 pub const MAX_FLEET_SHARING_PEERS: usize = 64;
 /// Maximum length of a validated Tailscale peer key (`[a-zA-Z0-9._-]{1,128}`).
 pub const MAX_PEER_KEY_LEN: usize = 128;
-/// Maximum allowed concurrent stream cap in `provider_pacing`.
-pub const MAX_PACING_STREAMS: u64 = 64;
+/// Maximum new stream limit across delegation, provider pacing and Provider Connect.
+pub const MAX_PARALLEL_STREAMS: u64 = 64;
+/// Compatibility name for callers of the pacing API.
+pub use MAX_PARALLEL_STREAMS as MAX_PACING_STREAMS;
 /// Maximum length of a validated default schedule provider.
 pub const MAX_SCHEDULE_PROVIDER_LEN: usize = 32;
 /// Maximum length of a validated default schedule model.
@@ -165,14 +193,5 @@ fn normalize_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
-
-fn default_true() -> bool {
-    true
-}
+pub(crate) use crate::ports::sharing::deserialize_double_option;
+use crate::ports::sharing::default_true;

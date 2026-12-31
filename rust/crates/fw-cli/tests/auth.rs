@@ -23,6 +23,7 @@ fn local_owner_lifecycle() {
             .arg(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         if !password.is_empty() {
@@ -30,6 +31,9 @@ fn local_owner_lifecycle() {
         }
         let result = child.wait_with_output().unwrap();
         assert!(result.status.success());
+        // Only a password set here leaves an owner the operating system did not confirm.
+        let unconfirmed = String::from_utf8_lossy(&result.stderr).contains("not confirmed");
+        assert_eq!(unconfirmed, !password.is_empty(), "{args:?}");
         String::from_utf8(result.stdout).unwrap()
     };
     assert_eq!(run(&["status"], "").trim(), "disabled");

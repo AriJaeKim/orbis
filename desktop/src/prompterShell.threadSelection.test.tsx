@@ -54,7 +54,7 @@ function depsFor(opts: {
   let messageId = 0;
   const threads = new Map<string, DaemonThreadRecord>();
   return {
-    listThreads: async () => [], listDelegates: async () => [],
+    listDelegates: async () => [],
     createThread: async () => {
       const created = opts.create ? await opts.create() : thread("created");
       threads.set(created.id, created);

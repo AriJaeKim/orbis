@@ -30,9 +30,11 @@ This directory contains redacted, ready-to-adapt starter templates modeled on a 
 1. **Customize placeholders:** Replace `<ORG>/<REPO>`, `<SKILL_DIR>`, `<WORKTREE_ROOT>`, `<LOCAL_DAEMON_PORT>`, `<YOUR_WORKSPACE>`, `<YOUR_PROJECT>`, and `<THREAD_ID>` with your own environment values. Keep live configs and tokens out of version control.
 2. **Test the native hooks.** Follow the [guard test](../../docs/hooks.md#register-and-test) before enabling the client registrations.
 3. **Register autopilot schedules (optional):**
-   Start `fw-daemon` with `daemon_http` and `daemon_schedules` enabled in `<SKILL_DIR>/config.json`, then submit each schedule object in `schedules.example.json` to `POST /v1/schedules`. Note that templates default to `"status": "paused"` so nothing runs unattended until you activate them.
+   Review existing active schedules before merging `daemon_config_snippet` from [schedules.example.json](schedules.example.json) into `<SKILL_DIR>/config.json`. It enables the HTTP API, scheduler and native harness. Enabling the harness lets previously recorded jobs execute when due. After restarting `fw-daemon`, confirm that `GET /v1/schedules` reports `scheduler.mode` as `executing`. Use your local bearer token for each request.
 
-   The Tier-0 check requires an active Colab endpoint. Compare its daily reply with `["skip","recheck","recheck","recheck"]`. It probes model behavior on fixed examples without reading live repositories. For live observations, pass `--observed-tag owner/repo=v2` (alias of `--observed-release`) to `tools/research_dedup.py` or supply `tag` in candidate JSON.
+   Send only the chosen schedule object to `POST /v1/schedules`. All templates start paused. For the Tier-0 check, verify that a Colab endpoint is active, then send `{"status":"active"}` to `PATCH /v1/schedules/<id>` using the returned schedule ID. The first run is due 24 hours after activation. Use `GET /v1/schedules/<id>` to compare the reply in `run_history` after the provider/model prefix with `["skip","recheck","recheck","recheck"]`.
+
+   The check sends fixed examples to Colab. It never reads live repositories. For real observations, pass `--observed-tag owner/repo=v2` (alias of `--observed-release`) to `tools/research_dedup.py` or supply `tag` in candidate JSON. A recent unchanged duplicate stays `duplicate` (the smoke check calls this `skip`). A changed tag, an unusable check date or a check at least seven days old returns `recheck`.
 4. **Verify privacy before committing local docs:**
    ```sh
    python -X utf8 -m unittest tests/test_oss_privacy_guard.py

@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const htmlPath = path.resolve("web/index.html");
-const html = fs.readFileSync(htmlPath, "utf8").replace(/\r\n/g, "\n");
+const html = dashboardPage().replace(/\r\n/g, "\n");
 
 function extractBlock(source, signature, endMarker) {
   const start = source.indexOf(signature);
@@ -17,11 +17,12 @@ function extractBlock(source, signature, endMarker) {
 
 test("finishedClip redacts credentials before clipping (DCA1 P1)", () => {
   const redactFn = extractBlock(html, "  function redactAgentPreview(value) {", "\n  }");
-  const clipFn = extractBlock(html, "  const finishedClip = (value) => {", "\n  };");
+  const clipFn = extractBlock(html, "  function feedText(value) {", "\n  const outputClip =");
+  const finished = clipFn.slice(0, clipFn.lastIndexOf("\n"));
   const ctx = {};
   vm.createContext(ctx);
   vm.runInContext(
-    `const FINISHED_PREVIEW_CHARS = 400;\n${redactFn}\n${clipFn}\nthis.finishedClip = finishedClip;`,
+    `const FINISHED_PREVIEW_CHARS = 400;\n${redactFn}\n${finished}\nthis.finishedClip = finishedClip;`,
     ctx
   );
 

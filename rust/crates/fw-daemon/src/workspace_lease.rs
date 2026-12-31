@@ -88,7 +88,7 @@ impl WorkspaceCoordinator {
         let repo = workspace_key(repo);
         let target = workspace_key(target);
         let distinct = repo != target;
-        let wait = !crate::worktrees::cleanup::running();
+        let wait = !crate::ports::cleanup::running();
         let first = self.acquire_key(repo, wait)?;
         let second = if distinct {
             Some(self.acquire_key(target, wait)?)
@@ -176,7 +176,7 @@ impl WorkspaceCoordinator {
                     if reject_delegate
                         && (kind == ReservationKind::Delegate
                             || held.kind == ReservationKind::Delegate
-                            || crate::worktrees::cleanup::running())
+                            || crate::ports::cleanup::running())
                     {
                         return None;
                     }
@@ -313,9 +313,13 @@ fn path_contains(parent: &[OsString], child: &[OsString]) -> bool {
     child.starts_with(parent)
 }
 
+pub(crate) fn workspace_keys_overlap(a: &[OsString], b: &[OsString]) -> bool {
+    path_contains(a, b) || path_contains(b, a)
+}
+
 fn reservations_conflict(a: &Reservation, b: &Reservation) -> bool {
     (a.kind == ReservationKind::Restore || b.kind == ReservationKind::Restore)
-        && (path_contains(&a.cwd, &b.cwd) || path_contains(&b.cwd, &a.cwd))
+        && workspace_keys_overlap(&a.cwd, &b.cwd)
 }
 
 #[cfg(test)]

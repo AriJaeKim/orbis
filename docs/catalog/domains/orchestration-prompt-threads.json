@@ -1,0 +1,69 @@
+{
+  "capabilities": {
+    "Prompt router, steering & queue": [
+      "prompt",
+      "orchestrator",
+      "clarify",
+      "adhoc"
+    ],
+    "Thread mailbox": [
+      "messages"
+    ],
+    "Threads & output": [
+      "threads",
+      "thread-output"
+    ],
+    "Trace & subagent history": [
+      "traces"
+    ],
+    "Turn events": [
+      "turns"
+    ],
+    "Wake delivery": [
+      "wake"
+    ]
+  },
+  "domain": "orchestration-prompt-threads",
+  "entries": [
+    {
+      "id": "codex-turn-steer",
+      "status": "Live & Wired",
+      "summary": "Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn. Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 when confirming receipt, retry the same message IDs.",
+      "title": "Interactive Codex turn steering"
+    },
+    {
+      "id": "live-message-steering",
+      "status": "Live & Wired",
+      "summary": "**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.",
+      "title": "Live message steering"
+    },
+    {
+      "id": "web-offline-prompts",
+      "status": "Live & Wired",
+      "summary": "**Offline web prompts** · {status}. Pending prompts stay out of conversation history until acknowledged. On reconnect, [flushOfflineQueue](../web/assets/bundles/pass3-orbit-timeline/05-flush-offline-queue.js) checks the thread and route before sending. If either changed, return to the original thread and routing settings to retry.",
+      "title": "Offline web prompts",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/dashboard/39-update-goal-clarity.js",
+          "window.__fwQueueOfflinePrompt(message)"
+        ],
+        [
+          "web/assets/bundles/pass3-orbit-timeline/04-mount-stage-in-bubble.js",
+          "const { thread, route } = window.__fwComposerSnapshot()"
+        ],
+        [
+          "web/assets/bundles/pass3-orbit-timeline/05-flush-offline-queue.js",
+          "current.route !== item.route"
+        ],
+        [
+          "web/assets/bundles/pass3-orbit-timeline/05-flush-offline-queue.js",
+          "if (result?.ok !== true || result.aborted)"
+        ]
+      ]
+    }
+  ],
+  "order": 30,
+  "schema_version": 1,
+  "section": "Multi-Agent Orchestration & Routing",
+  "source_modules": []
+}

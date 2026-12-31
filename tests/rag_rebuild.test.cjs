@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const [, source] = html.match(/<script id="fwRagVisualScript">([\s\S]*?)<\/script>/);
 
 const generated = require("node:fs").readFileSync(require.resolve("../web/assets/generated/v1-routes.js"), "utf8");
@@ -93,6 +93,13 @@ test("Refresh only reads status, rebuild polls then loads the committed timestam
   assert.equal(badge.textContent, "Healthy");
   assert.ok(byText("Search index rebuilt - 42 stored symbols"));
   assert.equal(button.disabled, false);
+});
+
+test("document fallback reports chunks separately", async () => {
+  const { card, byText } = setup({ id: 1, state: "complete", symbols: 0, docs: 2 });
+  await card.load();
+  await byText("Rebuild Index").click();
+  assert.ok(byText("Search index rebuilt - 0 stored symbols, 2 document chunks"));
 });
 
 test("rebuild failure reports the reason and preserves stale status", async () => {

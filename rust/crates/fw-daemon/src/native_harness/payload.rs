@@ -2,6 +2,7 @@ use super::MAX_REQUEST_MESSAGES_BYTES;
 use super::error::NativeHarnessError;
 use super::secrets::SecretValue;
 use super::target::NativeProviderTarget;
+use fw_core::schema_sanitizer::sanitize_openai_tool_schemas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -20,6 +21,15 @@ pub enum ChatRole {
 /// Its [`fmt::Debug`] implementation omits `content` (prompts may contain pasted secrets).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Set only after validating the persisted boundary. Never trust a wire marker.
+    #[serde(skip)]
+    pub(crate) verified_handoff: bool,
+    /// Only audited automatic clears qualify for generated header handling.
+    #[serde(skip)]
+    pub(crate) generated_snapshot: bool,
+    /// Pinned by persisted thread metadata, never by a request field.
+    #[serde(skip)]
+    pub(crate) pinned: bool,
     pub role: ChatRole,
     pub content: String,
 }
@@ -34,10 +44,17 @@ impl fmt::Debug for ChatMessage {
 }
 
 impl ChatMessage {
+    pub(crate) fn protected(&self) -> bool {
+        self.pinned || self.verified_handoff || self.role == ChatRole::System
+    }
+
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -45,6 +62,9 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -52,6 +72,9 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 }
@@ -187,7 +210,8 @@ pub fn build_chat_completions_payload(
         })?,
     );
     if !request.tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(request.tools.clone()));
+        let sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
+        obj.insert("tools".into(), Value::Array(sanitized_tools));
     }
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {
@@ -208,12 +232,15 @@ pub fn build_chat_completions_payload(
     Ok(Value::Object(obj))
 }
 
-/// Conservative token estimate for OpenAI-compatible chat messages (`ceil(utf8_bytes / 4) + 4`
-/// per message framing overhead), using saturating arithmetic.
+/// Conservative token estimate for one chat message: `ceil(utf8_bytes / 4)` plus 4 for framing.
+pub(crate) fn estimate_text_tokens(content: &str) -> u64 {
+    (content.len() as u64).div_ceil(4).saturating_add(4)
+}
+
+/// Sum [`estimate_text_tokens`] over OpenAI-compatible chat messages, using saturating arithmetic.
 pub fn estimate_chat_messages_tokens(messages: &[ChatMessage]) -> u64 {
     messages.iter().fold(0u64, |acc, msg| {
-        let content_tokens = (msg.content.len() as u64).div_ceil(4);
-        acc.saturating_add(content_tokens).saturating_add(4)
+        acc.saturating_add(estimate_text_tokens(&msg.content))
     })
 }
 

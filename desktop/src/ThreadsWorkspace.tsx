@@ -3,19 +3,32 @@
 // they compose cleanly with parent state and test directly via renderToStaticMarkup
 // and React element tree inspection without a DOM.
 
+import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
+import { PeerThreads } from "./components/PeerThreads";
+import { HostBadge } from "./HostBadge";
 import type { ThreadChange } from "./daemonApi";
+import { WindowedList } from "./chatViewport";
 import { ThreadActionScope } from "./ThreadActionScope";
+import { isChildLinkId } from "./threadChildLinks";
 import {
-  THREAD_STATUS_META,
   filterThreads,
-  formatRelativeAge,
   groupThreadsByParent,
+  threadPinRank,
   type ThreadFilter,
   type ThreadSummaryView,
 } from "./threadsWorkspaceModel";
 
-import { BADGE_PILL_STYLE, DEFAULT_THREADS_DRAWER_ID, STATUS_COLOR, TOGGLE_BUTTON_STYLE } from "./threadsWorkspaceStyles";
+import {
+  THREAD_DENSITY_LABEL,
+  resolveThreadDensityPreset,
+  type CustomThreadLayout,
+  type ThreadDensity,
+} from "./threadDensity";
+import { ThreadDensityToggle } from "./ThreadDensityToggle";
+import { ThreadRow, handleThreadListKeyDown } from "./ThreadsWorkspaceRows";
+import "./threadTextLayout.css";
+import { DEFAULT_THREADS_DRAWER_ID, HEADER_ROW_STYLE, TOGGLE_BUTTON_STYLE } from "./threadsWorkspaceStyles";
 
 export { ThreadsToggleButton, type ThreadsToggleButtonProps } from "./ThreadsToggleButton";
 export { DEFAULT_THREADS_DRAWER_ID } from "./threadsWorkspaceStyles";
@@ -39,14 +52,6 @@ const DRAWER_STYLE: CSSProperties = {
   color: "var(--text, inherit)",
   width: "100%",
   maxWidth: "380px",
-};
-
-const HEADER_ROW_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "8px",
-  flexWrap: "wrap",
 };
 
 const NEW_THREAD_BUTTON_STYLE: CSSProperties = {
@@ -111,40 +116,6 @@ const CHILD_LIST_STYLE: CSSProperties = {
   gap: "6px",
 };
 
-function threadCardButtonStyle(selected: boolean, isChild: boolean): CSSProperties {
-  return {
-    width: "100%",
-    textAlign: "left",
-    display: "flex",
-    flexDirection: "column",
-    gap: "6px",
-    padding: isChild ? "8px 10px" : "10px 12px",
-    borderRadius: "10px",
-    border: selected ? "2px solid var(--accent, currentColor)" : "1px solid var(--line, currentColor)",
-    outlineOffset: "2px",
-    background: selected ? "var(--panel-2, transparent)" : "transparent",
-    color: "var(--text, inherit)",
-    cursor: "pointer",
-  };
-}
-
-const META_ROW_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "6px",
-  flexWrap: "wrap",
-  fontSize: "12px",
-  color: "var(--muted, inherit)",
-};
-
-const PILL_GROUP_STYLE: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  gap: "6px",
-  flexWrap: "wrap",
-};
-
 const EMPTY_STYLE: CSSProperties = {
   padding: "16px 12px",
   borderRadius: "10px",
@@ -154,7 +125,7 @@ const EMPTY_STYLE: CSSProperties = {
   fontSize: "13px",
 };
 
-export interface ThreadsWorkspaceDrawerProps {
+export interface ThreadsWorkspaceDrawerProps extends DelegatePickerProps {
   threads: readonly ThreadSummaryView[];
   selectedThreadId: string | null;
   nowEpochS: number;
@@ -174,101 +145,11 @@ export interface ThreadsWorkspaceDrawerProps {
   delegateBusy?: boolean;
   statusText?: string | null;
   errorText?: string | null;
-}
-
-interface ThreadRowProps {
-  thread: ThreadSummaryView;
-  selected: boolean;
-  isChild: boolean;
-  nowEpochS: number;
-  onSelect: (threadId: string) => void;
-  hasActions?: boolean;
-}
-
-function ThreadRow({ thread, selected, isChild, nowEpochS, onSelect, hasActions }: ThreadRowProps) {
-  const status = THREAD_STATUS_META[thread.runState] ?? THREAD_STATUS_META.idle;
-  const statusColor = STATUS_COLOR[thread.runState] ?? STATUS_COLOR.idle;
-  const age = formatRelativeAge(nowEpochS, thread.updatedAtEpochS);
-  const messageCount =
-    typeof thread.messageCount === "number" &&
-    Number.isFinite(thread.messageCount) &&
-    thread.messageCount >= 0
-      ? Math.floor(thread.messageCount)
-      : null;
-  const messageLabel =
-    messageCount === null ? "Unknown msgs" : `${messageCount} ${messageCount === 1 ? "msg" : "msgs"}`;
-  const unread = Number.isFinite(thread.unreadCount) && thread.unreadCount > 0 ? Math.floor(thread.unreadCount) : 0;
-
-  return (
-    <button
-      type="button"
-      className={`threads-item${selected ? " selected" : ""}${isChild ? " child" : ""}`}
-      aria-current={selected ? "true" : undefined}
-      aria-haspopup={hasActions ? "dialog" : undefined}
-      data-thread-id={thread.id}
-      data-thread-level={isChild ? "child" : "root"}
-      onClick={() => onSelect(thread.id)}
-      style={threadCardButtonStyle(selected, isChild)}
-    >
-      <div style={HEADER_ROW_STYLE}>
-        <span className="strong" style={{ fontWeight: 600 }}>
-          {thread.title}
-        </span>
-        {thread.isMain && (
-          <span
-            className="badge thread-main-pill"
-            data-main-pill="true"
-            style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", color: "var(--muted, inherit)" }}
-          >
-            Main
-          </span>
-        )}
-        {thread.pinned && <span style={BADGE_PILL_STYLE}>Pinned</span>}
-        {thread.starred && <span style={BADGE_PILL_STYLE}>Starred</span>}
-        <span
-          className={`badge thread-status status-${thread.runState}`}
-          data-status={thread.runState}
-          style={{ ...BADGE_PILL_STYLE, color: statusColor }}
-        >
-          <span aria-hidden="true">{status.symbol}</span>
-          <span>{status.label}</span>
-        </span>
-      </div>
-      <div style={META_ROW_STYLE}>
-        <span style={PILL_GROUP_STYLE}>
-          <span
-            className="chip thread-provider-model"
-            data-provider-model={`${thread.provider}/${thread.model}`}
-            style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
-          >
-            {thread.provider} / {thread.model}
-          </span>
-          {thread.category && (
-            <span
-              className="chip thread-category"
-              style={{ ...BADGE_PILL_STYLE, borderColor: "var(--line, currentColor)", fontWeight: 500 }}
-            >
-              {thread.category}
-            </span>
-          )}
-        </span>
-        <span style={PILL_GROUP_STYLE}>
-          <span data-message-count={messageCount === null ? "unknown" : messageCount}>{messageLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span data-relative-age={age}>{age}</span>
-          {unread > 0 && (
-            <span
-              className="badge thread-unread-pill"
-              data-unread-count={unread}
-              style={{ ...BADGE_PILL_STYLE, color: "var(--info, currentColor)" }}
-            >
-              {unread} unread
-            </span>
-          )}
-        </span>
-      </div>
-    </button>
-  );
+  /** Row density: "text" (default) = compact T3 rows, "cards" = card rows, "custom" = editable named layout. */
+  density?: ThreadDensity;
+  onDensityChange?: (density: ThreadDensity) => void;
+  customLayout?: CustomThreadLayout;
+  onCustomLayoutChange?: (layout: CustomThreadLayout) => void;
 }
 
 /** Collapsible T3-style Threads Workspace Drawer. */
@@ -285,6 +166,7 @@ export function ThreadsWorkspaceDrawer({
   onFilterChange,
   searchQuery = "",
   onSearchChange,
+  delegateTargets, delegateTarget, onTarget,
   onLaunchDelegate,
   onCancelDelegate,
   delegateDraft = "",
@@ -292,25 +174,52 @@ export function ThreadsWorkspaceDrawer({
   delegateBusy = false,
   statusText = null,
   errorText = null,
+  density = "text",
+  onDensityChange,
+  customLayout,
+  onCustomLayoutChange,
 }: ThreadsWorkspaceDrawerProps) {
   if (!open) {
     return null;
   }
 
-  const filtered = filterThreads(threads, filter, searchQuery);
-  const groups = groupThreadsByParent(
+  const query = searchQuery.trim().toLowerCase();
+  const matches = new Set(filterThreads(threads, filter, query));
+  const filtered = query ? filterThreads(threads, filter).filter(thread =>
+    matches.has(thread) || thread.hostName?.toLowerCase().includes(query)) : [...matches];
+  const ranked = groupThreadsByParent(
     filtered.map((thread) => thread.pinned ? { ...thread, parentThreadId: null } : thread),
-  ).sort((a, b) => Number(Boolean(b.thread.pinned)) - Number(Boolean(a.thread.pinned)));
+  ).sort((a, b) => threadPinRank(b.thread) - threadPinRank(a.thread));
+  // Group after pinning and nesting. A remote child stays with its parent and keeps its own host badge.
+  const computers = new Map<string, typeof ranked>();
+  for (const group of ranked) {
+    const name = group.thread.hostName?.trim() || "";
+    const rows = computers.get(name);
+    if (rows) rows.push(group);
+    else computers.set(name, [group]);
+  }
+  const keep = new Set<string>();
+  const groups = Array.from(computers, ([name, rows]) => {
+    const selected = rows.find(g => g.thread.id === selectedThreadId || g.children.some(c => c.id === selectedThreadId));
+    if (selected) {
+      keep.add(selected.thread.id);
+      keep.add(rows[0].thread.id);
+    }
+    return rows.map((group, index) => ({ ...group, heading: index === 0 ? name || "Computer unknown" : null }));
+  }).flat();
   const hasFiltersActive = filter !== "all" || searchQuery.trim().length > 0;
   const selectedThread = selectedThreadId
     ? (threads.find((thread) => thread.id === selectedThreadId) ?? null)
     : null;
   const canLaunchDelegate =
-    Boolean(onLaunchDelegate) &&
+    Boolean(onLaunchDelegate) && (!delegateTarget || !!delegateTarget.model.trim()) &&
     selectedThreadId !== null &&
     delegateDraft.trim().length > 0 &&
     !delegateBusy;
 
+  const preset = resolveThreadDensityPreset(density, customLayout);
+  const text = preset === "text";
+  const layoutName = density === "custom" ? (customLayout?.name ?? "Custom") : THREAD_DENSITY_LABEL[density];
   const list = (
     <>
       {groups.length === 0 ? (
@@ -318,9 +227,20 @@ export function ThreadsWorkspaceDrawer({
           {hasFiltersActive ? "No threads match your current filter." : "No threads yet."}
         </div>
       ) : (
-        <ul role="list" style={LIST_STYLE}>
+        <WindowedList
+          keep={keep}
+          role="list"
+          aria-label="Threads"
+          className="threads-list"
+          data-keyboard-nav="true"
+          onKeyDown={handleThreadListKeyDown}
+          style={text ? undefined : LIST_STYLE}
+        >
           {groups.map((group) => (
             <li key={group.thread.id} data-thread-group={group.thread.id}>
+              {group.heading && <h3 style={{ margin: "6px 0", fontSize: "13px", overflowWrap: "anywhere" }}>
+                {group.heading}
+              </h3>}
               <ThreadRow
                 thread={group.thread}
                 selected={group.thread.id === selectedThreadId}
@@ -328,17 +248,22 @@ export function ThreadsWorkspaceDrawer({
                 nowEpochS={nowEpochS}
                 onSelect={onSelectThread}
                 hasActions={Boolean(onChangeThread)}
+                density={density}
+                customLayout={customLayout}
               />
               {group.children.length > 0 && (
-                <ul
+                <WindowedList
+                  step={30}
+                  keep={new Set(selectedThreadId ? [selectedThreadId] : [])}
                   role="list"
                   aria-label={`Child threads of ${group.thread.title}`}
                   data-child-list-for={group.thread.id}
-                  style={CHILD_LIST_STYLE}
+                  className="threads-child-list"
+                  style={text ? undefined : CHILD_LIST_STYLE}
                 >
                   {group.children.map((child) => {
                     const cancellable =
-                      Boolean(onCancelDelegate) &&
+                      Boolean(onCancelDelegate) && !isChildLinkId(child.id) &&
                       (child.runState === "starting" || child.runState === "working" || child.runState === "waiting");
                     return (
                       <li key={child.id}>
@@ -351,6 +276,8 @@ export function ThreadsWorkspaceDrawer({
                               nowEpochS={nowEpochS}
                               onSelect={onSelectThread}
                               hasActions={Boolean(onChangeThread)}
+                              density={density}
+                              customLayout={customLayout}
                             />
                           </div>
                           {cancellable && (
@@ -370,11 +297,11 @@ export function ThreadsWorkspaceDrawer({
                       </li>
                     );
                   })}
-                </ul>
+                </WindowedList>
               )}
             </li>
           ))}
-        </ul>
+        </WindowedList>
       )}
     </>
   );
@@ -384,25 +311,36 @@ export function ThreadsWorkspaceDrawer({
       id={id}
       role="region"
       aria-label="Threads workspace"
-      className="threads-workspace-drawer"
-      style={DRAWER_STYLE}
+      className={`threads-workspace-drawer threads-density-${preset}`}
+      data-density={density}
+      data-layout-name={layoutName}
+      style={text ? undefined : DRAWER_STYLE}
     >
-      <header style={HEADER_ROW_STYLE}>
+      <header className="threads-head" style={text ? undefined : HEADER_ROW_STYLE}>
         <div>
           <h2 style={{ margin: 0, fontSize: "15px" }}>Threads</h2>
         </div>
+        {onDensityChange && (
+          <ThreadDensityToggle
+            density={density}
+            onChange={onDensityChange}
+            customLayout={customLayout}
+            onCustomLayoutChange={onCustomLayoutChange}
+          />
+        )}
         <button
           type="button"
           className="btn primary threads-new-btn"
           data-action="new-thread"
           onClick={onCreateThread}
-          style={NEW_THREAD_BUTTON_STYLE}
+          title="New thread"
+          style={text ? undefined : NEW_THREAD_BUTTON_STYLE}
         >
           + New Thread
         </button>
       </header>
 
-      <div role="group" aria-label="Filter threads" style={FILTER_BAR_STYLE}>
+      <div role="group" aria-label="Filter threads" className="threads-filters" style={text ? undefined : FILTER_BAR_STYLE}>
         {FILTERS.map((item) => {
           const pressed = filter === item.id;
           return (
@@ -411,8 +349,9 @@ export function ThreadsWorkspaceDrawer({
               type="button"
               aria-pressed={pressed}
               data-filter={item.id}
+              className="threads-filter"
               onClick={() => onFilterChange?.(item.id)}
-              style={filterPillStyle(pressed)}
+              style={text ? undefined : filterPillStyle(pressed)}
             >
               {item.label}
             </button>
@@ -425,13 +364,22 @@ export function ThreadsWorkspaceDrawer({
           <input
             type="search"
             aria-label="Search threads"
-            placeholder="Filter by title, provider, model, or category…"
+            placeholder="Filter by computer, title, provider, model, or category…"
+            className="threads-search"
             value={searchQuery}
             onChange={(event) => onSearchChange(event.target.value)}
-            style={SEARCH_INPUT_STYLE}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && searchQuery) {
+                event.preventDefault();
+                onSearchChange("");
+              }
+            }}
+            style={text ? undefined : SEARCH_INPUT_STYLE}
           />
         </div>
       )}
+
+      {filter !== "archived" && <PeerThreads filter={filter} search={searchQuery} />}
 
       {statusText && (
         <div className="muted threads-status-text" role="status" style={{ fontSize: "12px" }}>
@@ -447,13 +395,14 @@ export function ThreadsWorkspaceDrawer({
 
       {onLaunchDelegate && selectedThreadId && (
         <div className="threads-delegate-launch-bar" style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+          <DelegatePicker delegateTargets={delegateTargets} delegateTarget={delegateTarget} onTarget={onTarget} />
           {selectedThread && (
             <div
               className="muted threads-delegate-parent-title"
               data-delegate-parent-id={selectedThreadId}
               style={{ fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
             >
-              {`Target: ${selectedThread.title}`}
+              {`Target: ${selectedThread.title} `}<HostBadge name={selectedThread.hostName} />
             </div>
           )}
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>

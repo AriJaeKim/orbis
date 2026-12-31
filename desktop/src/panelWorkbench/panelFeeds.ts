@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { V1_CLIENT, V1_ROUTES } from "../generated/v1-client";
-import { api, isLiveTauri } from "../api";
+import { V1_CLIENT, V1_ROUTES, type V1Requests } from "../generated/v1-client";
+import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
 import type { RagServerSnapshot } from "../components/rag-visualizer/ragVisualizerTypes";
@@ -15,14 +15,11 @@ export { mapBacklog, mapProviderAuth, mapRagContents, type ProviderAuthFeed, typ
 import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
 import {
   DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig, toSlotRefillConfig,
-  validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
+  validateBurnMinStreams, validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
 } from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
-import { taskTiers, type RoutingRule } from "../components/auto-task-routing/autoTaskRoutingClient";
+import { isProRule, taskTiers, type RoutingRule, type StoredRule } from "../components/auto-task-routing/autoTaskRoutingClient";
 import { DEFAULT_FLEET_LIMITS, sortRulesByPriority, type ProRoutingConfig } from "../components/pro-routing/proRoutingModel";
-import {
-  createDefaultProviderPacing, providerIds, paceModes, type ProviderPacingConfig,
-} from "../components/provider-pacing/providerPacingModel";
 
 /// Daemon feeds for the Panels and Schedules views. Every read is a real daemon request: the Tauri shell sends
 /// it through the allowlisted `daemon_panel_request` command, and a browser-hosted shell uses the same-origin
@@ -30,14 +27,16 @@ import {
 /// shows its unavailable state instead of invented values.
 
 type Json = Record<string, unknown>;
-type Method = "GET" | "POST" | "PUT";
+type Method = "GET" | "POST" | "PUT" | "PATCH";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
+const stamped = (route: string) =>
+  !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: !UNSTAMPED.has(route) });
+    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
   }
   return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
 }
@@ -110,7 +109,7 @@ const EMPTY_ENGINE = {
   limits: { max_open_prs: null, max_concurrent_agents: null, max_backlog_items: null },
 };
 
-async function toggles(payload?: Json) {
+export async function toggles(payload?: Json) {
   const reply = shouldUseBrowserDaemonTransport(isLiveTauri())
     ? await browserDaemonFetchJson({
       method: payload ? "PATCH" : "GET", path: TOGGLES, body: payload, requireSchemaVersion: true,
@@ -135,7 +134,7 @@ function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
 
 export const loadAirGap = async () => airGapSetting(await toggles());
 
-function engineSettings(state: Json) {
+export function engineSettings(state: Json): Engine {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);
   const slot = object(engine.slot_refill);
@@ -147,6 +146,9 @@ function engineSettings(state: Json) {
       !count(slot.min_active_streams) ||
       (slot.max_active_streams != null && (typeof slot.max_active_streams !== "number" ||
         !validateMaxActiveStreams(slot.max_active_streams, Number(slot.min_active_streams)).valid)) ||
+      (slot.burn_min_streams != null && (typeof slot.burn_min_streams !== "number" ||
+        !validateMaxActiveStreams(slot.burn_min_streams).valid ||
+        (slot.max_active_streams != null && slot.burn_min_streams > Number(slot.max_active_streams)))) ||
       (slot.max_ram_pct !== undefined && (typeof slot.max_ram_pct !== "number" || !validateRamCeilingPct(slot.max_ram_pct).valid)) ||
       optional.some((v) => v !== null && !count(v))) {
     throw new Error("Invalid engine settings");
@@ -164,14 +166,22 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
-async function patchEngine(state: Json, next: Engine, rules?: RoutingRule[]) {
+/// The daemon keeps omitted pool and guard lists, so other panels neither compare nor resend them.
+function withoutPools(engine: Engine): Engine {
+  const { project_pools: _pools, host_guards: _guards, ...slot_refill } = engine.slot_refill;
+  return { ...engine, slot_refill };
+}
+const engineText = (state: Json) => state.engine_settings === undefined
+  ? undefined : JSON.stringify(withoutPools(engineSettings(state)));
+
+async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
-  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+  if (engineText(current) !== engineText(state) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
     throw new Error("Settings changed");
   }
   return toggles({
-    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: withoutPools(next) }),
     ...(rules && { auto_routing_rules: rules }),
   });
 }
@@ -179,11 +189,14 @@ async function patchEngine(state: Json, next: Engine, rules?: RoutingRule[]) {
 type Refill = ReturnType<typeof fromSlotRefillConfig>;
 function refillSetting(state: Json): Setting<Refill> {
   const engine = engineSettings(state);
-  const value = fromSlotRefillConfig(engine.slot_refill);
   return {
-    value,
+    value: fromSlotRefillConfig(engine.slot_refill),
     async save(next) {
-      return refillSetting(await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next) }));
+      const burn = validateBurnMinStreams(next.burnMinStreams, next.maxActiveStreams);
+      if (!burn.valid) throw new Error(burn.error);
+      return refillSetting(
+        await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next, engine.slot_refill) }),
+      );
     },
   };
 }
@@ -238,7 +251,9 @@ export async function loadHardware() {
 function routingSetting(state: Json): Setting<ProRoutingConfig> {
   const engine = engineSettings(state);
   if (!Array.isArray(state.auto_routing_rules)) throw new Error("Missing routing rules");
-  const rules: RoutingRule[] = state.auto_routing_rules;
+  const stored: StoredRule[] = state.auto_routing_rules;
+  const pro = stored.filter(isProRule);
+  const rules = stored.filter((rule): rule is RoutingRule => !isProRule(rule));
   if (!rules.every(r => r && text(r.id) && text(r.label) && text(r.model) && typeof r.enabled === "boolean" &&
     taskTiers.includes(r.tier) && text(r.effort) && Array.isArray(r.match_keywords) && r.match_keywords.every(text))) {
     throw new Error("Invalid routing rules");
@@ -271,58 +286,11 @@ function routingSetting(state: Json): Setting<ProRoutingConfig> {
       return routingSetting(await patchEngine(state, { ...engine, limits: {
         max_open_prs: limits.maxOpenPrs, max_concurrent_agents: limits.maxConcurrentAgents,
         max_backlog_items: limits.maxBacklogItems,
-      } }, updated));
+      } }, [...updated, ...pro]));
     },
   };
 }
 export const loadRouting = async () => routingSetting(await toggles());
-
-export async function loadPacing(): Promise<Setting<ProviderPacingConfig>> {
-  const [state, registry] = await Promise.all([toggles(), api.providersPacing().catch(() => null)]);
-  const pacing = object(state.provider_pacing);
-  if (state.provider_pacing !== pacing) throw new Error("Invalid provider pacing");
-  const value = createDefaultProviderPacing();
-  const ids = new Map<string, string>();
-  for (const id of providerIds) {
-    const row = registry?.pacing.find(p => p.provider_id === id) ??
-      registry?.pacing.find(p => id === "claude" && p.provider_id === "anthropic");
-    const key = row?.provider_id ?? id;
-    ids.set(id, key);
-    const saved = object(pacing[key] ?? pacing[id]);
-    const mode = row?.mode === "hold" ? "hold" : saved.mode ?? row?.mode ?? "auto";
-    if (mode !== "normal" && (typeof mode !== "string" || !Object.prototype.hasOwnProperty.call(paceModes, mode))) {
-      throw new Error("Unsupported provider mode");
-    }
-    const config = value[id];
-    config.mode = mode === "normal" ? "auto" : mode as keyof typeof paceModes;
-    config.reserve5hPct = typeof saved.reserve_5h_pct === "number" ? saved.reserve_5h_pct : config.reserve5hPct;
-    config.hardCapPct = typeof saved.hard_cap_pct === "number" ? saved.hard_cap_pct : config.hardCapPct;
-    config.maxParallelStreams = count(saved.max_streams);
-  }
-  return {
-    value,
-    async save(next) {
-      const changes: Json = {};
-      for (const id of providerIds) {
-        const key = ids.get(id) ?? id;
-        const before = value[id], after = next[id];
-        const patch: Json = {};
-        if (before.reserve5hPct !== after.reserve5hPct) patch.reserve_5h_pct = after.reserve5hPct;
-        if (before.hardCapPct !== after.hardCapPct) patch.hard_cap_pct = after.hardCapPct;
-        if (before.maxParallelStreams !== after.maxParallelStreams) patch.max_streams = after.maxParallelStreams;
-        if (before.mode !== after.mode) {
-          const mode = after.mode === "auto" ? "normal" : after.mode;
-          // The native command and browser client both POST /v1/providers/pacing-mode.
-          await api.setPacingMode(key, mode);
-          patch.mode = mode;
-        }
-        if (Object.keys(patch).length) changes[key] = patch;
-      }
-      await toggles({ provider_pacing: changes });
-      return loadPacing();
-    },
-  };
-}
 
 const RAG_POLICY = V1_ROUTES.getRagPolicy;
 const RAG_ENGINES: Partial<Record<RagEngineId, string>> = {
@@ -409,27 +377,55 @@ export function mapRagPolicy(reply: Json): Setting<DynamicRagConfig> {
 export const loadRagPolicy = async () => mapRagPolicy(await apiJson("GET", RAG_POLICY));
 
 // Approval decisions are bound to the revision shown and the controller's unique attempt.
+// The runtime-request listing returns every request waiting for input, with its kind,
+// state and thread, prompt and run binding. The inbox sorts it by risk.
 export async function loadApprovals() {
-  const reply = await apiJson("GET", V1_ROUTES.getApprovals);
-  if (reply.ok !== true || !Array.isArray(reply.pending)) throw new Error("Approval inbox unavailable");
-  return reply.pending;
+  const reply = await V1_CLIENT.getRuntimeRequests(apiJson);
+  if (reply.ok !== true || !Array.isArray(reply.requests)) throw new Error("Approval inbox unavailable");
+  return reply.requests;
 }
 
 export const decideApproval: SubmitDecisionHandler = async (id, decision, { revision, attemptId }) => {
   if (!/^apr-[a-zA-Z0-9_.-]{1,60}$/.test(id) || !revision) throw new Error("Invalid approval");
-  const result = await V1_CLIENT.postApprovalsIdDecide((method, path) =>
-    apiJson(method, path, { decision, revision, attemptId, actor: "desktop" }), id);
+  const body = { decision, revision, attemptId, actor: "desktop" } satisfies V1Requests["postApprovalsIdDecide"];
+  const result = await V1_CLIENT.postApprovalsIdDecide((method, path) => apiJson(method, path, body), id);
   if (result.id !== id || result.ok !== true) throw new Error("Unconfirmed decision");
   return result;
 };
 
-export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision }) => {
+// An operator closes a waiting request; the daemon refuses any later decision or execution.
+export async function cancelRuntimeRequest(id: string) {
+  if (!/^apr-[a-zA-Z0-9_.-]{1,60}$/.test(id)) throw new Error("Invalid request");
+  const body = { reason: "operator_cancelled" } satisfies V1Requests["postRuntimeRequestsIdCancel"];
+  const request = (method: Method, path: string) => apiJson(method, path, body);
+  const result = await V1_CLIENT.postRuntimeRequestsIdCancel(request, id);
+  const receipt = object(result.request);
+  if (result.ok !== true || receipt.id !== id || receipt.state !== "cancelled") {
+    throw new Error("Unconfirmed cancel");
+  }
+  return result;
+}
+
+export const reconcileApproval: ReconcileDecisionHandler = async (id, { attemptId, revision, decision }) => {
+  const unknown = { status: "unconfirmed", attemptId, revision };
+  if (!revision) return unknown;
   const pending = await loadApprovals();
   const item = pending.find((entry: Record<string, unknown>) => entry?.id === id);
-  if (item && item.revision === revision) {
-    return { status: "pending", attemptId, revision };
+  if (item) {
+    if (typeof item.revision !== "string" || !item.revision.trim()) return unknown;
+    return item.revision === revision
+      ? { status: "pending", attemptId, revision }
+      : { status: "stale", attemptId, revision, currentRevision: item.revision };
   }
-  return { status: "rejected", attemptId, revision };
+  // The list omits every resolved request. Replay only the original attempt.
+  // A competing decision, pruned receipt or lost reply cannot prove rejection.
+  try {
+    const receipt = object(await decideApproval(id, decision, { attemptId, revision }));
+    return receipt.status === "confirmed" && receipt.decision === decision &&
+      receipt.attemptId === attemptId && receipt.revision === revision ? receipt : unknown;
+  } catch {
+    return unknown;
+  }
 };
 
 export async function loadQueue() {
@@ -484,7 +480,7 @@ export async function loadHud(): Promise<XrealHudTelemetry> {
       return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
     }),
     ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && hud.diskHeadroomGb >= 0 ? hud.diskHeadroomGb : null,
+    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
     diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
     nextApprovalAlert: text(hud.nextApprovalAlert),
   };

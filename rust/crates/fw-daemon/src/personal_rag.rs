@@ -387,7 +387,7 @@ pub(crate) fn search(
     let mut visited = BTreeSet::new();
     for value in &policy.pc_roots {
         let path = Path::new(value);
-        if start.elapsed() >= timeout {
+        if crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
             break;
         }
         if crate::file_policy::visible_path(path, visibility)
@@ -406,10 +406,10 @@ pub(crate) fn search(
     let mut remaining_entries = MAX_SCAN_ENTRIES;
     let mut remaining_bytes = MAX_SCAN_BYTES;
     'scan: while let Some((dir, root)) = dirs.pop_front() {
-        if start.elapsed() >= timeout {
+        if crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
             break;
         }
-        if verify_dir_no_reparse(&dir).is_err() {
+        if blocked(&dir,&excluded) || verify_dir_no_reparse(&dir).is_err() {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -417,7 +417,7 @@ pub(crate) fn search(
         };
         scanned = true;
         for entry in entries {
-            if remaining_entries == 0 || remaining_bytes == 0 || start.elapsed() >= timeout {
+            if remaining_entries == 0 || remaining_bytes == 0 || crate::dynamic_rag::cancel::cancelled() || start.elapsed() >= timeout {
                 break 'scan;
             }
             remaining_entries -= 1;
@@ -627,7 +627,11 @@ mod tests {
             fs::write(root.join(name).join("notes.md"), hidden).unwrap();
         }
         fs::create_dir(root.join("private-notes")).unwrap();
-        fs::write(root.join("private-notes/notes.md"), included).unwrap();
+        fs::write(
+            root.join("private-notes/notes.md"),
+            format!("{included} private-notes"),
+        )
+        .unwrap();
         fs::write(root.join("image.txt"), b"GIF89aquartzguide").unwrap();
         fs::write(root.join("sample.txt"), b"quartzguide\0data").unwrap();
         let oversized = format!("{hidden}{}", "x".repeat(MAX_FILE_BYTES));

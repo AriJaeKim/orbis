@@ -26,17 +26,17 @@ impl CronField {
         for part in trimmed.split(',') {
             let part = part.trim();
             if part.is_empty() {
-                return Err(ScheduleError::InvalidInput(format!(
+                return Err(ScheduleError::invalid_input(format!(
                     "invalid cron part: {raw}"
                 )));
             }
             let (range_part, step) = match part.split_once('/') {
                 Some((lhs, rhs)) => {
                     let s: u32 = rhs.parse().map_err(|_| {
-                        ScheduleError::InvalidInput(format!("invalid cron step: {part}"))
+                        ScheduleError::invalid_input(format!("invalid cron step: {part}"))
                     })?;
                     if s == 0 || s > max.max(1) {
-                        return Err(ScheduleError::InvalidInput(format!(
+                        return Err(ScheduleError::invalid_input(format!(
                             "cron step out of range: {part}"
                         )));
                     }
@@ -49,27 +49,34 @@ impl CronField {
                 (min, max)
             } else if let Some((a, b)) = range_part.split_once('-') {
                 let s: u32 = a.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron range start: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron range start: {part}"))
                 })?;
                 let e: u32 = b.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron range end: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron range end: {part}"))
                 })?;
                 if s < min || e > max || s > e {
-                    return Err(ScheduleError::InvalidInput(format!(
+                    return Err(ScheduleError::invalid_input(format!(
                         "cron range out of bounds: {part}"
                     )));
                 }
                 (s, e)
             } else {
                 let v: u32 = range_part.parse().map_err(|_| {
-                    ScheduleError::InvalidInput(format!("invalid cron value: {part}"))
+                    ScheduleError::invalid_input(format!("invalid cron value: {part}"))
                 })?;
                 if v < min || v > max {
-                    return Err(ScheduleError::InvalidInput(format!(
+                    return Err(ScheduleError::invalid_input(format!(
                         "cron value out of bounds: {part}"
                     )));
                 }
-                if part.contains('/') { (v, max) } else { (v, v) }
+                if part.contains('/') {
+                    // Sunday 7 is an alias, not an extra day in an open-ended
+                    // weekday step. Explicit ranges may still end at 7.
+                    let end = if (min, max) == (0, 7) && v < 7 { 6 } else { max };
+                    (v, end)
+                } else {
+                    (v, v)
+                }
             };
 
             let mut cur = start;
@@ -83,7 +90,7 @@ impl CronField {
         }
 
         if !allowed.iter().any(|&v| v) {
-            return Err(ScheduleError::InvalidInput(format!(
+            return Err(ScheduleError::invalid_input(format!(
                 "cron field matches nothing: {raw}"
             )));
         }
@@ -108,6 +115,7 @@ pub struct ParsedCron {
     day: CronField,
     month: CronField,
     weekday: CronField,
+    either_day_matches: bool,
 }
 
 impl ParsedCron {
@@ -118,12 +126,17 @@ impl ParsedCron {
                 "cron expression must have exactly 5 fields".into(),
             ));
         }
+        // Expand ranges and steps before folding Sunday 7 into Sunday 0.
+        let mut weekday = CronField::parse(fields[4], 0, 7)?;
+        weekday.allowed[0] |= weekday.matches(7);
         Ok(Self {
             minute: CronField::parse(fields[0], 0, 59)?,
             hour: CronField::parse(fields[1], 0, 23)?,
             day: CronField::parse(fields[2], 1, 31)?,
             month: CronField::parse(fields[3], 1, 12)?,
-            weekday: CronField::parse(fields[4], 0, 6)?,
+            weekday,
+            // Vixie cron treats a leading star (including */n) as a wildcard.
+            either_day_matches: !fields[2].starts_with('*') && !fields[4].starts_with('*'),
         })
     }
 
@@ -141,10 +154,14 @@ impl ParsedCron {
                 break;
             };
             let dow = date.weekday().num_days_from_sunday();
-            if !self.month.matches(date.month())
-                || !self.day.matches(date.day())
-                || !self.weekday.matches(dow)
-            {
+            let dom_matches = self.day.matches(date.day());
+            let dow_matches = self.weekday.matches(dow);
+            let day_matches = if self.either_day_matches {
+                dom_matches || dow_matches
+            } else {
+                dom_matches && dow_matches
+            };
+            if !self.month.matches(date.month()) || !day_matches {
                 continue;
             }
 
@@ -178,7 +195,7 @@ pub(super) fn compute_next_run_ms(
     match cadence {
         ScheduleCadence::Interval { interval_secs } => {
             if *interval_secs < MIN_INTERVAL_SECS || *interval_secs > MAX_INTERVAL_SECS {
-                return Err(ScheduleError::InvalidInput(format!(
+                return Err(ScheduleError::invalid_input(format!(
                     "interval_secs must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
                 )));
             }

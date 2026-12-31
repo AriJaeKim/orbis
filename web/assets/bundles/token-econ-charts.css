@@ -1,0 +1,87 @@
+  /* Token Economics SVG charts (window.FwTokenEconCharts). Theme tokens only,
+    so Dark / Light / Glass / High-Contrast all work. */
+  .fwte-root { display: grid; gap: 14px; color: var(--ink, #e2e8f0); font-size: 12px; min-width: 0; }
+  .fwte-card { border: 1px solid var(--line, rgba(148,163,184,.25)); border-radius: 8px;
+    padding: 10px 12px; background: transparent; min-width: 0; }
+  .fwte-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; margin-bottom: 6px; }
+  .fwte-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600;
+    color: var(--ink-2, #94a3b8); }
+  .fwte-badge { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid rgba(245,
+    158,11,.55); color: var(--ink, #e2e8f0); background: rgba(245,158,11,.12); white-space: nowrap; }
+  .fwte-svg { display: block; width: 100%; height: auto; max-width: 100%; overflow: visible; }
+  .fwte-text { fill: var(--ink-2, #94a3b8); font: 10px var(--font-mono, ui-monospace, monospace); }
+  .fwte-text-strong { fill: var(--ink, #e2e8f0); font: 600 11px var(--font-mono, ui-monospace, monospace); }
+  .fwte-text-big { fill: var(--ink, #e2e8f0); font: 700 16px var(--font-mono, ui-monospace, monospace); }
+  .fwte-grid { stroke: var(--line, rgba(148,163,184,.25)); stroke-width: 1; }
+  .fwte-axis { stroke: var(--line-strong, rgba(148,163,184,.45)); stroke-width: 1; }
+  .fwte-bar { fill: var(--accent, #38bdf8); opacity: .8; }
+  .fwte-col:hover .fwte-bar, .fwte-col:focus .fwte-bar { opacity: 1; }
+  .fwte-hit { fill: transparent; }
+  .fwte-col:hover .fwte-hit { fill: var(--accent-soft, rgba(56,189,248,.14)); }
+  .fwte-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .fwte-dot-partial { fill: var(--bg-card, #0b1220); stroke-width: 2; }
+  .fwte-unpriced-mark { stroke: var(--ink-2, #94a3b8); stroke-width: 1.5; }
+  .fwte-track { fill: none; stroke: var(--line-strong, rgba(148,163,184,.35)); }
+  .fwte-hbar-track { fill: var(--line, rgba(148,163,184,.2)); }
+  .fwte-hbar { fill: var(--accent, #38bdf8); opacity: .85; }
+  .fwte-row:hover .fwte-hbar { opacity: 1; }
+  .fwte-badge-rect { fill: rgba(245,158,11,.14); stroke: rgba(245,158,11,.6); }
+  .fwte-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 6px; font-size: 11.5px;
+    color: var(--ink-2, #94a3b8); }
+  .fwte-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .fwte-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .fwte-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 220px); gap: 14px;
+    align-items: start; }
+  .fwte-gauge { min-width: 0; display: grid; gap: 4px; justify-items: center; }
+  .fwte-donut-wrap { display: grid; grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+    gap: 14px; align-items: center; }
+  .fwte-donut-legend { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .fwte-donut-legend li { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto auto; gap: 8px;
+    align-items: center; font-size: 12px; }
+  .fwte-donut-legend .fwte-num { font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--ink, #e2e8f0); }
+  .fwte-donut-legend .fwte-dim { color: var(--ink-2, #94a3b8); font-family: var(--font-mono,
+    ui-monospace, monospace); }
+  .fwte-empty { border: 1px dashed var(--line-strong, rgba(148,163,184,.4)); border-radius: 8px;
+    padding: 16px 14px; color: var(--ink-2, #94a3b8); font-size: 12.5px; line-height: 1.5; }
+  .fwte-empty strong { color: var(--ink, #e2e8f0); display: block; margin-bottom: 4px; }
+  .fwte-empty-inline { padding: 10px 4px; color: var(--ink-2, #94a3b8); font-size: 12px; }
+  .fwte-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    justify-content: space-between; }
+  .fwte-range { display: inline-flex; gap: 4px; }
+  .fwte-btn { background: transparent; border: 1px solid var(--line-strong, rgba(148,163,184,.3));
+    color: var(--ink-2, inherit); border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+  .fwte-btn:hover { color: var(--ink, #e2e8f0); }
+  .fwte-btn.is-active { color: var(--ink, #e2e8f0); border-color: var(--accent, #38bdf8);
+    background: var(--accent-soft, rgba(56,189,248,.14)); font-weight: 600; }
+  .fwte-btn:focus-visible { outline: 2px solid var(--accent, #38bdf8); outline-offset: 2px; }
+  .fwte-meta { font-size: 11px; color: var(--ink-2, #94a3b8); font-family: var(--font-mono, ui-monospace,
+    monospace); }
+  .fwte-gauge-sub { fill: var(--ink-2, #94a3b8); font: 9.5px var(--font-mono, monospace); }
+  .fwte-goal-tick { stroke: var(--ink, #e2e8f0); stroke-width: 2.2; stroke-linecap: round; }
+  .fwte-goal-dot { fill: var(--accent, #38bdf8); stroke: var(--bg-card, #0b1220); stroke-width: 1.5; }
+  .fwte-goal-lbl { fill: var(--ink, #e2e8f0); font: 600 9.5px var(--font-mono, monospace); }
+  .fwte-goal-cue { font-size: 10.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+  .fwte-goal-cue.is-ok { border: 1px solid rgba(52,211,153,.5); background: rgba(52,211,153,.12); }
+  .fwte-goal-cue.is-low { border: 1px solid rgba(245,158,11,.55); background: rgba(245,158,11,.12); }
+  @media (max-width: 768px) {
+    .fwte-compare, .fwte-donut-wrap { grid-template-columns: minmax(0, 1fr); }
+    .fwte-card, .fwte-toolbar {
+      padding-right: calc(60px + env(safe-area-inset-right, 0px));
+      box-sizing: border-box;
+    }
+  }
+  /* Orbis page Visualizer: 3D Orbit | Token Economics view switcher. */
+  .orb-view-switch { display: inline-flex; gap: 4px; align-items: center; }
+  .orb-view-switch .orb-bar-btn[aria-selected="true"] { color: var(--orb-text, var(--ink));
+    border-color: var(--orb-accent, var(--accent)); }
+  #orbTokEconMount { position: absolute; inset: 0; z-index: 12; overflow: auto;
+    overscroll-behavior: contain; padding: 12px; box-sizing: border-box; background: var(--orb-bg-inset,
+    var(--bg-card, #0b1220)); color: var(--orb-text, var(--ink, #e2e8f0)); }
+  #orbTokEconMount[hidden] { display: none !important; }
+  #orb-stage-wrap.orb-stage-canvas-wrap.is-tokecon { height: clamp(420px, 78vh, 760px); }
+  #orb-stage-wrap.orb-stage-canvas-wrap.is-tokecon > :not(#orbTokEconMount) {
+    visibility: hidden !important; pointer-events: none !important; }
+  #orbStageShell[data-orb-view="tokecon"] .orb-stage-header-actions > :not(.orb-view-switch) {
+    display: none !important; }

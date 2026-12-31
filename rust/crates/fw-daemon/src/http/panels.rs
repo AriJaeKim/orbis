@@ -3,9 +3,24 @@ use super::*;
 mod skills;
 use crate::{
     approval_inbox as approvals, backlog_bookmarks as bookmarks, glasses_hud as hud,
+    ui_theme,
     team_collab as team,
 };
 use std::path::Path;
+
+/// State directory of the approval inbox and the other panel stores. The event stream
+/// uses it too, so its open requests always come from the store these routes serve.
+pub(super) fn state_dir<'a>(
+    rw: Option<&'a RwOptions>,
+    live: Option<&'a crate::live_routes::LiveServices>,
+    modular_choices: Option<&'a ModularChoicesStore>,
+    rag_policy: Option<&'a RagPolicyStore>,
+) -> Option<&'a Path> {
+    rw.map(|r| r.daemon_dir.as_path())
+        .or_else(|| live.and_then(|s| s.daemon_dir.as_deref()))
+        .or_else(|| modular_choices.map(|s| s.state_dir()))
+        .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
@@ -18,7 +33,8 @@ pub(super) fn respond(
     live: Option<&crate::live_routes::LiveServices>,
     telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Response {
-    if head.query.is_some_and(|q| !q.is_empty()) {
+    // Runtime requests validate their own filter query.
+    if head.query.is_some_and(|q| !q.is_empty()) && !matches!(route, Resource::RuntimeRequests) {
         return error(400, "unknown_query_parameter");
     }
     match route {
@@ -100,11 +116,36 @@ pub(super) fn respond(
             dir.map(approvals::ApprovalInboxStore::new).as_ref(),
             now.timestamp_millis(),
         ),
-        Resource::Skills => skills::respond(dir, head),
+        Resource::RuntimeRequests => approvals::respond_runtime_requests(
+            head.method,
+            head.query,
+            head.body,
+            dir.map(approvals::ApprovalInboxStore::new).as_ref(),
+            now.timestamp_millis(),
+        ),
+        Resource::RuntimeRequestCancel(id) | Resource::RuntimeRequestConsume(id) => approvals::respond_runtime_request_action(
+            head.method,
+            head.query,
+            id,
+            if matches!(route, Resource::RuntimeRequestCancel(_)) {
+                approvals::RuntimeRequestAction::Cancel
+            } else {
+                approvals::RuntimeRequestAction::Consume
+            },
+            head.body,
+            dir.map(approvals::ApprovalInboxStore::new).as_ref(),
+            now.timestamp_millis(),
+        ),
+        Resource::Skills => skills::respond(dir, head, live.map_or(&[], |s| s.skills_dirs.as_slice())),
         Resource::Bookmarks => match dir {
             None => error(503, "endpoint_unavailable"),
             Some(dir) if head.method == "PUT" => bookmarks::respond_bookmarks_put(dir, head.body),
             Some(dir) => bookmarks::respond_bookmarks_get(dir),
+        },
+        Resource::UiTheme => match dir {
+            None => error(503, "endpoint_unavailable"),
+            Some(dir) if head.method == "PATCH" => ui_theme::respond_ui_theme_patch(dir, head.body),
+            Some(dir) => ui_theme::respond_ui_theme_get(dir),
         },
         Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole => {
             // Serialize load through atomic replacement, including concurrent HTTP workers.
@@ -121,6 +162,15 @@ pub(super) fn respond(
     }
 }
 
+pub(super) fn gh_available() -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
+                .is_file()
+        })
+    })
+}
+
 impl LoopbackServer {
     /// Fills in harness and gh observations; the caller reports its own workers.
     pub(crate) fn capture_runtime(
@@ -129,13 +179,7 @@ impl LoopbackServer {
         workers: crate::runtime_capabilities::RuntimeWiring,
     ) {
         use crate::runtime_capabilities::{RuntimeWiring, snapshot};
-        let gh_available = workers.pr_watcher_attached
-            && std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|dir| {
-                    dir.join(if cfg!(windows) { "gh.exe" } else { "gh" })
-                        .is_file()
-                })
-            });
+        let gh_available = workers.pr_watcher_attached && gh_available();
         let wiring = RuntimeWiring {
             harness_attached: self.harness.is_some(),
             gh_available,

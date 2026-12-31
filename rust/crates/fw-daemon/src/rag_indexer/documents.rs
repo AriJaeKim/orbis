@@ -24,12 +24,23 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
     )
 }
 
-pub(super) fn current(tx: &Transaction<'_>, repo: &str, file: &str, sha: &str) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fw_doc_files WHERE repo=? AND file=? AND version=? AND sha=?)",
-        params![repo, file, VERSION, sha],
-        |row| row.get(0),
-    )
+/// One projection read per Markdown repository, independent of its file count.
+pub(super) fn current(
+    tx: &Transaction<'_>,
+    repo: &str,
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut stmt =
+        tx.prepare("SELECT file,sha FROM fw_doc_files WHERE repo=? AND version=? LIMIT ?")?;
+    let rows = stmt
+        .query_map(
+            params![repo, VERSION, (super::MAX_ENTRIES + 1) as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<Result<std::collections::HashMap<_, _>>>()?;
+    if rows.len() > super::MAX_ENTRIES {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(rows)
 }
 
 pub(super) fn remove(tx: &Transaction<'_>, repo: &str, file: &str) -> Result<()> {

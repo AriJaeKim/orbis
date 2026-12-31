@@ -1,13 +1,27 @@
 use super::daemon_client::{descriptor, output, select, tool_error, validate, DaemonClient};
 use super::{BadArguments, ToolOutput};
+use fw_core::schema_sanitizer::sanitize_parameter_schema;
 use serde_json::{json, Map, Value};
 use std::path::Path;
+
+const MAX_SUMMARY_BYTES: usize = 2_000;
+const ROUTING_TOOLS: [&str; 6] = [
+    "create_threads",
+    "thread_organize",
+    "thread_launch",
+    "thread_send",
+    "schedule_task",
+    "worktree_create",
+];
 
 pub(super) fn tool() -> Value {
     descriptor(
         "orchestrator_capabilities",
-        "Discover the local daemon's providers, models, authentication status, and orchestration inputs.",
-        json!({}), &[], true, false,
+        "Providers, models and auth. Use summary for routing (tool names), full for input schemas.",
+        json!({"view": {"type": "string", "enum": ["summary", "full"], "default": "full"}}),
+        &[],
+        true,
+        false,
     )
 }
 
@@ -16,7 +30,8 @@ pub(super) fn handle_call(
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
     validate(&tool(), args)?;
-    Ok(output((|| {
+    let summary = args.get("view").and_then(Value::as_str) == Some("summary");
+    let result = output((|| {
         let client = DaemonClient::connect(skill_dir)?;
         let registry = client.request("GET", "/v1/providers", None)?;
         let auth = client.request("GET", "/v1/providers/auth", None)?;
@@ -51,16 +66,42 @@ pub(super) fn handle_call(
                 (id.clone(), entry)
             })
             .collect();
-        Ok(json!({
+        let mut capabilities = json!({
             "providers": providers,
             "auth_registry_ok": auth["ok"],
-            "daemon": select(&health, &["ok", "version", "environment", "status", "schema_version"]),
-            "supported_options": {
-                "thread_launch": super::thread_tools::tool("thread_launch")["inputSchema"],
-                "thread_send": super::thread_tools::tool("thread_send")["inputSchema"],
-                "schedule_task": super::schedule_tools::tool("schedule_task")["inputSchema"],
-                "worktree_create": super::worktree_tools::tool("worktree_create")["inputSchema"]
+            "daemon": select(&health, &["ok", "version", "environment", "status", "schema_version"])
+        });
+        let manager = super::mcp_manager_tools::mcp_tool_enabled(skill_dir);
+        if summary {
+            let mut names = ROUTING_TOOLS.to_vec();
+            if manager {
+                names.push("mcp_server_update");
             }
-        }))
-    })()))
+            capabilities["supported_tools"] = json!(names);
+        } else {
+            let mut options = Map::new();
+            for name in ROUTING_TOOLS {
+                let tool = super::raw_tool_descriptor_with_context(name, skill_dir, None, None)
+                    .expect("registered orchestration tool");
+                options.insert(name.into(), sanitize_parameter_schema(&tool["inputSchema"]));
+            }
+            if manager {
+                let tool = super::mcp_manager_tools::descriptor();
+                options.insert(
+                    "mcp_server_update".into(),
+                    sanitize_parameter_schema(&tool["inputSchema"]),
+                );
+            }
+            capabilities["supported_options"] = Value::Object(options);
+        }
+        Ok(capabilities)
+    })());
+    // A custom registry can exceed the budget on its own. Never drop routing data.
+    if summary
+        && !result.is_error
+        && super::byte_budget::serialized_len(&result.payload) > MAX_SUMMARY_BYTES
+    {
+        return Ok(tool_error("summary_too_large_use_full"));
+    }
+    Ok(result)
 }

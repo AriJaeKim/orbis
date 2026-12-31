@@ -252,9 +252,16 @@
     });
 
     form.append(firstInput, passInput, stayLabel, statusMsg, submitBtn, toggleBtn);
-    card.append(title, subtitle, form);
+    card.append(title);
+    if (window.fwConnectGuide) {
+      card.append(window.fwConnectGuide.content({ window, document }, {
+        status: "sign-in", origin: window.location.origin,
+      }));
+    }
+    card.append(subtitle, form);
     backdrop.append(card);
     (document.body || document.documentElement).append(backdrop);
+    window.fwPairing?.requireLogin?.(true);
     firstInput.focus();
   }
 
@@ -312,12 +319,12 @@
   }
 
   async function checkAuthGate() {
-    if (document.getElementById(AUTH_OVERLAY_ID) || statusCheckInFlight) return;
+    if (document.getElementById(AUTH_OVERLAY_ID) || statusCheckInFlight) return statusCheckInFlight;
     statusCheckInFlight = fetch(AUTH_STATUS_PATH, { credentials: "same-origin", cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.enabled !== true || typeof data.authenticated !== "boolean") return;
-        const mount = data.authenticated
+        if (data?.enabled !== true) return;
+        const mount = data.authenticated === true
           ? mountLogoutButton
           : () => {
               removeLogoutControls();

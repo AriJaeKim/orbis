@@ -48,7 +48,7 @@ pub(crate) fn materialize_reply_actions(
         ..Default::default()
     };
     dir.ok_or(Error::Unavailable)
-        .and_then(Ledger::open)
+        .and_then(|dir| Ledger::open_fenced(dir, run.routing.fence_epoch))
         .and_then(|mut ledger| materialize(&mut ledger, run, actions, &config))
         .unwrap_or_else(|_| Receipt {
             failed: true,
@@ -172,6 +172,26 @@ mod tests {
             "```orbis-actions\n{}\n```",
             serde_json::json!({"version":1,"actions":actions})
         )
+    }
+
+    #[test]
+    fn scheduled_items_and_reply_actions_use_the_admitted_epoch() {
+        let dir = crate::storage::tests::TempDir::new("scheduled-backlog-fence");
+        let mut action = run();
+        action.routing.fence_epoch = 4;
+        let mut item = super::super::scheduled_work::tests::run("audit", "check", "second");
+        item.routing.fence_epoch = 5;
+        let write = |run: &DueScheduleRun| {
+            materialize_reply_actions(Some(dir.path()), run, &reply(&["inspect docs"]))
+        };
+        enqueue_scheduled(Some(dir.path()), &item).unwrap();
+        assert!(write(&action).failed);
+        action.routing.fence_epoch = 6;
+        assert_eq!(write(&action).todo, 1);
+        assert_eq!(
+            enqueue_scheduled(Some(dir.path()), &item).unwrap_err(),
+            "stale_fence_epoch"
+        );
     }
 
     #[test]

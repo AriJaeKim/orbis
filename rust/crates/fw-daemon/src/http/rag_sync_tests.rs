@@ -39,6 +39,12 @@ fn rag_sync_requires_auth_and_polls_the_same_job() {
     assert_eq!(send(&get(url, "")).status, 401);
     assert_eq!(send(&post(url, "", b"{}")).status, 401);
     assert_eq!(send(&post(url, &hdr, br#"{"root":"other"}"#)).status, 400);
+    crate::estop::engage(&dir, None, at(NOW)).unwrap();
+    let paused = send(&post(url, &hdr, b"{}"));
+    assert_eq!(paused.status, 503);
+    assert_eq!(body(&paused)["error"]["code"], crate::estop::BLOCKED);
+    assert_eq!(send(&get(url, &hdr)).status, 200);
+    crate::estop::clear(&dir).unwrap();
     let idle = body(&send(&get(url, &hdr)));
     assert_eq!(idle["state"], "idle");
     assert_eq!(idle["auto_sync_enabled"], false);

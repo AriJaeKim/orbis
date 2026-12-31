@@ -18,6 +18,10 @@ pub enum CompactionEntryKind {
         exit_status: Option<i32>,
         verdict: Option<String>,
     },
+    /// Redacted, replayable output with a receipt bound to the stored message.
+    StoredToolResult {
+        receipt: String,
+    },
     PrunedToolResult,
 }
 
@@ -102,8 +106,65 @@ fn historical_turn_count(turns: &[CompactionTurn]) -> usize {
     turns.len().saturating_sub(RECENT_PROTECTED_TURNS)
 }
 
+/// Hash the producer's content. Only redacted diagnostics enter the projection.
+pub(crate) fn tool_receipt(
+    content: &str,
+    tool: &str,
+    exit_status: Option<i32>,
+    verdict: Option<&str>,
+    message_id: Option<&str>,
+    stderr: Option<&str>,
+) -> String {
+    use crate::harness_api::redact_text;
+    use serde_json::json;
+    let mut receipt = json!({"pruned_tool_output": {
+        "tool": redact_text(tool), "exit_status": exit_status,
+        "verdict": verdict.map(redact_text), "original_bytes": content.len(),
+        "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+    }});
+    if let Some(id) = message_id {
+        receipt["lookup"] = json!(format!("/receipt {id} <phrase or #line>"));
+    }
+    let clean = redact_text(content);
+    let mut errors = Vec::new();
+    if let Some(text) = stderr.filter(|s| !s.is_empty()) {
+        errors.push(redact_text(text));
+    }
+    let mut stderr_block = false;
+    for line in clean.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        if matches!(lower.trim(), "stderr:" | "[stderr]" | "--- stderr") {
+            stderr_block = true;
+        } else if matches!(lower.trim(), "stdout:" | "[stdout]" | "--- stdout") {
+            stderr_block = false;
+        }
+        if stderr_block || lower.starts_with("stderr:") || lower.starts_with("[stderr]") {
+            errors.push(line.to_owned());
+        }
+        if receipt.get("first_failure").is_none()
+            && (lower.starts_with("error")
+                || lower.starts_with("fatal")
+                || lower.starts_with("failed")
+                || lower.ends_with("failed")
+                || lower.contains(" failed:")
+                || lower.contains("... failed")
+                || lower.starts_with("failure:")
+                || lower.contains("assertionerror")
+                || lower.contains("panicked at")
+                || lower.starts_with("fail ")
+                || lower.contains(": error"))
+        {
+            receipt["first_failure"] = json!(line);
+        }
+    }
+    if !errors.is_empty() {
+        receipt["stderr"] = json!(errors);
+    }
+    receipt.to_string()
+}
+
 /// Replace only shrinking, unprotected tool payloads with structured receipts. The receipt
-/// keeps producer metadata verbatim (null status/verdict means unknown) and hashes the raw bytes.
+/// keeps redacted producer metadata (null status/verdict means unknown) and hashes the raw bytes.
 fn prune_tool_results(turns: &mut [CompactionTurn]) {
     let count = turns.len();
     let historical = historical_turn_count(turns);
@@ -116,26 +177,25 @@ fn prune_tool_results(turns: &mut [CompactionTurn]) {
             {
                 continue;
             }
-            if let CompactionEntryKind::ToolResult {
-                tool,
-                exit_status,
-                verdict,
-            } = &entry.kind
-            {
-                let stub = serde_json::json!({
-                    "pruned_tool_output": {
-                        "tool": tool,
-                        "exit_status": exit_status,
-                        "verdict": verdict,
-                        "original_bytes": bytes,
-                        "sha256": format!("{:x}", Sha256::digest(entry.content.as_bytes())),
-                    }
-                })
-                .to_string();
-                if stub.len() < bytes {
-                    entry.kind = CompactionEntryKind::PrunedToolResult;
-                    entry.content = stub;
-                }
+            let stub = match &entry.kind {
+                CompactionEntryKind::ToolResult {
+                    tool,
+                    exit_status,
+                    verdict,
+                } => tool_receipt(
+                    &entry.content,
+                    tool,
+                    *exit_status,
+                    verdict.as_deref(),
+                    None,
+                    None,
+                ),
+                CompactionEntryKind::StoredToolResult { receipt } => receipt.clone(),
+                _ => continue,
+            };
+            if stub.len() < bytes {
+                entry.kind = CompactionEntryKind::PrunedToolResult;
+                entry.content = stub;
             }
         }
     }
@@ -309,7 +369,7 @@ pub fn compact_context(
     input: CompactionInput<'_>,
     summarize: impl FnOnce(CompactionSummaryRequest<'_>) -> Option<String>,
 ) -> Option<CompactedContext> {
-    if !policy.auto_compact_enabled || policy.validate().is_err() {
+    if !policy.auto_compact_enabled || policy.validate_persisted().is_err() {
         return None;
     }
     let used_tokens = input.used_tokens?;
@@ -324,17 +384,73 @@ pub fn compact_context(
     {
         return None;
     }
-    let trigger_tokens = policy.auto_compact_threshold_tokens.or_else(|| {
-        let window = policy.effective_window_tokens(input.model_max_tokens?)?;
-        let tokens = (u128::from(window) * u128::from(policy.auto_compact_threshold_pct))
-            .div_ceil(PERCENT_SCALE);
-        Some(tokens as u64)
-    })?;
+    let model_max = input.model_max_tokens.unwrap_or_default();
+    let trigger_tokens = policy
+        .token_thresholds_within(model_max)
+        .auto_compact_threshold_tokens
+        .or_else(|| {
+            policy
+                .effective_window_tokens(model_max)
+                .map(|window| policy.compact_pct_tokens(window))
+        })?;
     if used_tokens < trigger_tokens {
         return None;
     }
 
-    let mut turns = input.turns.to_vec();
+    Some(compact_due(
+        input.turns,
+        used_tokens,
+        trigger_tokens,
+        |turns| {
+            policy
+                .resolve_compaction_model(input.provider, input.main_model, input.explicit_model)
+                .ok()
+                .and_then(|model| {
+                    summarize(CompactionSummaryRequest {
+                        provider: input.provider,
+                        model,
+                        max_output_tokens: policy.compaction_max_output_tokens,
+                        prompt: &build_epistemic_compaction_prompt(turns),
+                    })
+                })
+        },
+    ))
+}
+
+/// Apply an already-authorized projection without a second policy decision or
+/// background request. Only replace turns covered by a smaller bounded summary.
+pub(crate) fn compact_deterministically(
+    turns: &[CompactionTurn],
+    used_tokens: u64,
+    trigger_tokens: u64,
+) -> CompactedContext {
+    compact_due(turns, used_tokens, trigger_tokens, |_| None)
+}
+
+/// Reapply only the stages committed for this prefix. Current usage and
+/// later turns must not change which records the summary covers.
+pub(crate) fn replay_projection(turns: &[CompactionTurn], summarized: bool) -> CompactedContext {
+    // A zero trigger always reaches the deterministic fallback. Otherwise
+    // the original prefix received only tool receipts.
+    if summarized {
+        return compact_deterministically(turns, 0, 0);
+    }
+    let mut turns = turns.to_vec();
+    prune_tool_results(&mut turns);
+    CompactedContext {
+        stage1_estimated_tokens: estimate_tokens(turns.iter().flatten()),
+        turns,
+        summary: None,
+    }
+}
+
+fn compact_due(
+    turns: &[CompactionTurn],
+    used_tokens: u64,
+    trigger_tokens: u64,
+    summarize: impl FnOnce(&[CompactionTurn]) -> Option<String>,
+) -> CompactedContext {
+    let mut turns = turns.to_vec();
     let before_tokens = estimate_tokens(turns.iter().flatten());
     prune_tool_results(&mut turns);
     let after_tokens = estimate_tokens(turns.iter().flatten());
@@ -347,7 +463,7 @@ pub fn compact_context(
     };
     let (numerator, denominator) = STAGE1_SUFFICIENT_RATIO;
     if u128::from(stage1_estimated_tokens) * denominator < u128::from(trigger_tokens) * numerator {
-        return Some(result);
+        return result;
     }
 
     let historical = historical_turn_count(&result.turns);
@@ -358,22 +474,11 @@ pub fn compact_context(
             .filter(|entry| entry.replaceable_by_summary()),
     );
     if replaceable_tokens == 0 {
-        return Some(result);
+        return result;
     }
-    let summary = policy
-        .resolve_compaction_model(input.provider, input.main_model, input.explicit_model)
-        .ok()
-        .and_then(|model| {
-            summarize(CompactionSummaryRequest {
-                provider: input.provider,
-                model,
-                max_output_tokens: policy.compaction_max_output_tokens,
-                prompt: &build_epistemic_compaction_prompt(&result.turns),
-            })
-        })
-        .filter(|summary| {
-            !summary.trim().is_empty() && estimate_entry_tokens(summary) < replaceable_tokens
-        });
+    let summary = summarize(&result.turns).filter(|summary| {
+        !summary.trim().is_empty() && estimate_entry_tokens(summary) < replaceable_tokens
+    });
     result.summary = match summary {
         Some(summary) => {
             for turn in &mut result.turns[..historical] {
@@ -401,7 +506,7 @@ pub fn compact_context(
             }
         }
     };
-    Some(result)
+    result
 }
 
 #[cfg(test)]

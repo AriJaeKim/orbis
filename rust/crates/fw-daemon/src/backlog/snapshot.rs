@@ -5,16 +5,41 @@ use std::collections::BTreeMap;
 #[derive(Serialize)]
 pub(super) struct Item {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedupe_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routine: Option<bool>,
     #[serde(flatten)]
-    entry: Entry,
+    pub(super) entry: Entry,
     created_at: String,
     updated_at: String,
     terminal_receipt_json: Option<TerminalReceipt>,
+    #[serde(flatten)]
+    claim: Claim,
 }
-const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json FROM backlog_items";
+/// Never includes the lease ID, which would let any reader act as the holder.
+#[derive(Default, Serialize)]
+struct Claim {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_owner_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_worker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_pr_url: Option<String>,
+}
+const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json,\
+        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url,dedupe_key,tags,routine FROM backlog_items";
 fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
         id: r.get(0)?,
+        dedupe_key: r.get(22)?,
+        tags: r.get::<_, Option<String>>(23)?.map(|raw| serde_json::from_str(&raw))
+            .transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        routine: r.get(24)?,
         entry: Entry {
             repo: r.get(1)?,
             title: r.get(2)?,
@@ -27,6 +52,9 @@ fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
             pr_number: r.get(9)?,
             head_sha: r.get(10)?,
             notes: r.get(11)?,
+            slice_id: r.get(15)?,
+            parent_id: r.get(16)?,
+            file_scope: file_scope::parse(r.get(17)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
         },
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
@@ -42,6 +70,13 @@ fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
                 })
             })
             .transpose()?,
+        claim: Claim {
+            claim_owner_host: r.get(18)?,
+            claim_worker_id: r.get(19)?,
+            claim_expires_at: r.get::<_, Option<i64>>(20)?.map(distributed_claims::timestamp).transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            claim_pr_url: r.get(21)?,
+        },
     })
 }
 pub(super) fn item(db: &Connection, id: &str) -> Result<Item> {
@@ -52,6 +87,7 @@ pub(super) struct Filter {
     pub status: Option<String>,
     pub priority: Option<String>,
     pub repo: Option<String>,
+    pub source: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<i64>,
 }
@@ -72,41 +108,66 @@ const CONTINUATION_BYTES: usize = 64;
 
 const FILTER: &str = "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR priority=?2)
  AND (?3 IS NULL OR repo=?3) AND (?4=0 OR terminal_receipt_json IS NULL)";
+const ACTIVE_COUNTS: &str = "SELECT status, priority, COUNT(*) FROM backlog_items
+ WHERE terminal_receipt_json IS NULL GROUP BY status, priority";
+fn list_sql() -> String {
+    page_sql("")
+}
+fn page_sql(source_filter: &str) -> String {
+    format!(
+        "{SELECT} {FILTER}{source_filter}
+ ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
+ LIMIT ?5 OFFSET ?6"
+    )
+}
 fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
     let offset = f.offset.unwrap_or_default();
     if !(0..=MAX_LIST_OFFSET).contains(&offset) {
         return Err(Error::Invalid);
     }
-    let mut stmt = db.prepare(&format!(
-        "{SELECT} {FILTER}
- ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
- LIMIT ?5 OFFSET ?6"
-    ))?;
-    Ok(stmt
-        .query_map(
-            params![f.status, f.priority, f.repo, false, limit, offset],
-            read,
-        )?
-        .collect::<rusqlite::Result<_>>()?)
+    let sql = if f.source.is_some() { page_sql(" AND source=?7") } else { list_sql() };
+    let mut stmt = db.prepare(&sql)?;
+    let mut values: Vec<&dyn rusqlite::ToSql> = vec![&f.status, &f.priority, &f.repo, &false, &limit, &offset];
+    if let Some(source) = &f.source {
+        values.push(source);
+    }
+    Ok(stmt.query_map(values.as_slice(), read)?.collect::<rusqlite::Result<_>>()?)
 }
 
 #[derive(Default, Serialize)]
 struct Counts {
     total: i64,
+    #[serde(skip)]
+    urgent_work: i64,
     by_status: BTreeMap<String, i64>,
     by_priority: BTreeMap<String, i64>,
 }
 fn counts(db: &Connection, f: &Filter, active_only: bool) -> Result<Counts> {
-    let mut stmt = db.prepare(&format!(
-        "SELECT status, priority, COUNT(*) FROM backlog_items {FILTER} GROUP BY status, priority"
-    ))?;
-    let mut rows = stmt.query(params![f.status, f.priority, f.repo, active_only])?;
+    let active_summary =
+        active_only && f.status.is_none() && f.priority.is_none() && f.repo.is_none() && f.source.is_none();
+    let mut stmt = if active_summary {
+        db.prepare(ACTIVE_COUNTS)?
+    } else {
+        db.prepare(&format!(
+            "SELECT status, priority, COUNT(*) FROM backlog_items {FILTER} AND (?5 IS NULL OR source=?5) GROUP BY status, priority"
+        ))?
+    };
+    let mut rows = if active_summary {
+        stmt.query([])?
+    } else {
+        stmt.query(params![f.status, f.priority, f.repo, active_only, f.source])?
+    };
     let mut counts = Counts::default();
     while let Some(row) = rows.next()? {
         let n: i64 = row.get(2)?;
         counts.total += n;
-        *counts.by_status.entry(row.get(0)?).or_default() += n;
-        *counts.by_priority.entry(row.get(1)?).or_default() += n;
+        let status: String = row.get(0)?;
+        let priority: String = row.get(1)?;
+        if priority == "P0" && status != "proposed" {
+            counts.urgent_work += n;
+        }
+        *counts.by_status.entry(status).or_default() += n;
+        *counts.by_priority.entry(priority).or_default() += n;
     }
     Ok(counts)
 }
@@ -139,9 +200,9 @@ fn compact(s: &str, n: usize) -> String {
 fn append_slice(db: &Connection, out: &mut String, urgent: bool, limit: i64) -> Result<i64> {
     let mut stmt = db.prepare(
         "SELECT priority,id,status,repo,title,branch FROM backlog_items
-         WHERE terminal_receipt_json IS NULL AND (priority='P0')=?1
+         WHERE terminal_receipt_json IS NULL AND (priority='P0' AND status!='proposed')=?1
          ORDER BY CASE WHEN status IN ('orphan_no_pr','pr_closed_unmerged','worktree_missing','blocked') THEN 0
-                       WHEN status='todo' THEN 2 ELSE 1 END,priority,seq LIMIT ?2"
+                       WHEN status='todo' THEN 2 WHEN status='proposed' THEN 3 ELSE 1 END,priority,seq LIMIT ?2"
     )?;
     let mut rows = stmt.query(params![urgent, limit])?;
     let mut shown = 0;
@@ -191,7 +252,7 @@ impl Ledger {
                 compact(&reason, SUMMARY_REASON_CHARS)
             ));
         }
-        let urgent = counts.by_priority.get("P0").copied().unwrap_or_default();
+        let urgent = counts.urgent_work;
         let shown = append_slice(&tx, &mut out, true, MAX_SUMMARY_P0_ITEMS)?;
         if urgent > shown {
             out.push_str(&format!("+{} more P0\n", urgent - shown));
@@ -212,10 +273,43 @@ pub struct Document {
     pub id: String,
     pub text: String,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveBacklogRow {
+    pub id: String,
+    pub title: String,
+    pub repo: String,
+    pub worktree: Option<String>,
+}
+
+impl Ledger {
+    pub(crate) fn active_rows_readonly(
+        dir: &std::path::Path,
+        busy_timeout_ms: u64,
+    ) -> Result<Vec<ActiveBacklogRow>> {
+        let conn = Self::open_readonly(dir, busy_timeout_ms)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, repo, worktree FROM backlog_items
+             WHERE terminal_receipt_json IS NULL
+               AND LOWER(COALESCE(status, 'todo')) NOT IN ('proposed', 'done', 'dropped', 'cancelled', 'completed')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ActiveBacklogRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                repo: row.get(2)?,
+                worktree: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
 pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
     items(&ledger.0, &Filter::default(), MAX_RAG_BACKLOG_DOCS)?
         .into_iter()
-        .map(|row| {
+        .map(|mut row| {
+            // Heartbeats would re-index the document, and recall must not name a holder.
+            row.claim = Claim { claim_pr_url: row.claim.claim_pr_url, ..Default::default() };
             let text = serde_json::to_string(&row).map_err(|_| Error::Unavailable)?;
             Ok(Document {
                 source: "backlog",
@@ -225,3 +319,6 @@ pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod plan_tests;

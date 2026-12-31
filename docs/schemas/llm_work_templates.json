@@ -118,6 +118,9 @@
             "output_to_input_ratio",
             "ttft_ms_p50",
             "first_pass_accept_rate",
+            "worker_success_rate",
+            "worker_latency_ms_p50",
+            "worker_502_count",
             "sample_count",
             "recommended_compact_threshold_tokens",
             "recommended_reasoning_effort",
@@ -130,6 +133,9 @@
             "output_to_input_ratio": {"type": ["number", "null"], "minimum": 0},
             "ttft_ms_p50": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
             "first_pass_accept_rate": {"$ref": "#/$defs/rate"},
+            "worker_success_rate": {"$ref": "#/$defs/rate"},
+            "worker_latency_ms_p50": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+            "worker_502_count": {"type": ["integer", "null"], "minimum": 0, "maximum": 32},
             "sample_count": {"type": "integer", "minimum": 0, "maximum": 32},
             "recommended_compact_threshold_tokens": {"$ref": "#/$defs/tokenLimit"},
             "recommended_reasoning_effort": {"enum": ["minimal", "low", "medium", "high", "xhigh", null]},
@@ -145,7 +151,10 @@
                   "cache_hit_rate": {"const": null},
                   "output_to_input_ratio": {"const": null},
                   "ttft_ms_p50": {"const": null},
-                  "first_pass_accept_rate": {"const": null}
+                  "first_pass_accept_rate": {"const": null},
+                  "worker_success_rate": {"const": null},
+                  "worker_latency_ms_p50": {"const": null},
+                  "worker_502_count": {"const": null}
                 }
               }
             },

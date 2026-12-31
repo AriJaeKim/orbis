@@ -71,13 +71,13 @@ impl GateFixture {
                 "state_subdir": "gates",
                 "slots": { "core": "core", "gui": "gui", "core_custom": "core" },
                 "gate_queue": {
-                    "github_repo": "AriJaeKim/fleet-watch",
+                    "github_repo": "example/project",
                     "queue_file": "queue.json",
                     "receipt_subdir": "receipts"
                 }
             }
         }));
-        fixture.write_ledger("AriJaeKim/fleet-watch");
+        fixture.write_ledger("example/project");
         fixture
     }
 

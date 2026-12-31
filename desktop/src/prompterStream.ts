@@ -1,3 +1,4 @@
+import { indexedImages, projectThread, type TranscriptMedia } from "./threadTranscript";
 import type { StreamEntry, StreamEntryKind } from "./components/orchestrator-page/orchestratorPageModel";
 import { normalizeRagTrace } from "./components/rag-trace";
 import { type DaemonDelegateRun, type DaemonThreadRecord, type ThreadMessageRole } from "./daemonApi";
@@ -10,7 +11,7 @@ function mapRoleToStreamKind(role: ThreadMessageRole): StreamEntryKind {
       return "orchestrator";
     case "delegate":
       return "delegate";
-    case "system":
+    default:
       return "system";
   }
 }
@@ -21,18 +22,22 @@ export function isTokenLimitFinishReason(finishReason: string | null | undefined
   return normalized === "length" || normalized === "max_tokens";
 }
 
+type TranscriptEntry = StreamEntry & TranscriptMedia;
+
 interface StreamSnapshot {
   thread: DaemonThreadRecord;
+  messages: ReturnType<typeof projectThread>;
   deltas?: Record<string, string>;
-  entries: StreamEntry[];
+  entries: TranscriptEntry[];
 }
 
 /** Keep only this Prompter's last projection. SSE updates replace deltas, not persisted messages. */
 export function createStreamSelector() {
   let last: StreamSnapshot | undefined;
   return (thread: DaemonThreadRecord | null, delegates: readonly DaemonDelegateRun[], deltas?: Record<string, string>) => {
-    const entries = threadMessagesToStreamEntries(thread, delegates, deltas, last);
-    last = thread ? { thread, deltas, entries } : undefined;
+    const messages = thread && last?.thread === thread ? last.messages : thread ? projectThread(thread) : [];
+    const entries = threadMessagesToStreamEntries(thread, delegates, deltas, last, messages);
+    last = thread ? { thread, messages, deltas, entries } : undefined;
     return entries;
   };
 }
@@ -43,23 +48,25 @@ export function threadMessagesToStreamEntries(
   delegates: readonly DaemonDelegateRun[] = [],
   streamingDeltas?: Record<string, string>,
   previous?: StreamSnapshot,
-): StreamEntry[] {
+  messages = thread ? projectThread(thread) : [],
+): TranscriptEntry[] {
   if (!thread) return [];
-  const entries: StreamEntry[] = [];
+  const entries: TranscriptEntry[] = [];
   const last = previous?.thread.id === thread.id ? previous : undefined;
   const seenMsgIds = new Set<string>();
 
-  for (const msg of thread.messages) {
+  for (const msg of messages) {
     seenMsgIds.add(msg.id);
     const seq = entries.length + 1;
     const delta = streamingDeltas?.[msg.id];
-    if (last && last.thread.messages[seq - 1] === msg && last.deltas?.[msg.id] === delta) {
+    if (last && last.messages[seq - 1] === msg && last.deltas?.[msg.id] === delta) {
       entries.push(last.entries[seq - 1]);
       continue;
     }
     const text = delta && delta.length > msg.content.length ? delta : msg.content;
     const isPartial = msg.role === "assistant" && (Boolean(msg.partial) || isTokenLimitFinishReason(msg.finish_reason));
     const metaObj = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : null;
+    const images = indexedImages(msg);
     const ragTrace = msg.role === "assistant"
       ? normalizeRagTrace(
           msg.rag_trace ?? metaObj?.rag_trace ?? msg.rag ?? metaObj?.rag,
@@ -69,12 +76,17 @@ export function threadMessagesToStreamEntries(
     entries.push({
       seq,
       kind: mapRoleToStreamKind(msg.role),
+      // Stable row identity: keeps previews mounted when older history shifts `seq`,
+      // and keeps same-timestamp system rows apart.
+      replyId: JSON.stringify([thread.id, msg.id]),
       ...(msg.role === "assistant" ? {
-        replyId: JSON.stringify([thread.id, msg.id]),
-        streaming: Boolean(delta && delta.length > msg.content.length && !msg.finish_reason && !isPartial),
+        streaming: Boolean((msg.streaming || msg.status === "streaming" || msg.status === "running" ||
+          (delta && delta.length > msg.content.length)) && !msg.finish_reason && !isPartial),
       } : {}),
       text,
+      ...(images.length ? { images } : {}),
       createdAt: msg.created_at,
+      ...(msg.activity?.length ? { activity: msg.activity } : {}),
       ...(isPartial ? { partial: true } : {}),
       ...(msg.finish_reason != null ? { finishReason: msg.finish_reason } : {}),
       ...(ragTrace !== null ? { ragTrace } : {}),
@@ -87,7 +99,7 @@ export function threadMessagesToStreamEntries(
       const seq = entries.length + 1;
       const replyId = JSON.stringify([thread.id, msgId]);
       const prior = last?.entries[seq - 1];
-      const unchanged = last && seq > last.thread.messages.length && prior?.replyId === replyId && prior.text === text;
+      const unchanged = last && seq > last.messages.length && prior?.replyId === replyId && prior.text === text;
       entries.push(unchanged ? prior : {
         seq,
         kind: "orchestrator",
@@ -103,8 +115,8 @@ export function threadMessagesToStreamEntries(
     const seq = entries.length + 1;
     const text = d.summary && d.summary.trim().length > 0 ? d.summary : `${d.provider}/${d.model}`;
     const prior = last?.entries[seq - 1];
-    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.text === text;
-    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, status: d.state, text });
+    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.model === d.model && prior.text === text;
+    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, model: d.model, status: d.state, text });
   }
 
   return entries;

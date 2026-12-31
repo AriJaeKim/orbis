@@ -1,8 +1,9 @@
 //! Task complexity rules for automatic model and effort selection.
 
-use crate::dispatch_eval::{EffortLevel, ModelTier, ProviderKind, model_for};
+use crate::dispatch_eval::{EffortLevel, ModelTier, ProviderKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RULES: usize = 24;
 const MAX_PRO_RULES: usize = 50;
@@ -21,16 +22,22 @@ const AUTO_MODEL: &str = "auto";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskTier {
+    Trivial,
     Light,
     Standard,
     Complex,
+    Deep,
+    Critical,
 }
 
 impl TaskTier {
-    const ALL: [Self; 3] = [Self::Light, Self::Standard, Self::Complex];
+    pub(crate) const ALL: [Self; 3] = [Self::Light, Self::Standard, Self::Complex];
 
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
+            Self::Trivial => "trivial",
+            Self::Deep => "deep",
+            Self::Critical => "critical",
             Self::Light => "light",
             Self::Standard => "standard",
             Self::Complex => "complex",
@@ -39,39 +46,59 @@ impl TaskTier {
 
     pub(crate) fn model_tier(self) -> ModelTier {
         match self {
-            Self::Light => ModelTier::Lightweight,
+            Self::Trivial | Self::Light => ModelTier::Lightweight,
             Self::Standard => ModelTier::MidWeight,
-            Self::Complex => ModelTier::Flagship,
+            Self::Critical | Self::Deep | Self::Complex => ModelTier::Flagship,
         }
     }
 
-    fn default_effort(self) -> EffortLevel {
+    pub(crate) fn default_effort(self) -> EffortLevel {
         match self {
-            Self::Light => EffortLevel::Low,
+            Self::Trivial | Self::Light => EffortLevel::Low,
             Self::Standard => EffortLevel::Medium,
-            Self::Complex => EffortLevel::High,
+            Self::Critical => EffortLevel::Xhigh,
+            Self::Deep | Self::Complex => EffortLevel::High,
         }
     }
 
-    fn models(self) -> impl Iterator<Item = (ProviderKind, &'static str)> {
-        [ProviderKind::Claude, ProviderKind::Codex]
-            .into_iter()
-            .filter_map(move |provider| {
-                model_for(provider, self.model_tier()).map(|(model, _)| (provider, model))
-            })
+    pub(crate) fn models(self, providers: &Value) -> impl Iterator<Item = (ProviderKind, &str)> {
+        crate::dispatch_eval::tier_models(self.model_tier(), providers)
+            .filter(move |(_, id)| crate::dispatch_eval::effort_matrix::target(&id.to_ascii_lowercase(), self).is_some())
+    }
+
+    // Rules persist a model ID without a provider. Only advertise IDs that can
+    // resolve to a single provider, even when discovery repeats a row.
+    fn pins(self, providers: &Value) -> BTreeMap<String, Option<(ProviderKind, &str)>> {
+        let mut pins = BTreeMap::new();
+        for (provider, id) in self.models(providers) {
+            let owner = pins.entry(id.to_ascii_lowercase()).or_insert(Some((provider, id)));
+            if let Some((previous, spelling)) = *owner {
+                *owner = (previous == provider).then_some((provider, spelling.min(id)));
+            }
+        }
+        pins
     }
 }
 
-pub(crate) fn model_choices() -> impl Serialize {
-    TaskTier::ALL
+pub(crate) fn model_choices(providers: &Value) -> impl Serialize + '_ {
+    [
+        TaskTier::Trivial,
+        TaskTier::Light,
+        TaskTier::Standard,
+        TaskTier::Complex,
+        TaskTier::Deep,
+        TaskTier::Critical,
+    ]
         .map(|tier| {
             let models: Vec<_> = std::iter::once(AUTO_MODEL)
-                .chain(tier.models().map(|(_, model)| model))
+                .chain(tier.pins(providers).into_values().flatten()
+                    .filter(|(p, _)| crate::web_host_routes::SCHEDULE_TOOL_CAPABLE_PROVIDERS.contains(p))
+                    .map(|(_, id)| id))
                 .collect();
             (tier, models)
         })
         .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
+        .collect::<BTreeMap<_, _>>()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +115,7 @@ pub struct AutoRoutingRule {
     pro: Option<ProRoutingRule>,
 }
 
-/// The dashboard's model chain and offload policy are saved verbatim. These
-/// rows must never participate in tier matching until dispatch supports them.
+/// Dashboard chains are resolved independently of legacy complexity rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ProRoutingRule {
     id: String,
@@ -98,6 +124,8 @@ struct ProRoutingRule {
     task_match: String,
     primary: String,
     fallbacks: Vec<String>,
+    #[serde(skip)]
+    retrying: bool,
     offload: Option<String>,
     priority: u16,
 }
@@ -153,7 +181,7 @@ impl<'de> Deserialize<'de> for AutoRoutingRule {
             WireRule::Tier(rule) => rule,
             WireRule::Pro(pro) => Self {
                 id: pro.id.clone(),
-                enabled: false,
+                enabled: pro.enabled,
                 pro: Some(pro),
                 ..default_rule(TaskTier::Standard)
             },
@@ -175,11 +203,19 @@ impl AutoRoutingRule {
         self.pro.is_some()
     }
 
-    pub(crate) fn pinned_provider(&self) -> Option<ProviderKind> {
-        self.tier
-            .models()
-            .find(|(_, model)| *model == self.model)
-            .map(|(provider, _)| provider)
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.model != AUTO_MODEL
+    }
+
+    pub(crate) fn pinned_provider(&self, providers: &Value) -> Option<ProviderKind> {
+        self.pin(providers).map(|(provider, _)| provider)
+    }
+
+    pub(crate) fn pin<'a>(&self, providers: &'a Value) -> Option<(ProviderKind, &'a str)> {
+        if !self.is_pinned() {
+            return None;
+        }
+        self.tier.pins(providers).remove(&self.model.to_ascii_lowercase()).flatten()
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -209,10 +245,29 @@ impl AutoRoutingRule {
                 return Err("invalid_auto_routing_keyword");
             }
         }
-        if self.model != AUTO_MODEL && self.pinned_provider().is_none() {
+        // Persisted rules can outlive a discovered model. Check the live catalog
+        // on write and again at dispatch, even after a valid store reload.
+        let builtin = self.pinned_provider(&Value::Null);
+        if self.is_pinned() && builtin.is_none()
+            && (crate::ports::models::CATALOG.iter().any(|m| m.id.eq_ignore_ascii_case(&self.model))
+                || !crate::dispatch_eval::valid_catalog_id(&self.model))
+        {
             return Err("invalid_auto_routing_model_for_tier");
         }
-        if effort_rank(self.effort) > effort_rank(self.tier.default_effort()) {
+        let ceiling = match (self.tier, builtin) {
+            (
+                TaskTier::Complex | TaskTier::Deep | TaskTier::Critical,
+                Some(ProviderKind::Codex | ProviderKind::Claude),
+            ) => EffortLevel::Max,
+            (
+                TaskTier::Complex | TaskTier::Deep | TaskTier::Critical,
+                Some(ProviderKind::Antigravity),
+            ) => EffortLevel::Xhigh,
+            (TaskTier::Light, _) if self.model.eq_ignore_ascii_case("gemini-helium") => EffortLevel::Medium,
+            (TaskTier::Standard, _) if self.model.eq_ignore_ascii_case("gemini-helium") => EffortLevel::High,
+            _ => self.tier.default_effort(),
+        };
+        if effort_rank(self.effort) > effort_rank(ceiling) {
             return Err("invalid_auto_routing_effort_for_tier");
         }
         Ok(())
@@ -224,6 +279,8 @@ fn effort_rank(effort: EffortLevel) -> u8 {
         EffortLevel::Low => 0,
         EffortLevel::Medium => 1,
         EffortLevel::High => 2,
+        EffortLevel::Xhigh => 3,
+        EffortLevel::Max => 4,
     }
 }
 
@@ -240,6 +297,9 @@ pub(crate) fn default_rules() -> Vec<AutoRoutingRule> {
 
 fn default_rule(tier: TaskTier) -> AutoRoutingRule {
     let (label, keywords): (&str, &[&str]) = match tier {
+        TaskTier::Trivial => ("Trivial", &["trivial"]),
+        TaskTier::Deep => ("Deep", &["deep"]),
+        TaskTier::Critical => ("Critical", &["critical"]),
         TaskTier::Light => (
             "Light",
             &[
@@ -249,13 +309,16 @@ fn default_rule(tier: TaskTier) -> AutoRoutingRule {
                 "documentation",
                 "delta re-check",
                 "triage",
+                "mechanical",
+                "scripted",
+                "tiny check",
             ],
         ),
         TaskTier::Standard => ("Standard", &["implementation", "tests", "review"]),
         TaskTier::Complex => (
             "Complex",
             &[
-                "complex architecture",
+                "complex",
                 "security",
                 "authentication",
                 "auth",
@@ -319,10 +382,9 @@ pub(crate) fn validate_rules_patch(rules: &[AutoRoutingRule]) -> Result<(), &'st
     if ids.is_empty() && !pro_ids.is_empty() {
         return Ok(());
     }
-    if TaskTier::ALL
-        .into_iter()
-        .any(|tier| !ids.contains(tier.id()))
-    {
+    if TaskTier::ALL.into_iter().any(|tier| {
+        !ids.contains(tier.id()) && !(tier == TaskTier::Complex && ids.contains("deep"))
+    }) {
         return Err("missing_builtin_auto_routing_rule");
     }
     Ok(())
@@ -344,12 +406,145 @@ pub(crate) fn resolve_rule(
     paths: &[String],
     high_risk: bool,
 ) -> AutoRoutingRule {
+    let tier = resolve_tier(rules, prompt, paths, high_risk);
+    match_chain(
+        rules,
+        prompt,
+        paths,
+        "",
+        crate::runner::targets::ml_work(prompt, paths),
+        tier,
+    )
+}
+
+impl AutoRoutingRule {
+    /// Consume only a failed model on a replay-safe attempt. Quota and outage
+    /// failures are still handled at provider scope by the caller.
+    /// Returns whether the chain held the model, under its own ID or a legacy one.
+    pub(crate) fn skip_attempted_model(&mut self, id: &str) -> bool {
+        let Some(pro) = self.pro.as_mut() else {
+            return false;
+        };
+        let attempted = |stored: &str| {
+            !stored.is_empty()
+                && (stored.eq_ignore_ascii_case(id)
+                    || crate::dispatch_eval::effort_matrix::successor(&stored.to_ascii_lowercase())
+                        .eq_ignore_ascii_case(id))
+        };
+        let before = pro.fallbacks.len();
+        pro.fallbacks.retain(|other| !attempted(other));
+        let primary = attempted(&pro.primary);
+        if primary {
+            pro.primary.clear();
+        }
+        let offloaded = pro.offload.as_deref().map(str::trim).is_some_and(attempted);
+        if offloaded {
+            pro.offload = None;
+        }
+        let removed = primary || offloaded || pro.fallbacks.len() < before;
+        pro.retrying |= removed;
+        removed
+    }
+
+    pub(crate) fn offload_target(&self) -> Option<&str> {
+        self.pro
+            .as_ref()?
+            .offload
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| {
+                !id.is_empty() && !id.eq_ignore_ascii_case("none") && !id.eq_ignore_ascii_case("auto")
+            })
+    }
+
+    pub(crate) fn retrying_chain(&self) -> bool {
+        self.pro.as_ref().is_some_and(|p| p.retrying)
+    }
+
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &str> {
+        self.pro
+            .iter()
+            .flat_map(|p| std::iter::once(&p.primary).chain(&p.fallbacks))
+            .map(String::as_str)
+    }
+}
+
+fn match_chain(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    paths: &[String],
+    category: &str,
+    ml: bool,
+    mut tier: AutoRoutingRule,
+) -> AutoRoutingRule {
+    if tier.is_pinned() {
+        return tier;
+    }
+    let texts: Vec<_> = std::iter::once(prompt)
+        .chain(paths.iter().map(String::as_str))
+        .chain([category, tier.tier.id()])
+        .map(str::to_lowercase)
+        .collect();
+    let matched = rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.pro.as_ref())
+        .filter(|p| {
+            p.task_match
+                .split('|')
+                .map(|s| s.trim().to_lowercase())
+                .any(|s| {
+                    if matches!(s.as_str(), "ml_rag" | "ml-rag") {
+                        return ml;
+                    }
+                    !s.is_empty() && texts.iter().any(|text| has_phrase(text, &s))
+                })
+                || (ml && matches!(p.id.as_str(), "ml_rag" | "ml-rag-colab"))
+        })
+        .min_by_key(|p| p.priority);
+    if let Some(p) = matched {
+        tier.id = p.id.clone();
+        tier.label = p.name.clone();
+        tier.pro = Some(p.clone());
+    }
+    tier
+}
+
+pub(crate) fn ml_retry_rule(previous: Option<&AutoRoutingRule>) -> AutoRoutingRule {
+    let mut rule = default_rule(previous.map_or(TaskTier::Standard, |r| r.tier));
+    rule.pro = Some(ProRoutingRule {
+        id: "ml-decline".into(),
+        enabled: true,
+        name: "ML fallback".into(),
+        task_match: "ml_rag".into(),
+        primary: crate::dispatch_eval::ASTRA_MODEL.into(),
+        fallbacks: vec!["gemini-helium".into(), "gemini-4-neon".into()],
+        retrying: false,
+        offload: None,
+        priority: 0,
+    });
+    rule
+}
+
+fn resolve_tier(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    paths: &[String],
+    high_risk: bool,
+) -> AutoRoutingRule {
     let texts: Vec<_> = std::iter::once(prompt)
         .chain(paths.iter().map(String::as_str))
         .map(str::to_lowercase)
         .collect();
-    for tier in [TaskTier::Complex, TaskTier::Light, TaskTier::Standard] {
-        if high_risk && tier != TaskTier::Complex {
+    for tier in [
+        TaskTier::Critical,
+        TaskTier::Deep,
+        TaskTier::Complex,
+        TaskTier::Trivial,
+        TaskTier::Light,
+        TaskTier::Standard,
+    ] {
+        if high_risk && tier.model_tier() != ModelTier::Flagship {
             break;
         }
         let matched = rules
@@ -366,7 +561,13 @@ pub(crate) fn resolve_rule(
             return rule.clone();
         }
     }
-    let tier = if high_risk {
+    let tier = if high_risk
+        && rules
+            .iter()
+            .any(|r| !r.is_pro() && r.enabled && r.id == "deep" && r.tier == TaskTier::Deep)
+    {
+        TaskTier::Deep
+    } else if high_risk {
         TaskTier::Complex
     } else {
         TaskTier::Standard
@@ -378,127 +579,51 @@ pub(crate) fn resolve_rule(
         .unwrap_or_else(|| default_rule(tier))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pro_rules_round_trip_without_affecting_tier_selection() {
-        let pro = serde_json::json!({
-            "id": "code_review", "name": "Review code", "enabled": true,
-            "task_match": "review|docs", "primary": "claude-opus-5-5",
-            "fallbacks": ["gpt-6-sol", "claude-sonnet-5-5"], "offload": "bonsai",
-            "priority": MAX_PRIORITY,
-        });
-        let mut rules = default_rules();
-        rules.push(serde_json::from_value(pro.clone()).unwrap());
-        validate_rules(&rules).unwrap();
-        assert_eq!(serde_json::to_value(rules.last().unwrap()).unwrap(), pro);
-        for high_risk in [false, true] {
-            assert_eq!(
-                resolve_rule(&rules, "docs", &[], high_risk),
-                resolve_rule(&default_rules(), "docs", &[], high_risk)
-            );
-        }
-        for (field, value) in [
-            ("primary", serde_json::json!("")),
-            (
-                "task_match",
-                serde_json::json!(" ".repeat(MAX_TASK_MATCH_CHARS)),
-            ),
-            ("priority", serde_json::json!(MAX_PRIORITY + 1)),
-            (
-                "fallbacks",
-                serde_json::json!(vec!["model"; MAX_FALLBACKS + 1]),
-            ),
-            (
-                "offload",
-                serde_json::json!("x".repeat(MAX_TARGET_BYTES + 1)),
-            ),
-            ("id", serde_json::json!("bad/id")),
-        ] {
-            let mut invalid = pro.clone();
-            invalid[field] = value;
-            let row = serde_json::from_value(invalid).unwrap();
-            assert!(validate_rules_patch(&[row]).is_err(), "{field}");
-        }
+/// Use structured task data as well as the configured keyword rules. Never
+/// let a light keyword downgrade an escalated path or a large task.
+pub(crate) fn resolve_task(
+    rules: &[AutoRoutingRule],
+    prompt: &str,
+    policy: &crate::auto_router::AutoRoutePolicy,
+) -> AutoRoutingRule {
+    use crate::dispatch_eval::{resolve_risk, select_tier};
+    let Some(task) = &policy.task else {
+        let rule = resolve_tier(rules, prompt, &[], policy.is_high_risk);
+        return match_chain(
+            rules,
+            prompt,
+            &[],
+            &policy.category,
+            policy.ml_isolation() || crate::runner::targets::ml_work(prompt, &[]),
+            rule,
+        );
+    };
+    let tier = select_tier(task.task_kind, resolve_risk(task).0, task.effective_scope());
+    let mut rule = resolve_tier(
+        rules,
+        prompt,
+        task.paths(),
+        policy.is_high_risk || tier == ModelTier::Flagship,
+    );
+    if tier == ModelTier::Lightweight
+        && rule.tier == TaskTier::Standard
+        && rule.id == TaskTier::Standard.id()
+    {
+        rule = rules
+            .iter()
+            .find(|r| r.enabled && !r.is_pro() && r.id == TaskTier::Light.id())
+            .cloned()
+            .unwrap_or_else(|| default_rule(TaskTier::Light));
     }
-
-    #[test]
-    fn resolves_light_standard_and_complex_without_upgrading_unmatched_tasks() {
-        let rules = default_rules();
-        for (prompt, tier, effort) in [
-            (
-                "Tweak the CSS and add tests",
-                TaskTier::Light,
-                EffortLevel::Low,
-            ),
-            ("Run a delta re-check", TaskTier::Light, EffortLevel::Low),
-            (
-                "Review this implementation",
-                TaskTier::Standard,
-                EffortLevel::Medium,
-            ),
-            (
-                "Summarize the discussion",
-                TaskTier::Standard,
-                EffortLevel::Medium,
-            ),
-            (
-                "Update docs for a database migration",
-                TaskTier::Complex,
-                EffortLevel::High,
-            ),
-            (
-                "Review preseason releaseNotes",
-                TaskTier::Standard,
-                EffortLevel::Medium,
-            ),
-        ] {
-            let rule = resolve_rule(&rules, prompt, &[], false);
-            assert_eq!((rule.tier, rule.effort), (tier, effort), "{prompt}");
-        }
-        assert_eq!(
-            resolve_rule(&rules, "CSS tweak", &["src/auth.rs".into()], false).tier,
-            TaskTier::Complex,
-        );
-        assert_eq!(
-            resolve_rule(&rules, "Docs", &[], true).tier,
-            TaskTier::Complex,
-        );
-    }
-
-    #[test]
-    fn enabled_custom_rules_apply_and_disabled_rules_are_skipped() {
-        let mut rules = default_rules();
-        rules.push(AutoRoutingRule {
-            id: "copy-edit".into(),
-            label: "Copy edit".into(),
-            match_keywords: vec!["docs".into()],
-            tier: TaskTier::Light,
-            model: "gpt-6-luna".into(),
-            effort: EffortLevel::Low,
-            enabled: true,
-            pro: None,
-        });
-        assert!(validate_rules(&rules).is_ok());
-        assert_eq!(resolve_rule(&rules, "DOCS", &[], false).model, "gpt-6-luna");
-        rules.last_mut().unwrap().enabled = false;
-        assert_eq!(resolve_rule(&rules, "DOCS", &[], false).model, "auto");
-        rules[0].enabled = false;
-        assert_eq!(
-            resolve_rule(&rules, "DOCS", &[], false).tier,
-            TaskTier::Standard
-        );
-
-        rules[2].enabled = false;
-        assert_eq!(
-            resolve_rule(&rules, "Migration", &[], false).tier,
-            TaskTier::Standard
-        );
-        assert_eq!(
-            resolve_rule(&rules, "Migration", &[], true).tier,
-            TaskTier::Complex
-        );
-    }
+    match_chain(
+        rules,
+        prompt,
+        task.paths(),
+        &policy.category,
+        policy.ml_isolation(),
+        rule,
+    )
 }
+
+#[cfg(test)]
+mod tests;

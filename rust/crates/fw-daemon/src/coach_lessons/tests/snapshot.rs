@@ -127,8 +127,14 @@ fn jsonl_event_log_replay_and_lesson_cap_work_fail_closed() {
     let root = temp_root("fw-coach-jsonl");
     let path = root.join("coach-lessons.jsonl");
     let mut lines = vec![
-            json!({"id": 1, "lesson_id": "L000001", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "First claim", "category": "engineering", "node_ids": ["n1"]}}).to_string(),
-            json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "M", "payload": {"verdict": {"note": "Looks good"}}}).to_string(),
+            json!({
+                "id": 1, "lesson_id": "L000001", "seq": 1, "kind": "proposed", "actor": "N",
+                "payload": {"claim": "First claim", "category": "engineering", "node_ids": ["n1"], "pinned": true}
+            }).to_string(),
+            json!({
+                "id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "M",
+                "payload": {"verdict": {"note": "Looks good"}, "pinned": true}
+            }).to_string(),
             json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3", "reasons": []}}).to_string(),
             json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}).to_string(),
             json!({"id": 5, "lesson_id": "L000002", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "Legacy L2 claim", "category": "review", "node_ids": ["owner"]}}).to_string(),
@@ -243,4 +249,225 @@ fn query_parser_rejects_invalid_and_duplicate_parameters() {
         Err("duplicate_query_parameter")
     );
     assert_eq!(parse_query(Some("state")), Err("invalid_query"));
+}
+
+#[test]
+fn replay_enforces_l3_classification_pinning_actor_provider_supersede_and_migration() {
+    let base_propose = |id: i64, lid: &str, actor: &str, extra: Value| {
+        let mut p = json!({"claim": "Check tests", "category": "engineering", "node_ids": ["n1"]});
+        if let (Some(dst), Some(src)) = (p.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        json!({"id": id, "lesson_id": lid, "seq": 1, "kind": "proposed", "actor": actor, "payload": p})
+    };
+
+    // Valid adjacent supersede pair succeeds.
+    let valid_sup = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        base_propose(2, "L000002", "N", json!({"pinned": true, "provider": "anthropic", "supersedes": "L000001"})),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 2, "kind": "rejected", "actor": "N", "payload": {"reason": "superseded", "by": "L000002"}}),
+    ];
+    let snap = snapshot_from_event_values(&valid_sup, None).unwrap();
+    assert_eq!(snap.lessons.len(), 2);
+    assert_eq!(snap.lessons[0].state, "rejected");
+    assert_eq!(snap.lessons[1].state, "proposed");
+
+    // Non-adjacent / dangling / unpaired supersede cases fail closed.
+    let dangling = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        base_propose(2, "L000002", "N", json!({"supersedes": "L000001"})),
+    ];
+    assert!(snapshot_from_event_values(&dangling, None).is_err());
+
+    let non_adjacent = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        base_propose(2, "L000002", "N", json!({"supersedes": "L000001"})),
+        base_propose(3, "L000003", "N", json!({})),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 2, "kind": "rejected", "actor": "N", "payload": {"reason": "superseded", "by": "L000002"}}),
+    ];
+    assert!(snapshot_from_event_values(&non_adjacent, None).is_err());
+
+    let unpaired = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "rejected", "actor": "N", "payload": {"reason": "superseded", "by": "L000002"}}),
+    ];
+    assert!(snapshot_from_event_values(&unpaired, None).is_err());
+
+    // Self-verification and same-provider verification fail closed.
+    let self_ver = vec![
+        base_propose(1, "L000001", "AgentA", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "agenta", "payload": {"provider": "openai"}}),
+    ];
+    assert!(snapshot_from_event_values(&self_ver, None).is_err());
+
+    let same_prov = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "Anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"provider": "anthropic"}}),
+    ];
+    assert!(snapshot_from_event_values(&same_prov, None).is_err());
+
+    // Bogus classified level, L2 -> active, and unpinned -> active fail closed.
+    let bad_level = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L99"}}),
+    ];
+    assert!(snapshot_from_event_values(&bad_level, None).is_err());
+
+    let l2_active = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L2"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}),
+    ];
+    assert!(snapshot_from_event_values(&l2_active, None).is_err());
+
+    let unpinned_active = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": false, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}),
+    ];
+    assert!(snapshot_from_event_values(&unpinned_active, None).is_err());
+
+    // Valid migrate-l2 approved -> active with empty pruned succeeds; non-empty pruned or wrong state fails.
+    let valid_mig = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "l2_pending", "actor": "coach", "payload": {}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "approved", "actor": "owner", "payload": {}}),
+        json!({"id": 5, "lesson_id": "L000001", "seq": 5, "kind": "active", "actor": "coach", "payload": {"migrated_from": "approved", "pruned": []}}),
+    ];
+    assert_eq!(snapshot_from_event_values(&valid_mig, None).unwrap().active_count, Some(1));
+
+    let bad_mig_pruned = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "l2_pending", "actor": "coach", "payload": {}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "approved", "actor": "owner", "payload": {}}),
+        json!({"id": 5, "lesson_id": "L000001", "seq": 5, "kind": "active", "actor": "coach", "payload": {"migrated_from": "approved", "pruned": ["L000002"]}}),
+    ];
+    assert!(snapshot_from_event_values(&bad_mig_pruned, None).is_err());
+
+    let bad_mig_state = vec![
+        base_propose(1, "L000001", "N", json!({})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "active", "actor": "coach", "payload": {"migrated_from": "approved", "pruned": []}}),
+    ];
+    assert!(snapshot_from_event_values(&bad_mig_state, None).is_err());
+
+    // Non-positive or missing event id fails closed.
+    let zero_id = vec![base_propose(0, "L000001", "N", json!({}))];
+    assert!(snapshot_from_event_values(&zero_id, None).is_err());
+    let missing_id = vec![json!({"lesson_id": "L000001", "seq": 1, "kind": "proposed", "actor": "N", "payload": {"claim": "No id"}})];
+    assert!(snapshot_from_event_values(&missing_id, None).is_err());
+
+    // Fail-closed L3 activation, shadow_would_activate, no re-classification, and invisible actor/provider checks.
+    let active_without_classified = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "active", "actor": "coach", "payload": {"pruned": []}}),
+    ];
+    assert!(snapshot_from_event_values(&active_without_classified, None).is_err());
+
+    let active_missing_pin = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "active", "actor": "coach", "payload": {"pruned": []}}),
+    ];
+    assert!(snapshot_from_event_values(&active_missing_pin, None).is_err());
+
+    let shadow_missing_classified = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "shadow_would_activate", "actor": "coach", "payload": {}}),
+    ];
+    assert!(snapshot_from_event_values(&shadow_missing_classified, None).is_err());
+
+    let shadow_missing_pin = vec![
+        base_propose(1, "L000001", "N", json!({"provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "shadow_would_activate", "actor": "coach", "payload": {}}),
+    ];
+    assert!(snapshot_from_event_values(&shadow_missing_pin, None).is_err());
+
+    let shadow_valid = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L3"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "shadow_would_activate", "actor": "coach", "payload": {}}),
+    ];
+    assert!(snapshot_from_event_values(&shadow_valid, None).is_ok());
+
+    let reclassified = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "openai"}}),
+        json!({"id": 3, "lesson_id": "L000001", "seq": 3, "kind": "classified", "actor": "coach", "payload": {"level": "L2"}}),
+        json!({"id": 4, "lesson_id": "L000001", "seq": 4, "kind": "classified", "actor": "coach", "payload": {"level": "L3"}}),
+    ];
+    assert!(snapshot_from_event_values(&reclassified, None).is_err());
+
+    let self_ver_invisible = vec![
+        base_propose(1, "L000001", "Agent\u{200B}A", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "agent\u{E0061}a", "payload": {"pinned": true, "provider": "openai"}}),
+    ];
+    assert!(snapshot_from_event_values(&self_ver_invisible, None).is_err());
+
+    let same_prov_invisible = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "Anthro\u{200B}pic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "TC", "payload": {"pinned": true, "provider": "anthro\u{034F}pic"}}),
+    ];
+    assert!(snapshot_from_event_values(&same_prov_invisible, None).is_err());
+
+    let empty_verifier_actor = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "anthropic"})),
+        json!({"id": 2, "lesson_id": "L000001", "seq": 2, "kind": "verified", "actor": "\u{200B} ", "payload": {"pinned": true, "provider": "openai"}}),
+    ];
+    assert!(snapshot_from_event_values(&empty_verifier_actor, None).is_err());
+
+    let invisible_proposer_actor = vec![
+        base_propose(1, "L000001", "\u{200B}", json!({"pinned": true, "provider": "anthropic"})),
+    ];
+    assert!(snapshot_from_event_values(&invisible_proposer_actor, None).is_err());
+
+    let invisible_provider = vec![
+        base_propose(1, "L000001", "N", json!({"pinned": true, "provider": "\u{200B} "})),
+    ];
+    assert!(snapshot_from_event_values(&invisible_provider, None).is_err());
+}
+
+#[test]
+fn validation_strips_invisible_format_chars_rejects_dot_ids_and_truncates_utf8_safely() {
+    use super::super::validation::{sanitize_multiline, sanitize_single_line, validate_id};
+    assert!(validate_id(".").is_err());
+    assert!(validate_id("..").is_err());
+    assert!(validate_id("L..1").is_err());
+    assert_eq!(validate_id("L000001").unwrap(), "L000001");
+
+    let spoofed = "check\u{200B} \u{202E}tests\u{FEFF} \u{00AD}now";
+    assert_eq!(sanitize_single_line(spoofed, 64), "check tests now");
+    assert_eq!(sanitize_multiline(spoofed, 64), "check tests now");
+
+    // Full Unicode Cf coverage including Tag characters, CGJ, Arabic controls, interlinear.
+    let extended_cf = "a\u{E0061}b\u{034F}c\u{0600}d\u{0605}e\u{06DD}f\u{070F}g\u{08E2}h\u{FFF9}i\u{FFFB}j";
+    assert_eq!(sanitize_single_line(extended_cf, 64), "abcdefghij");
+    assert_eq!(sanitize_multiline(extended_cf, 64), "abcdefghij");
+
+    // Secret split with invisible Cf chars is stripped FIRST, then redacted.
+    let split_secret = "Use sk\u{200B}-ant-secret1234567890abcdef safely";
+    let single = sanitize_single_line(split_secret, 128);
+    let multi = sanitize_multiline(split_secret, 128);
+    assert!(!single.contains("sk-ant-secret1234567890abcdef"));
+    assert!(single.contains("<redacted>"));
+    assert!(!multi.contains("sk-ant-secret1234567890abcdef"));
+    assert!(multi.contains("<redacted>"));
+
+    let multibyte = "🦀日本語テスト".repeat(120);
+    let cut = sanitize_multiline(&multibyte, MAX_CLAIM_CHARS);
+    assert_eq!(cut.chars().count(), MAX_CLAIM_CHARS);
+    assert!(cut.ends_with("..."));
 }

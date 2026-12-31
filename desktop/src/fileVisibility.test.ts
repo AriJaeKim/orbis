@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html: string = fs.readFileSync("../web/index.html", "utf8");
+const html: string = dashboardHtml;
 const get = (name: string) => document.getElementById("visibility" + name) as HTMLInputElement;
 const idle = () => vi.waitFor(() => expect(get("Reload").disabled).toBe(false));
 const empty = { mode: "specific", allowed_roots: [], blocked_paths: [], blocked_globs: [] };

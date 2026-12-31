@@ -59,7 +59,7 @@ fn transcript_reader(c: &mut Criterion) {
             b.iter(|| full_scan(black_box(&path)))
         });
 
-        // Idle resume: identity check plus both guard hashes, no new bytes.
+        // Idle resume: verify the consumed bytes without parsing any new rows.
         let mut cache = ScanCache::new();
         cache.scan_file(&path, LedgerFormat::Claude).unwrap();
         group.throughput(Throughput::Elements(1));

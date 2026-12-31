@@ -15,7 +15,8 @@ pub enum SchedulerMode {
     Disabled,
     /// `schedules.json` is unreadable or corrupt: nothing is scheduled.
     StoreUnavailable,
-    /// Records can be edited, but this process runs no tick (shared-state daemon).
+    /// Records can be edited (and manual Run Now executes when an executor is
+    /// wired), but this process runs no background tick (shared-state daemon).
     EditOnly,
     /// A tick runs, but the dispatcher launches nothing (no prompt executor wired).
     RecordOnly,
@@ -98,7 +99,16 @@ impl ScheduleAccess {
             Self::StoreUnavailable => {
                 SchedulerStatus::without_tick(SchedulerMode::StoreUnavailable)
             }
-            Self::EditOnly(_) => SchedulerStatus::without_tick(SchedulerMode::EditOnly),
+            Self::EditOnly(service) => {
+                let mut status = SchedulerStatus::without_tick(SchedulerMode::EditOnly);
+                if service.dispatcher_executes() {
+                    status.reason = Some(
+                        "this daemon runs no background scheduler tick; automatic runs are disabled (manual Run Now is available)"
+                            .to_owned(),
+                    );
+                }
+                status
+            }
             Self::Ready(service) => {
                 let mode = if service.dispatcher_executes() {
                     SchedulerMode::Executing

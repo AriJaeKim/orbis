@@ -1,0 +1,6 @@
+# Orbis security contact (RFC 9116). Renew Expires before it lapses.
+Contact: https://github.com/AriJaeKim/orbis/security/advisories/new
+Expires: 2027-12-01T00:00:00Z
+Preferred-Languages: en
+Policy: https://github.com/AriJaeKim/orbis/blob/main/SECURITY.md
+Canonical: https://raw.githubusercontent.com/AriJaeKim/orbis/main/docs/.well-known/security.txt

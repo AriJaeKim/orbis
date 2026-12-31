@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
 const section = (start, end) => {
   const i = html.indexOf(start), j = html.indexOf(end, i);
@@ -116,10 +116,12 @@ test("inspector coalesces both reads, skips matching versions and handles partia
       return reply({ delegates: [{ id: "child", parent_thread_id: "t" }] });
     }
   });
-  vm.runInContext(reads + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
+  const title = section("function deriveDelegateTitle(", "function deriveDelegateEffort(");
+  vm.runInContext(reads + title + section("let inspectorVersion;", 'dlg.addEventListener("close"'), ctx);
   await Promise.all([ctx.loadThreads(), ctx.loadThreads()]);
   assert.equal(calls, 2);
   assert.equal(ctx.currentThreads[0].children[0].id, "child");
+  assert.equal(ctx.currentThreads[0].children[0].title, "child");
   await ctx.loadThreads();
   assert.equal(renders, 1);
   fail = true;
@@ -131,7 +133,7 @@ test("inspector coalesces both reads, skips matching versions and handles partia
 test("Projects shares overlapping sync and only rebuilds when the revision changes", async () => {
   let renders = 0, reads = 0, revision = 1;
   const ctx = vm.createContext({
-    connected: true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
+    isConnected: () => true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
     roots: [], snapshots: new Map(), projectRecord: p => p, serialize: f => Promise.resolve().then(f),
     async requestProject() { reads++; return { projects: [{ id: "p", revision }] }; },
     renderAll() { renders++; }, cacheProjects() {}
@@ -150,12 +152,12 @@ test("Subs paints a placeholder before work, and ignores a superseded open", () 
   const frames = [], events = [];
   const ctx = vm.createContext({
     window: {}, MAIN_CONSOLE_ID: "main", activeThreadId: "main", allThreads: [], localThreadsCache: new Map(),
-    isDockedOrch: false, streamEl: {}, titleEl: {}, srcTagEl: {}, orchTitleEl: {}, DELEGATE_LIST_LIMIT: 500,
+    isDockedOrch: false, streamEl: {}, titleEl: {}, srcTagEl: {}, orchTitleEl: {},
     fwAfterPaint: f => frames.push(f), setDrawerOpen() {}, saveMainConsoleSnapshot() {},
     renderThreadList: () => events.push("threads"), renderSubsConsoleStream: () => events.push("subs"),
-    pollChatList: () => events.push("poll")
+    pollDelegateList: () => events.push("poll")
   });
-  vm.runInContext(section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
+  vm.runInContext(require("./chat_thread_selection.cjs")(html) + section("async function loadThread(", 'if (String(tid).startsWith("schedule:"))') + "}", ctx);
   ctx.loadThread("subs-console");
   assert.match(ctx.streamEl.textContent, /Loading/);
   assert.deepEqual(events, []);
@@ -174,7 +176,7 @@ test("a read started after delegate cancel never joins the pre-cancel in-flight 
     fetch: (url) => new Promise(resolve => requests.push({ url, resolve }))
   });
   vm.runInContext(reads + "this.read = fwPanelRead; this.invalidate = fwPanelReadsInvalidate;", ctx);
-  const url = "/v1/delegates?limit=500";
+  const url = "/v1/delegates?limit=100";
   const before = ctx.read(url), joined = ctx.read(url);
   assert.equal(requests.length, 1);
   // Successful cancel (see the Stop handler) invalidates in-flight reads.

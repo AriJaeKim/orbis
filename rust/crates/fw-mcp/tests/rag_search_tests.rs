@@ -70,6 +70,7 @@ where
     let port = listener.local_addr().expect("local addr").port();
     let handler = Arc::new(handler);
     let handle = thread::spawn(move || {
+        let mut responses = Vec::new();
         for _ in 0..expected_requests {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -122,21 +123,30 @@ where
                 })
                 .unwrap_or("");
 
-            let (status, payload) = handler(route, auth, &format!("{method}|{body_str}"));
-            let encoded = serde_json::to_vec(&payload).expect("encode response");
-            let reason = match status {
-                200 => "OK",
-                401 => "Unauthorized",
-                404 => "Not Found",
-                503 => "Service Unavailable",
-                _ => "Error",
-            };
-            let response_head = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                encoded.len()
-            );
-            let _ = stream.write_all(response_head.as_bytes());
-            let _ = stream.write_all(&encoded);
+            let handler = handler.clone();
+            let route = route.to_owned();
+            let auth = auth.to_owned();
+            let method = method.to_owned();
+            responses.push(thread::spawn(move || {
+                let (status, payload) = handler(&route, &auth, &format!("{method}|{body_str}"));
+                let encoded = serde_json::to_vec(&payload).expect("encode response");
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    404 => "Not Found",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let response_head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    encoded.len()
+                );
+                let _ = stream.write_all(response_head.as_bytes());
+                let _ = stream.write_all(&encoded);
+            }));
+        }
+        for response in responses {
+            response.join().unwrap();
         }
     });
     (port, handle)
@@ -384,7 +394,7 @@ fn rag_search_queries_loopback_daemon_redacts_and_reports_provenance() {
         .to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -480,7 +490,7 @@ fn rag_search_enforces_max_rag_mcp_bytes_bound() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -514,7 +524,7 @@ fn rag_search_enforces_max_rag_mcp_bytes_bound() {
 #[test]
 fn rag_search_never_reports_unknown_as_zero_and_handles_offline_daemon() {
     let tmp = TempSkill::new("offline");
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
 
     // Missing local-api.json -> engine and latency_ms are null, never 0.
     let missing = server
@@ -612,7 +622,7 @@ fn rag_search_caps_10kb_engine_and_enforces_last_resort_byte_budget() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -710,7 +720,7 @@ fn rag_search_redacts_source_kind_and_created_at_and_masks_endpoint_debug() {
         &json!({"http_port": port, "token": token}).to_string(),
     );
 
-    let mut server = McpServer::new(ServerConfig::new(tmp.path.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.path.clone()));
     let resp = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -758,4 +768,37 @@ fn rag_document_sends_scoped_toc_and_section_to_loopback() {
     args["section"] = toc.payload["toc"][0]["section"].clone();
     assert_eq!(call(args).unwrap().payload["text"], "# café\r\n");
     server.join().unwrap();
+}
+
+#[test]
+fn rag_search_preserves_either_source_when_its_peer_and_engine_stall() {
+    for slow in [RAG_THREADS_SEARCH_PATH, RAG_PROBE_PATH] {
+        let (port, server) = spawn_mock_daemon(3, move |route, _, _| {
+            if route.starts_with(slow) || route == RAG_ENGINE_PATH {
+                thread::sleep(Duration::from_millis(550));
+                return (200, json!({"engine":"late"}));
+            }
+            if route == RAG_THREADS_SEARCH_PATH {
+                (200, json!({"hits":[{"thread_id":"abc","snippet":"found"}]}))
+            } else {
+                (200, json!({"available":true,"hits":[{"path":"found.rs"}]}))
+            }
+        });
+        let endpoint = LocalApiEndpoint {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            token: synthetic_bearer_token(),
+        };
+        let args = parse_args(json!({"query":"found","scope":"all"}).as_object().unwrap()).unwrap();
+        let out = execute_search(&endpoint, &args, Duration::from_millis(350));
+        assert!(!out.is_error, "{:?}", out.payload);
+        assert_eq!(out.payload["hits"].as_array().unwrap().len(), 1);
+        assert!(out.payload["engine"].is_null());
+        let provenance = &out.payload["provenance"];
+        let fast = if slow == RAG_PROBE_PATH { RAG_THREADS_SEARCH_PATH } else { RAG_PROBE_PATH };
+        assert_eq!(provenance["endpoints_available"], json!([fast]));
+        for path in [fast, slow, RAG_ENGINE_PATH] {
+            assert!(provenance["endpoint_elapsed_ms"][path].is_number());
+        }
+        server.join().unwrap();
+    }
 }

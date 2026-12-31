@@ -1,15 +1,13 @@
-//! Private-bearer-only `/v1/experiments*` HTTP responders for the hill-climb engine.
-//!
-//! `http.rs` only classifies the path, enforces the private bearer before any body is
-//! read, and hands the request here with the daemon state directory.
+//! Experiment GETs accept browser sessions. Preflight requires the private
+//! bearer for all other methods before reading the request body.
 #![forbid(unsafe_code)]
 
 use crate::experiment_engine::{
     EXPERIMENTS_SCHEMA_VERSION, EpochResult, ExperimentError, ExperimentFields, ExperimentStore,
 };
-use crate::http::{Head, Response, SCHEMA_VERSION, error, json_response};
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -199,7 +197,7 @@ pub(crate) fn respond(
                 .map(|(exp, record)| ok(200, json!({ "record": record, "experiment": exp }))),
             Err(resp) => return resp,
         },
-        _ => return crate::http::error_with_allow(405, "method_not_allowed", Some(route.allow())),
+        _ => return fw_http_proto::error_with_allow(405, "method_not_allowed", Some(route.allow())),
     };
     result.unwrap_or_else(store_error)
 }

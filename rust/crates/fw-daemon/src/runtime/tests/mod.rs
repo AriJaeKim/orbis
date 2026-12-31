@@ -1,5 +1,5 @@
 use super::{
-    config::{CONFIG_FILE, token_economics_path},
+    config::token_economics_path,
     paths::default_skills_dirs_from_home,
     *,
 };
@@ -24,6 +24,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+const CONFIG_FILE: &str = "config.json";
 
 mod bundled_ui;
 mod coach_tick;

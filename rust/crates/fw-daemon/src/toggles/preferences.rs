@@ -52,6 +52,16 @@ pub struct ProviderGranularityPatch {
     pub stream_limit: Option<Option<NonZeroU64>>,
 }
 
+impl ProviderGranularityPatch {
+    // Apply the editor ceiling only to new writes. Legacy snapshots remain readable.
+    pub(super) fn validate_stream_limit(&self) -> Result<(), ToggleError> {
+        if self.stream_limit.flatten().is_some_and(|n| n.get() > MAX_PARALLEL_STREAMS) {
+            return Err(ToggleError::InvalidInput("invalid_provider_stream_limit"));
+        }
+        Ok(())
+    }
+}
+
 impl From<ProviderGranularityPatch> for ProviderGranularity {
     fn from(p: ProviderGranularityPatch) -> Self {
         Self {
@@ -127,7 +137,7 @@ impl ProviderGranularity {
         if let Some(name) = &self.env_var_name
             && !name.is_empty()
             && (name.len() > MAX_ENV_NAME_BYTES
-                || provider_ingest::validate_api_key_env(name).is_err()
+                || provider_ingest::validate_env_var_syntax(name).is_err()
                 || looks_like_raw_secret(&name.to_ascii_lowercase(), true))
         {
             return Err(ToggleError::InvalidInput("invalid_env_var_name"));

@@ -12,7 +12,46 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
 };
+
+pub(super) struct PhonePwaWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PhonePwaWorker {
+    pub(super) fn spawn(server: PhonePwaServer) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("fw-phone-pwa".into())
+            .spawn(move || {
+                server.serve_until(&worker_stop);
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PhonePwaWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
 
 /// Key in the skill's `config.json` that holds the opt-in Phone PWA surface switch.
 pub const PHONE_PWA_CONFIG_KEY: &str = "phone_pwa";

@@ -30,13 +30,15 @@ fn occurrence_outcome_binds_to_fired_run_without_touching_schedule_state() {
     );
     assert_eq!(
         parse_occurrence_id(&due[0].occurrence_id),
-        Some((created.id.as_str(), 1))
+        Some((created.id.as_str(), "1"))
     );
 
     let fired = store.get(&created.id).unwrap().unwrap();
     assert_eq!(
         fired.run_history,
         vec![ScheduleRunRecord {
+            manual: false,
+            tool_calls_attempted: None,
             occurrence_id: due[0].occurrence_id.clone(),
             run_number: 1,
             scheduled_for_ms: first_fire_ms,
@@ -71,6 +73,10 @@ fn occurrence_outcome_binds_to_fired_run_without_touching_schedule_state() {
     assert_eq!(after.run_history, vec![run]);
     assert_eq!(
         ScheduleRecord {
+            monitor: None,
+            retry: None,
+            free_runs: 0,
+            read_only: false, target_node: None,
             core_id: None,
             run_history: fired.run_history.clone(),
             ..after.clone()
@@ -437,6 +443,8 @@ fn run_history_survives_reload_and_legacy_or_oversized_files_are_handled() {
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     oversized.items[0].run_history = (1..=(MAX_RUN_HISTORY as u64 + 1))
         .map(|run_number| ScheduleRunRecord {
+            manual: false,
+            tool_calls_attempted: None,
             occurrence_id: occurrence_id_for(&created.id, run_number, 0),
             run_number,
             scheduled_for_ms: 0,

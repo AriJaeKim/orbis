@@ -50,20 +50,48 @@ fn read(dir: &VerifiedDir, file: &str, limit: usize) -> Checked<Option<Value>> {
     }
 }
 
-pub(super) fn load(cli: &GuardCli) -> Checked<Overlay> {
-    let mut overlay = Overlay::default();
+/// The daemon folder beside an installed guard config, when there is one.
+fn daemon_dir(cli: &GuardCli) -> Checked<Option<VerifiedDir>> {
     if !registry::is_overlay_config(&cli.config) {
-        return Ok(overlay);
+        return Ok(None);
     }
     let path = std::path::absolute(&cli.config).map_err(|_| Invalid)?;
     let daemon = path
         .parent()
         .ok_or(Invalid)?
         .join(registry::DAEMON_DIR_NAME);
-    let dir = match open_verified_dir(&daemon) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(overlay),
-        Err(_) => return Err(Invalid),
+    match open_verified_dir(&daemon) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Invalid),
+    }
+}
+
+/// Saved write-scan waivers. A bad store waives nothing and is reported with the findings.
+pub(super) fn waivers(cli: &GuardCli) -> write_security_scan::Waivers {
+    let stored = daemon_dir(cli).and_then(|dir| match dir {
+        Some(dir) => read(
+            &dir,
+            write_security_scan::STORE_FILE_NAME,
+            write_security_scan::MAX_STORE_BYTES,
+        ),
+        None => Ok(None),
+    });
+    let entries = match stored {
+        Ok(None) => Some(Vec::new()),
+        Ok(Some(doc)) => write_security_scan::parse_store(doc),
+        Err(_) => None,
+    };
+    write_security_scan::Waivers {
+        unavailable: entries.is_none(),
+        entries: entries.unwrap_or_default(),
+    }
+}
+
+pub(super) fn load(cli: &GuardCli) -> Checked<Overlay> {
+    let mut overlay = Overlay::default();
+    let Some(dir) = daemon_dir(cli)? else {
+        return Ok(overlay);
     };
     let module = cli.module.as_str();
     let safety: Safety = read(&dir, "hooks_safety.json", MAX_SAFETY_BYTES)?
@@ -224,13 +252,14 @@ impl Overlay {
         if self.rules.is_empty() || event["hook_event_name"] != "PreToolUse" {
             return Ok(Verdict::Allow);
         }
-        let tool = event["tool_name"].as_str().ok_or(Invalid)?.trim();
+        let mut tool = ToolName::from_event(event).ok_or(Invalid)?;
+        tool.name = tool.name.trim();
         let input = &event["tool_input"];
         object(input)?;
         let mut values = Vec::new();
         strings(input, &mut values);
         let mut paths = Vec::new();
-        if let Ok(p) = tool_path(tool, input) {
+        if let Ok(p) = tool_path(tool.name, input) {
             paths.push(p);
         }
         if let Some(p) = input["notebook_path"].as_str() {
@@ -242,7 +271,11 @@ impl Overlay {
             if !rule
                 .match_tools
                 .iter()
-                .any(|s| s == "*" || s.eq_ignore_ascii_case(tool))
+                .any(|s| {
+                    s == "*" || s.eq_ignore_ascii_case(tool.name)
+                        || s.eq_ignore_ascii_case(crate::event::tool_alias(tool.name))
+                        || tool.matches(s)
+                })
             {
                 continue;
             }
@@ -265,6 +298,31 @@ impl Overlay {
         }
         Ok(verdict)
     }
+}
+
+/// Run the configured rules, then the check of a module, so that a panic in the check keeps what a
+/// rule decided. Gives a warning with the result of the check, or the final response.
+pub(super) fn decide<'a>(
+    module: &str,
+    advisory_only: bool,
+    custom: impl FnOnce() -> Checked<Verdict<'a>>,
+    check: impl FnOnce() -> Checked<String>,
+) -> Result<(Option<String>, Checked<String>), String> {
+    let stopped = || {
+        if advisory_only {
+            ALLOW.to_owned()
+        } else {
+            ask(module)
+        }
+    };
+    let warning = match unwinding(custom).ok_or_else(stopped)? {
+        Ok(Verdict::Block(id)) => return Err(envelope(module, "deny", id, "")),
+        Ok(Verdict::Warn(id)) => Some(format!("Guard warning: {id}")),
+        Ok(Verdict::Allow) => None,
+        Err(_) => return Err(ask(module)),
+    };
+    let verdict = unwinding(check).ok_or_else(stopped)?;
+    Ok((warning, verdict))
 }
 
 #[cfg(test)]
@@ -308,6 +366,27 @@ mod tests {
             "tool_name":tool,"tool_input":input}))
         .unwrap();
         run_with_reader(cli, bytes.as_slice())
+    }
+
+    #[test]
+    fn a_panic_in_the_check_keeps_what_a_rule_decided() {
+        let panics = || -> Checked<String> { panic!("expected in this test") };
+        let denied = decide(COMMANDS, false, || Ok(Verdict::Block("local")), panics).unwrap_err();
+        assert!(denied.contains("deny") && denied.contains("local"));
+        let asked = Err(ask(COMMANDS));
+        assert_eq!(
+            decide(COMMANDS, false, || Ok(Verdict::Allow), panics),
+            asked
+        );
+        assert_eq!(
+            decide(COMMANDS, false, || panic!("expected in this test"), panics),
+            asked
+        );
+        let allowed = Err(ALLOW.to_owned());
+        assert_eq!(
+            decide(COMMANDS, true, || Ok(Verdict::Allow), panics),
+            allowed
+        );
     }
 
     #[test]
@@ -380,6 +459,57 @@ mod tests {
         )
         .unwrap();
         assert!(run("echo demo now").contains("additionalContext"));
+        fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_safety_warning_is_kept_beside_the_guard_decision() {
+        let (cli, daemon) = fixture("merge");
+        fs::write(daemon.join("pretool_rules.json"), json!({"rules":[
+            {"id":"heads-up","enabled":true,"action":"warn","matchTools":["Bash"],"patterns":["demo"]}
+        ]}).to_string()).unwrap();
+        let output: Value =
+            serde_json::from_str(&run_event(&cli, "Bash", json!({"command":"publish demo"})))
+                .unwrap();
+        let result = &output["hookSpecificOutput"];
+        assert_eq!(result["permissionDecision"], "deny");
+        assert_eq!(result["additionalContext"], "Guard warning: heads-up");
+        let both = with_warning(advisory("PreToolUse", "own"), Some("safety".into()));
+        let both: Value = serde_json::from_str(&both).unwrap();
+        assert_eq!(both["hookSpecificOutput"]["additionalContext"], "safety\nown");
+        fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn write_scan_reads_waivers_and_says_when_it_did_not_scan() {
+        let (mut cli, daemon) = fixture("write-scan");
+        cli.module = write_security_scan::MODULE_NAME.into();
+        let path = if cfg!(windows) { "C:/work/a.py" } else { "/work/a.py" };
+        let write = json!({"file_path":path,"content":"eval(x)"});
+        let run = |cli: &GuardCli| run_event(cli, "Write", write.clone());
+        assert_eq!(run(&cli), ALLOW);
+        let set = |extra: &str| {
+            let doc = format!(r#"{{"enabled":true,"modules":{{"write_security_scan":{{"enabled":true{extra}}}}}}}"#);
+            fs::write(&cli.config, doc).unwrap();
+        };
+        set("");
+        assert!(run(&cli).contains("eval_injection"));
+        let store = daemon.join(write_security_scan::STORE_FILE_NAME);
+        fs::write(&store, json!({"schema_version":1,"waivers":[{"rule_id":"eval_injection",
+            "path":path,"line":1,"line_sha256":write_security_scan::line_sha256("eval(x)"),
+            "reason":"Constant input"}]}).to_string()).unwrap();
+        assert_eq!(run(&cli), ALLOW);
+        fs::write(&store, "{").unwrap();
+        assert!(run(&cli).contains("waivers could not be read"));
+
+        let big = vec![b' '; 2 * 1024 * 1024];
+        for data in [big.as_slice(), b"{", br#"{"hook_event_name":"PreToolUse"}"#] {
+            assert!(run_with_reader(&cli, data).contains("not scanned"));
+        }
+        set(r#","on_error":"ask""#);
+        assert!(run_with_reader(&cli, b"{".as_slice()).contains("\"ask\""));
+        set(r#","action":"block""#);
+        assert!(run(&cli).contains("not scanned"));
         fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
     }
 }

@@ -488,6 +488,7 @@ describe("createDecisionController (reconciliation)", () => {
     const rawReconcileError = `503 Service Unavailable Authorization: Bearer ${SECRET_VALUE} at ${SCHEME}internal.api/status`;
 
     const controller = createDecisionController({
+      createAttemptId: () => "crit1:fixture:1",
       onDecision: async () => {
         throw new Error(rawSubmitError);
       },

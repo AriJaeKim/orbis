@@ -1,6 +1,13 @@
 use super::*;
 
 #[test]
+fn automatic_thread_provider_is_not_a_delegate_target() {
+    use crate::threads::validation::{validate_provider_name, validate_thread_provider_name};
+    assert_eq!(validate_thread_provider_name("Auto").unwrap(), "auto");
+    assert!(validate_provider_name("auto").is_err());
+}
+
+#[test]
 fn validate_project_id_accepts_valid_and_rejects_traversal_empty_oversized() {
     let max_id = "p".repeat(MAX_PROJECT_ID_LEN);
     for ok in [

@@ -56,6 +56,9 @@ LOCAL_TAURI_HOSTS = frozenset({"ipc.localhost", "tauri.localhost", "asset.localh
 LOCAL_SCHEME_HOST = "localhost"
 LOCAL_HOST_SCHEMES = frozenset({"http", "https"})
 UNSAFE_CSP_SOURCES = frozenset({"'unsafe-eval'"})
+# The app's own media protocol (media_protocol.rs). It may feed images and players, nothing else.
+MEDIA_PROTOCOL_SOURCES = frozenset({"orbis-media:", "http://orbis-media.localhost"})
+MEDIA_PROTOCOL_DIRECTIVES = frozenset({"img-src", "media-src"})
 # Directives whose values are tokens, not source lists.
 NON_SOURCE_DIRECTIVES = frozenset({"sandbox", "trusted-types", "require-trusted-types-for",
                                    "upgrade-insecure-requests", "block-all-mixed-content"})
@@ -248,6 +251,8 @@ def check_csp(conf):
         for source in sources:
             if source.lower() in UNSAFE_CSP_SOURCES:
                 problems.append(f"{directive} allows {source}")
+            elif directive in MEDIA_PROTOCOL_DIRECTIVES and source.lower() in MEDIA_PROTOCOL_SOURCES:
+                continue
             elif not _allowed_csp_source(source):
                 problems.append(f"{directive} allows external or non-allowlisted source {source}")
     if security.get("dangerousDisableAssetCspModification"):

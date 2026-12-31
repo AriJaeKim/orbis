@@ -2,10 +2,11 @@
 
 use chrono::Utc;
 use fw_daemon::{
-    http::{BearerToken, SCHEMA_VERSION, Snapshot, route_with_web_host},
+    auto_policy::AutoPolicyStore,
+    http::{BearerToken, SCHEMA_VERSION, Snapshot, route_with_web_host, route_with_web_host_and_auto_stores},
     live_status,
     native_harness::{
-        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
+        DEFAULT_QWEN4_LOCAL_MODEL, LoopbackHttpConfig, LoopbackHttpTransport,
         NativeHarnessRunner,
     },
     runtime::{Options, run_with_options},
@@ -294,12 +295,13 @@ fn measure_process_rss_bytes(pid: u32) -> Option<u64> {
     Some(kib.saturating_mul(BYTES_PER_KIB))
 }
 
+/// Nearest-rank percentile, the same definition the daemon's telemetry uses.
 fn percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -> u64 {
     if sorted_ms.is_empty() {
         return 0;
     }
-    let idx = ((sorted_ms.len() - 1) * numerator) / denominator;
-    sorted_ms[idx]
+    let rank = (sorted_ms.len() * numerator).div_ceil(denominator).max(1);
+    sorted_ms[rank - 1]
 }
 
 #[test]
@@ -433,7 +435,7 @@ fn soak_parity_core_v1_endpoints_and_worktrees_auth_gate() {
 fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
     let (mock_port, captured_rx, mock_handle) = spawn_mock_openai_loopback_server(
         "hello from loopback",
-        DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+        DEFAULT_QWEN4_LOCAL_MODEL,
     );
     let loopback_url = format!("http://127.0.0.1:{mock_port}");
 
@@ -449,7 +451,7 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
         vec![LoopbackPromptEndpoint::new(
             "qwen4",
             loopback_url,
-            DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL,
+            DEFAULT_QWEN4_LOCAL_MODEL,
         )],
         runner,
     ));
@@ -502,12 +504,24 @@ fn soak_parity_api_prompt_casual_chat_skips_rag_and_uses_loopback_fallback() {
 
     // Authenticated casual-chat request skips RAG and routes via loopback fallback.
     let auth_header = format!("Authorization: Bearer {TEST_BEARER_TOKEN}\r\n");
-    let ok_resp = route_with_web_host(&build_post(&auth_header), &snap, &web_cfg, Some(&token), now);
+    let state = TempState::new("soak-prompt", false);
+    let policy = AutoPolicyStore::new(&state.daemon_dir);
+    let submit = || route_with_web_host_and_auto_stores(
+        &build_post(&auth_header), &snap, &web_cfg, Some(&policy), None, Some(&token), now,
+    );
+    let sentinel = state.daemon_dir.join("ESTOP");
+    fs::write(&sentinel, []).unwrap();
+    let paused = submit();
+    assert_eq!(paused.status, 503);
+    assert_eq!(serde_json::from_slice::<Value>(&paused.body).unwrap()["error"]["code"], "estop_active");
+    assert!(captured_rx.try_recv().is_err());
+    fs::remove_file(sentinel).unwrap();
+    let ok_resp = submit();
     assert_eq!(ok_resp.status, 200);
     let ok_json: Value = serde_json::from_slice(&ok_resp.body).expect("ok /v1/prompt JSON");
     assert_eq!(ok_json["ok"], true, "{ok_json}");
     assert_eq!(ok_json["provider"], "qwen4", "{ok_json}");
-    assert_eq!(ok_json["model"], DEFAULT_QWEN4_ABLITERATED_LOCAL_MODEL);
+    assert_eq!(ok_json["model"], DEFAULT_QWEN4_LOCAL_MODEL);
     assert_eq!(ok_json["reply"], "hello from loopback");
     assert_eq!(ok_json["auto_classification"]["routed_tier"], "local");
     assert_eq!(ok_json["rag"]["rag_engine"], "none", "{ok_json}");

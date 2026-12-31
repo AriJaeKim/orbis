@@ -102,12 +102,16 @@ def build_fixture(folder, now):
     return {"skill": folder, "queue": os.path.join(folder, "work-queue.md")}
 
 
-def _hook_response(out):
-    """The hook's response bytes: empty or one JSON object, else ValueError."""
-    if out.strip():
-        if not isinstance(json.loads(out.decode("utf-8")), dict):
-            raise ValueError("hook output is not a JSON object")
-    return out.strip()
+def _has_prompt_context(out):
+    """The synthetic usage fixture must produce context for this prompt."""
+    if not out.strip():
+        return False
+    doc = json.loads(out.decode("utf-8"))
+    envelope = doc.get("hookSpecificOutput") if isinstance(doc, dict) else None
+    if not isinstance(envelope, dict) or envelope.get("hookEventName") != "UserPromptSubmit":
+        return False
+    context = envelope.get("additionalContext")
+    return isinstance(context, str) and bool(context.strip())
 
 
 def sha256_file(path):
@@ -214,10 +218,10 @@ def child_env(tmp):
     return env
 
 
-def _run(cmd, stdin_bytes, env, cwd):
+def _run(cmd, stdin_bytes, env, cwd, *, timeout_s=CHILD_TIMEOUT_S, stderr=subprocess.PIPE):
     kwargs = {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
-    proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd,
-                          timeout=CHILD_TIMEOUT_S, check=False, **kwargs)
+    proc = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=stderr, env=env, cwd=cwd,
+                          timeout=timeout_s, check=False, **kwargs)
     return proc.returncode, proc.stdout
 
 
@@ -261,8 +265,9 @@ def smoke_hook(cmd, skill, env, cwd):
         code, out = _run(list(cmd) + ["--module", "usage_hook", "--skill-dir", skill], payload, env, cwd)
         if code != 0:
             return _step("fail", f"exit code {code}", exit_code=code)
-        body = _hook_response(out)
-        return _step("pass", exit_code=code, answered=bool(body))
+        if not _has_prompt_context(out):
+            return _step("fail", "missing UserPromptSubmit context", exit_code=code, answered=False)
+        return _step("pass", exit_code=code, answered=True)
     return _guard(go)
 
 

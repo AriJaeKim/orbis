@@ -516,8 +516,8 @@ describe("ThreadsWorkspaceDrawer", () => {
     expect(html).toContain("1m");
     expect(html).toContain("30s");
     expect(html).toContain("2h");
-    expect(html).toContain("3 unread");
-    expect(html).toContain("1 unread");
+    expect(html).toContain('data-unread-count="3">3<span class="sr-only"> unread</span>');
+    expect(html).toContain('data-unread-count="1">1<span class="sr-only"> unread</span>');
 
     // Selected state
     expect(html).toMatch(/aria-current="true"[^>]*data-thread-id="child-1"/);

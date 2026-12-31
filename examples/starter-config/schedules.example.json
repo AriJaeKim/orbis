@@ -5,6 +5,9 @@
       "enabled": true,
       "port": 0
     },
+    "native_harness": {
+      "enabled": true
+    },
     "daemon_schedules": {
       "enabled": true,
       "tick_interval_secs": 15
@@ -19,7 +22,7 @@
       "provider": "colab",
       "cadence": {"kind": "interval", "interval_secs": 86400},
       "timezone": "UTC",
-      "prompt": "Classify these synthetic [WATCH] duplicates without tools. Recheck on changed tag, unknown age or age >= 7 days. Otherwise skip. Return only a JSON array of decisions in order. Cases (age in days, stored tag, observed tag): (1,v1,v1), (1,v1,v2), (7,v1,v1), (unknown,v1,v1)."
+      "prompt": "Classify these synthetic [WATCH] duplicates without tools. Return only a JSON array of lowercase strings in order. Use \"recheck\" for a changed tag, unknown age (null) or age >= 7 days. Otherwise use \"skip\". Cases [age in days, stored tag, observed tag]: [[1,\"v1\",\"v1\"],[1,\"v1\",\"v2\"],[7,\"v1\",\"v1\"],[null,\"v1\",\"v1\"]]"
     },
     {
       "name": "Queue and Gate Tick",

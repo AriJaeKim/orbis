@@ -46,7 +46,9 @@ fn signature(raw: &str) -> Option<String> {
         "session_review_reserve",
         "replan_required",
         "waiting for console admission",
+        "waiting for schedule admission",
         "already_running",
+        "stale_telemetry",
         "schedule_snapshot_unavailable",
         "scheduled_thread_provider_unavailable",
         "project_provider_unavailable",
@@ -68,6 +70,27 @@ pub(super) fn terminal(
     status: OccurrenceStatus,
     text: &str,
 ) {
+    if number != record.run_count {
+        return;
+    }
+    // The last iteration completes at dispatch. It can still contribute to
+    // compute escalation if the retry ladder refunds it, but must never pause.
+    if record.status != ScheduleStatus::Completed
+        && record.category == ScheduleCategory::CustomLoopAutopilot
+        && record.execution_mode == ExecutionMode::Direct
+        && status == OccurrenceStatus::Failed
+        && text.trim_start_matches(SCHEDULE_OUTCOME_ERROR_PREFIX).starts_with("bounded_")
+        && record.run_history.iter().any(|previous| {
+            previous.run_number.checked_add(1) == Some(number)
+                && previous.status == OccurrenceStatus::Failed
+                && previous.summary.as_deref() == Some(text)
+        })
+    {
+        record.status = ScheduleStatus::Paused;
+        record.next_run_at_ms = None;
+        record.last_outcome = Some("replan_required".into());
+        return;
+    }
     let Some(context) = record.compute.as_mut() else {
         return;
     };

@@ -7,7 +7,6 @@ import android.app.PictureInPictureParams;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.content.ActivityNotFoundException;
-import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -23,12 +22,16 @@ import android.util.Rational;
 import android.view.HapticFeedbackConstants;
 import android.widget.ScrollView;
 import android.net.ConnectivityManager;
+import android.net.IpPrefix;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.MediaStore;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
 import android.text.InputType;
@@ -56,6 +59,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.fleetwatch.app.ConnectionStateDecider.Transport;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -65,9 +70,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -79,6 +87,9 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_PREVIOUS = "previous_server_url";
+    private static final String KEY_PRIMARY = "failover_primary";
+    private static final int HEALTH_TIMEOUT_MS = 3000;
+    private static final int HEALTH_INTERVAL_MS = 15000;
     private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
     private static final boolean DEFAULT_PIP_ENABLED = false;
@@ -92,7 +103,7 @@ public final class MainActivity extends Activity {
     private static final String TEST_BUBBLE_PREVIEW_TEXT = "Test message from Orbis";
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
-    private static final String APP_VERSION = "0.2.1";
+    private static final String APP_VERSION = BuildConfig.VERSION_NAME;
     private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
     private static final int ACCENT = 0xFF38BDF8;
     private static final int CARD_BG_COLOR = 0xFF151D2B;
@@ -125,13 +136,14 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
     private static final int REQUEST_BUBBLE_PERMISSION = 4002;
-    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4003;
+    private static final int REQUEST_STARTUP_NOTIFICATIONS = 4005;
     private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
     private static final String STATE_PENDING_FLOAT_BUBBLE = "pending_float_bubble";
     private static final String STATE_PENDING_BUBBLE_SETTINGS = "pending_bubble_settings";
     private volatile boolean updating = false;
 
     private WebView webView;
+    private android.window.OnBackInvokedCallback backInvokedCallback;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
@@ -139,10 +151,20 @@ public final class MainActivity extends Activity {
     private boolean pendingBubbleSettings;
     private View errorOverlay;
     private TextView errorTitle;
+    private LinearLayout failoverBanner;
+    private TextView failoverLabel;
+    private final java.util.concurrent.ExecutorService healthWorker =
+            Executors.newSingleThreadExecutor(task -> new Thread(task, "orbis-health"));
+    private final Handler healthHandler = new Handler(Looper.getMainLooper());
+    private final Runnable healthTick = new Runnable() {
+        @Override public void run() {
+            probeServers(false, false);
+            healthHandler.postDelayed(this, HEALTH_INTERVAL_MS);
+        }
+    };
     private View progress;
     private long lastBackMs = -1;
     private ConnectivityManager connectivity;
-    private boolean certificateFailure;
     private TextView errorDetail;
     private TextView errorAction;
     private TextView switchBack;
@@ -161,8 +183,9 @@ public final class MainActivity extends Activity {
             getWindow().setNavigationBarContrastEnforced(false);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback = this::onBackPressed;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
         }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -184,9 +207,33 @@ public final class MainActivity extends Activity {
         webView = new WebView(this);
         webView.setBackgroundColor(CANVAS_BG_COLOR);
         configureWebView(webView);
-        root.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        failoverBanner = new LinearLayout(this);
+        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
+        failoverBanner.setGravity(Gravity.CENTER_VERTICAL);
+        failoverLabel = cardText("", BODY_TEXT_SP, ACCENT);
+        failoverLabel.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        failoverLabel.setGravity(Gravity.CENTER);
+        failoverLabel.setOnClickListener(v -> probeServers(true, false));
+        failoverBanner.addView(failoverLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Button dismiss = new android.widget.Button(this);
+        dismiss.setText("× Dismiss");
+        dismiss.setContentDescription("Dismiss and stay on this server");
+        dismiss.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        dismiss.setOnClickListener(v -> {
+            connectionState.cancelProbe();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_PRIMARY).apply();
+            showFailoverBanner();
+        });
+        failoverBanner.addView(dismiss);
+        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        content.addView(webView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(content);
+        showFailoverBanner();
 
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
@@ -263,6 +310,7 @@ public final class MainActivity extends Activity {
 
     private void configureWebView(WebView view) {
         WebSettings settings = view.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
@@ -272,7 +320,7 @@ public final class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
+        settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         CookieManager cookies = CookieManager.getInstance();
@@ -289,6 +337,15 @@ public final class MainActivity extends Activity {
 
             @Override
             public boolean onJsPrompt(WebView web, String url, String message, String value, JsPromptResult result) {
+                if ("FleetWatchAndroid.failover".equals(message)) {
+                    String saved = savedUrl(MainActivity.this);
+                    boolean allowed = !isFinishing() && !isDestroyed() && web == webView
+                            && PhoneSettingsBridge.isAllowed(saved, url, web.getUrl(),
+                                    !isCleartextUrl(saved) || hasActiveVpnTransport(MainActivity.this));
+                    result.confirm(Boolean.toString(allowed));
+                    if (allowed) probeServers(false, "drain".equals(value));
+                    return true;
+                }
                 if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
                     runOnUiThread(() -> {
                         String server = savedUrl(MainActivity.this);
@@ -348,7 +405,7 @@ public final class MainActivity extends Activity {
                 }
                 pendingFileChooserCallback = filePathCallback;
 
-                if (launchFileChooser(fileChooserParams)) {
+                if (FileChooserHelper.launch(MainActivity.this, fileChooserParams, REQUEST_FILE_CHOOSER)) {
                     return true;
                 }
                 pendingFileChooserCallback.onReceiveValue(null);
@@ -358,24 +415,32 @@ public final class MainActivity extends Activity {
                     "No file picker available on this device",
                     Toast.LENGTH_SHORT
                 ).show();
-                return false;
+                return true; // We already cancelled the callback. WebView must not cancel it again.
             }
         });
+        WebShellClient webShell = new WebShellClient(this);
         view.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
                 Uri uri = request != null ? request.getUrl() : null;
-                if (uri != null && "http".equalsIgnoreCase(uri.getScheme())
-                        && !hasActiveVpnTransport(MainActivity.this)) {
+                String saved = savedUrl(MainActivity.this);
+                String url = uri != null ? uri.toString() : null;
+                boolean allowed = uri != null && !saved.isEmpty() && (request.isForMainFrame()
+                        ? MicBridge.isSameOriginIgnoringFragment(saved, url)
+                        : BubblePage.isAllowedSubresource(saved, url));
+                boolean cleartextBlocked = uri != null && "http".equalsIgnoreCase(uri.getScheme())
+                        && !hasActiveVpnTransport(MainActivity.this);
+                if (!allowed || cleartextBlocked) {
                     return new WebResourceResponse(
                             "text/plain",
                             "utf-8",
                             HttpURLConnection.HTTP_FORBIDDEN,
-                            "Forbidden",
+                            allowed && cleartextBlocked && request.isForMainFrame()
+                                    ? connectionState.vpnBlockedReason : "Forbidden",
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
-                return super.shouldInterceptRequest(v, request);
+                return webShell.intercept(saved, request);
             }
 
             @Override
@@ -384,12 +449,21 @@ public final class MainActivity extends Activity {
                 String saved = savedUrl(MainActivity.this);
                 if (uri != null && !saved.isEmpty()
                         && ApkUpdateVerifier.isSameOrigin(saved, uri.toString())) {
-                    String path = uri.getPath();
-                    if (path != null && (path.startsWith("/download/") || path.endsWith(".apk"))) {
+                    if ("/download/fleet-watch.apk".equals(uri.getEncodedPath())) {
+                        if (!request.isForMainFrame()) return true;
                         triggerApkUpdate();
                         return true;
                     }
                     return false;
+                }
+                if (uri != null && request.isForMainFrame() && request.hasGesture()
+                        && ApkUpdateVerifier.isReleaseLink(uri.toString())) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                                .addCategory(Intent.CATEGORY_BROWSABLE));
+                    } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                        Toast.makeText(MainActivity.this, "Cannot open release link", Toast.LENGTH_SHORT).show();
+                    }
                 }
                 return true;
             }
@@ -397,10 +471,11 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
                 super.onPageStarted(v, url, favicon);
+                long id = connectionState.onNavigationStarted(savedUrl(MainActivity.this), url);
+                if (id < 0) return;
                 clearPendingAudioPermissionRequest();
-                currentNavigationUrl = url != null ? url : "";
-                currentNavigationId = connectionState.onNavigationStarted();
-                certificateFailure = false;
+                currentNavigationUrl = url;
+                currentNavigationId = id;
                 lastBackMs = -1;
                 progress.animate().cancel();
                 progress.setScaleX(PROGRESS_START_FRACTION);
@@ -411,13 +486,18 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView v, String url) {
                 super.onPageFinished(v, url);
+                String server = savedUrl(MainActivity.this);
+                if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return;
                 progress.setScaleX(1f);
                 progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
                         .withEndAction(() -> progress.setVisibility(View.GONE)).start();
-                String server = savedUrl(MainActivity.this);
                 ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
                         currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
                         !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
+                if (page.transportFailure != null) {
+                    renderOfflineError(server, page.transportFailure, null, "");
+                    return;
+                }
                 if (page.injectPhoneSettings) {
                     v.evaluateJavascript(PhoneSettingsBridge.script(
                             org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
@@ -426,7 +506,7 @@ public final class MainActivity extends Activity {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
                     BubbleWebView.attach(v, server, null, null);
                 }
-                if (page.clearOverlay) {
+                if (page.clearOverlay && webView != null) {
                     webView.setVisibility(View.VISIBLE);
                     errorOverlay.setVisibility(View.GONE);
                 }
@@ -435,8 +515,8 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    if (certificateFailure) return;
-                    showOfflineError(error != null ? error.getErrorCode() : 0, false,
+                    int code = error != null ? error.getErrorCode() : 0;
+                    showOfflineError(code, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
             }
@@ -445,21 +525,24 @@ public final class MainActivity extends Activity {
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
                 int status = response.getStatusCode();
-                if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
-                    showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
-                            request.getUrl(), "HTTP " + status);
-                }
+                if (status < HttpURLConnection.HTTP_BAD_REQUEST) return;
+                String server = savedUrl(MainActivity.this);
+                String url = request.getUrl().toString();
+                ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
+                        currentNavigationId, server, url, status, response.getReasonPhrase());
+                if (error == null) return;
+                renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
+                if (status >= 500) probeServers(false, false);
             }
 
             @Override
             public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
                 handler.cancel();
                 String failingUrl = error != null ? error.getUrl() : null;
-                if (failingUrl != null && !ApkUpdateVerifier.isSameOrigin(savedUrl(MainActivity.this), failingUrl)) {
-                    return;
+                if (failingUrl != null) {
+                    showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE,
+                            true, Uri.parse(failingUrl), "");
                 }
-                certificateFailure = true;
-                showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
     }
@@ -536,7 +619,9 @@ public final class MainActivity extends Activity {
             this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
             this::isVoiceInputAvailable, this::startVoiceInput,
-            () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK),
+            () -> {
+                if (webView != null) webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            },
             new PhoneSettingsBridge.MessageSettings() {
                 public boolean enabled() { return messageBubblesEnabled(MainActivity.this); }
                 public void setEnabled(boolean enabled) { setMessageBubblesEnabled(enabled); }
@@ -943,12 +1028,10 @@ public final class MainActivity extends Activity {
     }
 
     private void reloadPage() {
+        connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            if (webView != null) {
-                webView.stopLoading();
-            }
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         String current = webView != null ? webView.getUrl() : null;
@@ -967,6 +1050,13 @@ public final class MainActivity extends Activity {
                     "Set a valid https:// or Tailscale IP Orbis URL first",
                     Toast.LENGTH_LONG).show();
             showUrlDialog();
+            return;
+        }
+        if (!ApkUpdateVerifier.isValidHttpsUrl(base)) {
+            Toast.makeText(
+                    this,
+                    "In-app APK updates require an https:// Orbis URL",
+                    Toast.LENGTH_LONG).show();
             return;
         }
         if (!getPackageManager().canRequestPackageInstalls()) {
@@ -1056,11 +1146,8 @@ public final class MainActivity extends Activity {
         File stagedApk = null;
         PackageInstaller.Session session = null;
         try {
-            if (!ApkUpdateVerifier.isValidServerUrl(trustedBaseUrl)) {
-                throw new SecurityException("Invalid Fleet Watch server URL");
-            }
-            if (isCleartextUrl(trustedBaseUrl) && !hasActiveVpnTransport(this)) {
-                throw new SecurityException("Tailscale VPN must be active for direct IP updates");
+            if (!ApkUpdateVerifier.isValidHttpsUrl(trustedBaseUrl)) {
+                throw new SecurityException("In-app APK updates require an https:// Orbis URL");
             }
             String manifestUrl = trustedBaseUrl + "/download/fleet-watch.json";
             String manifestJson;
@@ -1203,18 +1290,26 @@ public final class MainActivity extends Activity {
         return overlay;
     }
 
-    private void showOfflineError(int code, boolean tlsFailure) {
-        showOfflineError(code, tlsFailure, null, "");
+    private void showVpnError(String server) {
+        if (webView != null) webView.stopLoading();
+        ConnectionStateDecider.Decision error = connectionState.onVpnLost(currentNavigationId, server);
+        if (error != null) renderOfflineError(server, error, null, "");
     }
 
     private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
-        ConnectionStateDecider.Decision decision = ConnectionStateDecider.decide(
-                !url.isEmpty(), code, tlsFailure, url);
-        connectionState.onMainFrameFailure(currentNavigationId, decision.action);
+        ConnectionStateDecider.Decision decision = connectionState.onMainFrameError(
+                currentNavigationId, url, failed == null ? null : failed.toString(), code, tlsFailure);
+        if (decision == null) return;
+        renderOfflineError(url, decision, failed, summary);
+        if (decision.retryTransport) probeServers(false, false);
+    }
+
+    private void renderOfflineError(String url, ConnectionStateDecider.Decision decision,
+                                    Uri failed, CharSequence summary) {
         progress.animate().cancel();
         progress.setVisibility(View.GONE);
-        webView.setVisibility(View.INVISIBLE);
+        if (webView != null) webView.setVisibility(View.INVISIBLE);
         errorAction.setEnabled(true);
         errorAction.setAlpha(1f);
         errorAction.setText("Retry");
@@ -1258,26 +1353,139 @@ public final class MainActivity extends Activity {
             if (cm == null) {
                 return false;
             }
-            Network active = cm.getActiveNetwork();
-            if (active == null) {
-                return false;
+            if (isTailscaleCgnatVpn(cm, cm.getActiveNetwork())) {
+                return true;
             }
-            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+            @SuppressWarnings("deprecation")
+            Network[] networks = cm.getAllNetworks();
+            if (networks != null) {
+                for (Network net : networks) {
+                    if (isTailscaleCgnatVpn(cm, net)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         } catch (RuntimeException ignored) {
             return false;
         }
     }
 
+    private static boolean isTailscaleCgnatVpn(ConnectivityManager cm, Network net) {
+        if (net == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        LinkProperties lp = cm.getLinkProperties(net);
+        if (lp == null) {
+            return false;
+        }
+        for (LinkAddress addr : lp.getLinkAddresses()) {
+            InetAddress inet = addr != null ? addr.getAddress() : null;
+            if (inet instanceof Inet4Address
+                    && ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(inet.getAddress())) {
+                return true;
+            }
+        }
+        for (RouteInfo route : lp.getRoutes()) {
+            if (route == null) {
+                continue;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && route.getType() != RouteInfo.RTN_UNICAST) {
+                continue;
+            }
+            IpPrefix dest = route.getDestination();
+            InetAddress inet = dest != null ? dest.getAddress() : null;
+            if (inet instanceof Inet4Address
+                    && ApkUpdateVerifier.isTailscaleCgnatRoute(
+                            inet.getAddress(), dest.getPrefixLength())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String primaryServer() {
+        String url = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PRIMARY, "");
+        return isValidUrl(url) ? url : "";
+    }
+
+    private void showFailoverBanner() {
+        String primary = primaryServer();
+        failoverBanner.setVisibility(primary.isEmpty() ? View.GONE : View.VISIBLE);
+        if (primary.isEmpty()) return;
+        failoverLabel.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
+                + "   Switch back to " + Uri.parse(primary).getAuthority());
+    }
+
+    private boolean transportAllowed(String url) {
+        return !isCleartextUrl(url) || hasActiveVpnTransport(this);
+    }
+
+    private int healthStatus(String url) throws IOException {
+        if (!transportAllowed(url)) throw new IOException("VPN unavailable");
+        URL endpoint = URI.create(url).resolve("/v1/health").toURL();
+        HttpURLConnection request = (HttpURLConnection) endpoint.openConnection();
+        try {
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(HEALTH_TIMEOUT_MS);
+            request.setReadTimeout(HEALTH_TIMEOUT_MS);
+            request.setUseCaches(false);
+            return request.getResponseCode();
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private void probeServers(boolean switchBack, boolean disconnected) {
+        if (isDestroyed() || isFinishing()) return;
+        ServerHistory history = serverHistory();
+        String primary = primaryServer();
+        ConnectionStateDecider.Probe probe = connectionState.beginProbe(
+                history, switchBack ? primary : null, disconnected);
+        if (probe == null) return;
+        healthWorker.execute(() -> {
+            probe.check(this::healthStatus);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                switch (probe.finish(savedUrl(this), this::transportAllowed)) {
+                    case SWITCH:
+                        String original = primary.isEmpty() ? history.current : primary;
+                        String selected = probe.selected();
+                        persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
+                        loadSavedUrl();
+                        break;
+                    case RETRY_CURRENT:
+                        loadSavedUrl();
+                        break;
+                    case UNAVAILABLE:
+                        if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
+                        break;
+                    case IGNORE:
+                        break;
+                }
+            });
+        });
+    }
+
     private void loadSavedUrl() {
+        connectionState.onLoadRequested();
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
-            showOfflineError(0, false);
+            if (webView != null) webView.stopLoading();
+            ConnectionStateDecider.Decision setup = ConnectionStateDecider.decide(false, 0, false, saved);
+            if (connectionState.onMainFrameFailure(currentNavigationId, setup)) {
+                renderOfflineError(saved, setup, null, "");
+            }
             showUrlDialog();
             return;
         }
         if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false);
+            showVpnError(saved);
             return;
         }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
@@ -1287,7 +1495,7 @@ public final class MainActivity extends Activity {
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
-        webView.loadUrl(saved);
+        if (webView != null) webView.loadUrl(saved);
     }
 
     static String savedUrl(Context context) {
@@ -1325,6 +1533,11 @@ public final class MainActivity extends Activity {
     }
 
     private void persistServer(String candidate) {
+        persistServer(candidate, "");
+    }
+
+    private void persistServer(String candidate, String primary) {
+        connectionState.cancelProbe();
         ServerHistory history = serverHistory().switchTo(candidate);
         if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
             MessageBubbles.clear(this);
@@ -1333,7 +1546,9 @@ public final class MainActivity extends Activity {
                 .putString(KEY_URL, history.current)
                 .putString(KEY_PREVIOUS, history.previous())
                 .putString(KEY_RECENT, history.encode())
+                .putString(KEY_PRIMARY, primary)
                 .apply();
+        showFailoverBanner();
     }
 
     private void showUrlDialog() {
@@ -1382,7 +1597,7 @@ public final class MainActivity extends Activity {
             ValueCallback<Uri[]> callback = pendingFileChooserCallback;
             pendingFileChooserCallback = null;
             if (callback != null) {
-                callback.onReceiveValue(extractChooserUris(resultCode, data));
+                callback.onReceiveValue(FileChooserHelper.extractUris(resultCode, data));
             }
             return;
         }
@@ -1397,185 +1612,118 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    // The default network includes the app's VPN. Only retry a failed load, never a live session.
-    private final class ReconnectCallback extends ConnectivityManager.NetworkCallback {
-        private Network lastNetwork;
-        private boolean validated;
+    // VPN routes can arrive after capabilities, or change without replacing the default network.
+    private final class ReconnectCallback extends ConnectivityManager.NetworkCallback implements Runnable {
+        @Override public void onAvailable(Network network) { refresh(); }
+        @Override public void onLost(Network network) { refresh(); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { refresh(); }
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) { refresh(); }
 
-        @Override
-        public void onLost(Network network) {
-            if (network.equals(lastNetwork)) lastNetwork = null;
+        private void refresh() {
+            // Sample outside the callback, after queued events from the departing network.
+            healthHandler.removeCallbacks(this);
+            healthHandler.post(this);
         }
 
-        @Override
-        public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-            boolean ready = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-            boolean restored = !network.equals(lastNetwork) || (ready && !validated);
-            lastNetwork = network;
-            validated = ready;
-            if (this != networkCallback || !restored || isFinishing() || isDestroyed()) return;
-            if (connectionState.takeNetworkRetry(!isCleartextUrl(savedUrl(MainActivity.this))
-                    || hasActiveVpnTransport(MainActivity.this))) {
+        @Override public void run() {
+            if ((this != networkCallback && this != vpnCallback) || isFinishing() || isDestroyed()) return;
+            Network active;
+            NetworkCapabilities caps;
+            try {
+                active = connectivity.getActiveNetwork();
+                caps = active == null ? null : connectivity.getNetworkCapabilities(active);
+            } catch (RuntimeException unavailable) {
+                return; // The foreground health check can still recover.
+            }
+            EnumSet<Transport> transports = EnumSet.noneOf(Transport.class);
+            if (caps != null) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) transports.add(Transport.VPN);
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) transports.add(Transport.WIFI);
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transports.add(Transport.CELLULAR);
+            }
+            if (hasActiveVpnTransport(MainActivity.this)) transports.add(Transport.TAILSCALE);
+            if (connectionState.onNetworkChanged(active == null ? 0 : active.getNetworkHandle(),
+                    transports, caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    isCleartextUrl(savedUrl(MainActivity.this)))) {
                 loadSavedUrl();
             }
         }
     }
 
     private ReconnectCallback networkCallback;
+    private ReconnectCallback vpnCallback;
 
     @Override
     protected void onStart() {
         super.onStart();
-        connectivity = getSystemService(ConnectivityManager.class);
-        if (connectivity != null) {
-            try {
-                networkCallback = new ReconnectCallback();
-                connectivity.registerDefaultNetworkCallback(networkCallback, new Handler(Looper.getMainLooper()));
-            } catch (RuntimeException unavailable) {
-                connectivity = null; // Manual retry remains available if callback registration is denied.
-            }
-        }
+        if (webView != null) webView.onResume();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        connectionState.setForeground(true);
+        healthHandler.post(healthTick);
         updatePictureInPictureParams();
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity == null) return;
+        try {
+            networkCallback = new ReconnectCallback();
+            connectivity.registerDefaultNetworkCallback(networkCallback, healthHandler);
+        } catch (RuntimeException unavailable) {
+            networkCallback = null;
+        }
+        try {
+            vpnCallback = new ReconnectCallback();
+            NetworkRequest vpn = new NetworkRequest.Builder()
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build();
+            connectivity.registerNetworkCallback(vpn, vpnCallback, healthHandler);
+        } catch (RuntimeException unavailable) {
+            vpnCallback = null;
+        }
     }
 
     @Override
     protected void onPause() {
         lastBackMs = -1;
-        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
+        healthHandler.removeCallbacks(healthTick);
+        connectionState.setForeground(false);
+        if (networkCallback != null) connectivity.unregisterNetworkCallback(networkCallback);
+        if (vpnCallback != null) connectivity.unregisterNetworkCallback(vpnCallback);
+        networkCallback = vpnCallback = null;
+        connectivity = null;
         super.onPause();
     }
 
     @Override
     protected void onStop() {
-        if (connectivity != null) {
-            connectivity.unregisterNetworkCallback(networkCallback);
-            networkCallback = null;
-            connectivity = null;
-        }
+        if (webView != null) webView.onPause();
         COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        connectionState.setForeground(false);
+        healthHandler.removeCallbacks(healthTick);
+        healthWorker.shutdownNow();
         clearPendingAudioPermissionRequest();
         voiceRecognitionInFlight = false;
         if (pendingFileChooserCallback != null) {
             pendingFileChooserCallback.onReceiveValue(null);
             pendingFileChooserCallback = null;
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            backInvokedCallback = null;
+        }
+        if (progress != null) {
+            progress.animate().cancel();
+        }
+        WebViewLifecycle.destroy(webView);
+        webView = null;
         super.onDestroy();
-    }
-
-    private static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES";
-    private static final String EXTRA_PICK_IMAGES_MAX = "android.provider.extra.PICK_IMAGES_MAX";
-    private static final int PHOTO_PICKER_MAX_ITEMS = 10;
-
-    private static boolean isImageOnlyChooser(WebChromeClient.FileChooserParams params) {
-        if (params == null) {
-            return false;
-        }
-        String[] accept = params.getAcceptTypes();
-        if (accept == null || accept.length == 0) {
-            return false;
-        }
-        boolean hasImage = false;
-        boolean hasNonImage = false;
-        for (String raw : accept) {
-            if (raw == null) {
-                continue;
-            }
-            String trimmed = raw.trim();
-            if (trimmed.isEmpty()) {
-                continue;
-            }
-            if (trimmed.startsWith("image/")) {
-                hasImage = true;
-            } else {
-                hasNonImage = true;
-            }
-        }
-        return hasImage && !hasNonImage;
-    }
-
-    private boolean launchFileChooser(WebChromeClient.FileChooserParams params) {
-        boolean allowMultiple = params == null
-            || params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
-        boolean imageOnly = isImageOnlyChooser(params);
-        if (imageOnly) {
-            // Prefer Android's native Photo Picker (same photo library sheet used by T3 / Chrome).
-            Intent photoPicker = new Intent(ACTION_PICK_IMAGES);
-            photoPicker.setType("image/*");
-            if (allowMultiple) {
-                photoPicker.putExtra(EXTRA_PICK_IMAGES_MAX, PHOTO_PICKER_MAX_ITEMS);
-            }
-            try {
-                startActivityForResult(photoPicker, REQUEST_FILE_CHOOSER);
-                return true;
-            } catch (ActivityNotFoundException ignored) {
-                // Fall back to system gallery picker on older Android builds without Photo Picker.
-            }
-
-            Intent galleryPicker = new Intent(
-                Intent.ACTION_PICK,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            );
-            galleryPicker.setType("image/*");
-            if (allowMultiple) {
-                galleryPicker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            }
-            try {
-                startActivityForResult(galleryPicker, REQUEST_FILE_CHOOSER);
-                return true;
-            } catch (ActivityNotFoundException ignored) {
-                // Fall back to ACTION_OPEN_DOCUMENT below.
-            }
-        }
-
-        Intent docIntent = buildFileChooserIntent(params);
-        try {
-            startActivityForResult(docIntent, REQUEST_FILE_CHOOSER);
-            return true;
-        } catch (ActivityNotFoundException ignored) {
-            return false;
-        }
-    }
-
-    private static Intent buildFileChooserIntent(WebChromeClient.FileChooserParams params) {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        boolean allowMultiple = params == null
-            || params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
-        intent.setType(isImageOnlyChooser(params) ? "image/*" : "*/*");
-        if (allowMultiple) {
-            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        }
-        return intent;
-    }
-
-    private static Uri[] extractChooserUris(int resultCode, Intent data) {
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            return null;
-        }
-        ClipData clip = data.getClipData();
-        if (clip != null && clip.getItemCount() > 0) {
-            int count = clip.getItemCount();
-            java.util.ArrayList<Uri> uris = new java.util.ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                Uri u = clip.getItemAt(i).getUri();
-                if (u != null) {
-                    uris.add(u);
-                }
-            }
-            return uris.isEmpty() ? null : uris.toArray(new Uri[0]);
-        }
-        Uri single = data.getData();
-        return single != null ? new Uri[] { single } : null;
     }
 
     @Override

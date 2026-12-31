@@ -95,14 +95,10 @@ pub struct TurnMeterSnapshot {
 /// Normalize an untrusted pace state string against [`ALLOWED_PACE_STATES`].
 /// Any missing, unrecognized, or control-character-bearing value becomes `"unknown"`.
 pub fn normalize_pace_state(pace_state: Option<&str>) -> &'static str {
-    match pace_state {
-        Some("catch_up") => "catch_up",
-        Some("even") => "even",
-        Some("step_down") => "step_down",
-        Some("hold") => "hold",
-        Some("unknown") => "unknown",
-        _ => "unknown",
-    }
+    ALLOWED_PACE_STATES
+        .into_iter()
+        .find(|&state| Some(state) == pace_state)
+        .unwrap_or("unknown")
 }
 
 /// Sanitize a non-negative finite `f64`, rejecting `NaN`, infinities, and negatives,
@@ -144,8 +140,10 @@ pub fn compute_snapshot(input: &TurnMeterInput) -> TurnMeterSnapshot {
         _ => None,
     };
 
-    let cache_hit_pct =
-        compute_clamped_pct(input.session_cached_tokens, input.session_input_tokens);
+    let cache_hit_pct = input
+        .session_cached_tokens
+        .zip(input.session_input_tokens)
+        .and_then(|(cached, total)| crate::usage_pricing::cache_hit_pct(cached, total));
     let session_cost_usd = sanitize_non_negative_f64(input.session_cost_usd);
     let quota_used_pct =
         sanitize_non_negative_f64(input.quota_used_pct).map(|q| q.clamp(0.0, 100.0));

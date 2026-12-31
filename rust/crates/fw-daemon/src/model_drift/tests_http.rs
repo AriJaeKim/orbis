@@ -221,6 +221,34 @@ fn outcome_post_records_and_validates() {
 }
 
 #[test]
+fn telemetry_reports_the_frozen_baseline_sample_count() {
+    let h = Harness::new("baseline_samples");
+    h.enable();
+    let send = |status: u16| {
+        let body = format!(
+            r#"{{"provider":"anthropic","model":"claude-sonnet-4","ttft_ms":400,"http_status":{status}}}"#
+        );
+        h.ok("POST", "/v1/models/drift/outcome", Some(&body));
+    };
+    let ttft =
+        || h.ok("GET", "/v1/models/drift", None)["models"][0]["telemetry"]["ttft_ms"].clone();
+    send(200);
+    assert_eq!(ttft()["samples"], 1);
+    assert_eq!(ttft()["baseline_samples"], 1);
+    // Rate limiting makes the model unhealthy, which freezes the baseline only.
+    for _ in 0..40 {
+        send(429);
+    }
+    let frozen = ttft();
+    assert_eq!(frozen["samples"], 41);
+    let baseline = frozen["baseline_samples"].as_u64().unwrap();
+    assert!((1..41).contains(&baseline), "{frozen}");
+    send(429);
+    assert_eq!(ttft()["samples"], 42);
+    assert_eq!(ttft()["baseline_samples"], baseline);
+}
+
+#[test]
 fn provider_outcome_path_feeds_drift_passively() {
     let h = Harness::new("wiring");
     let outcome = r#"{"provider":"anthropic","model":"claude-sonnet-4","category":"coding","outcome":"pass","latency_ms":100}"#;
@@ -320,4 +348,54 @@ fn provider_outcome_skips_disabled_or_busy_drift_store() {
         assert!(start.elapsed() < Duration::from_secs(2));
     });
     assert!(h.store.drift().load().unwrap().models.is_empty());
+}
+
+#[test]
+fn canary_checks_expose_real_grades_and_respect_safety_switch() {
+    use super::store::ModelDriftStore;
+    use super::tests_engine::{MODEL, ScriptedRunner, feed, spike_until_unhealthy, turn};
+    for (label, correct, enabled) in [
+        ("pass", true, true),
+        ("fail", false, true),
+        ("off", true, false),
+    ] {
+        let h = Harness::new(label);
+        h.ok(
+            "PATCH",
+            "/v1/models/drift/config",
+            Some(r#"{"enabled":true,"canaries_enabled":true}"#),
+        );
+        let mut t = h.now.timestamp_millis();
+        if !enabled {
+            crate::toggles::ToggleStore::new(h.store.state_dir())
+                .apply_patch(
+                    &serde_json::from_value(
+                        json!({"safety_guardrails":{"mutation_and_drift_canaries":false}}),
+                    )
+                    .unwrap(),
+                    t,
+                )
+                .unwrap();
+        }
+        let runner = ScriptedRunner::new(120, correct);
+        let store = ModelDriftStore::with_runner(h.store.state_dir(), runner.clone());
+        feed(&store, &turn(MODEL, 400.0), 20, &mut t);
+        spike_until_unhealthy(&store, &mut t);
+        let view = h.ok("GET", "/v1/models/drift", None);
+        assert_eq!(view["mutation_and_drift_canaries"], enabled);
+        assert_eq!(view["canaries_enabled"], enabled);
+        assert_eq!(runner.calls(), u32::from(enabled));
+        let check = &view["models"][0]["canary_check"];
+        if enabled {
+            assert_eq!(check["status"], label);
+            assert_eq!(check["last_checked_at"], t);
+            assert!(!check["canary_id"].as_str().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                check,
+                &json!({"canary_id":null,"last_checked_at":null,"status":null})
+            );
+            assert_eq!(view["canary_tokens_spent_total"], 0);
+        }
+    }
 }

@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn preview_rejects_multibyte_fixed_offsets() {
+    for offset in ["UTC+🎉", "UTC+éé", "+éé", "-🎉"] {
+        assert!(
+            preview_cron_local_times("0 9 * * *", offset, 0).is_err(),
+            "{offset}"
+        );
+    }
+}
+
+#[test]
 fn preview_2027_pacific_spring_dst_transition_shifts_09_to_10_and_flags_clock_change() {
     // 2027 US Pacific spring-forward is 2027-03-14T10:00:00Z (02:00 PST -> 03:00 PDT).
     let after_ms = rfc3339_ms("2027-03-13T00:00:00Z");
@@ -395,7 +405,14 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
     let due_ms = rfc3339_ms("2027-03-13T00:00:00Z");
     let persisted = PersistedSchedules {
         version: SCHEDULES_FILE_VERSION,
+        max_fence_epoch: 0,
+        orphan_retries: BTreeMap::new(),
         items: vec![ScheduleRecord {
+            monitor: None,
+            retry: None,
+            free_runs: 0,
+            read_only: false, target_node: None,
+            auto_retire: false,
             stall: None,
             route: Default::default(),
             actions_mode: Default::default(),

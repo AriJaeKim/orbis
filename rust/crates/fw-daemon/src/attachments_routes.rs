@@ -1,6 +1,7 @@
 //! Attachment upload and speech-transcription routes for the web/phone UI.
 //!
-//! - `POST /v1/attachments`: validates a base64 `data_url`
+//! - `POST /v1/attachments`: accepts raw bytes with an allowlisted MIME type or
+//!   application/octet-stream with ?filename=..., or a JSON base64 `data_url`
 //!   (MIME allowlist + 12 MiB bound), saves it atomically into the configured bounded
 //!   `uploads_dir`, and returns an `upload_id` that `POST /v1/prompt` accepts as
 //!   `{"attachments":[{"upload_id":"..."}]}` (the saved path is appended to the prompt),
@@ -11,21 +12,19 @@
 //!   fails closed with `503 transcribe_backend_unconfigured` and never fakes a transcript.
 #![forbid(unsafe_code)]
 
-use crate::{
-    http::{Response, SCHEMA_VERSION, error, json_response},
-    web_host_routes::{
-        ImageAttachmentError, WebHostConfig, decode_attachment_data_url,
-        decode_data_url_with_allowlist, save_decoded_attachment,
-    },
+use crate::uploads::{
+    ImageAttachmentError, UploadConfig, decode_attachment_data_url, decode_data_url_with_allowlist,
+    save_decoded_attachment,
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_http_proto::{Response, SCHEMA_VERSION, error, json_response};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -63,7 +62,7 @@ struct UploadRequest {
 /// Resolve a client-supplied `upload_id` (a bare file name previously returned by
 /// `/v1/attachments`) to an existing file inside `uploads_dir`.
 pub(crate) fn resolve_upload_id(uploads_dir: &Path, id: &str) -> Result<PathBuf, Response> {
-    let ok_shape = id.starts_with(crate::web_host_routes::UPLOAD_ID_PREFIX)
+    let ok_shape = id.starts_with(crate::uploads::UPLOAD_ID_PREFIX)
         && id.len() <= 96
         && id
             .bytes()
@@ -73,9 +72,7 @@ pub(crate) fn resolve_upload_id(uploads_dir: &Path, id: &str) -> Result<PathBuf,
     if !ok_shape {
         return Err(error(400, "invalid_attachment"));
     }
-    if uploads_dir.as_os_str().is_empty()
-        || crate::web_host_routes::has_parent_dir_component(uploads_dir)
-    {
+    if uploads_dir.as_os_str().is_empty() || crate::uploads::has_parent_dir_component(uploads_dir) {
         return Err(error(403, "uploads_forbidden"));
     }
     let path = uploads_dir.join(id);
@@ -85,7 +82,10 @@ pub(crate) fn resolve_upload_id(uploads_dir: &Path, id: &str) -> Result<PathBuf,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(error(404, "attachment_not_found"))
         }
-        Err(_) => Err(error(403, "uploads_forbidden")),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(error(403, "uploads_forbidden"))
+        }
+        Err(_) => Err(error(503, "upload_unavailable")),
     }
 }
 
@@ -112,6 +112,8 @@ fn parse_body(query: Option<&str>, body: &[u8], cap: usize) -> Result<UploadRequ
 
 fn map_attachment_err(err: ImageAttachmentError) -> Response {
     match err {
+        ImageAttachmentError::UnsupportedMime(crate::uploads::MIME_MISMATCH) =>
+            error(415, "unsupported_media_type"),
         ImageAttachmentError::TooLarge => error(413, "payload_too_large"),
         ImageAttachmentError::UnsafePath(_) => error(403, "uploads_forbidden"),
         ImageAttachmentError::Io(_) => error(500, "upload_write_failed"),
@@ -130,15 +132,25 @@ fn clean_display_name(raw: Option<&str>) -> String {
 /// Handle `POST /{v1,api}/attachments` (`transcribe == false`) or `/transcribe`.
 pub fn respond(
     transcribe: bool,
+    content_type: Option<&str>,
     query: Option<&str>,
     body: &[u8],
-    config: Option<&WebHostConfig>,
+    config: Option<&dyn UploadConfig>,
     now: DateTime<Utc>,
 ) -> Response {
-    let Some(dir) = config.and_then(|c| c.uploads_dir.as_deref()) else {
+    let Some(dir) = config.and_then(UploadConfig::uploads_dir) else {
         return error(503, "uploads_unavailable");
     };
-    let cap = crate::web_host_routes::MAX_PROMPT_WITH_IMAGES_BODY_BYTES;
+    let mime = content_type
+        .unwrap_or("application/json")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !transcribe && (query.is_some() || !mime.eq_ignore_ascii_case("application/json")) {
+        return respond_binary(dir, mime, query, body, now);
+    }
+    let cap = crate::uploads::MAX_PROMPT_WITH_IMAGES_BODY_BYTES;
     let req = match parse_body(query, body, cap) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -155,8 +167,75 @@ fn respond_upload(dir: &Path, req: &UploadRequest, now: DateTime<Utc>) -> Respon
         Ok(v) => v,
         Err(e) => return map_attachment_err(e),
     };
+    save_upload(dir, ext, &bytes, req.name.as_deref(), now)
+}
+
+fn respond_binary(
+    dir: &Path,
+    mime: &str,
+    query: Option<&str>,
+    bytes: &[u8],
+    now: DateTime<Utc>,
+) -> Response {
+    use crate::uploads::{ATTACHMENT_MIME_ALLOWLIST, MAX_PROMPT_ATTACHMENT_BYTES, bytes_match_ext};
+    if bytes.is_empty() {
+        return error(400, "empty_body");
+    }
+    let name = match query {
+        None => None,
+        Some(q) => {
+            let Some(raw) = q
+                .strip_prefix("filename=")
+                .filter(|s| !s.is_empty() && !s.contains('&'))
+            else {
+                return error(400, "invalid_query");
+            };
+            match fw_http_proto::decode_query_component(raw) {
+                Ok(name) => Some(name),
+                Err(code) => return error(400, code),
+            }
+        }
+    };
+    // Only an allowlisted extension can reach the generated storage path.
+    let suffix = name
+        .as_deref()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+    let Some(&(_, ext)) = ATTACHMENT_MIME_ALLOWLIST.iter().find(|(kind, ext)| {
+        if mime.eq_ignore_ascii_case("application/octet-stream") {
+            suffix.is_some_and(|s| {
+                s.eq_ignore_ascii_case(ext) || (*ext == "jpg" && s.eq_ignore_ascii_case("jpeg"))
+            })
+        } else {
+            mime.eq_ignore_ascii_case(kind)
+        }
+    }) else {
+        return error(400, "invalid_attachment");
+    };
+    if let Some((mime, limit)) = crate::uploads::media_magic::format(ext) {
+        if bytes.len() > limit {
+            return error(413, "payload_too_large");
+        }
+        if !crate::uploads::media_magic::matches_mime(mime, bytes) {
+            return error(415, "unsupported_media_type");
+        }
+    } else if bytes.len() > MAX_PROMPT_ATTACHMENT_BYTES {
+        return error(413, "payload_too_large");
+    } else if !bytes_match_ext(ext, bytes) {
+        return error(400, "invalid_attachment");
+    }
+    save_upload(dir, ext, bytes, name.as_deref(), now)
+}
+
+fn save_upload(
+    dir: &Path,
+    ext: &str,
+    bytes: &[u8],
+    name: Option<&str>,
+    now: DateTime<Utc>,
+) -> Response {
     let size = bytes.len();
-    let saved = match save_decoded_attachment(dir, ext, &bytes, now) {
+    let saved = match save_decoded_attachment(dir, ext, bytes, now) {
         Ok(p) => p,
         Err(e) => return map_attachment_err(e),
     };
@@ -170,7 +249,7 @@ fn respond_upload(dir: &Path, req: &UploadRequest, now: DateTime<Utc>) -> Respon
             "ok": true,
             "schema_version": SCHEMA_VERSION,
             "upload_id": id,
-            "name": clean_display_name(req.name.as_deref()),
+            "name": clean_display_name(name),
             "mime": mime_for_ext(ext),
             "bytes": size,
         }),
@@ -178,15 +257,10 @@ fn respond_upload(dir: &Path, req: &UploadRequest, now: DateTime<Utc>) -> Respon
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
+    if let Some((mime, _)) = crate::uploads::media_magic::format(ext) {
+        return mime;
+    }
     match ext {
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "pdf" => "application/pdf",
         "txt" => "text/plain",
         "md" => "text/markdown",
         "json" => "application/json",
@@ -216,11 +290,11 @@ fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Respons
             }),
         );
     };
-    let (ext, bytes) = match decode_data_url_with_allowlist(data_url, AUDIO_MIME_ALLOWLIST, MAX_AUDIO_BYTES)
-    {
-        Ok(v) => v,
-        Err(e) => return map_attachment_err(e),
-    };
+    let (ext, bytes) =
+        match decode_data_url_with_allowlist(data_url, AUDIO_MIME_ALLOWLIST, MAX_AUDIO_BYTES) {
+            Ok(v) => v,
+            Err(e) => return map_attachment_err(e),
+        };
     let saved = match save_decoded_attachment(dir, ext, &bytes, now) {
         Ok(p) => p,
         Err(e) => return map_attachment_err(e),
@@ -245,7 +319,7 @@ fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Respons
 }
 
 fn run_transcriber(cmd: &str, audio: &Path) -> Result<String, &'static str> {
-    let mut command = Command::new(cmd);
+    let mut command = fw_core::child_env::command(cmd, fw_core::child_env::Child::Operator);
     command
         .arg(audio)
         .stdin(Stdio::null())
@@ -296,88 +370,4 @@ fn run_transcriber(cmd: &str, audio: &Path) -> Result<String, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn upload_id_rejects_traversal_and_odd_shapes() {
-        let dir = std::env::temp_dir();
-        for bad in ["", "..", "20260101T000000Z_abc.png", "../x", "a/b", "a\\b", ".hidden", "a..b", "x y", "a%00"] {
-            assert!(resolve_upload_id(&dir, bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn upload_id_requires_existing_file() {
-        let dir = std::env::temp_dir().join("fw_attach_test_resolve");
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(resolve_upload_id(&dir, "att-20260101T000000Z_abc.png").is_err());
-        std::fs::write(dir.join("att-20260101T000000Z_abc.png"), b"x").unwrap();
-        assert!(resolve_upload_id(&dir, "att-20260101T000000Z_abc.png").is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn upload_saves_and_rejects_bad_mime() {
-        let dir = std::env::temp_dir().join("fw_attach_test_upload");
-        let _ = std::fs::remove_dir_all(&dir);
-        let now = Utc::now();
-        let ok = respond_upload(
-            &dir,
-            &UploadRequest {
-                data_url: "data:text/plain;base64,aGVsbG8=".into(),
-                name: Some("a/b.txt".into()),
-            },
-            now,
-        );
-        assert_eq!(ok.status, 200);
-        let body = String::from_utf8(ok.body).unwrap();
-        assert!(body.contains("\"upload_id\""));
-        assert!(body.contains("\"name\":\"ab.txt\""));
-        assert!(body.contains("\"mime\":\"text/plain\""));
-        assert!(!body.contains("saved_path"));
-        assert!(!body.contains("fw_attach_test_upload"));
-        let bad = respond_upload(
-            &dir,
-            &UploadRequest {
-                data_url: "data:application/x-msdownload;base64,aGVsbG8=".into(),
-                name: None,
-            },
-            now,
-        );
-        assert_eq!(bad.status, 400);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn upload_rejects_mime_mismatch_and_accepts_magic() {
-        let dir = std::env::temp_dir().join("fw_attach_test_magic");
-        let _ = std::fs::remove_dir_all(&dir);
-        let now = Utc::now();
-        let req = |u: &str| UploadRequest { data_url: u.into(), name: None };
-        assert_eq!(respond_upload(&dir, &req("data:image/png;base64,aGVsbG8="), now).status, 400);
-        assert_eq!(respond_upload(&dir, &req("data:image/png;base64,iVBORw0KGgo="), now).status, 200);
-        assert_eq!(respond_upload(&dir, &req("data:text/plain;base64,/+8="), now).status, 400);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn audio_allowlist_rejects_non_audio() {
-        assert!(
-            decode_data_url_with_allowlist(
-                "data:image/png;base64,aGVsbG8=",
-                AUDIO_MIME_ALLOWLIST,
-                MAX_AUDIO_BYTES
-            )
-            .is_err()
-        );
-        assert!(
-            decode_data_url_with_allowlist(
-                "data:audio/webm;codecs=opus;base64,GkXfowAAAAA=",
-                AUDIO_MIME_ALLOWLIST,
-                MAX_AUDIO_BYTES
-            )
-            .is_ok()
-        );
-    }
-}
+mod tests;

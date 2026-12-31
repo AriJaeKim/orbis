@@ -13,6 +13,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const PROBE: Duration = Duration::from_millis(180);
 const LIMIT: usize = 256 * 1024;
@@ -20,7 +21,11 @@ const LIMIT: usize = 256 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
     port: u16,
-    token: String,
+    #[serde(
+        serialize_with = "serialize_token",
+        deserialize_with = "deserialize_token"
+    )]
+    token: Zeroizing<String>,
     instance: String,
     /// Port of the loopback HTTP v1 API, present only while it is enabled. HTTP
     /// clients send this record's `token` as `Authorization: Bearer <token>`.
@@ -30,6 +35,20 @@ struct Endpoint {
     /// while `phone_pwa` is enabled. Clients send `token` as `Authorization: Bearer <token>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phone_pwa_port: Option<u16>,
+}
+
+/// The pinned `zeroize` build has no serde support.
+fn serialize_token<S: serde::Serializer>(
+    token: &Zeroizing<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(token)
+}
+
+fn deserialize_token<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
 }
 
 pub(crate) struct Api {
@@ -79,7 +98,7 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
 impl Api {
     #[cfg(test)]
     pub(crate) fn bind(dir: &Path) -> io::Result<Self> {
-        Ok(Self::bind_with_listeners(dir, "local-api.json", None, None)?.0)
+        Ok(Self::bind_with_listeners(dir, "local-api.json", true, None, None, || {})?.0)
     }
     /// Bind the line API and, when enabled, the bearer-authenticated loopback HTTP API
     /// and/or Phone PWA listener. All enabled listeners share the per-launch private
@@ -89,8 +108,10 @@ impl Api {
     pub(crate) fn bind_with_listeners(
         dir: &Path,
         descriptor: &str,
+        allow_env_tls: bool,
         http_port: Option<u16>,
         phone_pwa_config: Option<&PhonePwaRuntimeConfig>,
+        before_publish: impl FnOnce(),
     ) -> io::Result<(Self, Option<LoopbackServer>, Option<PhonePwaServer>)> {
         verify_dir_no_reparse(dir)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -102,7 +123,9 @@ impl Api {
                 let bearer = BearerToken::new(&token)
                     .map_err(|_| invalid("loopback HTTP API requires a valid private token"))?;
                 let mut server = LoopbackServer::bind(port, Some(bearer))?;
-                server.tls = crate::tls::Listener::from_env()?;
+                if allow_env_tls {
+                    server.tls = crate::tls::Listener::from_env()?;
+                }
                 if !server.local_addr()?.ip().is_loopback() {
                     return Err(invalid("loopback HTTP API bound a non-loopback address"));
                 }
@@ -119,7 +142,7 @@ impl Api {
         };
         let endpoint = Endpoint {
             port: listener.local_addr()?.port(),
-            token,
+            token: Zeroizing::new(token),
             instance: nonce()?,
             http_port: http
                 .as_ref()
@@ -132,6 +155,7 @@ impl Api {
                 .transpose()?
                 .map(|a| a.port()),
         };
+        before_publish();
         atomic_private(&dir.join(descriptor), &serde_json::to_vec(&endpoint)?)?;
         Ok((Self { listener, endpoint }, http, phone_pwa))
     }
@@ -323,7 +347,7 @@ pub fn live_status_conditional(
 fn exchange(dir: &Path, extra: serde_json::Map<String, Value>) -> io::Result<(Endpoint, Value)> {
     verify_dir_no_reparse(dir)?;
     let ep: Endpoint = serde_json::from_slice(&read(&dir.join("local-api.json"), 512)?)?;
-    if [&ep.token, &ep.instance]
+    if [ep.token.as_str(), ep.instance.as_str()]
         .iter()
         .any(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -334,11 +358,22 @@ fn exchange(dir: &Path, extra: serde_json::Map<String, Value>) -> io::Result<(En
     stream.set_write_timeout(Some(PROBE))?;
     // Token first; an empty `extra` sends the unchanged v1 request.
     let mut req = serde_json::Map::new();
-    req.insert("status".into(), Value::String(ep.token.clone()));
+    req.insert("status".into(), Value::String(ep.token.to_string()));
     req.extend(extra);
     writeln!(stream, "{}", Value::Object(req))?;
     let response: Value = serde_json::from_slice(&line(&mut stream, LIMIT)?)?;
     Ok((ep, response))
+}
+
+/// HTTP port and bearer token of the live daemon. The instance check comes first, so a
+/// stale record never sends the token to another process that reused the port.
+pub(crate) fn http_endpoint(dir: &Path) -> io::Result<(u16, String)> {
+    let (ep, mut response) = exchange(dir, serde_json::Map::new())?;
+    verify_heartbeat(&ep, &mut response)?;
+    let port = ep.http_port.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Unsupported, "the daemon HTTP API is disabled")
+    })?;
+    Ok((port, ep.token.to_string()))
 }
 
 fn verify_heartbeat(ep: &Endpoint, response: &mut Value) -> io::Result<Value> {
@@ -367,6 +402,26 @@ mod tests {
     use std::{fs, thread};
 
     const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn startup_record_runs_after_binding_and_before_descriptor_publication() {
+        let dir = crate::storage::tests::TempDir::new("api-ready");
+        let descriptor = dir.path().join("local-api.json");
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let bind = |port, record: &dyn Fn()| {
+            Api::bind_with_listeners(dir.path(), "local-api.json", false, Some(port), None, record)
+        };
+        assert!(bind(port, &|| panic!("failed bind must not log a launch")).is_err());
+        assert!(!descriptor.exists());
+        let recorded = std::cell::Cell::new(false);
+        let _listeners = bind(0, &|| {
+            assert!(!descriptor.exists());
+            recorded.set(true);
+        }).unwrap();
+        assert!(recorded.get());
+        assert!(descriptor.is_file());
+    }
 
     fn sample() -> Value {
         serde_json::json!({"pid":7,"session_pct":0.0,"weekly_pct":null,"error":null,
@@ -521,7 +576,7 @@ mod tests {
         let dir = temp_root("fw-api-blocking");
         let api = Api::bind(&dir).unwrap();
         let port = api.endpoint.port;
-        let token = api.endpoint.token.clone();
+        let token = api.endpoint.token.to_string();
         let instance = api.endpoint.instance.clone();
         let status = serde_json::json!({
             "pid": std::process::id(),

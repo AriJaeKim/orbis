@@ -233,10 +233,10 @@ impl NativeProviderTarget {
     }
 }
 
-/// Returns `true` if `model` matches any form of the forbidden `gemini-4-carbon` model.
+/// Check the shared denylist, including provider prefixes and underscore aliases.
 pub fn is_forbidden_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
-    lower.contains("gemini-4-carbon") || lower.contains("gemini_4_carbon")
+    crate::web_host_routes::is_forbidden_model(&lower.replace('_', "-"))
 }
 
 fn validate_target_model(model: &str) -> Result<(), NativeHarnessError> {

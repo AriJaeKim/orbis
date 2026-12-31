@@ -268,10 +268,16 @@ fn handoff_value_span(
 
 pub(super) fn sanitize_handoff(summary: &str) -> Result<String, StoreError> {
     let summary = redact_portable(summary, MAX_SUMMARY_BYTES)?;
+    require_safe_text(&summary)?;
+    Ok(summary)
+}
+
+/// Reject a summary with nothing left to hand off once secrets are redacted.
+pub(crate) fn require_safe_text(summary: &str) -> Result<(), StoreError> {
     if !summary.lines().any(|line| !line.trim().is_empty() && line != secrets::REDACTED) {
         return Err(StoreError::InvalidInput("handoff must contain safe summary text".into()));
     }
-    Ok(summary)
+    Ok(())
 }
 
 pub(crate) fn redact_portable(summary: &str, limit: usize) -> Result<String, StoreError> {

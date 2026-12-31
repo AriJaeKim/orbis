@@ -236,6 +236,62 @@
       renderEditor();
     }
 
+    // The receipt ledger has its own schema and never takes a profile revision.
+    const families = ["codex", "gemini", "claude", "local_open"];
+    for (const id of ["rpAuthor", "rpReviewer"]) {
+      $(id).append(option("", "Choose"), ...families.map(name => option(name, name)));
+    }
+    $("rpReceipts").hidden = false;
+    const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    async function receipt(action) {
+      const output = $("rpReceipt");
+      panel.inert = true;
+      output.textContent = "";
+      try {
+        const id = $("rpReviewId").value.trim();
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Enter a lowercase review ID.");
+        const options = { headers: headers(), cache: "no-store", redirect: "error" };
+        const verdict = $("rpVerdict").value;
+        if (action !== "lookup" && !verdict) throw new Error("Choose a verdict.");
+        let response;
+        if (action === "commit") {
+          const target = $("rpTarget").value.trim();
+          const author = $("rpAuthor").value, reviewer = $("rpReviewer").value;
+          if (!target || !author || !reviewer || author === reviewer) {
+            throw new Error("Enter a target and choose two different families.");
+          }
+          if ($("rpNonce").value) throw new Error("Save and clear the previous code before committing.");
+          const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+          const payload = JSON.stringify([id, target, author, reviewer, verdict]) + nonce;
+          const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+          $("rpNonce").value = nonce;
+          const body = { review_id: id, pr_or_head_sha: target, author_family: author,
+            reviewer_family: reviewer, verdict_commitment_sha256: hex(new Uint8Array(hash)) };
+          response = await fetch(ROOT + "/commit", { ...options, method: "POST", body: JSON.stringify(body) });
+        } else if (action === "reveal") {
+          const nonce = $("rpNonce").value;
+          if (!nonce) throw new Error("Enter the private code from the commitment.");
+          if (!confirm("Publish the verdict and private code for " + id + "?")) return;
+          const body = { review_id: id, verdict, nonce };
+          response = await fetch(ROOT + "/reveal", { ...options, method: "POST", body: JSON.stringify(body) });
+        } else {
+          response = await fetch(ROOT + "/receipts/" + encodeURIComponent(id), { ...options, method: "GET" });
+        }
+        const data = await response.json();
+        if (!response.ok || data.receipt?.review_id !== id) {
+          throw new Error(data.error?.code || "Receipt unavailable");
+        }
+        output.textContent = JSON.stringify(data.receipt, null, JSON_INDENT);
+      } catch (error) {
+        output.textContent = error.message;
+      } finally {
+        panel.inert = false;
+      }
+    }
+    $("rpCommit").onclick = () => receipt("commit");
+    $("rpReveal").onclick = () => receipt("reveal");
+    $("rpLookup").onclick = () => receipt("lookup");
+
     $("rpLoad").onclick = () => request("GET", ROOT);
     $("rpEnabled").onchange = () => request("PUT", ROOT, settings({ enabled: $("rpEnabled").checked }));
     $("rpDefault").onchange = () => request("PUT", ROOT, settings({ default_profile: $("rpDefault").value }));

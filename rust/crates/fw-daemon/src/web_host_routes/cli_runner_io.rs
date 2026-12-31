@@ -1,68 +1,14 @@
 //! Provider CLI runner I/O, timeouts and output collection.
 
 use super::*;
+use super::cli_prompt_runner::warm::AgySessions;
+use fw_core::repetition_guard::RepetitionGuard;
 
-/// Detect when a provider CLI exited non-zero due to its own internal timeout
-/// (for example `agy --print-timeout`), so the caller sees `PromptError::Timeout`
-/// instead of a misleading `cli_failed` ("updating or signed out") error.
-pub(super) fn is_cli_timeout_message(lower: &str) -> bool {
-    const CLI_TIMEOUT_MARKERS: &[&str] = &[
-        "timed out",
-        "print-timeout",
-        "print timeout",
-        "deadline exceeded",
-        "context deadline exceeded",
-        "etimedout",
-        "operation timed out",
-    ];
-    CLI_TIMEOUT_MARKERS.iter().any(|m| lower.contains(m))
-}
-
-/// Summarize a failed child with fixed labels only. Neither stderr nor stdout
-/// can safely be stored in a schedule outcome, even after secret-pattern scrubbing.
-pub(super) fn cli_exit_failure(
-    program: &'static str,
-    code: Option<i32>,
-    stderr: &[u8],
-    stdout: &[u8],
-    scheduled: bool,
-) -> PromptError {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
-    let contains = |markers: &[&str]| {
-        markers
-            .iter()
-            .any(|marker| stderr.contains(marker) || stdout.contains(marker))
-    };
-    let quota = is_cli_quota_exhausted_message(&stderr) || is_cli_quota_exhausted_message(&stdout);
-    let timeout = is_cli_timeout_message(&stderr);
-    let category = if quota {
-        "quota_exhausted"
-    } else if timeout {
-        "timeout"
-    } else if contains(&["permission denied", "access denied", "not permitted", "eacces", "eperm"]) {
-        "permission_denied"
-    } else if contains(&["unauthorized", "authentication failed", "not logged in", "signed out", "not authenticated"]) {
-        "authentication"
-    } else if contains(&["unknown option", "unrecognized argument", "unexpected argument", "invalid argument"]) {
-        "invalid_arguments"
-    } else if code.is_none() {
-        "terminated"
-    } else {
-        "process_error"
-    };
-    let code = code.map_or_else(|| "unknown".to_owned(), |code| code.to_string());
-    let summary = format!("cli_failed ({program}, exit {code}, {category})");
-    if quota {
-        PromptError::QuotaExhausted(summary)
-    } else if timeout {
-        PromptError::Timeout(if scheduled { summary } else { "cli_timeout".into() })
-    } else {
-        PromptError::Backend(summary)
-    }
-}
-
-pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
+mod exit;
+mod outage;
+#[cfg(test)] pub(super) use exit::agy_exit_error;
+pub(super) use exit::{agy_result_error, known_agy_status, prompt_exit_error, report_account};
+pub(crate) use exit::{CliExit, captured_exit_failure, cli_exit_failure, stderr_indicates_auth_prompt};
 
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.
 /// Do not silently promote the entire profile (or the daemon's cwd) to a
@@ -111,11 +57,18 @@ pub struct StdCliPromptRunner {
     pub(super) agy_timeout: Duration,
     pub(super) max_output_bytes: usize,
     pub(super) path_override: Option<OsString>,
+    /// Home whose provider configs are checked before launch, instead of the real one.
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
+    pub(super) effort_meters: crate::slot_refill_publisher::live::MeterUpdates,
+    pub(super) media_state: Option<PathBuf>,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
+    /// Set only on the daemon's interactive runner.
+    pub(super) agy_sessions: Option<AgySessions>,
 }
 
 impl Default for StdCliPromptRunner {
@@ -125,24 +78,65 @@ impl Default for StdCliPromptRunner {
 }
 
 impl StdCliPromptRunner {
+    pub(super) fn output_timeout(&self, program: &str) -> Duration {
+        match program {
+            "agy" | "gemini" => self.agy_timeout,
+            _ => self.timeout,
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {
             timeout: effective_cli_prompt_timeout(CLI_PROMPT_TIMEOUT),
-            agy_timeout: effective_cli_prompt_timeout(AGY_IDLE_TIMEOUT),
+            // Zero means no deadline for interactive Gemini, including the legacy CLI.
+            agy_timeout: effective_cli_prompt_timeout(Duration::ZERO),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
+            #[cfg(test)]
+            home_override: None,
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
+            effort_meters: Default::default(),
+            media_state: None,
             codex_api_dir: None,
             trace_store: None,
+            agy_sessions: None,
         }
+    }
+
+    pub(crate) fn with_media_state(mut self, dir: PathBuf) -> Self {
+        self.media_state = Some(dir);
+        self
+    }
+
+    pub(crate) fn with_agy_sessions(mut self, sessions: AgySessions) -> Self {
+        self.agy_sessions = Some(sessions);
+        self
     }
 
     pub(crate) fn with_codex_api_dir(mut self, dir: PathBuf) -> Self {
         self.codex_api_dir = Some(dir);
         self
+    }
+
+    /// Re-read managed policy before any provider starts, so a limit added since
+    /// admission still applies. Every task type and launch path uses this request.
+    pub(super) fn launch_request(
+        &self,
+        request: &ResolvedPromptRequest,
+    ) -> Result<ResolvedPromptRequest, PromptError> {
+        let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+        if self.scheduled && request.provider == "claude" {
+            schedule_runner::admission::check_scheduled_mode("claude", policy.as_ref())
+                .map_err(|code| PromptError::Unavailable(code.into()))?;
+        }
+        self.guard_prompt_effort(request, request.model.as_deref())?;
+        let mut launch = request.clone();
+        launch.agy_mode = launch.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+        Ok(launch)
     }
 
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
@@ -152,13 +146,8 @@ impl StdCliPromptRunner {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
             scheduled: true,
-            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
-            codex_api_dir: None,
-            trace_store: None,
+            ..Self::new()
         }
     }
 
@@ -198,26 +187,29 @@ impl StdCliPromptRunner {
 
 // A capture limit must never close a live pipe. Even discarded bytes count as
 // activity, and a writer can panic on BrokenPipe if we return before EOF.
+// Returns `true` only on clean EOF; an I/O error returns `false` so callers
+// never certify an incomplete stream as having zero tool calls.
 pub(super) fn drain_cli_pipe(
     mut reader: impl Read,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
     mut consume: impl FnMut(&[u8]),
-) {
+) -> bool {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false, // The rest of the output is lost.
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn read_bounded_pipe_with_activity(
     reader: impl Read,
     limit: usize,
@@ -244,7 +236,11 @@ pub(super) fn emit_stream_line_to_trace(
 ) {
     let raw = String::from_utf8_lossy(line_bytes);
     let elapsed_ms = elapsed_millis_u64(started);
-    for mut ev in parse_cli_stream_line(&raw) {
+    let (events, unknown_activity) = stream_json::parse_cli_stream_line_observed(&raw);
+    if unknown_activity {
+        trace_store.block_replay(prompt_id);
+    }
+    for mut ev in events {
         if ev.kind == "done" && ev.detail.trim().is_empty() {
             continue;
         }
@@ -260,6 +256,93 @@ pub(super) fn emit_stream_line_to_trace(
 
 pub(super) type LineSink<'a> = dyn FnMut(&[u8]) + 'a;
 
+// Observe only response text from already parsed frames. Repeated envelopes,
+// tool events, heartbeats and the terminal replay are not generated tokens.
+fn observe_response(
+    obj: &Map<String, Value>,
+    saw_text_delta: &mut bool,
+    mut observe: impl FnMut(&str),
+) {
+    let mut obj = obj;
+    for _ in 0..2 {
+        if obj.get("type").and_then(Value::as_str) != Some("stream_event") {
+            break;
+        }
+        let Some(inner) = obj.get("event").and_then(Value::as_object) else {
+            return;
+        };
+        obj = inner;
+    }
+    let kind = obj
+        .get("type")
+        .or_else(|| obj.get("event"))
+        .and_then(Value::as_str);
+    let text = match kind {
+        Some("content_block_delta") => obj
+            .get("delta")
+            .filter(|delta| delta.get("type").and_then(Value::as_str) == Some("text_delta"))
+            .and_then(|delta| delta.get("text")),
+        Some("step_update") => {
+            let step = obj
+                .get("step_update")
+                .and_then(Value::as_object)
+                .unwrap_or(obj);
+            if step.get("step_type").and_then(Value::as_str) != Some("agent_response") {
+                return;
+            }
+            step.get("text_delta").or_else(|| step.get("delta"))
+        }
+        Some("item.completed") => obj
+            .get("item")
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("agent_message"))
+            .and_then(|item| item.get("text")),
+        Some("message_start") => {
+            *saw_text_delta = false;
+            return;
+        }
+        // Claude replays streamed text in the assistant summary; scope dedup per message.
+        Some("assistant") => {
+            if !std::mem::take(saw_text_delta)
+                && let Some(blocks) = obj
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_array)
+            {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(text) = block.get("text").and_then(Value::as_str)
+                    {
+                        observe(text);
+                    }
+                }
+            }
+            return;
+        }
+        Some("message")
+            if obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| !matches!(role, "assistant" | "model")) =>
+        {
+            return;
+        }
+        Some("delta" | "text" | "message") => ["text", "content", "delta", "text_delta"]
+            .iter()
+            .find_map(|key| obj.get(*key).filter(|v| v.is_string())),
+        _ => return,
+    };
+    if let Some(text) = text.and_then(Value::as_str) {
+        if kind == Some("content_block_delta") && !text.is_empty() {
+            *saw_text_delta = true;
+        }
+        observe(text);
+    }
+}
+
+/// Output, generated images, and whether any output was cut or lost.
+pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>, bool);
+
 // Keep the normal parser and overflow sentinel for short streams and plain
 // output. For verbose NDJSON, retain one complete reply frame independently
 // of the trace budget. Never parse the suffix of an oversized line.
@@ -268,21 +351,73 @@ pub(super) fn read_and_stream_stdout(
     limit: usize,
     stream_json: bool,
     mut on_line: Option<&mut LineSink<'_>>,
+    on_repetition: impl FnOnce(),
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> Vec<u8> {
+) -> Result<CliCapture, CliCapture> {
     let hard_cap = limit.saturating_add(1);
+    let mut guard = RepetitionGuard::default();
+    let mut advisory = Some(on_repetition);
+    let mut observe = |text: &str| {
+        if !text.is_empty()
+            && advisory.is_some()
+            && guard.push_text(text).is_some()
+            && let Some(report) = advisory.take()
+        {
+            report();
+        }
+    };
     if !stream_json {
-        return read_bounded_pipe_with_activity(reader, hard_cap, started, last_activity_ms);
+        let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
+        let mut observed = 0;
+        let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+            out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
+            // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
+            while observed < out.len() {
+                let pending = &out[observed..];
+                match std::str::from_utf8(pending) {
+                    Ok(text) => {
+                        observe(text);
+                        observed = out.len();
+                    }
+                    Err(err) => {
+                        if let Ok(prefix) = std::str::from_utf8(&pending[..err.valid_up_to()]) {
+                            observe(prefix);
+                        }
+                        observed += err.valid_up_to();
+                        let Some(invalid) = err.error_len() else {
+                            break;
+                        };
+                        observed += invalid;
+                    }
+                }
+            }
+        });
+        let cut = !clean_eof || out.len() > limit;
+        let capture = (out, Vec::new(), cut);
+        return if clean_eof { Ok(capture) } else { Err(capture) };
     }
 
+    let mut images = Vec::new();
+    let mut lost_frame = false;
     let mut out = Vec::new();
     let mut line = Vec::new();
     let mut overflowed = false;
     let mut reply = Vec::new();
     let mut trace_remaining = limit;
+    let mut reported_gap = false;
+    let mut saw_text_delta = false;
     let mut finish_line = |line: &[u8], overflowed: bool| {
+        // Empty lines are otherwise ignored. Signal a trace gap once so
+        // Auto cannot replay a turn with an unobserved tool call.
+        if !reported_gap && (overflowed || line.len() > MAX_STREAM_LINE_BYTES || line.len() > trace_remaining)
+            && let Some(send) = on_line.as_mut()
+        {
+            reported_gap = true;
+            send(&[]);
+        }
         if overflowed {
+            lost_frame = true;
             reply.clear();
             return;
         }
@@ -298,6 +433,9 @@ pub(super) fn read_and_stream_stdout(
         }
         trace_remaining = trace_remaining.saturating_sub(line.len() + 1);
         if let Ok(Value::Object(obj)) = serde_json::from_slice(line) {
+            // Keep only bounded paths, independently of the reply and trace budgets.
+            super::generated_media::collect(&mut images, &obj);
+            observe_response(&obj, &mut saw_text_delta, &mut observe);
             let kind = obj
                 .get("type")
                 .or_else(|| obj.get("event"))
@@ -325,7 +463,7 @@ pub(super) fn read_and_stream_stdout(
             }
         }
     };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+    let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
         out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let content = part.strip_suffix(b"\n").unwrap_or(part);
@@ -342,19 +480,37 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
-    if out.len() > limit && !reply.is_empty() {
-        reply
-    } else {
-        out
+    let cut = !clean_eof || out.len() > limit || lost_frame;
+    if !clean_eof && !reported_gap
+        && let Some(send) = on_line.as_mut()
+    {
+        send(&[]);
     }
+    // An image-only completion can have no agent_message at all. Never
+    // use an image to turn a discarded oversized frame into success.
+    if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {
+        out = reply;
+    }
+    let capture = (out, images, cut);
+    if clean_eof { Ok(capture) } else { Err(capture) }
 }
 
 pub(super) enum StdoutMsg {
+    Repetition,
     Line(Vec<u8>),
-    Done(Vec<u8>),
+    Done(CliCapture),
+    ReadError(CliCapture),
 }
 
+#[cfg(test)]
 pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptError> {
+    extract_cli_stream_reply_with_usage(raw_out, None)
+}
+
+pub(super) fn extract_cli_stream_reply_with_usage(
+    raw_out: &str,
+    mut api_usage: Option<&mut Value>,
+) -> Result<String, PromptError> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty() {
         return Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()));
@@ -376,6 +532,11 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
                 .get("type")
                 .or_else(|| obj.get("event"))
                 .and_then(Value::as_str);
+            if obj.get("event").and_then(Value::as_str) == Some("result")
+                && let Some(error) = agy_result_error(&obj)
+            {
+                return Err(error);
+            }
             match kind {
                 Some("result" | "done" | "complete" | "completed") => {
                     let is_err = obj
@@ -394,7 +555,11 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
                             .is_some_and(|s| {
                                 matches!(s.to_ascii_uppercase().as_str(), "FAILED" | "ERROR")
                             });
-                    let text = extract_result_text_from_obj(&obj);
+                    let text = if obj.get("event").and_then(Value::as_str) == Some("result") {
+                        agy_reply_text(&obj).unwrap_or_default().to_owned()
+                    } else {
+                        extract_result_text_from_obj(&obj)
+                    };
                     if is_err {
                         last_error_text = Some(if text.is_empty() { "cli_result_error".into() } else { text });
                     } else if !text.is_empty() {
@@ -428,6 +593,14 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
                         codex_agent_messages.push(text.to_owned());
                         continue;
                     }
+                }
+                Some("turn.completed") => {
+                    // API profiles suppress raw streaming. Carry only numeric turn counters
+                    // into the terminal event after the assembled reply has been scrubbed.
+                    if let Some(fields) = api_usage.as_deref_mut() {
+                        *fields = stream_json_object::turn_usage(&obj);
+                    }
+                    continue;
                 }
                 Some("content_block_delta") => {
                     has_token_deltas = true;
@@ -496,3 +669,6 @@ pub(super) fn extract_cli_stream_reply(raw_out: &str) -> Result<String, PromptEr
     // Plain text is already collected as deltas. A lifecycle-only stream has no reply.
     Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
 }
+
+#[cfg(test)]
+mod tests;

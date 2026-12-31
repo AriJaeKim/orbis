@@ -139,6 +139,52 @@ test("mounts into Safety tab, sends live /v1/* requests with safe fetch options,
   assert.match(safetyHost.textContent, /Add wave 3B/);
 });
 
+test("script Run status reports processes left after cleanup and never hides an unverified exit", async () => {
+  const { document, safetyHost } = createFakeDom();
+  let runResponse = () => jsonRes(200, {});
+  const fetchFn = async (url) => {
+    if (url === "/v1/custom-scripts") {
+      return jsonRes(200, { scripts: [{ id: "sc-1", name: "Audit", permissions: { enabled: true } }] });
+    }
+    if (url === "/v1/custom-scripts/sc-1/run") return runResponse();
+    return jsonRes(200, {});
+  };
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+  api.selectTab("scripts");
+  const run = async (next) => {
+    runResponse = () => jsonRes(200, { result: next });
+    await safetyHost.findAll(n => n.textContent === "Run")[0].dispatch("click");
+    return safetyHost.textContent;
+  };
+  const clean = await run({ success: true, survivors: { status: "none" } });
+  assert.match(clean, /sc-1 ran successfully(\n|$)/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 2 } }),
+    /sc-1 failed: timed out; processes still running after kill: 2/);
+  assert.match(await run({ success: true, survivors: { status: "unknown" } }),
+    /sc-1 ran successfully; process exit could not be verified/);
+  assert.match(await run({ success: true }),
+    /sc-1 ran successfully; process exit could not be verified/);
+  assert.match(await run({ success: true, survivors: { status: "unexpected" } }),
+    /sc-1 ran successfully; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some" } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: "2" } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: Number.NaN } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 0 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: -1 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 1.5 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+
+  runResponse = () => jsonRes(500, { error: { code: "script_execution_failed" } });
+  await safetyHost.findAll(n => n.textContent === "Run")[0].dispatch("click");
+  assert.match(safetyHost.textContent, /sc-1 failed: script_execution_failed(\n|$)/);
+});
+
 test("create/edit/delete forms submit expected POST/PATCH/PUT/DELETE payloads", async () => {
   const { document } = createFakeDom();
   const mutations = [];
@@ -333,4 +379,22 @@ test("failed mutate shows error banner in place without wiping user-entered form
   assert.equal(api.panel.findAll(n => n.dataset.shField === "hookName")[0], nameIn);
   assert.equal(nameIn.value, "My Draft Timer");
   assert.equal(cmdIn.value, "cargo");
+});
+
+test("hook_timers_disabled renders actionable config guidance while endpoint_unavailable stays unavailable", async () => {
+  const { document } = createFakeDom();
+  const fetchFn = async (url) => {
+    if (url === "/v1/hook-timers") return jsonRes(503, { error: { code: "hook_timers_disabled" } });
+    if (url === "/v1/custom-scripts") return jsonRes(200, { scripts: [] });
+    if (url === "/v1/memory-files") return jsonRes(200, { memory_files: [] });
+    if (url === "/v1/file-policy/session") return jsonRes(200, { bearer: "tok-1" });
+    if (url === "/v1/file-policy") return jsonRes(200, { mode: "specific", allowed_roots: [], blocked_paths: [], blocked_globs: [] });
+    return jsonRes(200, { items: [] });
+  };
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+  const bodyText = document.getElementById("fwShBody").textContent;
+  assert.match(bodyText, /Hook timers disabled/);
+  assert.match(bodyText, /daemon_hook_timers\.enabled/i);
+  assert.doesNotMatch(bodyText, /endpoint_unavailable/);
 });

@@ -45,12 +45,15 @@ def _start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServ
     return server, f"http://127.0.0.1:{port}"
 
 
-def _build_fixture_release(release_dir: Path, *, corrupt_checksum: bool = False) -> str:
+def _build_fixture_release(release_dir: Path, *, corrupt_checksum: bool = False,
+                           omit: str = "", cli: bytes | None = None) -> str:
     archive_path = release_dir / TEST_ARCHIVE_NAME
     inner_dir = f"fleet-watch-{TEST_VERSION_TAG}-windows-x86_64"
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name in REQUIRED_WINDOWS_BINARIES:
-            zf.writestr(f"{inner_dir}/{name}", f"stub-{name}".encode("utf-8"))
+            if name != omit:
+                data = cli if name == "fleet-watch.exe" and cli is not None else f"stub-{name}".encode()
+                zf.writestr(f"{inner_dir}/{name}", data)
         zf.writestr(f"{inner_dir}/LICENSE", b"MIT License\n")
         zf.writestr(f"{inner_dir}/NOTICE", b"Orbis Notice\n")
 
@@ -92,11 +95,14 @@ class TestInstallScriptsStatic(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "PowerShell execution tests run on Windows")
 class TestInstallPs1Windows(unittest.TestCase):
-    def _run_ps(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+    def _run_ps(self, args: list[str], script: Path = INSTALL_PS1) -> subprocess.CompletedProcess[str]:
         ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
         self.assertIsNotNone(ps_bin, "powershell.exe or pwsh required on Windows")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ORBIS_")}
+        env["PATH"] = sys.base_prefix + os.pathsep + env["PATH"]  # DLLs for the --version fixture
         return subprocess.run(
-            [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1), *args],
+            [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
+            env=env,
             capture_output=True,
             text=True,
             timeout=SUBPROCESS_TIMEOUT_SECONDS,
@@ -180,6 +186,89 @@ class TestInstallPs1Windows(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, "mismatched SHA-256 must fail closed")
             self.assertIn("SHA-256 mismatch", proc.stderr + proc.stdout)
             self.assertFalse(install_dir.exists(), "failed checksum must not populate InstallDir")
+
+    def _upgrade(self, dest: Path, *, omit: str = "", fail_copy: bool = False, cli: bytes | None = None):
+        release = dest.parent / "release"
+        release.mkdir()
+        _build_fixture_release(release, omit=omit, cli=cli)
+        server, url = _start_static_server(release)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        args = ["-Version", TEST_VERSION_TAG, "-InstallDir", str(dest), "-BaseUrl", url, "-NoPath"]
+        if not fail_copy:
+            return self._run_ps(args)
+
+        # Shadow only Copy-Item, leaving extraction, renames and rollback on the real filesystem.
+        wrapper = dest.parent / "fail-copy.ps1"
+        wrapper.write_text(r"""
+param($Installer, $Version, $InstallDir, $BaseUrl, [switch]$NoPath)
+function Copy-Item {
+    param([Alias('Path')]$LiteralPath, $Destination, [switch]$Force)
+    if ($Destination -eq (Join-Path $InstallDir 'fw-daemon.exe')) {
+        [IO.File]::WriteAllText($Destination, 'partial')
+        throw 'simulated copy failure'
+    }
+    Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
+}
+& $Installer -Version $Version -InstallDir $InstallDir -BaseUrl $BaseUrl -NoPath
+""", encoding="utf-8")
+        return self._run_ps([str(INSTALL_PS1), *args], wrapper)
+
+    def _installed(self, name: str = "bin") -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dest = Path(tmp.name) / name
+        dest.mkdir()
+        for binary in REQUIRED_WINDOWS_BINARIES:
+            (dest / binary).write_bytes(f"original-{binary}".encode())
+        return dest
+
+    def test_incomplete_archive_leaves_all_originals_in_place(self) -> None:
+        dest = self._installed()
+        # A copy attempted before checking the last entry would fail for a different reason.
+        proc = self._upgrade(dest, omit=REQUIRED_WINDOWS_BINARIES[-1], fail_copy=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("missing required binary", proc.stderr)
+        for name in REQUIRED_WINDOWS_BINARIES:
+            self.assertEqual((dest / name).read_bytes(), f"original-{name}".encode())
+
+    def test_failed_second_copy_restores_current_and_earlier_binaries(self) -> None:
+        dest = self._installed("Tools[1]")
+        neighbor = dest.with_name("Tools1")
+        neighbor.mkdir()
+        stale_backup = neighbor / "fw-daemon.exe.old"
+        stale_backup.write_bytes(b"unrelated")
+        proc = self._upgrade(dest, fail_copy=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("simulated copy failure", proc.stderr)
+        self.assertEqual(stale_backup.read_bytes(), b"unrelated")
+        self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()},
+                         {name: f"original-{name}".encode() for name in REQUIRED_WINDOWS_BINARIES})
+
+    def test_failed_fresh_copy_removes_new_and_partial_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "new"
+            proc = self._upgrade(dest, fail_copy=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("simulated copy failure", proc.stderr)
+            self.assertEqual(list(dest.iterdir()), [])
+
+    def test_upgrade_treats_brackets_as_literal(self) -> None:
+        dest = self._installed("Tools[1]")
+        neighbor = dest.with_name("Tools1")
+        neighbor.mkdir()
+        for name in REQUIRED_WINDOWS_BINARIES:
+            (neighbor / name).write_bytes(b"untouched")
+        # Use a real --version command so wildcard expansion by & is observable.
+        cli = Path(sys._base_executable).read_bytes()
+        proc = self._upgrade(dest, cli=cli)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(f"Python {sys.version.split()[0]}", proc.stdout)
+        for name in REQUIRED_WINDOWS_BINARIES:
+            expected = cli if name == "fleet-watch.exe" else f"stub-{name}".encode()
+            self.assertEqual((dest / name).read_bytes(), expected)
+            self.assertEqual((neighbor / name).read_bytes(), b"untouched")
+        self.assertFalse(list(dest.glob("*.old")))
 
     def test_iex_dry_run_preserves_caller_scope_and_does_not_exit_session(self) -> None:
         ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")

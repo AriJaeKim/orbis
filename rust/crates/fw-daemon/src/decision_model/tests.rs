@@ -11,8 +11,11 @@ fn question() -> Question {
 struct Fake(f64, &'static str);
 impl Backend for Fake {
     const KIND: DecisionBackendKind = DecisionBackendKind::LocalLlm;
-    fn predict(&self, _: &Question) -> Option<(String, f64)> {
-        Some((self.1.into(), self.0))
+    fn predict(&self, _: &Question) -> Option<Prediction> {
+        Some(Prediction {
+            label: self.1.into(),
+            confidence: Some(self.0),
+        })
     }
 }
 fn one(c: &dyn DecisionClassifier) -> Decision {
@@ -61,13 +64,37 @@ fn logprob_evidence() {
 }
 #[test]
 fn unavailable() {
-    assert!(
-        one(&LocalLlmLogprobClassifier {
-            port: 0,
-            model: "qwen".into()
-        })
-        .escalated
-    );
+    let d = one(&LocalLlmLogprobClassifier {
+        port: 0,
+        model: "qwen".into(),
+    });
+    assert!(d.escalated);
+    assert_eq!(d.confidence, None);
+}
+
+#[test]
+fn receipts_distinguish_absent_evidence_from_a_measured_zero() {
+    let dir = crate::storage::tests::TempDir::new("decision-confidence");
+    let store = ReceiptStore(dir.path().to_owned());
+    let rule = one(&DeterministicHeuristicClassifier::default());
+    assert!(!rule.escalated);
+    let invalid = one(&Fake(f64::NAN, "light"));
+    let zero = one(&Fake(0.0, "light"));
+    assert!(invalid.escalated && zero.escalated);
+    for decision in [rule, invalid, zero] {
+        store.append(&decision, None).unwrap();
+    }
+    const MAX_TEST_BYTES: usize = 4096;
+    let file = dir.path().join("decision_receipts.jsonl");
+    let data = crate::storage::read(&file, MAX_TEST_BYTES).unwrap();
+    let rows = serde_json::Deserializer::from_slice(&data)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].get("confidence"), Some(&serde_json::Value::Null));
+    assert_eq!(rows[1].get("confidence"), Some(&serde_json::Value::Null));
+    assert_eq!(rows[2]["confidence"], 0.0);
 }
 #[test]
 fn bounded_and_redacted() {

@@ -88,7 +88,7 @@ def advisory(entry, name, lines, tip, now):
 def verify(base, new, now, *, bootstrap=False, main=None):
     renames = new.tree.renames_from(base.tree)
     if not bootstrap:
-        for p in base.tree.entries.keys() | new.tree.entries.keys():
+        for p in sorted(base.tree.entries.keys() | new.tree.entries.keys()):
             if p == POLICY or p.startswith((PACKAGE, WORKFLOWS)):
                 require(base.tree.entries.get(p) == new.tree.entries.get(p), f"{p}: owner-only control")
     diff_check.compare(base, new, renames)

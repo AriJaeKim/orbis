@@ -5,15 +5,31 @@ A standalone, dependency-free chat-completions client inside `fw-daemon`
 It talks directly to OpenAI-compatible servers: no wrapper CLIs, no consumer-OAuth
 scraping, no new crate dependencies, `#![forbid(unsafe_code)]`.
 
-> **Status note.** The harness is a Rust library API. As of this doc it ships **no
-> HTTP route of its own**: there is no `/v1/harness/prompt` endpoint in the code.
-> If a daemon route is added later, document its request/response schema here
-> in the same PR. Until then, the contract below is the library contract
-> (`NativeChatRequest` -> `NativeChatResponse`).
+## Send a prompt through the daemon
+
+The loopback route `POST /v1/harness/prompt` is off by default. Set both
+`daemon_http.enabled` and `native_harness.enabled` to `true` in `config.json`
+and restart the daemon. Read `http_port` and `token` from the same private
+[daemon descriptor](SETUP.md#share-local-data-between-two-builds) (`local-api.json`
+by default). Connect to `127.0.0.1:<http_port>` and send
+`Authorization: Bearer <token>` and `Content-Type: application/json`.
+
+The request requires `target`, `model` and a nonblank `prompt`. The target names
+a configured loopback server. If you omit `native_harness.targets` from the
+configuration, the daemon provides the `bonsai` target.
+
+```json
+{ "target": "bonsai", "model": "bonsai-2.5-27b", "prompt": "Say hello." }
+```
+
+The daemon rejects unknown fields and bodies over 64 KiB. A successful response
+includes `request_id`, `target`, `model`, `content`, `finish_reason` and `usage`.
 
 ## Targets
 
-`NativeProviderTarget` is a serde-tagged enum (`"kind"`, snake_case):
+When calling the Rust library directly, pass a `NativeProviderTarget` to
+`NativeChatRequest`. This enum uses a snake_case `kind` tag in JSON. Examples
+include cloud providers that are unavailable through the daemon prompt route.
 
 | `kind` | Fields | Network rule |
 | --- | --- | --- |
@@ -22,11 +38,11 @@ scraping, no new crate dependencies, `#![forbid(unsafe_code)]`.
 | `open_ai_api_key` | `base_url`, `model`, `api_key_env` | public `https://` BYOK |
 | `gemini_vertex_byok` | `base_url`, `model`, `api_key_env` | public `https://` BYOK |
 
-Defaults: Bonsai `http://127.0.0.1:8080` with model `bonsai-2.5-27b`; Ollama
-`http://127.0.0.1:11434`. `NativeProviderTarget::default()` is the Bonsai target.
+`NativeProviderTarget::default()` uses Bonsai at `http://127.0.0.1:8089` with
+model `bonsai-2.5-27b`. Ollama defaults to `http://127.0.0.1:11434`.
 
 ```json
-{ "kind": "bonsai_local", "base_url": "http://127.0.0.1:8080", "model": "bonsai-2.5-27b" }
+{ "kind": "bonsai_local", "base_url": "http://127.0.0.1:8089", "model": "bonsai-2.5-27b" }
 ```
 ```json
 { "kind": "open_ai_api_key", "base_url": "https://api.openai.com/v1",
@@ -69,9 +85,9 @@ rejects `https://` endpoints.
   `is_globally_reachable_ip`. Cloud calls need a custom `ChatTransport` that
   provides TLS; the bundled loopback transport is for local servers.
 
-**Model policy.** `is_forbidden_model` matches the substrings `gemini-4-carbon`
-and `gemini_4_carbon` case-insensitively. Matching model IDs return `ForbiddenModel`.
-Other model IDs go through the daemon's `validate_model`.
+**Model policy.** The native harness checks the shared denylist and validates model IDs.
+Gemini 4 Carbon (`gemini-4-carbon`) supports `low`, `medium` and `high` for
+`thought_level`. It defaults to `high` and clamps `xhigh` to `high`.
 
 ## Secrets (BYOK)
 
@@ -82,6 +98,9 @@ for tests/injection). A missing or empty value yields
 `MissingSecret { env_var }`. The key is sent only as an `Authorization: Bearer` header.
 
 ## Running a request
+
+This Rust example calls the local inference server directly. The daemon's
+[HTTP route](#send-a-prompt-through-the-daemon) takes the simpler JSON body above.
 
 ```rust
 use fw_daemon::native_harness::*;
@@ -135,10 +154,11 @@ ambiguous framing is rejected (`ProtocolError`). A non-200 status becomes
 
 ## Bonsai local server quickstart
 
-1. Start a `llama-server` (or Ollama / LM Studio) bound to loopback, listening on the
-   target port (default 8080), serving the model id you configure.
-2. Use `bonsai_local` with `http://127.0.0.1:8080` (or your port) and that model id.
-3. Call `runner.complete(..)`. Nothing leaves the machine; no key is needed.
+1. Start a loopback inference server such as `llama-server` at
+   `http://127.0.0.1:8089` serving `bonsai-2.5-27b` to match the Bonsai defaults.
+2. Send the [authenticated daemon request](#send-a-prompt-through-the-daemon)
+   or call [`runner.complete(..)`](#running-a-request) directly from Rust.
+   Local inference needs no provider API key.
 
 Troubleshooting: `InvalidConfig` mentioning loopback means the host isn't
 `127.0.0.1`/`localhost`/`[::1]`; `TransportIo` usually means nothing is listening.

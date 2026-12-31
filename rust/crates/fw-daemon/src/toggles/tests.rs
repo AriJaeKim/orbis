@@ -1,5 +1,7 @@
 mod approval;
+mod safety_guardrails;
 mod burn_mode;
+mod context_mirror;
 mod http;
 mod pacing;
 mod persistence;

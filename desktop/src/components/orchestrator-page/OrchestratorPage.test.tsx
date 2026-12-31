@@ -115,12 +115,15 @@ describe("delegate menu", () => {
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('role="menu"');
   });
-  it("open: lists Auto/2/4/6/8 and modes, marks current, sheet on fullscreen", () => {
+  it("open: lists presets, custom workstreams and modes, marks current, sheet on fullscreen", () => {
     const html = renderToStaticMarkup(<OrchestratorPageView {...base} menuOpen />);
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain('data-presentation="sheet"');
     const streams = html.match(/<div class="orch-menu-group" role="group" aria-label="Streams">(.*?)<\/div>/)![1];
-    expect([...streams.matchAll(/>([^<]+)<\/button>/g)].map((m) => m[1])).toEqual(["Auto", "2", "4", "6", "8"]);
+    expect([...streams.matchAll(/>([^<]+)<\/button>/g)].map((m) => m[1])).toEqual(["Auto", "2", "4", "6", "8", "Unlimited"]);
+    expect(html).toMatch(/type="number"[^>]*min="1"[^>]*max="64"[^>]*step="1"/);
+    expect(formatDelegateLabel({ mode: "smart", streams: 37 })).toBe("Auto-Delegate: Smart · 37x");
+    expect(formatDelegateLabel({ mode: "all", streams: "unlimited" })).toBe("Auto-Delegate: All · Unlimited");
     expect(html).toMatch(/aria-checked="true"[^>]*>4</);
     expect(html).toMatch(/aria-checked="true"[^>]*>Smart</);
   });

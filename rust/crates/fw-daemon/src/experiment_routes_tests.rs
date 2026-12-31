@@ -232,7 +232,7 @@ fn experiment_routes_builtin_is_editable_and_reset_on_delete() {
 }
 
 #[test]
-fn experiment_routes_reject_cookie_only_and_unconfigured_bearer_before_body() {
+fn experiment_routes_reject_cookie_mutations_and_unconfigured_bearer_before_body() {
     use crate::http::route_with_web_host;
     use crate::web_host_routes::WebHostConfig;
     let token = BearerToken::new(TOKEN).unwrap();
@@ -260,7 +260,7 @@ fn experiment_routes_reject_cookie_only_and_unconfigured_bearer_before_body() {
         for auth in [None, Some(&token)] {
             assert_eq!(
                 route_with_web_host(raw.as_bytes(), &snap, &host, auth, now()).status,
-                401,
+                if method == "GET" && auth.is_some() { 413 } else { 401 },
                 "{method} {path}"
             );
         }

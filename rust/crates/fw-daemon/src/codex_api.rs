@@ -1,9 +1,9 @@
 //! Explicit, opt-in Codex API profiles. Only the private store contains credentials.
 //! Public views are built from an allowlist, never by redacting the persisted document.
 use crate::{
-    http::{Response, error, json_response, parse_json_body_with_limit},
+    key_vault::SecretKeyVault,
     provider_ingest::{
-        CustomProviderKind, EnvSecretLookup, SecretLookup, validate_api_key_env, validate_model_id,
+        CustomProviderKind, SecretLookup, validate_env_var_syntax, validate_model_id,
         validate_provider_base_url,
     },
     storage,
@@ -12,11 +12,14 @@ use fw_core::{
     providers::{self, CODEX_API, CODEX_API_URL, codex_api_id},
     secret_references::ResolvedSecret,
 };
+use fw_http_proto::{Response, error, json_response, parse_json_body_with_limit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, path::Path, process::Command, time::Duration};
+use zeroize::Zeroizing;
 
 const STORE: &str = "codex-api.private";
+const STORE_CONTEXT: &str = STORE;
 const MAX_PROFILES: usize = 32;
 const MAX_KEY_BYTES: usize = 4096;
 pub(crate) const MAX_BODY_BYTES: usize = 8192;
@@ -36,7 +39,33 @@ pub(crate) struct Profile {
     pub(crate) base_url: String,
     api_key_env: String,
     pub(crate) model: Option<String>,
-    saved: Option<String>,
+    #[serde(default, with = "saved_key")]
+    saved: Option<Zeroizing<String>>,
+}
+
+/// The pinned `zeroize` build has no serde support.
+mod saved_key {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn serialize<S: Serializer>(
+        key: &Option<Zeroizing<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        key.as_ref().map(|key| key.as_str()).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Zeroizing<String>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Zeroizing::new))
+    }
+
+    pub(super) fn submitted<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
 }
 
 #[derive(Deserialize)]
@@ -47,8 +76,8 @@ struct Update {
     base_url: String,
     api_key_env: String,
     model: Option<String>,
-    #[serde(default)]
-    api_key: String,
+    #[serde(default, deserialize_with = "saved_key::submitted")]
+    api_key: Zeroizing<String>,
     #[serde(default)]
     clear: bool,
     #[serde(default)]
@@ -59,27 +88,42 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn is_allowed_codex_api_key_env(name: &str) -> bool {
+    matches!(name, DEFAULT_ENV | OPENAI_ENV)
+        || ["CODEX_", "OPENAI_", "ORBIS_CODEX_"].iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix("_API_KEY"))
+                .is_some_and(|label| !label.is_empty())
+        })
+}
+
+struct CodexEnvSecretLookup;
+
+impl SecretLookup for CodexEnvSecretLookup {
+    fn lookup(&self, env_name: &str) -> Option<String> {
+        if validate_env_var_syntax(env_name).is_err() || !is_allowed_codex_api_key_env(env_name) {
+            return None;
+        }
+        std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty() && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
+    }
+}
+
 impl Profile {
     fn validate(&mut self) -> Result<(), &'static str> {
         self.base_url =
             validate_provider_base_url(CustomProviderKind::OpenaiCompatible, &self.base_url)
                 .map_err(|_| "invalid_base_url")?;
-        validate_api_key_env(&self.api_key_env).map_err(|_| "invalid_api_key_env")?;
-        let name = self.api_key_env.as_str();
-        if !matches!(name, DEFAULT_ENV | OPENAI_ENV)
-            && !["CODEX_", "OPENAI_", "ORBIS_CODEX_"].iter().any(|prefix| {
-                name.strip_prefix(prefix)
-                    .and_then(|s| s.strip_suffix("_API_KEY"))
-                    .is_some_and(|label| !label.is_empty())
-            })
-        {
+        validate_env_var_syntax(&self.api_key_env).map_err(|_| "invalid_api_key_env")?;
+        if !is_allowed_codex_api_key_env(&self.api_key_env) {
             return Err("expected_api_key_variable");
         }
         if let Some(model) = &self.model {
             validate_model_id(model).map_err(|_| "invalid_model")?;
             crate::threads::validate_model(model).map_err(|_| "invalid_model")?;
         }
-        if let Some(key) = &self.saved
+        if let Some(key) = self.saved.as_deref()
             && (!valid_key(key)
                 || self.base_url.contains(key)
                 || self.api_key_env.contains(key)
@@ -92,7 +136,7 @@ impl Profile {
 
     fn key(&self, lookup: &dyn SecretLookup) -> Option<ResolvedSecret> {
         // Never forward ambient daemon credentials to a URL supplied by a client.
-        let value = self.saved.clone().or_else(|| {
+        let value = self.saved.as_deref().cloned().or_else(|| {
             if self.base_url != CODEX_API_URL {
                 return None;
             }
@@ -157,7 +201,9 @@ impl Profile {
         if !self.enabled {
             return Err("codex_api_disabled");
         }
-        let key = self.key(&EnvSecretLookup).ok_or("codex_api_key_missing")?;
+        let key = self
+            .key(&CodexEnvSecretLookup)
+            .ok_or("codex_api_key_missing")?;
         // Only canonical, single-component profile IDs may become directory names.
         if codex_api_id(id) != Some(id) {
             return Err("invalid_profile");
@@ -192,8 +238,7 @@ use storage::ensure_dir_no_reparse as ensure_private_home;
 fn load(dir: &Path) -> io::Result<Profiles> {
     let mut profiles: Profiles = match storage::read(&dir.join(STORE), MAX_STORE_BYTES) {
         Ok(bytes) => {
-            #[cfg(windows)]
-            let bytes = dpapi(&bytes, false)?;
+            let bytes = SecretKeyVault::new(dir).decrypt(STORE_CONTEXT, &bytes)?;
             serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Profiles::new(),
@@ -235,7 +280,7 @@ pub(crate) fn views(dir: &Path) -> io::Result<BTreeMap<String, Value>> {
     Ok(load(dir)?
         .into_iter()
         .map(|(id, p)| {
-            let view = p.view(&id, installed, &EnvSecretLookup);
+            let view = p.view(&id, installed, &CodexEnvSecretLookup);
             (id, view)
         })
         .collect())
@@ -284,7 +329,7 @@ pub(crate) fn save(dir: &Path, body: &[u8]) -> Response {
     if let Err(code) = profile.validate() {
         return error(400, code);
     }
-    if let Some(key) = &profile.saved {
+    if let Some(key) = profile.saved.as_deref() {
         if req.id.contains(key) {
             return error(400, "invalid_profile");
         }
@@ -293,68 +338,16 @@ pub(crate) fn save(dir: &Path, body: &[u8]) -> Response {
         }
     }
     profiles.insert(req.id, profile);
-    let Ok(bytes) = serde_json::to_vec(&profiles) else {
+    let Ok(bytes) = serde_json::to_vec(&profiles).map(Zeroizing::new) else {
         return unavailable();
     };
-    #[cfg(windows)]
-    let Ok(bytes) = dpapi(&bytes, true) else {
+    let Ok(bytes) = SecretKeyVault::new(dir).wrap(STORE_CONTEXT, &bytes) else {
         return unavailable();
     };
     if bytes.len() > MAX_STORE_BYTES || storage::atomic_private(&dir.join(STORE), &bytes).is_err() {
         return unavailable();
     }
     json_response(200, &json!({"ok":true}))
-}
-
-// Bind the entire private document to the Windows login. No UI or machine-wide key.
-#[cfg(windows)]
-pub(crate) fn dpapi(bytes: &[u8], protect: bool) -> io::Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
-    };
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes
-            .len()
-            .try_into()
-            .map_err(|_| io::ErrorKind::InvalidData)?,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: input lives across the synchronous call. On success DPAPI owns the
-    // returned buffer until we copy exactly cbData bytes and release it with LocalFree.
-    unsafe {
-        let ok = if protect {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 || out.pbData.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData.cast());
-        Ok(result)
-    }
 }
 
 #[cfg(test)]
@@ -432,7 +425,7 @@ mod tests {
             base_url: CODEX_API_URL.into(),
             api_key_env: DEFAULT_ENV.into(),
             model: None,
-            saved: Some("synthetic-profile-value".into()),
+            saved: Some(Zeroizing::new("synthetic-profile-value".into())),
         };
         for id in [CODEX_API, "codex_api_work"] {
             let mut cmd = Command::new("codex");
@@ -479,7 +472,6 @@ mod tests {
         let views = views(&dir).unwrap();
         assert_eq!(views["codex_api_work"]["base_url"], CODEX_API_URL);
         assert_eq!(views[CODEX_API]["has_saved_key"], false);
-        #[cfg(windows)]
         assert!(!String::from_utf8_lossy(&std::fs::read(dir.join(STORE)).unwrap()).contains(key));
         #[cfg(unix)]
         {

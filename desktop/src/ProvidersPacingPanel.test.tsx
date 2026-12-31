@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }
 import type { LoadState } from "./App";
 import { OFFLINE } from "./api";
 import { DEMO_PROVIDERS_PACING, DEMO_REGISTRY, DEMO_SNAPSHOT } from "./demo";
-import { applyPacingLocal } from "./providersPacing";
+import { applyPacingLocal, changePacing, PACING_MODES } from "./providersPacing";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import type { MeterRow, ProvidersPacingView } from "./types";
 
@@ -41,11 +41,11 @@ describe("ProvidersPacing panel", () => {
     expect(html).toContain("$150 monthly cap · spend not tracked");
   });
 
-  it("renders one four-way radiogroup per provider with the active mode checked", () => {
+  it("renders one radiogroup with all supported pacing modes per provider with the active mode checked", () => {
     const html = render(demo);
     const providerCount = DEMO_PROVIDERS_PACING.pacing.length;
     expect(countMatches(html, 'role="radiogroup"')).toBe(providerCount);
-    expect(countMatches(html, 'role="radio"')).toBe(providerCount * 4);
+    expect(countMatches(html, 'role="radio"')).toBe(providerCount * PACING_MODES.length);
     expect(countMatches(html, 'aria-checked="true"')).toBe(providerCount);
     // OpenRouter's config.json burn flag shows as Burn.
     expect(html).toMatch(/data-provider="openrouter"[\s\S]*?aria-checked="true"[^>]*>Burn</);
@@ -87,7 +87,7 @@ describe("ProvidersPacing panel", () => {
   it("disables the toggles while a change is pending", () => {
     const html = render(demo, { pendingId: "anthropic" });
     expect(html).toContain("Applying…");
-    expect(countMatches(html, 'disabled=""')).toBeGreaterThanOrEqual(DEMO_PROVIDERS_PACING.pacing.length * 4);
+    expect(countMatches(html, 'disabled=""')).toBe(DEMO_PROVIDERS_PACING.pacing.length * PACING_MODES.length);
   });
 
   it("fails closed with an alert listing errors when the registry is blocked", () => {
@@ -133,9 +133,10 @@ describe("ProvidersPacing panel", () => {
     expect(none).toContain("Could not load provider registry.");
   });
 
-  it("shows a refused pacing change", () => {
-    const html = render(demo, { actionError: "That provider is not in the provider registry." });
-    expect(html).toContain("Pacing not changed.");
+  it("shows a refused pacing change", async () => {
+    const { actionError } = await changePacing(demo, "unknown", "hold", true);
+    const html = render(demo, { actionError });
+    expect(html).toContain("Pacing not changed. That provider is not in the provider registry.");
   });
 
   it("uses the demo snapshot meters type-compatibly", () => {

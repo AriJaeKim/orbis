@@ -1,5 +1,10 @@
 {
   "bindings": {
+    "Peer Nodes": [
+      "Generate pairing code",
+      "request(V1_ROUTES.postPeersPairingCode,",
+      "/v1/peers/pairing-code"
+    ],
     "Import & Export": [
       "openExportConfigs",
       "btn(\"Export Configs (MD)\", \"\", openExportConfigs",
@@ -14,6 +19,91 @@
       "fwxAdvList",
       "async function saveAdv(id, patch, card)",
       "/v1/toggles"
+    ],
+    "Model Drift": [
+      "modelDriftPanel",
+      "mount(\"modelDriftPanel\", async (content, run)",
+      "/v1/models/drift"
+    ],
+    "Restart Daemon": [
+      "restartPanel",
+      "mount(\"restartPanel\", async (content, run)",
+      "/v1/updater/restart-when-idle"
+    ],
+    "Prompt Budget": [
+      "promptBudgetPanel",
+      "mount(\"promptBudgetPanel\", async (content)",
+      "/v1/prompt/budget"
+    ],
+    "Automation Blueprints": [
+      "blueprintsPanel",
+      "mount(\"blueprintsPanel\", async (content, run)",
+      "/v1/schedules/blueprints"
+    ],
+    "Schedule Incidents": [
+      "scheduleIncidentsPanel",
+      "mount(\"scheduleIncidentsPanel\", async (content, run)",
+      "/v1/schedules/incidents"
+    ],
+    "PR Watch & CI Logs": [
+      "prWatchPanel",
+      "mount(\"prWatchPanel\", async (content, run)",
+      "/v1/prs"
+    ],
+    "Account Watch": [
+      "xWatchPanel",
+      "mount(\"xWatchPanel\", async (content, run)",
+      "/v1/x-watch"
+    ],
+    "Write Scan Waivers": [
+      "writeScanPanel",
+      "mount(\"writeScanPanel\", async (content, run)",
+      "/v1/hooks/write-scan"
+    ],
+    "Turn Events": [
+      "turnEventsPanel",
+      "mount(\"turnEventsPanel\", async (content, run)",
+      "/v1/turns/events"
+    ],
+    "Context Lifecycle & Clear/Restore": [
+      "contextLifecyclePanel",
+      "mount(\"contextLifecyclePanel\", async (content, run)",
+      "/v1/threads"
+    ],
+    "Thread Mailbox": [
+      "threadMailboxPanel",
+      "mount(\"threadMailboxPanel\", async (content, run)",
+      "/v1/messages"
+    ],
+    "Multi-Project Elastic Pools": [
+      "button(\"Add project\",",
+      "request(\"getSlotRefillPools\")",
+      "/v1/toggles"
+    ],
+    "Model catalog & runtime checks": [
+      "panel.ontoggle =",
+      "request(\"/v1/models/registry\")",
+      "/v1/models/registry"
+    ],
+    "Connect a page to Orbis": [
+      "fwPairingApproveBtn",
+      "V1_ROUTES.postPairingApprove",
+      "/v1/pairing/approve"
+    ],
+    "Connected browsers": [
+      "fwPairedBrowsersRefreshBtn",
+      "V1_ROUTES.getPairingSessions",
+      "/v1/pairing/sessions"
+    ],
+    "Check this computer": [
+      "fwCheckComputerBtn",
+      "V1_ROUTES.getDoctor",
+      "/v1/doctor"
+    ],
+    "Pick a project folder & start": [
+      "fwFirstProjectStartBtn",
+      "V1_ROUTES.getProjects",
+      "/v1/projects"
     ]
   },
   "gaps": [
@@ -26,26 +116,6 @@
       "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
       "source_token": "if options.harness.enabled {",
       "note": "Confirm the native harness is enabled for prompt execution."
-    },
-    {
-      "surface": "API route families",
-      "status": "Built / Unwired",
-      "items": [
-        "/v1/delegates"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "SessionService::with_optional_runner(store, runner)",
-      "note": "Confirm a delegate runner is configured."
-    },
-    {
-      "surface": "API route families",
-      "status": "Built / Unwired",
-      "items": [
-        "/v1/prs"
-      ],
-      "source": "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
-      "source_token": "if options.pr_watch_enabled {",
-      "note": "Confirm PR polling is enabled."
     },
     {
       "surface": "API route families",
@@ -63,33 +133,11 @@
       "surface": "Settings groups",
       "status": "Partially Wired / Drifted",
       "items": [
-        "Pro Routing Rules"
-      ],
-      "source": "web/index.html",
-      "route": "/v1/toggles",
-      "source_token": "dispatch keeps using the Auto Routing tiers until it supports Pro rules.",
-      "note": "Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
-        "RAG Engine Type"
-      ],
-      "source": "web/index.html",
-      "route": "/v1/rag/engine",
-      "source_token": "engine === \"external_http\" ? { engine, external_url:",
-      "note": "Verify retrieval uses the selected engine after saving."
-    },
-    {
-      "surface": "Settings groups",
-      "status": "Partially Wired / Drifted",
-      "items": [
         "Quick Connect"
       ],
-      "source": "web/index.html",
-      "source_token": "openScriptModal(r.provider, plat, installBtn)",
-      "note": "Provider installation requires running the displayed script manually."
+      "source": "web/assets/bundles/ux5/02-init-providers.js",
+      "source_token": "if (t.dataset.fwxOnoff) {",
+      "note": "Provider installation requires running the displayed script manually, and per-provider ON/OFF switches (data-fwx-onoff) persist only to browser localStorage."
     },
     {
       "surface": "Desktop views",
@@ -117,9 +165,158 @@
       "items": [
         "ProPowerPanel"
       ],
+      "source": "rust/crates/fw-daemon/src/oss_reuse.rs",
+      "source_token": "if settings.air_gap_mode {\"local only\"}",
+      "note": "Worktree scans, pruning, updater controls and the air-gap preference are live. air_gap_mode restricts the oss_reuse search directive to local only (oss_reuse.rs) and does not block cloud provider dispatch. Build rollback is a preview."
+    }
+  ],
+  "advisories": [
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "HardwareResourceGatesPanel"
+      ],
       "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
-      "source_token": "Idle worktrees come from a daemon dry run.",
-      "note": "Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview."
+      "source_token": "The daemon cannot save RAM, CPU or core overrides.",
+      "note": "Disk, parallel runs, PR caps and Tailscale persist; RAM, CPU and core overrides are unsupported on the daemon."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProRoutingPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Fallback chains, offload, queue depth and hourly limits are unsupported.",
+      "note": "The desktop editor preserves existing Pro rules but cannot edit their fallback chains or offload targets, queue depth or hourly limits."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "AgentBrainPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "Coach decisions and memory notes stay local.",
+      "note": "MCP servers, agent files and skill settings save to the daemon; Coach decisions and memory notes stay local."
+    },
+    {
+      "surface": "Desktop panels",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "ProjectVisualizerPanel"
+      ],
+      "source": "desktop/src/panelWorkbench/panelRegistry.tsx",
+      "source_token": "The queue stays empty.",
+      "note": "Shows the newest daemon project and its open threads; the queue stays empty."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Built / Unwired",
+      "items": [
+        "Saved Model Preference"
+      ],
+      "source": "web/assets/bundles/dashboard/05-default-providers-catalog.js",
+      "source_token": "state.defaultModel = id;",
+      "note": "Saves state.defaultModel to browser localStorage only; no composer, router or prompt sender reads it."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Customizability Prompt"
+      ],
+      "source": "web/assets/bundles/dashboard/49-minimized-storage-key.js",
+      "source_token": "Saved locally (unapplied rule):",
+      "note": "applyCustomCommand mutates local-only state without daemon API calls; customizability_router.js and settings_persistence_bridge.js have zero callers."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Provider & Compute Blocks",
+        "Overview Compute & Provider Cards"
+      ],
+      "source": "web/assets/bundles/dashboard/47-handle-overview-block-toggle-click.js",
+      "source_token": "simpleNote: category + \" source added via Customize FW\"",
+      "note": "Adding or removing a custom provider writes /v1/providers/custom. Its load and status are typed by hand, and row order and visibility stay in this browser."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Install / Connect Your Own Core",
+        "Local Engine Core (Bundled or Custom Daemon)"
+      ],
+      "source": "web/assets/bundles/dashboard/08-render-pro-env-settings.js",
+      "source_token": "state.coreConfig.verified = verified;",
+      "note": "Verifies an endpoint through /v1/health, or a path through the daemon, and labels it verified but not active. The page keeps using its own daemon."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Safety & Hooks"
+      ],
+      "source": "web/index.html",
+      "source_token": "Local preferences only. Use Safety for the",
+      "note": "Settings Engine hook switches save only to browser localStorage; live daemon guard switches live on the Monitor / Safety tab."
+    },
+    {
+      "surface": "Settings groups",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "Pro Operator Envelope"
+      ],
+      "source": "web/assets/bundles/dashboard/46-target-btn.js",
+      "source_token": "max_heavy_jobs: Number(state.proEnv.gates.maxHeavyJobs) || 2",
+      "note": "RAM/CPU/heavy-jobs, PQ TLS and Disk/Tailscale persist to the daemon, but compute fleet chips and openPrCap save to localStorage only and auto heavy-jobs coerces to 2."
+    },
+    {
+      "surface": "MCP tools",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "request_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner the daemon refuses the request at once with 503 owner_confirmation_unavailable."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/secrets"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build. Without a confirmed owner a new prompt is refused with 503 owner_confirmation_unavailable, and nobody can list, answer or cancel one."
+    },
+    {
+      "surface": "API route families",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "/v1/auth"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "POST /v1/auth/init needs OS owner confirmation, which is unavailable in this build. GET /v1/auth/status reports this as owner_confirmation_available, and the login card shows the terminal setup steps. The other auth routes work."
+    },
+    {
+      "surface": "Tauri commands",
+      "status": "Partially Wired / Drifted",
+      "items": [
+        "owner_list_approvals",
+        "owner_respond_approval",
+        "owner_check_approval",
+        "owner_list_secrets",
+        "owner_submit_secret",
+        "owner_cancel_secret"
+      ],
+      "source": "rust/crates/fw-auth/src/auth_store/owner.rs",
+      "source_token": "/// The only verifier in this build.\npub struct UnavailableVerifier;",
+      "note": "OS owner confirmation is unavailable in this build, so no desktop session can pass the owner gate and these commands are refused."
     }
   ]
 }

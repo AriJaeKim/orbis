@@ -6,6 +6,7 @@ use std::process::Command;
 
 mod coach_and_rag;
 mod colab_gate_hardware;
+mod live_cache;
 mod live_projection_and_cache;
 mod prs_and_fleet;
 mod routes_and_providers;

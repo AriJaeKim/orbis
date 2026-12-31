@@ -1,5 +1,5 @@
-use super::*;
-
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 /// Capabilities governed by the per-machine Tailscale fleet sharing matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +43,7 @@ impl PeerSharingOverrides {
     }
 
     #[must_use]
-    fn get(&self, cap: FleetCapability) -> Option<bool> {
+    pub(crate) fn get(&self, cap: FleetCapability) -> Option<bool> {
         match cap {
             FleetCapability::LocalLlms => self.local_llms,
             FleetCapability::Rag => self.rag,
@@ -55,10 +55,30 @@ impl PeerSharingOverrides {
     }
 }
 
+/// `backlog_main` value of the computer that owns the shared backlog.
+pub const LOCAL_MAIN: &str = "local";
+/// `backlog_main` value that lets the failover lease owner grant claims.
+pub const LEASE_LEADER: &str = "lease_leader";
+
+impl FleetSharingConfig {
+    /// Require explicit per-peer enrollment even when services default to on.
+    pub(crate) fn shares_metadata(&self, peer: &str) -> bool {
+        !peer.is_empty()
+            && self.validate().is_ok()
+            && self.effective(&[peer], FleetCapability::Services)
+            && self.peers.iter().any(|(name, settings)| {
+                name.eq_ignore_ascii_case(peer) && settings.services == Some(true)
+            })
+    }
+}
+
 /// Global and per-machine Tailscale fleet sharing matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetSharingConfig {
+    /// Local projects available to authenticated read-only peer handoffs.
+    #[serde(default)]
+    pub shared_project_ids: Vec<String>,
     #[serde(default = "default_true")]
     pub local_llms: bool,
     #[serde(default = "default_true")]
@@ -73,11 +93,15 @@ pub struct FleetSharingConfig {
     pub updates: bool,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerSharingOverrides>,
+    /// The one computer that grants backlog leases: `local`, or the name of a linked peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_main: Option<String>,
 }
 
 impl Default for FleetSharingConfig {
     fn default() -> Self {
         Self {
+            shared_project_ids: Vec::new(),
             local_llms: true,
             rag: true,
             skills: true,
@@ -85,86 +109,23 @@ impl Default for FleetSharingConfig {
             schedules: true,
             updates: true,
             peers: BTreeMap::new(),
+            backlog_main: None,
         }
     }
 }
 
-impl FleetSharingConfig {
-    /// A missing file uses the store's defaults. An absent or failed store never grants sharing.
-    pub(crate) fn from_store(store: Option<&ToggleStore>) -> Self {
-        store
-            .and_then(|s| s.load().ok())
-            .map(|state| state.fleet_sharing)
-            .unwrap_or_else(|| Self {
-                local_llms: false,
-                rag: false,
-                skills: false,
-                services: false,
-                schedules: false,
-                updates: false,
-                peers: Default::default(),
-            })
-    }
-
-    /// Validate peer override count and peer keys.
-    pub fn validate(&self) -> Result<(), ToggleError> {
-        if self.peers.len() > MAX_FLEET_SHARING_PEERS {
-            return Err(ToggleError::InvalidInput("too_many_peers"));
-        }
-        for key in self.peers.keys() {
-            if !validate_peer_key(key) {
-                return Err(ToggleError::InvalidInput("invalid_peer_key"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Return the global default for `cap`.
-    #[must_use]
-    pub fn global(&self, cap: FleetCapability) -> bool {
-        match cap {
-            FleetCapability::LocalLlms => self.local_llms,
-            FleetCapability::Rag => self.rag,
-            FleetCapability::Skills => self.skills,
-            FleetCapability::Services => self.services,
-            FleetCapability::Schedules => self.schedules,
-            FleetCapability::Updates => self.updates,
-        }
-    }
-
-    /// Resolve effective sharing for `cap` across ordered `peer_keys` (`dns_name`, `host`),
-    /// falling back to the global default.
-    #[must_use]
-    pub fn effective(&self, peer_keys: &[&str], cap: FleetCapability) -> bool {
-        for key in peer_keys {
-            if key.is_empty() {
-                continue;
-            }
-            if let Some(val) = self.peers.get(*key).and_then(|o| o.get(cap)) {
-                return val;
-            }
-            let lower = key.to_ascii_lowercase();
-            if let Some(val) = self.peers.get(&lower).and_then(|o| o.get(cap)) {
-                return val;
-            }
-            if let Some(val) = self
-                .peers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .and_then(|(_, o)| o.get(cap))
-            {
-                return val;
-            }
-        }
-        self.global(cap)
-    }
-
-    /// Resolve effective `local_llms` sharing for a single peer identifier.
-    #[must_use]
-    pub fn effective_local_llms_for_peer(&self, peer_id: &str) -> bool {
-        self.effective(&[peer_id], FleetCapability::LocalLlms)
-    }
+pub(crate) fn default_true() -> bool {
+    true
 }
+
+pub(crate) fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 
 /// Partial per-machine capability override update (`None` clears an override back to inherit).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +150,8 @@ pub struct PeerSharingOverridesPatch {
 #[serde(deny_unknown_fields)]
 pub struct FleetSharingPatch {
     #[serde(default)]
+    pub shared_project_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub local_llms: Option<bool>,
     #[serde(default)]
     pub rag: Option<bool>,
@@ -202,21 +165,11 @@ pub struct FleetSharingPatch {
     pub updates: Option<bool>,
     #[serde(default)]
     pub peers: Option<BTreeMap<String, Option<PeerSharingOverridesPatch>>>,
-}
-
-impl FleetSharingPatch {
-    /// Validate peer count and peer keys in the patch.
-    pub fn validate(&self) -> Result<(), ToggleError> {
-        if let Some(ref peers) = self.peers {
-            if peers.len() > MAX_FLEET_SHARING_PEERS {
-                return Err(ToggleError::InvalidInput("too_many_peers"));
-            }
-            for key in peers.keys() {
-                if !validate_peer_key(key) {
-                    return Err(ToggleError::InvalidInput("invalid_peer_key"));
-                }
-            }
-        }
-        Ok(())
-    }
+    /// `null` clears the setting.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backlog_main: Option<Option<String>>,
 }

@@ -11,6 +11,7 @@ fn head<'a>(method: &'a str, body: &'a [u8]) -> Head<'a> {
         method,
         path: "/v1/team",
         query: None,
+        range: None, if_range: None, if_match: None,
         if_none_match: None,
         if_modified_since: None,
         authorization: None,
@@ -18,6 +19,8 @@ fn head<'a>(method: &'a str, body: &'a [u8]) -> Head<'a> {
         accept: None,
         accept_encoding: None,
         last_event_id: None,
+        fw_run_id: None,
+        content_type: None,
         content_length: None,
         body_start: 0,
         body,
@@ -37,7 +40,7 @@ fn now() -> DateTime<Utc> {
 fn seeded(dir: &TempDir) -> (TeamCollabStore, TeamEntry) {
     let store = TeamCollabStore::load(dir.path()).unwrap();
     let inv = store
-        .invite("Ariel Kim", "Owner@Team.Example", "owner", None, now())
+        .invite("Example Owner", "Owner@Team.Example", "owner", None, now())
         .unwrap();
     let owner = store.accept(&inv.id, now()).unwrap();
     (store, owner)

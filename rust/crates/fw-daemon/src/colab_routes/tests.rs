@@ -48,6 +48,7 @@ fn header_value<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
 }
 
 struct MockColabController {
+    dir: Option<crate::storage::tests::TempDir>,
     state: Mutex<ColabStatus>,
     start_calls: AtomicUsize,
     stop_calls: AtomicUsize,
@@ -59,6 +60,7 @@ struct MockColabController {
 impl MockColabController {
     fn new(initial: ColabStatus) -> Arc<Self> {
         Arc::new(Self {
+            dir: Some(crate::storage::tests::TempDir::new("colab-controller")),
             state: Mutex::new(initial),
             start_calls: AtomicUsize::new(0),
             stop_calls: AtomicUsize::new(0),
@@ -70,6 +72,7 @@ impl MockColabController {
 
     fn stopped_with_headroom() -> Arc<Self> {
         Self::new(ColabStatus {
+            fleet: None,
             status: ColabRuntimeState::Stopped,
             gpu_tier: Some(GpuTier::T4),
             model: Some("qwen3-32b".into()),
@@ -79,12 +82,18 @@ impl MockColabController {
             daily_cu_cap: Some(25.0),
             idle_timeout_s: Some(1800),
             always_active: false,
+            lock_held: false,
+            per_runtime_cu_cap: None,
             last_error: None,
         })
     }
 }
 
 impl ColabController for MockColabController {
+    fn state_dir(&self) -> Option<&Path> {
+        self.dir.as_ref().map(|dir| dir.path())
+    }
+
     fn status(&self) -> Result<ColabStatus, ColabError> {
         if let Some(err) = self.fail_status.lock().unwrap().clone() {
             return Err(err);
@@ -136,7 +145,21 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
     assert!(predicate(), "condition was not met before timeout");
 }
 
+#[test]
+fn estop_missing_controller_directory_refuses_start() {
+    let mut mock = MockColabController::stopped_with_headroom();
+    Arc::get_mut(&mut mock).unwrap().dir = None;
+    let ctrl: Arc<dyn ColabController> = mock.clone();
+    let raw = req_bytes("POST", COLAB_START_PATH, Some(&format!("Bearer {TEST_TOKEN}")), "{}");
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let response = route_with_colab(&raw, &snap, Some(&ctrl), Some(&test_token()), Utc::now());
+    assert_eq!(response.status, 503);
+    assert_eq!(parse_body(&response)["error"]["code"], "estop_unavailable");
+    assert_eq!(mock.start_calls.load(Ordering::SeqCst), 0);
+}
+
 mod background;
+mod fleet;
 mod lifecycle;
 mod local;
 mod settings_and_transport;

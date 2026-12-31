@@ -1,3 +1,4 @@
+import type { Peer } from '../storage/types';
 import { finite } from './formatters';
 
 const DAEMON_SCHEMA_VERSION = 1;
@@ -98,7 +99,11 @@ function optionalString(value: unknown): string | null {
   return string(value);
 }
 
-export interface ThreadSummary { id: string; title: string; provider: string; role: string | null }
+export interface ThreadSummary {
+  id: string; title: string; provider: string; role: string | null; updatedAt?: string;
+  /** The latest listing succeeded but this thread's cached tail could not be refreshed. */
+  tailStale?: boolean;
+}
 function threadSummary(value: unknown): ThreadSummary {
   const data = object(value);
   return {
@@ -106,17 +111,85 @@ function threadSummary(value: unknown): ThreadSummary {
     title: string(data.title),
     provider: string(data.provider),
     role: optionalString(data.role),
+    ...(data.updated_at == null ? {} : { updatedAt: string(data.updated_at) }),
   };
 }
+export function parsePeers(value: unknown): Peer[] {
+  const data = envelope(value);
+  return list(data.peers).map(item => {
+    const row = object(item);
+    return { id: string(row.node_id), status: string(row.status) };
+  });
+}
+
+export function parseThreadListPage(value: unknown, requireComplete = false) {
+  const page = envelope(value);
+  const rows = list(page.threads);
+  const nextCursor = optionalString(page.next_cursor);
+  if ((nextCursor !== null && (!/^[A-Za-z0-9_-]{1,4096}$/.test(nextCursor) || !rows.length))
+      || (page.has_more !== undefined && page.has_more !== (nextCursor !== null))) {
+    throw new InvalidDaemonResponse();
+  }
+  const threads = rows.filter(row => object(row).archived !== true).map(threadSummary);
+  if (requireComplete && (typeof page.has_more !== 'boolean' || threads.length !== rows.length
+      || threads.some(row => !row.id || row.id === '.' || row.id === '..')
+      || (page.total !== undefined && (!Number.isSafeInteger(page.total) || Number(page.total) < 0)))) {
+    throw new InvalidDaemonResponse();
+  }
+  return { threads, nextCursor, total: page.total };
+}
 export function parseThreads(value: unknown): ThreadSummary[] {
-  return list(envelope(value).threads).map(threadSummary);
+  return parseThreadListPage(value).threads;
+}
+
+export interface ThreadMessage {
+  id: string; role: string; content: string;
+  metadata?: { upload_ids: string[]; t3_image_ids?: string[]; image_refs?: string[] };
+}
+export interface ThreadPage { messages: ThreadMessage[]; olderCursor: string | null }
+
+const MAX_PROMPT_ATTACHMENTS = 8;
+// Match t3_chat::history. Image URLs supplied by a message are never trusted.
+const MAX_T3_ATTACHMENTS = 16;
+export function isT3ImageId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,255}$/i.test(id);
+}
+export function t3ImageIds(attachments: unknown): string[] {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.slice(0, MAX_T3_ATTACHMENTS).flatMap(item =>
+    item?.type === 'image' && isT3ImageId(item.id) ? [item.id] : []);
+}
+
+export function parseThreadPage(value: unknown, expectedId?: string): ThreadPage {
+  const page = envelope(value);
+  const data = object(page.thread);
+  if (expectedId && data.id != null && data.id !== expectedId) throw new InvalidDaemonResponse();
+  const messages = list(data.messages).map(message => {
+    const item = object(message);
+    const parsed: ThreadMessage = { id: string(item.id), role: string(item.role), content: string(item.content) };
+    const metadata = item.metadata as JsonObject | null;
+    const ids = metadata?.upload_ids;
+    const images = t3ImageIds(item.attachments ?? metadata?.attachments);
+    const refs = Array.isArray(item.image_refs) ? item.image_refs.slice(0, MAX_T3_ATTACHMENTS)
+      .filter((ref): ref is string => typeof ref === 'string' && ref.length <= 4096) : [];
+    // ThreadHistory compares metadata when only the attachments change.
+    if (Array.isArray(ids) || images.length || refs.length) {
+      parsed.metadata = { upload_ids: Array.isArray(ids) ? ids.slice(0, MAX_PROMPT_ATTACHMENTS)
+        .filter((id): id is string => typeof id === 'string') : [] };
+      if (images.length) parsed.metadata.t3_image_ids = images;
+      if (refs.length) parsed.metadata.image_refs = refs;
+    }
+    return parsed;
+  });
+  const olderCursor = optionalString(page.older_cursor);
+  if ((olderCursor !== null && (!olderCursor || olderCursor.length > 4096 || !messages.length))
+      || (page.has_more !== undefined && page.has_more !== (olderCursor !== null))) {
+    throw new InvalidDaemonResponse();
+  }
+  return { messages, olderCursor };
 }
 export function parseThread(value: unknown) {
-  const data = object(envelope(value).thread);
-  return list(data.messages).map(message => {
-    const item = object(message);
-    return { id: string(item.id), role: string(item.role), content: string(item.content) };
-  });
+  return parseThreadPage(value).messages;
 }
 
 export type Grants =
@@ -138,23 +211,89 @@ export function parseGrants(value: unknown): Grants {
   throw new InvalidDaemonResponse();
 }
 
+export type DeliveredMode = 'queued' | 'steered' | 'started';
+
+function deliveredMode(data: Record<string, unknown>): DeliveredMode | undefined {
+  const mode = data.delivered_mode;
+  if (mode === undefined || mode === 'queued' || mode === 'steered' || mode === 'started') return mode;
+  throw new InvalidDaemonResponse();
+}
+
 export type PromptResult =
-  | { ok: true; reply: string }
+  | { ok: true; reply: string; deliveredMode?: DeliveredMode }
   | { ok: false; code: string | null };
 
 export function daemonErrorCode(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('error' in value)) return null;
+  if (('ok' in value && value.ok !== false)
+      || ('schema_version' in value && value.schema_version !== DAEMON_SCHEMA_VERSION)) return null;
   const error = value.error;
   if (typeof error === 'string') return error;
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code : null;
 }
 
-export function parsePrompt(value: unknown): PromptResult {
+// Journal replays can carry the original HTTP error status. Validate identity
+// before settling the request on either response path.
+export function isPromptReplay(value: unknown, requestId?: string, threadId?: string): boolean {
+  if (!value || typeof value !== 'object' || !('replayed' in value) || value.replayed !== true) return false;
   const data = object(value);
-  if (data.ok === true) return { ok: true, reply: string(data.reply) };
+  if ((data.schema_version !== undefined && data.schema_version !== DAEMON_SCHEMA_VERSION)
+      || (data.prompt_id !== undefined && (!string(data.prompt_id) || (requestId && data.prompt_id !== requestId)))
+      || (data.thread_id != null && threadId && data.thread_id !== threadId)) throw new InvalidDaemonResponse();
+  return true;
+}
+
+export function parsePrompt(value: unknown, requestId?: string, threadId?: string): PromptResult {
+  const data = object(value);
+  if (isPromptReplay(data, requestId, threadId)) {
+    if (data.ok !== undefined && typeof data.ok !== 'boolean') throw new InvalidDaemonResponse();
+    // A SQLite claim can exist before the journal has a phase.
+    if (data.state === 'in_flight') {
+      if (!requestId || data.client_request_id !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_pending' };
+    }
+    const phase = string(data.phase);
+    if (phase === 'submitted' && data.accepted !== true && data.ok !== false) {
+      if (!requestId || (data.prompt_id ?? data.client_request_id) !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_pending' };
+    }
+    if (phase === 'outcome_unknown') {
+      if (!requestId || data.prompt_id !== requestId) throw new InvalidDaemonResponse();
+      return { ok: false, code: 'prompt_outcome_unknown' };
+    }
+    if (data.ok === false || ['failed', 'interrupted', 'cancelled'].includes(phase)) {
+      const reason = phase === 'interrupted' || phase === 'cancelled' ? phase : 'failed';
+      return { ok: false, code: daemonErrorCode(data) ?? 'prompt_' + reason };
+    }
+    // Execution journal receipts have no ok/reply. Durable turns report accepted
+    // and ok. An unknown outcome or mismatched identity must never acknowledge.
+    if ((data.prompt_id === undefined && !(data.ok === true && data.accepted === true))
+        || (data.accepted !== undefined && data.accepted !== true)
+        || !['submitted', 'confirmed', 'accepted', 'running', 'completed'].includes(phase)) {
+      throw new InvalidDaemonResponse();
+    }
+    return { ok: true, deliveredMode: deliveredMode(data), reply: data.reply === undefined ? '' : string(data.reply) };
+  }
+  if (data.ok === true) return { ok: true, deliveredMode: deliveredMode(data), reply: string(data.reply) };
   if (data.ok === false) return { ok: false, code: daemonErrorCode(data) };
   throw new InvalidDaemonResponse();
+}
+
+export function parseSteer(value: unknown, threadId: string, requestId: string) {
+  const data = envelope(value);
+  if (data.state === 'in_flight' && data.replayed === true && data.client_request_id === requestId) {
+    return { status: 'pending' as const };
+  }
+  const item = object(data.steer);
+  const count = data.queued_count;
+  if (data.ok !== true || data.target_active !== true || data.delivery !== 'active_turn'
+      || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > 16
+      || item.target_id !== threadId || item.requestId !== requestId || item.status !== 'waiting'
+      || !/^steer_[a-zA-Z0-9_.-]+$/.test(string(item.id))) throw new InvalidDaemonResponse();
+  const status = deliveredMode(data) ?? 'queued';
+  if (status === 'started') throw new InvalidDaemonResponse();
+  return { status, steerId: string(item.id) };
 }
 
 export interface BacklogItem {

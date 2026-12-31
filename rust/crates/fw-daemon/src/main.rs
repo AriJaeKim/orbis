@@ -1,11 +1,11 @@
-use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
+use fw_daemon::{headless_doctor, launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,7 +18,7 @@ fn default_dir() -> io::Result<PathBuf> {
 }
 
 fn health(binary: &Path, version: &str) -> io::Result<()> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = fw_core::child_env::command(binary, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -61,7 +61,8 @@ fn health(binary: &Path, version: &str) -> io::Result<()> {
 /// Most processes a console can list when it was created just for this process.
 #[cfg(windows)]
 const SOLE_CONSOLE_OWNER: u32 = 1;
-/// Scheduled and detached runs (`--background-run`) must never leave a console window on screen.
+/// Scheduled and detached runs (`--supervise`, `--background-run`) must never leave a console
+/// window on screen.
 ///
 /// The binary uses the console subsystem so interactive `--status`, `--start` and `--run`
 /// print to, and block, the caller's terminal. Spawns by this crate use `CREATE_NO_WINDOW`,
@@ -70,7 +71,7 @@ const SOLE_CONSOLE_OWNER: u32 = 1;
 #[cfg(windows)]
 fn release_background_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    if !env::args_os().any(|a| a == "--background-run") {
+    if !env::args_os().any(|a| a == "--background-run" || a == "--supervise") {
         return;
     }
     let mut pids = [0u32; 2];
@@ -80,31 +81,47 @@ fn release_background_console() {
     }
 }
 /// Maps the JSON result to the process exit code: 0 on success,
-/// [`runtime::EXIT_ALREADY_RUNNING`] when `--run` found a live daemon, 1 otherwise.
+/// [`runtime::EXIT_ALREADY_RUNNING`] when `--run` found a live daemon,
+/// [`runtime::EXIT_RESTART_REQUESTED`] when `--run` ended for a restart, 1 otherwise.
 fn exit_code(value: &Value) -> u8 {
     if value["ok"] != true {
         1
     } else if value["already_running"] == true {
         runtime::EXIT_ALREADY_RUNNING
+    } else if value["restart_requested"] == true {
+        runtime::EXIT_RESTART_REQUESTED
     } else {
         0
     }
 }
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
 const DEFAULT_SERVICE_WAIT_SECS: u64 = 5;
+/// Result key for text that replaces the JSON on stdout (`--doctor` without `--json`).
+const TABLE_KEY: &str = "table";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Directory {
+    Skill(PathBuf),
+    State(PathBuf),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     action: String,
-    dir: Option<PathBuf>,
+    dir: Option<Directory>,
     install: Option<PathBuf>,
     bundle: Option<PathBuf>,
     detached: bool,
     staging: bool,
+    demo: bool,
+    web: bool,
     port: Option<u16>,
     shared_state: bool,
     config: Option<PathBuf>,
     web_index: Option<PathBuf>,
+    deadline_s: Option<u64>,
+    request_id: Option<String>,
+    json: bool,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -117,27 +134,28 @@ where
     let mut bundle = None;
     let mut detached = false;
     let mut staging = false;
+    let mut demo = false;
+    let mut web = false;
     let mut port = None;
     let mut shared_state = false;
     let mut config = None;
     let mut web_index = None;
+    let mut deadline_s = None;
+    let mut request_id = None;
+    let mut json = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
         let next = |args: &mut I::IntoIter| -> io::Result<OsString> {
-            args.next().ok_or_else(|| error("missing option value"))
+            args.next()
+                .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                .ok_or_else(|| error("missing option value"))
         };
         match flag {
             #[cfg(windows)]
             "--background-run" if action.is_none() => action = Some("--run".to_owned()),
-            "--state-dir" | "--skill-dir" if dir.is_none() => {
-                let p = PathBuf::from(next(&mut args)?);
-                dir = Some(if flag == "--skill-dir" {
-                    p.join("daemon")
-                } else {
-                    p
-                })
-            }
+            "--state-dir" if dir.is_none() => dir = Some(Directory::State(next(&mut args)?.into())),
+            "--skill-dir" if dir.is_none() => dir = Some(Directory::Skill(next(&mut args)?.into())),
             "--install-dir" if install.is_none() => install = Some(PathBuf::from(next(&mut args)?)),
             "--bundle" if bundle.is_none() => bundle = Some(PathBuf::from(next(&mut args)?)),
             "--port" if port.is_none() => {
@@ -150,15 +168,32 @@ where
             }
             "--no-task" => detached = true,
             "--staging" if !staging => staging = true,
+            "--demo" if !demo => demo = true,
+            "--web" if !web => web = true,
             "--shared-state" if !shared_state => shared_state = true,
             "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
             "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
-            "--json" => {}
+            "--deadline-s" if deadline_s.is_none() => {
+                let raw = next(&mut args)?;
+                let parsed = raw.to_str().and_then(|s| s.parse::<u64>().ok());
+                deadline_s = Some(parsed.ok_or_else(|| error("invalid --deadline-s value"))?);
+            }
+            // Internal: a daemon that is restarting starts this helper.
+            "--relaunch-after" if action.is_none() => {
+                let id = next(&mut args)?.into_string();
+                request_id = Some(id.map_err(|_| error("invalid request id"))?);
+                action = Some(flag.to_owned());
+            }
+            "--json" => json = true,
             "--run"
+            | "--supervise"
             | "--start"
             | "--stop"
             | "--status"
+            | "--doctor"
             | "--install-service"
+            | "--restart-when-idle"
+            | "--apply-slot"
             | "--apply-update"
             | "--recover-update"
             | "--reset-update-rollbacks"
@@ -169,6 +204,9 @@ where
             _ => return Err(error("unknown or duplicate option")),
         }
     }
+    if demo && (dir.is_some() || shared_state || config.is_some()) {
+        return Err(error("--demo uses isolated state and cannot use a state directory, shared state or config"));
+    }
     if shared_state && !staging {
         return Err(error("--shared-state requires --staging"));
     }
@@ -178,10 +216,11 @@ where
         "--apply-update" | "--recover-update" | "--reset-update-rollbacks"
     );
     if detached && action != "--start"
-        || bundle.is_some() && action != "--apply-update"
+        || bundle.is_some() && !matches!(action.as_str(), "--apply-update" | "--apply-slot")
         || install.is_some() && !update_action
         || staging && update_action
-        || (port.is_some() || shared_state || config.is_some() || web_index.is_some())
+        || deadline_s.is_some() && action != "--restart-when-idle"
+        || (port.is_some() || shared_state || demo || web || config.is_some() || web_index.is_some())
             && action != "--run"
     {
         return Err(error("option does not apply to this action"));
@@ -193,28 +232,33 @@ where
         bundle,
         detached,
         staging,
+        demo,
+        web,
         port,
         shared_state,
         config,
         web_index,
+        deadline_s,
+        request_id,
+        json,
     })
 }
 
-fn resolve_state_dir_with(
-    explicit_dir: Option<PathBuf>,
-    staging: bool,
-    default_fn: impl FnOnce() -> io::Result<PathBuf>,
-) -> io::Result<PathBuf> {
-    match explicit_dir {
-        Some(p) => Ok(p),
-        None => {
-            let base = default_fn()?;
-            if staging {
-                Ok(base.join(runtime::STAGING_STATE_SUBDIR))
-            } else {
-                Ok(base)
-            }
+impl CliArgs {
+    fn resolve_state_dir_with(
+        &self,
+        default_fn: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<PathBuf> {
+        let mut base = match &self.dir {
+            // Service registrations and supervised children pass the resolved path back.
+            Some(Directory::State(path)) => return Ok(path.clone()),
+            Some(Directory::Skill(root)) => root.join("daemon"),
+            None => default_fn()?,
+        };
+        if self.staging && !self.shared_state {
+            base.push(runtime::STAGING_STATE_SUBDIR);
         }
+        Ok(base)
     }
 }
 
@@ -236,12 +280,18 @@ fn execute() -> io::Result<Value> {
         let b = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
         return Ok(json!({"ok":true,"applied":updater::apply(&root,&b,health)?}));
     }
-    let dir = resolve_state_dir_with(cli.dir, cli.staging && !cli.shared_state, default_dir)?;
+    let dir = if cli.demo {
+        // The demo loop owns its temporary root. Never resolve a user directory.
+        PathBuf::new()
+    } else {
+        cli.resolve_state_dir_with(default_dir)?
+    };
     let wait = Duration::from_secs(DEFAULT_SERVICE_WAIT_SECS);
     match cli.action.as_str() {
         "--run" => {
+            fw_core::trace_context::disable_env_fallback();
             // Only a person at a terminal resumes after `--stop`; supervisors keep the marker.
-            if service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
+            if !cli.demo && service::gate_run_after_stop(&dir, io::stdin().is_terminal())?
                 == service::RunGate::BlockedByStopMarker
             {
                 return Ok(json!({
@@ -252,23 +302,56 @@ fn execute() -> io::Result<Value> {
                     "hint": "daemon was stopped with --stop; run fw-daemon --start, or --run from a terminal, to resume",
                 }));
             }
-            shell_env::hydrate_login_shell_env();
+            if !cli.demo {
+                shell_env::hydrate_login_shell_env();
+            }
             runtime::install_signals()?;
-            let _launcher_watch = launcher_watch::start_from_env();
-            if runtime::run_configured(
+            let _launcher_watch = (!cli.demo).then(launcher_watch::start_from_env);
+            let outcome = runtime::run_configured(
                 &dir,
                 Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
                 runtime::RunOverrides {
                     staging: cli.staging,
                     shared_state: cli.shared_state,
+                    demo: cli.demo,
+                    web: cli.web,
                     port: cli.port,
                     config: cli.config,
                     web_index: cli.web_index,
                 },
-            )? == runtime::RunOutcome::AlreadyRunning
-            {
-                return Ok(json!({"ok":true,"action":"run","already_running":true}));
+            )?;
+            match outcome {
+                runtime::RunOutcome::Finished => {}
+                runtime::RunOutcome::AlreadyRunning => {
+                    return Ok(json!({"ok":true,"action":"run","already_running":true}));
+                }
+                runtime::RunOutcome::RestartRequested => {
+                    return Ok(json!({"ok":true,"action":"run","restart_requested":true}));
+                }
             }
+        }
+        "--supervise" => {
+            fw_core::trace_context::disable_env_fallback();
+            // From a terminal this clears a `--stop` marker. A marker that stays ends
+            // supervision at once.
+            service::gate_run_after_stop(&dir, io::stdin().is_terminal())?;
+            runtime::install_signals()?;
+            let outcome = service::supervisor::run(&dir, &env::current_exe()?, cli.staging)?;
+            if outcome == service::supervisor::Outcome::AlreadyRunning {
+                // Only systemd is told not to restart after exit code 75. launchd and Task
+                // Scheduler would retry any failure code, so they get success.
+                return Ok(json!({
+                    "ok": true,
+                    "action": "supervise",
+                    "started": false,
+                    "reason": "already_running",
+                    "already_running": cfg!(target_os = "linux"),
+                }));
+            }
+        }
+        "--apply-slot" => {
+            let bundle = cli.bundle.ok_or_else(|| error("missing --bundle"))?;
+            return service::slots::apply(&dir, &bundle);
         }
         "--start" => {
             return Ok(serde_json::to_value(service::start(
@@ -280,16 +363,36 @@ fn execute() -> io::Result<Value> {
             ))?);
         }
         "--status" => {
-            return Ok(match live_status(&dir) {
+            let mut status = match live_status(&dir) {
                 Ok(s) => json!({"ok":true,"action":"status","daemon":{"running":true},"status":s}),
                 Err(e) => {
                     json!({"ok":false,"action":"status","daemon":{"running":false},"error":e.to_string()})
                 }
-            });
+            };
+            let slots = service::slots::report(&dir);
+            if !slots.is_null() {
+                status["program_slots"] = slots;
+            }
+            return Ok(status);
+        }
+        "--doctor" => {
+            let mut run = headless_doctor::run(&dir);
+            if !cli.json {
+                run.json[TABLE_KEY] = Value::String(run.table);
+            }
+            return Ok(run.json);
         }
         "--stop" => {
             service::stop(&dir, wait)?;
             return Ok(json!({"ok":true,"action":"stop","daemon":{"running":false}}));
+        }
+        "--restart-when-idle" => {
+            return service::restart_request::restart_when_idle(&dir, cli.deadline_s);
+        }
+        "--relaunch-after" => {
+            let id = cli.request_id.ok_or_else(|| error("missing request id"))?;
+            let result = service::relaunch::run(&dir, &env::current_exe()?, &id, cli.staging)?;
+            return Ok(json!({"ok":true,"action":"relaunch-after","result":result}));
         }
         "--install-service" => service::install(&dir, &env::current_exe()?, cli.staging)?,
         _ => unreachable!(),
@@ -301,7 +404,10 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
-    println!("{value}");
+    match value[TABLE_KEY].as_str() {
+        Some(table) => print!("{table}"),
+        None => println!("{value}"),
+    }
     ExitCode::from(exit_code(&value))
 }
 
@@ -315,6 +421,10 @@ mod tests {
         assert_eq!(
             exit_code(&json!({"ok":true,"action":"run","already_running":true})),
             runtime::EXIT_ALREADY_RUNNING
+        );
+        assert_eq!(
+            exit_code(&json!({"ok":true,"action":"run","restart_requested":true})),
+            runtime::EXIT_RESTART_REQUESTED
         );
         assert_eq!(exit_code(&json!({"ok":false,"error":"x"})), 1);
         assert_eq!(exit_code(&json!({"ok":false,"already_running":true})), 1);
@@ -342,14 +452,35 @@ mod tests {
         assert_eq!(cli.dir, None);
 
         let prod_base = PathBuf::from("/example/skills/usage-ledger/daemon");
-        let prod_dir =
-            resolve_state_dir_with(None, false, || Ok(prod_base.clone())).unwrap();
-        let staging_dir =
-            resolve_state_dir_with(cli.dir, cli.staging, || Ok(prod_base.clone())).unwrap();
+        let prod_dir = parse_args(os_args(&["--run"]))
+            .unwrap()
+            .resolve_state_dir_with(|| Ok(prod_base.clone()))
+            .unwrap();
+        let staging_dir = cli.resolve_state_dir_with(|| Ok(prod_base.clone())).unwrap();
 
         assert_eq!(prod_dir, prod_base);
         assert_eq!(staging_dir, prod_base.join(runtime::STAGING_STATE_SUBDIR));
         assert_ne!(staging_dir, prod_dir);
+    }
+
+    #[test]
+    fn skill_dir_uses_the_same_staging_rules_as_the_default_root() {
+        let resolve = |args: &[&str]| {
+            parse_args(os_args(args))
+                .unwrap()
+                .resolve_state_dir_with(|| panic!("explicit skill root"))
+                .unwrap()
+        };
+        let primary = PathBuf::from("/custom/daemon");
+        let staging = primary.join("staging");
+        assert_eq!(resolve(&["--status", "--skill-dir", "/custom"]), primary);
+        assert_eq!(resolve(&["--stop", "--skill-dir", "/custom", "--staging"]), staging);
+        assert_eq!(resolve(&["--staging", "--skill-dir", "/custom", "--run"]), staging);
+        assert_eq!(
+            resolve(&["--run", "--skill-dir", "/custom", "--staging", "--shared-state"]),
+            primary
+        );
+        assert!(parse_args(os_args(&["--run", "--skill-dir", "/a", "--state-dir", "/b"])).is_err());
     }
 
     #[test]
@@ -369,7 +500,7 @@ mod tests {
         assert!(cli.staging);
         assert_eq!(cli.port, Some(EXPLICIT_PORT));
         let resolved =
-            resolve_state_dir_with(cli.dir, cli.staging, || unreachable!("should not use default"))
+            cli.resolve_state_dir_with(|| unreachable!("should not use default"))
                 .unwrap();
         assert_eq!(resolved, explicit_path);
     }
@@ -393,10 +524,81 @@ mod tests {
     }
 
     #[test]
+    fn restart_flags_belong_to_their_own_actions() {
+        let cli = parse_args(os_args(&["--restart-when-idle", "--deadline-s", "60"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.deadline_s), ("--restart-when-idle", Some(60)));
+        let cli = parse_args(os_args(&["--relaunch-after", "r1", "--staging"])).unwrap();
+        assert_eq!(cli.request_id.as_deref(), Some("r1"));
+        assert!(cli.staging);
+        for args in [
+            &["--run", "--deadline-s", "60"][..],
+            &["--restart-when-idle", "--deadline-s", "soon"],
+            &["--restart-when-idle", "--relaunch-after", "r1"],
+            &["--relaunch-after"],
+            &["--restart-when-idle", "--port", "1"],
+        ] {
+            assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn supervise_and_apply_slot_take_only_their_own_options() {
+        let cli = parse_args(os_args(&["--supervise", "--state-dir", "/s", "--staging"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.staging), ("--supervise", true));
+        assert_eq!(cli.dir, Some(Directory::State("/s".into())));
+        let cli = parse_args(os_args(&["--apply-slot", "--bundle", "/b"])).unwrap();
+        assert_eq!(cli.bundle, Some("/b".into()));
+        for args in [
+            &["--supervise", "--bundle", "/b"][..],
+            &["--supervise", "--port", "1"],
+            &["--supervise", "--run"],
+            &["--apply-slot", "--bundle", "/b", "--install-dir", "/i"],
+        ] {
+            assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn doctor_is_a_read_only_action_with_an_optional_json_form() {
+        let cli = parse_args(os_args(&["--doctor", "--state-dir", "/state"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.json), ("--doctor", false));
+        assert!(parse_args(os_args(&["--doctor", "--json"])).unwrap().json);
+        for extra in [&["--status"][..], &["--no-task"], &["--port", "1"], &["--web"]] {
+            assert!(parse_args(os_args(&[&["--doctor"][..], extra].concat())).is_err());
+        }
+    }
+
+    #[test]
+    fn web_dashboard_is_a_run_only_opt_in() {
+        let cli = parse_args(os_args(&["--run", "--web", "--port", "39180"])).unwrap();
+        assert!(cli.web);
+        assert_eq!(cli.port, Some(39180));
+        assert!(!parse_args(os_args(&["--run"])).unwrap().web);
+        for action in ["--status", "--start", "--stop"] {
+            assert!(parse_args(os_args(&[action, "--web"])).is_err());
+        }
+        assert!(parse_args(os_args(&["--run", "--web", "--web"])).is_err());
+    }
+
+    #[test]
     fn staging_and_port_flags_reject_invalid_combinations() {
         assert!(parse_args(os_args(&["--run", "--staging", "--staging"])).is_err());
         assert!(parse_args(os_args(&["--apply-update", "--staging", "--install-dir", "x", "--bundle", "y"])).is_err());
         assert!(parse_args(os_args(&["--status", "--port", "39280"])).is_err());
         assert!(parse_args(os_args(&["--run", "--port", "not-a-port"])).is_err());
+    }
+
+    #[test]
+    fn demo_flag_requires_run_and_rejects_duplicates() {
+        let cli = parse_args(os_args(&["--run", "--demo"])).unwrap();
+        assert!(cli.demo);
+        for flag in ["--state-dir", "--dir", "--skill-dir", "--config"] {
+            assert!(parse_args(os_args(&["--run", flag, "real", "--demo"])).is_err());
+            assert!(parse_args(os_args(&["--run", flag, "--demo"])).is_err());
+        }
+        assert!(parse_args(os_args(&["--run", "--staging", "--shared-state", "--demo"])).is_err());
+        assert_eq!(cli.action, "--run");
+        assert!(parse_args(os_args(&["--run", "--demo", "--demo"])).is_err());
+        assert!(parse_args(os_args(&["--status", "--demo"])).is_err());
     }
 }

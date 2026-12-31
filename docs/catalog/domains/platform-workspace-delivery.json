@@ -1,0 +1,221 @@
+{
+  "capabilities": {
+    "Feature requests & backlog": [
+      "feature-requests",
+      "backlog"
+    ],
+    "Merge train": [
+      "merge-train"
+    ],
+    "PR watch & CI logs": [
+      "prs"
+    ],
+    "SSE events": [
+      "events/stream",
+      "prompt/trace"
+    ],
+    "Workspace files & Git": [
+      "workspace"
+    ],
+    "Worktrees": [
+      "worktrees"
+    ]
+  },
+  "domain": "platform-workspace-delivery",
+  "entries": [
+    {
+      "id": "local-git-reads",
+      "status": "Live & Wired",
+      "summary": "**Local Git reads** · {status}. Workspace context and worktree listings read local Git data through gix. A broken linked checkout does not hide healthy checkouts.",
+      "title": "Local Git reads",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/worktrees/git.rs",
+          "repo.worktrees(cap, deadline)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/workspace_routes.rs",
+          "Repository::open(checkout)"
+        ]
+      ]
+    },
+    {
+      "id": "fleet-peer-routing",
+      "status": "Live & Wired",
+      "summary": "**Fleet peer routing** · {status}. Peer discovery reads Tailscale LocalAPI. The balancer compares two eligible peers using peak EWMA latency, outstanding work and relay cost.",
+      "title": "Fleet peer routing",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/live_routes/fleet_peers.rs",
+          "SystemTailscaleProbe.status_json()"
+        ],
+        [
+          "rust/crates/fw-daemon/src/workload_balancer.rs",
+          "peer_health::ranked_nodes_with_derp("
+        ]
+      ]
+    },
+    {
+      "id": "mobile-host-switching",
+      "status": "Live & Wired",
+      "summary": "**Native mobile host switching** · {status}. Switch between saved daemon profiles, read cached threads offline and review held prompts before replay. Each host has a separate local history.",
+      "title": "Native mobile host switching",
+      "wiring_checks": [
+        [
+          "mobile/src/App.tsx",
+          "<HostBar"
+        ],
+        [
+          "mobile/src/App.tsx",
+          "<HeldPrompts"
+        ],
+        [
+          "mobile/src/App.tsx",
+          "openMobileStorage("
+        ]
+      ]
+    },
+    {
+      "id": "pr-watch-and-ci-logs",
+      "requires": {
+        "tools": [
+          "ci_logs",
+          "ci_rerun",
+          "unwatch_pull_request",
+          "watch_pull_request"
+        ]
+      },
+      "status": "Live & Wired",
+      "summary": "With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. `ci_rerun` allows one rerun per run and head commit, then drafts a repair. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.",
+      "title": "PR watch & CI logs"
+    },
+    {
+      "id": "merge-train",
+      "status": "Live & Wired",
+      "summary": "**Merge train v2** · {status}. `fleet-watch ops merge-train-plan` orders candidate PRs that combine without a conflict. `merge-train-build` combines the plan into one unreferenced commit, checks it for leftover conflict markers and drops the PRs that fail. Bounded parallel checks and bisection isolate failures, including combinations of changes. Run CI separately. PRs that collide only in generated files stay in, and the answer lists the generators to run. Nothing is merged or pushed. Requires PR watching and worktrees.",
+      "title": "Merge train v2",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/preflighted_data.rs",
+          "merge_train::routes::respond("
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/routes.rs",
+          "watcher.plan_merge_train("
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "\"/v1/merge-train/plan\""
+        ],
+        [
+          "rust/crates/fw-cli/src/ops.rs",
+          "\"/v1/merge-train/build\""
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/routes.rs",
+          "watcher.build_merge_train("
+        ],
+        [
+          "rust/crates/fw-daemon/src/pr_watch/train.rs",
+          "merge_train::build_rollup("
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/build.rs",
+          "checker.find_culprit("
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/bisect.rs",
+          "par_map(&fresh"
+        ],
+        [
+          "rust/crates/fw-daemon/src/merge_train/bisect.rs",
+          "ddmin("
+        ]
+      ]
+    },
+    {
+      "id": "backlog-claims",
+      "status": "Live & Wired",
+      "summary": "**Task claims across computers** · {status}. One Main computer grants timed leases on backlog tasks through HTTP, five `backlog_*` MCP tools and `fleet-watch backlog`. A lost claim returns HTTP 409 with the holder. If Main is unreachable, the request fails and no local lease is created. Overlapping file scopes in one project are not leased together. Web and Desktop show the holder, the remaining time and **Force Release**. See [Peer computers](PEER_NODES.md).",
+      "title": "Task claims across computers",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/backlog/authority.rs",
+          "distributed_claims::execute("
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/authority.rs",
+          "relay(balancer.ask_backlog_main("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peers.rs",
+          "backlog_claim::receive("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peers/backlog_claim.rs",
+          "crate::backlog::receive("
+        ],
+        [
+          "rust/crates/fw-mcp/src/tools/mod.rs",
+          "backlog_tools::"
+        ],
+        [
+          "rust/crates/fw-cli/src/lib.rs",
+          "backlog::run("
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "\"/release\", {force: true}"
+        ],
+        [
+          "desktop/src/panelWorkbench/panelRegistry.tsx",
+          "forceReleaseBacklog(id)"
+        ]
+      ]
+    },
+    {
+      "id": "backlog-proposal-review",
+      "status": "Live & Wired",
+      "summary": "**Research proposal review before runnable backlog** · {status}. `POST /v1/backlog/propose` stages incoming proposals with status `proposed` and deduplicates existing entries; proposals stay out of runnable claims and project queues until reviewed via `POST /v1/backlog/{id}/promote` or `POST /v1/backlog/{id}/dismiss` in [backlog intake](../rust/crates/fw-daemon/src/backlog/intake.rs) and the [Backlog panel](../web/assets/backlog_panel.js).",
+      "title": "Research proposal review before runnable backlog",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.propose(proposal)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.promote(id, change)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "db.dismiss(id, change)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/intake.rs",
+          "pub(super) fn propose("
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(root + \"/propose\""
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(path + \"/promote\""
+        ],
+        [
+          "web/assets/backlog_panel.js",
+          "save(path + \"/dismiss\""
+        ]
+      ]
+    }
+  ],
+  "order": 30,
+  "schema_version": 1,
+  "section": "Core Platform & Control Plane",
+  "source_modules": [
+    "sse",
+    "pr_watch",
+    "merge_train"
+  ]
+}

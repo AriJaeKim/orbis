@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 pub const MAX_PROVIDER_TEST_BODY_BYTES: usize = 4 * KIB_BYTES;
 
 /// Allowlisted provider identifiers for `/v1/providers/test`.
-pub const ALLOWED_PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
+pub const ALLOWED_PROVIDERS: &[&str] =
+    &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -19,7 +20,7 @@ const SERVICE_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 /// Default loopback port for the local Bonsai inference server.
 pub const DEFAULT_BONSAI_PORT: u16 = 8089;
 /// Default loopback port for the local llama-server / Qwen inference server.
-pub const DEFAULT_LOCAL_LLM_PORT: u16 = 8096;
+pub use crate::ports::models::DEFAULT_LOCAL_LLM_PORT;
 /// Default loopback port for the local T3 Code server.
 pub const DEFAULT_T3_CODE_PORT: u16 = 3773;
 /// Default loopback port for Ollama.
@@ -217,12 +218,20 @@ impl LocalProviderTester {
         env_var: &str,
         started: Instant,
     ) -> ProviderTestResult {
-        let installed = binaries.iter().any(|bin| find_on_path(bin));
+        let agy = provider == "gemini" && crate::gemini::cli_path().is_some();
+        let installed = agy || binaries.iter().any(|bin| find_on_path(bin));
+        let skill = self.skill_dir.as_deref();
         let oauth_ready = installed
-            && self
-                .skill_dir
-                .as_deref()
-                .is_some_and(|dir| crate::http::provider_cli_oauth_ready(dir, provider));
+            && (provider != "gemini" || agy || find_on_path("agy"))
+            && skill.is_none_or(|dir| crate::http::provider_cli_oauth_ready(dir, provider))
+            && (crate::t3_provider::native_oauth_ready(provider)
+                || skill
+                    .map(crate::t3_quota::T3QuotaConfig::load)
+                    .transpose()
+                    .is_ok_and(|quota| {
+                        crate::t3_provider::discover(provider, Some(&quota.unwrap_or_default()))
+                            .is_ok_and(|auth| auth.is_some_and(|a| a.oauth_ready()))
+                    }));
         let env_set = std::env::var_os(env_var).is_some_and(|v| !v.is_empty());
         probe_cli_presence(
             provider,
@@ -245,9 +254,12 @@ impl ProviderTestBackend for LocalProviderTester {
             "claude" => self.probe_cli("claude", &["claude"], "ANTHROPIC_API_KEY", started),
             "codex" => self.probe_cli("codex", &["codex"], "OPENAI_API_KEY", started),
             id if fw_core::providers::codex_api_id(id).is_some() => {
-                let view = self.skill_dir.as_deref()
+                let view = self
+                    .skill_dir
+                    .as_deref()
                     .and_then(|dir| crate::codex_api::views(dir).ok())
-                    .and_then(|mut views| views.remove(id)).unwrap_or_default();
+                    .and_then(|mut views| views.remove(id))
+                    .unwrap_or_default();
                 let status = view["status"].as_str().unwrap_or("unknown");
                 ProviderTestResult {
                     ok: status == "connected",
@@ -255,12 +267,15 @@ impl ProviderTestBackend for LocalProviderTester {
                     status: status.into(),
                     latency_ms: elapsed_ms(started),
                     message: match status {
-                        "connected" => "Codex CLI and API key found locally. No API request was sent.",
+                        "connected" => {
+                            "Codex CLI and API key found locally. No API request was sent."
+                        }
                         "not_installed" => "Install the Codex CLI.",
                         "offline" => "Enable this API profile first.",
                         "auth_required" => "Configure an API key for this endpoint.",
                         _ => "API profile unavailable.",
-                    }.into(),
+                    }
+                    .into(),
                 }
             }
             "gemini" => self.probe_cli("gemini", &["gemini", "agy"], "GEMINI_API_KEY", started),
@@ -285,7 +300,12 @@ fn probe_loopback_port(provider: &str, port: u16, started: Instant) -> ProviderT
     ProviderTestResult {
         ok: connected,
         provider: provider.to_owned(),
-        status: if connected { "connected" } else { "unavailable" }.to_owned(),
+        status: if connected {
+            "connected"
+        } else {
+            "unavailable"
+        }
+        .to_owned(),
         latency_ms: elapsed_ms(started),
         message: if connected {
             "Local service responded."
@@ -336,7 +356,7 @@ pub(super) fn probe_cli_presence(
     }
 }
 
-fn find_on_path(bin: &str) -> bool {
+pub(crate) fn find_on_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };

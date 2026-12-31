@@ -42,6 +42,7 @@ fn grandchild_tree_killed_promptly_on_timeout() {
             .contains("timed out after 2000ms")
     );
 
+    assert_eq!(runner.output(&req.run_id).unwrap().survivors, Survivors::None);
     // Grandchild must be dead promptly (not sleeping for 6s).
     assert_port_closed_promptly(port, Duration::from_secs(2));
 
@@ -85,6 +86,7 @@ fn cancel_on_hung_child_returns_promptly_and_kills_grandchild() {
         .expect("cancelled event");
     assert_eq!(event.state, DelegateState::Cancelled);
 
+    assert_eq!(runner.output(&req.run_id).unwrap().survivors, Survivors::None);
     // Grandchild must be terminated immediately by process-tree kill.
     assert_port_closed_promptly(port, Duration::from_secs(2));
 
@@ -736,4 +738,56 @@ fn durable_subprocess_launch_is_fenced_and_registration_failure_kills_child() {
     assert!(pid > 1);
     assert!(fw_core::storage::process_dead(pid));
     assert_eq!(runner.retained_count(), 0);
+}
+
+#[test]
+fn rejected_guard_does_not_publish_failure_to_inflight_cancel() {
+    struct Reject {
+        runs: Arc<Mutex<RunsState>>,
+        held: Mutex<Option<Arc<ActiveRun>>>,
+    }
+    impl CompletionSink for Reject {
+        fn emit(&self, _: CompletionEvent) { panic!("unexpected completion") }
+        fn launch_guard(&self, request: &RunRequest) -> io::Result<Option<crate::runner::LaunchGuard>> {
+            // Capture the same Arc that cancel obtains before checking control.
+            *self.held.lock().unwrap() = self.runs.lock().unwrap().entries.get(&request.run_id).cloned();
+            Err(io::Error::other("cancel pending"))
+        }
+    }
+    let runner = runner_for_helper(5000);
+    let sink = Arc::new(Reject { runs: runner.runs.clone(), held: Mutex::new(None) });
+    let req = sample_request("guard-cancel", "x");
+    assert!(runner.start(&req, &helper_plan("hang", "x"), sink.clone()).is_err());
+    let entry = sink.held.lock().unwrap().take().unwrap();
+    assert!(entry.control.lock().unwrap().done);
+    assert_eq!(entry.control.lock().unwrap().terminal_state, None);
+    assert_eq!(runner.retained_count(), 0);
+}
+
+#[test]
+fn recovery_skips_live_subprocess_before_and_after_working_write() {
+    use crate::threads::NewDelegate;
+    let root = temp_root("live-start");
+    let store = ThreadStore::open(&root).unwrap();
+    let runner = Arc::new(runner_for_helper(15000));
+    let svc = SessionService::new(store, runner.clone());
+    let req = sample_request("live-child", "x");
+    svc.create_thread(NewThread {
+        id: Some(req.parent_thread_id.clone()), title: "parent".into(),
+        provider: "codex".into(), model: "test".into(), project_id: None,
+    }, Utc::now()).unwrap();
+    let peer = ThreadStore::open(&root).unwrap();
+    peer.create_delegate(NewDelegate {
+        id: Some(req.run_id.clone()), parent_thread_id: req.parent_thread_id.clone(),
+        provider: req.provider.as_str().into(), model: req.model.clone(), worktree: None,
+    }, Utc::now()).unwrap();
+    runner.start(&req, &helper_plan("hang", "x"), svc.test_launch_sink()).unwrap();
+    for state in [DelegateState::Starting, DelegateState::Working] {
+        if state == DelegateState::Working {
+            peer.transition_delegate(&req.run_id, state, None, Utc::now()).unwrap();
+        }
+        peer.reconcile_interrupted_runs(Utc::now()).unwrap();
+        assert_eq!(peer.get_delegate(&req.run_id).unwrap().state, state);
+    }
+    assert_eq!(svc.cancel_delegate(&req.run_id, None, Utc::now()).unwrap().state, DelegateState::Cancelled);
 }

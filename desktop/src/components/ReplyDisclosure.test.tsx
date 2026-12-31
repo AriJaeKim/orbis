@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { OrchestratorPage } from "./orchestrator-page/OrchestratorPage";
 import { createInitialLiveChatState, LiveChatComposerView } from "./live-chat";
+import { html as dashboardHtml } from "../webDashboardFixture";
 
 afterEach(cleanup);
 
@@ -51,9 +52,7 @@ it("keeps live chat streaming text open and excludes user messages", () => {
 
 let html: string;
 beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
 });
 
 // Run the inline feed with synthetic schedules, without starting the console's pollers.
@@ -150,7 +149,9 @@ it("runs the web console disclosure script against replaced rows and streaming u
     const live = row("live", true);
     stream.replaceChildren(row("two"), row("one"), live);
     await Promise.resolve();
-    expect(within(stream).getByLabelText("Expand reply").parentElement).toBe(stream.children[1]);
+    const expandBtn = within(stream).getByLabelText("Expand reply");
+    expect(expandBtn.parentElement?.className).toBe("orch-entry-head");
+    expect(expandBtn.closest(".orch-entry")).toBe(stream.children[1]);
     header.click();
     expect(header.textContent).toBe("Expand all");
     expect(live.querySelector("button")!.disabled).toBe(true);

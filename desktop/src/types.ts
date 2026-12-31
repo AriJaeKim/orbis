@@ -128,7 +128,8 @@ export interface ProviderRegistryEnvelopeV1 {
 
 /// normal: follow even pace · catch_up: spend faster to get back to pace · burn: bypass over-pace holds (hard cap
 /// still applies) · hold: start no new work.
-export type PacingMode = "normal" | "catch_up" | "burn" | "hold";
+export type { PacingMode } from "./generated/pacing-modes";
+import type { PacingMode } from "./generated/pacing-modes";
 
 export interface ProviderPacing {
   provider_id: string;
@@ -146,4 +147,5 @@ export interface ProvidersPacingView {
   overrides_persisted: boolean;
   /** False when the daemon's effective modes could not be read and `mode` is config.json alone (unverified). */
   effective_verified?: boolean;
+  persisted_modes?: Record<string, PacingMode>;
 }

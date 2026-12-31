@@ -8,7 +8,13 @@ pub(super) fn is_schedule_resource(res: Resource<'_>) -> bool {
         Resource::Schedules
             | Resource::Schedule(_)
             | Resource::ScheduleRun(_)
+            | Resource::ScheduleNotepad(_)
+            | Resource::ScheduleIncidents
+            | Resource::ScheduleIncident(_)
             | Resource::ScheduleArtifact(..)
+            | Resource::ScheduleBlueprints
+            | Resource::ScheduleBlueprint(_)
+            | Resource::ScheduleBlueprintInstantiate(_)
     )
 }
 
@@ -84,7 +90,16 @@ pub(super) fn respond_hook_timers(
     now: DateTime<Utc>,
 ) -> Response {
     let service = match access {
-        None | Some(HookTimerAccess::Disabled) => return error(503, "endpoint_unavailable"),
+        None => return error(503, "endpoint_unavailable"),
+        Some(HookTimerAccess::Disabled) => {
+            return json_response(503, &json!({
+                "schema_version": SCHEMA_VERSION,
+                "error": {
+                    "code": "hook_timers_disabled",
+                    "message": crate::runtime_capabilities::ENABLE_TIMERS,
+                },
+            }));
+        }
         Some(HookTimerAccess::StoreUnavailable) => {
             return error(503, "hook_timers_store_unavailable");
         }
@@ -197,6 +212,8 @@ pub(super) fn map_schedule_error(err: ScheduleError) -> Response {
         ScheduleError::PinnedBonsaiQwen => error(400, "cannot_pin_bonsai_to_qwen_model"),
         ScheduleError::NotFound(_) => error(404, "not_found"),
         ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
+        ScheduleError::NotepadValueTooLarge(_) => error(413, "notepad_value_too_large"),
+        ScheduleError::NotepadFull(_) => error(409, "notepad_full"),
         ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),
         ScheduleError::Io(_) => crate::http_guards::internal_error_response(),
     }
@@ -242,8 +259,9 @@ pub(super) fn respond_wake(
             Ok(feedback) => feedback,
             Err(_) => return error(400, "invalid_wake_delivery_feedback"),
         };
-        return match router.delivery_feedback(feedback, std::time::Instant::now()) {
+        return match router.delivery_feedback(feedback, Utc::now().timestamp_millis()) {
             Ok(()) => json_response(200, &json!({"accepted": true})),
+            Err(code @ "delivery_ledger_unavailable") => error(503, code),
             Err(code) => error(400, code),
         };
     }

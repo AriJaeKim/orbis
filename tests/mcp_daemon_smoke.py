@@ -23,7 +23,7 @@ def smoke(root):
     subprocess.run(["rustc", "-", "-o", helper], input=b'fn main(){println!("fixture reply");}', check=True)
     gh = root / ("gh.exe" if os.name == "nt" else "gh")
     gh_source = (b'fn main(){println!("{}",r#"'
-                 b'{"number":1,"state":"OPEN","title":"fixture","headRefOid":"abc","statusCheckRollup":[]}"#);}')
+                 b'{"number":1,"state":"OPEN","title":"fixture","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","statusCheckRollup":[]}"#);}')
     subprocess.run(["rustc", "-", "-o", gh], input=gh_source, check=True)
     env["FW_DAEMON_DIR"] = str(root / "daemon")
     env["GH_CONFIG_DIR"] = str(root / "gh-config")
@@ -81,11 +81,15 @@ def smoke(root):
         call("collab_fetch", indexes=[0])
         for tool in ("collab_read", "collab_headers", "roster_status", "lesson_list"):
             call(tool)
-        watch = call("pr_watch", url="https://github.com/example/fixture/pull/1")
+        url = "https://github.com/example/fixture/pull/1"
+        legacy = call("pr_watch", url=url)
+        watch = call("watch_pull_request", thread_id="thr_live", url=url)
+        assert watch["id"] != legacy["id"]
+        call("pr_unwatch", id=legacy["id"])
         assert watch["created"]
         call("ci_logs", id=watch["id"], run_id=1)
         call("ci_rerun", id=watch["id"], run_id=1)
-        call("pr_unwatch", id=watch["id"])
+        call("unwatch_pull_request", id=watch["id"])
         for name in ("queue_status", "collab_status", "lesson_status", "pr_list", "worktree_list", "schedule_list"):
             call(name)
         launched = call("thread_launch", title="Fixture", id="thr_live", provider="claude", model="claude-opus-4-6", prompt="hello")
@@ -110,6 +114,16 @@ def smoke(root):
             time.sleep(.25)
         assert item["last_outcome"] == "fixture reply" and item["status"] == "completed"
         call("schedule_delete", id=saved["id"])
+        conn = http.client.HTTPConnection("127.0.0.1", endpoint["http_port"], timeout=5)
+        conn.request("POST", "/v1/backlog", json.dumps({"repo": "fixture", "title": "leased"}),
+                     {"Authorization": "Bearer " + endpoint["token"], "Content-Type": "application/json"})
+        task = json.load(conn.getresponse())["id"]
+        conn.close()
+        lease = call("backlog_claim", id=task, worker_id="w")["lease_id"]
+        call("backlog_heartbeat", id=task, lease_id=lease)
+        call("backlog_release", id=task, lease_id=lease)
+        lease = call("backlog_claim_next", project_id="fixture", worker_id="w")["lease_id"]
+        assert call("backlog_complete", id=task, lease_id=lease)["item"]["status"] == "done"
         assert call("worktree_create", id="fixture", branch="test-fixture")["worktree"]["id"] == "fixture"
         assert call("worktree_remove", id="fixture")["worktree"]["removed"]
         assert call("mcp_server_update", action="list", targets=["codex"])["servers"] == []

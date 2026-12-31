@@ -1,6 +1,91 @@
 use super::*;
 
 #[test]
+fn delegate_runner_builds_with_unlimited_timeout() {
+    for section in [
+        json!({"enabled": true}),
+        json!({"enabled": true, "timeout_ms": 0}),
+    ] {
+        let config =
+            DelegateRunnerConfig::from_config(&json!({"delegate_runner": section})).unwrap();
+        assert_eq!(config.runner.timeout_ms, 0);
+        assert!(matches!(config.build_runner(), Ok(Some(_))));
+    }
+}
+
+#[test]
+fn prefix_stagger_defaults_off_and_is_bounded() {
+    let parse = |section| DelegateRunnerConfig::from_config(&json!({"delegate_runner": section}));
+    for (section, expected) in [
+        (json!({"enabled": true}), 0),
+        (json!({"enabled": true, "prefix_stagger_ms": null}), 0),
+        (json!({"enabled": true, "prefix_stagger_ms": 30_000}), 30_000),
+    ] {
+        let runner = parse(section).unwrap().build_runner().unwrap().unwrap();
+        assert_eq!(runner.prefix_stagger_ms(), expected);
+    }
+    for bad in [json!(30_001), json!(-1), json!(1.5), json!("5000"), json!(true)] {
+        assert!(parse(json!({"enabled": true, "prefix_stagger_ms": bad})).is_err());
+    }
+}
+
+#[test]
+fn child_checkpoint_threshold_defaults_off_and_follows_hook_or_explicit_setting() {
+    for (section, expected) in [
+        (json!({"enabled": true}), None),
+        (json!({"enabled": true, "child_checkpoint_tokens": 60_000}), Some(60_000)),
+        (json!({"enabled": true, "child_checkpoint_tokens": 0}), None),
+    ] {
+        let config =
+            DelegateRunnerConfig::from_config(&json!({"delegate_runner": &section})).unwrap();
+        let runner = config.build_runner().unwrap().unwrap();
+        assert_eq!(runner.child_checkpoint_tokens(), expected, "{section}");
+    }
+}
+
+#[test]
+fn a_running_daemon_follows_the_checkpoint_hook_setting() {
+    let skill = temp_root("fw-delegate-runner-hook-tie");
+    let write = |file: &str, value: &serde_json::Value| {
+        fs::write(skill.join(file), serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    let runner = |section: serde_json::Value| {
+        write(CONFIG_FILE, &json!({"delegate_runner": section}));
+        DelegateRunnerConfig::load(&skill).unwrap().build_runner().unwrap().unwrap()
+    };
+    // One runner for the whole table, as in a daemon that was started once.
+    let live = runner(json!({"enabled": true}));
+    let explicit = runner(json!({"enabled": true, "child_checkpoint_tokens": 60_000}));
+    let off = runner(json!({"enabled": true, "child_checkpoint_tokens": 0}));
+    assert_eq!(live.child_checkpoint_tokens(), None, "no hook settings yet");
+
+    let default = Some(fw_core::child_checkpoint::DEFAULT_CHILD_CHECKPOINT_TOKENS);
+    for (module, expected) in [
+        (json!({"enabled": true}), default),
+        (json!({"enabled": true, "threshold_tokens": null}), default),
+        (json!({"enabled": true, "threshold_tokens": 80_000}), Some(80_000)),
+        (json!({"enabled": false, "threshold_tokens": 80_000}), None),
+        (json!({"enabled": true, "threshold_tokens": 9_999}), None),
+        (json!({"enabled": true, "threshold_tokens": "80000"}), None),
+        (json!({"enabled": true}), default),
+        (json!(null), None),
+    ] {
+        write("hooks-config.json", &json!({"enabled": true, "modules": {"child_checkpoint": &module}}));
+        assert_eq!(live.child_checkpoint_tokens(), expected, "daemon: {module}");
+        assert_eq!(
+            fw_hooks::child_checkpoint::load_config(None, Some(&skill)),
+            expected,
+            "hook: {module}"
+        );
+        assert_eq!(explicit.child_checkpoint_tokens(), Some(60_000));
+        assert_eq!(off.child_checkpoint_tokens(), None);
+    }
+    write("hooks-config.json", &json!({"modules": {"child_checkpoint": {"enabled": true}}}));
+    assert_eq!(live.child_checkpoint_tokens(), None, "the top-level switch is off");
+    let _ = fs::remove_dir_all(&skill);
+}
+
+#[test]
 fn delegate_runner_config_defaults_off_and_validates_strictly() {
     let default_cfg = DelegateRunnerConfig::default();
     assert!(!default_cfg.enabled);
@@ -45,6 +130,12 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
     assert_eq!(valid.runner.allowed_programs, vec!["claude", "freehand"]);
     assert!(valid.build_runner().unwrap().is_some());
 
+    let unlimited = DelegateRunnerConfig::from_config(&json!({
+        "delegate_runner": {"enabled": true, "timeout_ms": 0}
+    }))
+    .unwrap();
+    assert_eq!(unlimited.runner.timeout_ms, 0);
+
     // Fail closed on invalid bounds, unlisted shells, relative paths, and .cmd/.bat scripts.
     let batch_path = if cfg!(windows) {
         r"C:\tools\claude.cmd"
@@ -52,10 +143,13 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
         "/usr/local/bin/claude.bat"
     };
     for bad in [
-        json!({"delegate_runner": {"enabled": true, "timeout_ms": 0}}),
+        json!({"delegate_runner": {"enabled": true, "timeout_ms": 86_400_001}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 0}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 65}}),
         json!({"delegate_runner": {"enabled": true, "max_capture_bytes": 0}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 9_999}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 1_000_001}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": "100000"}}),
         json!({"delegate_runner": {"enabled": true, "allowed_programs": []}}),
         json!({"delegate_runner": {"enabled": true, "allowed_programs": ["bash"]}}),
         json!({"delegate_runner": {"enabled": true, "program_paths": {"cmd": current_exe.to_string_lossy()}}}),
@@ -125,7 +219,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
             &daemon_dir,
             Duration::from_millis(50),
             &stop_flag,
-            || Ok(json!({"weekly_pct": 10.0})),
+            || Ok(json!({"weekly_pct": 10.0, "session_pct": 10.0, "snapshot_at": chrono::Utc::now()})),
             &opts,
         )
     });
@@ -185,7 +279,7 @@ fn live_runtime_wires_subprocess_runner_from_skill_config_when_enabled() {
     let (status, delegate_resp) = exchange(
         "POST",
         "/v1/delegates",
-        br#"{"id":"del_live_1","parent_thread_id":"thr_live","provider":"claude","model":"claude-opus-4-6","prompt":"Live dispatch check"}"#,
+        br#"{"id":"del_live_1","parent_thread_id":"thr_live","provider":"claude","model":"claude-opus-4-6","permission_mode":"read_only","prompt":"Live dispatch check"}"#,
     );
     // Must NOT return 501 runner_unconfigured: SubprocessAgentRunner is wired live.
     assert_eq!(status, 201, "{delegate_resp}");

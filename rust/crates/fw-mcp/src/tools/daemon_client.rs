@@ -1,6 +1,7 @@
 //! Authenticated JSON requests to the daemon published on loopback.
 
-use super::rag_search::{load_local_api, request_json, DaemonError, LocalApiEndpoint};
+use super::local_endpoint::Endpoint;
+use super::rag_search::DaemonError;
 use super::{append_only_annotations, read_only_annotations, BadArguments, ToolOutput};
 use crate::strict_json::redact_secrets;
 use serde_json::{json, Map, Value};
@@ -9,12 +10,35 @@ use std::time::{Duration, Instant};
 
 /// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
 pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
+pub(super) use super::permission_gate::PERMISSION_MODE_ENV;
 
-pub(super) struct DaemonClient(LocalApiEndpoint);
+/// Refuse callers whose `FW_PERMISSION_MODE` is set below `full_access` or unrecognized.
+/// Unset or blank means no per-session limit was injected.
+pub(super) fn caller_requires_full_access(
+    permission_mode: Option<&str>,
+    reason: &str,
+    message: &str,
+) -> Option<ToolOutput> {
+    let raw = permission_mode.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.eq_ignore_ascii_case("full_access") {
+        return None;
+    }
+    Some(ToolOutput {
+        payload: json!({
+            "ok": false,
+            "reason": reason,
+            "caller_permission_mode": raw,
+            "message": message,
+        }),
+        is_error: true,
+    })
+}
+
+pub(super) struct DaemonClient(Endpoint);
 
 impl DaemonClient {
     pub(super) fn connect(skill_dir: &Path) -> Result<Self, ToolOutput> {
-        load_local_api(skill_dir).map(Self).map_err(tool_error)
+        Endpoint::load(skill_dir).map(Self).map_err(tool_error)
     }
 
     pub(super) fn request(
@@ -29,29 +53,60 @@ impl DaemonClient {
             Duration::from_secs(30)
         };
         let body = body.map(Value::to_string).unwrap_or_default();
-        request_json(
-            &self.0,
+        self.0.request(
             method,
             route,
             &body,
             Instant::now() + deadline,
             8 * 1024 * 1024,
         )
-        .map_err(|error| {
-            let mut output = tool_error(match error {
-                DaemonError::Unavailable => "daemon_endpoint_unavailable",
-                other => other.reason(),
-            });
-            if let Some(status) = match error {
-                DaemonError::HttpError(status) => Some(status),
-                DaemonError::Unavailable => Some(503),
-                _ => None,
-            } {
-                output.payload["http_status"] = json!(status);
-            }
-            output
-        })
+        .map_err(daemon_error)
     }
+
+    /// Like `request`, but a refusal keeps the daemon's own error fields, such as the holder of a lease.
+    pub(super) fn request_with_reason(
+        &self,
+        method: &str,
+        route: &str,
+        body: &Value,
+    ) -> Result<Value, ToolOutput> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (status, reply) = self
+            .0
+            .exchange(method, route, &body.to_string(), deadline, 1024 * 1024)
+            .map_err(daemon_error)?;
+        if (200..300).contains(&status) {
+            return reply.map_err(daemon_error);
+        }
+        let Ok(Value::Object(mut fields)) = reply else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        let error = fields.remove("error").unwrap_or_default();
+        let Some(reason) = error.as_str().or_else(|| error["code"].as_str()) else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        fields.insert("ok".into(), json!(false));
+        fields.insert("reason".into(), json!(reason));
+        fields.insert("http_status".into(), json!(status));
+        let mut payload = Value::Object(fields);
+        redact_text(&mut payload);
+        Err(ToolOutput { payload, is_error: true })
+    }
+}
+
+fn daemon_error(error: DaemonError) -> ToolOutput {
+    let mut output = tool_error(match error {
+        DaemonError::Unavailable => "daemon_endpoint_unavailable",
+        other => other.reason(),
+    });
+    if let Some(status) = match error {
+        DaemonError::HttpError(status) => Some(status),
+        DaemonError::Unavailable => Some(503),
+        _ => None,
+    } {
+        output.payload["http_status"] = json!(status);
+    }
+    output
 }
 
 pub(super) fn tool_error(reason: &str) -> ToolOutput {
@@ -72,6 +127,13 @@ pub(super) fn output(result: Result<Value, ToolOutput>) -> ToolOutput {
             }
         },
     )
+}
+
+/// The value as `output` will send it. Redaction can lengthen a string, so page
+/// budgets are measured on this.
+pub(super) fn redacted(mut value: Value) -> Value {
+    redact_text(&mut value);
+    value
 }
 
 fn redact_text(value: &mut Value) {
@@ -108,6 +170,11 @@ pub(super) fn descriptor(
 
 pub(super) fn string(max: usize) -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": max})
+}
+
+/// Text that may also be empty or blank.
+pub(super) fn text(max: usize) -> Value {
+    json!({"type": "string", "minLength": 0, "maxLength": max})
 }
 
 pub(super) fn id() -> Value {
@@ -150,17 +217,28 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
             Some("string") => value.as_str().is_some_and(|text| {
                 let pattern_ok = match prop["pattern"].as_str() {
                     None => true,
+                    Some(fw_contract::thread_api::OUTPUT_ID_PATTERN) => {
+                        fw_contract::thread_api::is_valid_thread_output_id(text)
+                    }
                     Some(super::delegate_tools::SAFE_ID_PATTERN) => {
                         super::delegate_tools::is_safe_id(text)
                     }
                     Some(_) => valid_id(text),
                 };
-                !text.trim().is_empty()
+                (prop["minLength"].as_u64() == Some(0) || !text.trim().is_empty())
                     && !text.contains('\0')
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
                     && pattern_ok
             }),
+            Some("array") => value.as_array().is_some_and(|items| {
+                items.len() as u64 <= prop["maxItems"].as_u64().unwrap_or_default()
+                    && items.iter().all(|item| item.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && !s.chars().any(char::is_control)
+                            && s.len() as u64 <= prop["items"]["maxLength"].as_u64().unwrap_or_default()
+                    }))
+            }),
             Some("boolean") => value.is_boolean(),
+            Some("object") => value.is_object(),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 n >= prop["minimum"].as_u64().unwrap_or(0)
                     && n <= prop["maximum"].as_u64().unwrap_or(u64::MAX)

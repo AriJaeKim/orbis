@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { mapBacklog, mapContextPolicy, mapProviderAuth, mapRagContents } from "./panelFeeds";
+import { invoke } from "@tauri-apps/api/core";
+import { describe, expect, it, vi } from "vitest";
+import { loadHud, mapBacklog, mapContextPolicy, mapProviderAuth, mapRagContents } from "./panelFeeds";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("panel feed mappers", () => {
   it("maps the RAG index without inventing query metrics", () => {
@@ -97,5 +100,12 @@ describe("panel feed mappers", () => {
       { id: "y", title: "Done item", priority: "p3", track: "unassigned", status: "done", prNumber: null, updatedAtEpochS: null },
     ]);
     expect(() => mapBacklog({})).toThrow();
+  });
+});
+
+describe("loadHud", () => {
+  it("BL-0095: passes a negative disk headroom through instead of dropping it", async () => {
+    vi.mocked(invoke).mockResolvedValue({ providers: [], diskHeadroomGb: -2, diskVerified: true });
+    expect((await loadHud()).diskHeadroomGb).toBe(-2);
   });
 });

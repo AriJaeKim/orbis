@@ -21,7 +21,7 @@ use std::borrow::Cow;
 /// Environment variable shared with the Python MCP servers (`usage_mcp.py`, `collab_mcp.py`).
 pub const COMPACT_ENV: &str = "FW_COMPACT_MCP";
 /// Values of [`COMPACT_ENV`] that turn compact defaults on (compared trimmed and ASCII-lowercased).
-pub const COMPACT_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
+pub use fw_core::env_bool::TRUE_VALUES as COMPACT_TRUTHY;
 
 /// Line prefix of a delivery receipt footer (`collab.py` `RECEIPT_PREFIX`).
 pub const DELIVERY_RECEIPT_PREFIX: &str = "<!-- collab-delivery: ";
@@ -87,8 +87,7 @@ impl Default for CompactOptions {
 
 /// Whether a raw [`COMPACT_ENV`] value turns compact defaults on (Python `_compact_mcp_default`).
 pub fn env_flag_on(raw: Option<&str>) -> bool {
-    raw.map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| COMPACT_TRUTHY.contains(&v.as_str()))
+    raw.and_then(fw_core::env_bool::parse) == Some(true)
 }
 
 /// Fill compact defaults the caller left unset (Python `FW_COMPACT_MCP=1` parity).

@@ -13,7 +13,7 @@
     },
     "config.json": {
       "roots": [
-        {"file": "rust/crates/fw-daemon/src/runtime/config.rs", "fn": "load_skill_config"},
+        {"file": "rust/crates/fw-daemon/src/storage/skill_config.rs", "fn": "load_skill_config"},
         {"file": "rust/crates/fw-core/src/providers.rs", "fn": "inspect"}
       ]
     },

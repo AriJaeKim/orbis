@@ -125,4 +125,14 @@ describe("antiSlopTokens.css", () => {
     expect(cleanCss).not.toMatch(/(?:linear|radial|conic)-gradient\s*\(/i);
     expect(nonRootCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
+
+  it("defines control radius geometry for all 4 UI styles without overriding theme colors", () => {
+    for (const style of ["glass", "gallery", "instrument", "material"]) {
+      const pattern = new RegExp(`:root\\[data-design-theme="${style}"\\]\\s*\\{([^}]*)\\}`);
+      const match = pattern.exec(cleanCss);
+      expect(match, `Missing data-design-theme="${style}" rule`).not.toBeNull();
+      expect(match![1]).toContain("--fw-control-radius:");
+      expect(match![1]).not.toMatch(/--(?:bg|panel|accent|text|ink|surface|line)\b/);
+    }
+  });
 });

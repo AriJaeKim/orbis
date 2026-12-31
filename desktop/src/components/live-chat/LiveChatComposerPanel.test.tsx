@@ -24,6 +24,21 @@ function renderView(state: LiveChatState): string {
   );
 }
 
+it("offers Carbon with only low, medium and high, clamping stale xhigh", () => {
+  let state = createInitialLiveChatState("carbon");
+  state = liveChatReducer(state, { type: "SET_FAMILY", family: "antigravity" });
+  state = liveChatReducer(state, { type: "SET_EFFORT", effort: "xhigh" });
+  state = liveChatReducer(state, { type: "SET_MODEL", model: "gemini-4-carbon" });
+  expect(state.config.effort).toBe("high");
+  const html = renderView(state);
+  expect(html).toContain("Gemini 4 Carbon");
+  expect(html).not.toContain('value="xhigh"');
+  for (const effort of ["low", "medium", "high"] as const) {
+    expect(html).toContain(`value="${effort}"`);
+    expect(liveChatReducer(state, { type: "SET_EFFORT", effort }).config.effort).toBe(effort);
+  }
+});
+
 describe("Tools popover: Clarify and Save to Backlog", () => {
   it("defaults Clarify Off and Save to Backlog Off with the popover closed", () => {
     const state = createInitialLiveChatState("thread-tools");

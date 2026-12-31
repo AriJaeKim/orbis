@@ -1,4 +1,4 @@
-//! Explicit, read-only runtime check. Normal status polling never opens a socket.
+//! Read-only loopback checks. The live profile projection caches its T4 observation.
 use super::*;
 use crate::native_harness::*;
 use crate::provider_ingest::{
@@ -24,12 +24,104 @@ pub(super) fn health(
     let (ColabRuntimeState::Running, Some(tier)) = (status.status, status.gpu_tier) else {
         return "unknown";
     };
+    endpoint_health(tier, transport, HEALTH_TIMEOUT)
+}
+
+#[cfg(test)]
+pub(crate) fn t4_server_health() -> &'static str {
+    "unknown"
+}
+
+#[cfg(not(test))]
+pub(crate) fn t4_server_health() -> &'static str {
+    cached_runtime_health(GpuTier::T4)
+}
+
+pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
+    endpoint_health(
+        tier,
+        &crate::provider_ingest::LoopbackIngestTransport,
+        Duration::from_millis(350),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
+    "unknown"
+}
+
+#[cfg(not(test))]
+pub(crate) fn cached_runtime_health(tier: GpuTier) -> &'static str {
+    static CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<&str, Observation>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    let key = endpoint(tier);
+    let Ok(mut cache) = CACHE.lock() else {
+        return "unknown";
+    };
+    let entry = cache.entry(key).or_default();
+    let stale = entry.last.map_or("unknown", |(_, result)| result);
+    if !entry.begin() {
+        return stale;
+    }
+    drop(cache);
+    if thread::Builder::new().name("colab-health".into()).spawn(move || {
+        let result = endpoint_health(
+            tier,
+            &crate::provider_ingest::LoopbackIngestTransport,
+            Duration::from_millis(250),
+        );
+        if let Ok(mut cache) = CACHE.lock() {
+            let entry = cache.entry(key).or_default();
+            entry.last = Some((Instant::now(), result));
+            entry.in_flight = false;
+        }
+    }).is_err() && let Ok(mut cache) = CACHE.lock() {
+        cache.entry(key).or_default().in_flight = false;
+    }
+    stale
+}
+
+#[derive(Default)]
+struct Observation {
+    last: Option<(Instant, &'static str)>,
+    in_flight: bool,
+}
+
+impl Observation {
+    fn begin(&mut self) -> bool {
+        if self.in_flight || self.last.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+}
+
+#[test]
+fn one_refresh_per_stale_observation() {
+    let mut entry = Observation::default();
+    assert!(entry.begin());
+    assert!(!entry.begin());
+    entry.in_flight = false;
+    entry.last = Some((Instant::now(), "healthy"));
+    assert!(!entry.begin());
+    entry.last = Some((Instant::now() - Duration::from_secs(6), "healthy"));
+    assert!(entry.begin());
+    assert!(!entry.begin());
+    assert_eq!(entry.last.unwrap().1, "healthy");
+}
+
+fn endpoint_health(
+    tier: GpuTier,
+    transport: &dyn ProviderIngestTransport,
+    timeout: Duration,
+) -> &'static str {
     let request = TransportRequest {
         method: HttpMethod::Get,
         url: format!("{}/health", endpoint(tier)),
         headers: vec![],
         body: vec![],
-        timeout: HEALTH_TIMEOUT,
+        timeout,
         max_response_bytes: MAX_TRANSPORT_RESPONSE_BYTES,
     };
     let Ok(response) = transport.execute(&request) else {
@@ -69,6 +161,15 @@ mod tests {
                 total_ms: 1.,
             })
         }
+    }
+
+    #[test]
+    fn colab_t4_probe_distinguishes_listener_from_readiness() {
+        let check = |code| endpoint_health(GpuTier::T4, &Fake(code, b"{}"), HEALTH_TIMEOUT);
+        assert_eq!(check(401), "authorization required");
+        assert_eq!(check(403), "authorization required");
+        assert_eq!(check(200), "unverified");
+        assert_eq!(check(503), "unavailable");
     }
 
     #[test]

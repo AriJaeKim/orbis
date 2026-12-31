@@ -94,22 +94,17 @@ export function saveCachedSnapshot(
   }
 }
 
-function computeSnapshotAgeLabel(
+export function computeSnapshotAgeLabel(
   snapshot: DashboardSnapshot | null,
-  cachedAtMs: number | null,
+  receivedAtMs: number | null,
   nowMs: number,
 ): string | null {
-  if (cachedAtMs !== null && Number.isFinite(cachedAtMs) && cachedAtMs > 0 && Number.isFinite(nowMs)) {
-    const deltaS = (nowMs - cachedAtMs) / MS_PER_SECOND;
-    if (deltaS >= 0) {
-      return age(deltaS);
-    }
-    return null;
-  }
-  if (snapshot && typeof snapshot.snapshot_age_s === "number" && Number.isFinite(snapshot.snapshot_age_s) && snapshot.snapshot_age_s >= 0) {
-    return age(snapshot.snapshot_age_s);
-  }
-  return null;
+  const serverAgeS = snapshot?.snapshot_age_s;
+  if (typeof serverAgeS !== "number" || !Number.isFinite(serverAgeS) || serverAgeS < 0) return null;
+  if (receivedAtMs === null) return age(serverAgeS);
+  const elapsedMs = nowMs - receivedAtMs;
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return null;
+  return age(serverAgeS + elapsedMs / MS_PER_SECOND);
 }
 
 export function describeCatchingUpStatus(input: {
@@ -150,7 +145,7 @@ export function describeCatchingUpStatus(input: {
     };
   }
 
-  if (busy && (cachedAtMs !== null || source?.kind === "snapshot" || (connection !== null && !connection.live))) {
+  if (busy && (source?.kind === "snapshot" || (source === null && cachedAtMs !== null) || (connection !== null && !connection.live))) {
     return {
       visible: true,
       variant: "updating",

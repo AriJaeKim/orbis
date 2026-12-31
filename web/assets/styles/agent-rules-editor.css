@@ -1,0 +1,42 @@
+/* Shared agent rules editor (Fleet > RAG & Stores). */
+#fwAgentRules .fw-ar-meta { margin: 0 0 6px; font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+#fwAgentRules textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 220px;
+  resize: vertical;
+  tab-size: 2;
+}
+#fwAgentRules .fw-ar-preview {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#fwAgentRules .fw-ar-diff {
+  margin-top: 8px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  font: 11.5px/1.45 var(--font-mono, ui-monospace, monospace);
+  white-space: pre;
+}
+#fwAgentRules .fw-ar-diff-head { padding: 4px 8px; color: var(--ink-2); white-space: normal; }
+#fwAgentRules .fw-ar-diff-row { padding: 0 8px; }
+#fwAgentRules .fw-ar-diff-row.is-add { background: rgba(34, 197, 94, .14); }
+#fwAgentRules .fw-ar-diff-row.is-del { background: rgba(239, 68, 68, .14); }
+#fwAgentRules .fw-ar-table { width: 100%; table-layout: fixed; overflow-wrap: anywhere; margin-top: 10px; border-collapse: collapse; font-size: 12px; }
+#fwAgentRules .fw-ar-table th,
+#fwAgentRules .fw-ar-table td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+#fwAgentRules .fw-ar-table td.mono { overflow-wrap: anywhere; }
+#fwAgentRules .fw-ar-state.is-in_sync { color: var(--ok, #22c55e); }
+#fwAgentRules { --rules-warning: #fbbf24; }
+[data-theme="light"] #fwAgentRules { --rules-warning: #854400; }
+#fwAgentRules .fw-wave-status.is-warn,
+#fwAgentRules .tag.amber,
+#fwAgentRules .fw-ar-state.is-drift,
+#fwAgentRules .fw-ar-state.is-missing,
+#fwAgentRules .fw-ar-state.is-unreadable { color: var(--rules-warning); }

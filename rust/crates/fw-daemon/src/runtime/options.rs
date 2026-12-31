@@ -25,13 +25,37 @@ use std::{
     time::Duration,
 };
 
+const DASHBOARD_PORT: u16 = 39180;
+
 #[derive(Default)]
 pub struct RunOverrides {
     pub staging: bool,
     pub shared_state: bool,
+    pub demo: bool,
+    /// Explicit --web enables the dashboard for this run only.
+    pub web: bool,
     pub port: Option<u16>,
     pub config: Option<PathBuf>,
     pub web_index: Option<PathBuf>,
+}
+
+impl RunOverrides {
+    /// The replacement started after a restart only keeps `--staging`.
+    fn relaunch_plan(&self) -> Option<super::RelaunchPlan> {
+        let one_off = self.shared_state
+            || self.demo
+            || self.web
+            || self.port.is_some()
+            || self.config.is_some()
+            || self.web_index.is_some();
+        if one_off {
+            return None;
+        }
+        Some(super::RelaunchPlan {
+            runner: std::env::current_exe().ok()?,
+            staging: self.staging,
+        })
+    }
 }
 
 /// Everything [`super::run_with_options`] needs beyond the poll. `Default` is the plain daemon.
@@ -43,6 +67,8 @@ pub struct Options {
     pub environment: RuntimeEnvironment,
     /// Secondary staging process sharing the primary data directory.
     pub shared_state: bool,
+    /// Explicit zero-key synthetic Demo mode (`--demo`). Never writes real user stores.
+    pub demo_mode: bool,
     /// Sole state directory allowed to run Coach. Isolated callers can supply their own.
     pub coach_daemon_dir: Option<PathBuf>,
     /// Served sanitized at `/v1/providers` when the HTTP API is enabled.
@@ -60,6 +86,8 @@ pub struct Options {
     /// Opt-in `/v1/prs` PR/CI watch with its background `gh` poll
     /// (`pr_watch.enabled: true`; off by default).
     pub pr_watch_enabled: bool,
+    /// Exact source of pr_watch.enabled. Only the primary may persist changes.
+    pub pr_watch_config: Option<PathBuf>,
     /// Resume recorded web prompts after a known provider quota reset (off by default).
     pub usage_limit_recovery: bool,
     /// Initial refill setting. The primary re-reads it on each independent refill tick.
@@ -92,12 +120,18 @@ pub struct Options {
     /// when constructed via `Options::default()` for test isolation; populated with
     /// `~/.fleet-watch` by [`Options::for_daemon_dir`]).
     pub colab_fw_dir: Option<PathBuf>,
+    /// T3 projection source for a configured daemon. Default and demo instances
+    /// do not read the operator's chats or attachments.
+    pub bridge_userdata: Option<PathBuf>,
     /// Allowlisted read-only workspace roots for `/v1/workspace/*`.
     pub workspace_roots: crate::workspace_routes::WorkspaceRoots,
     /// Opt-in period of the background incremental RAG sync ticker (`None` = off). Set from
     /// `FW_RAG_AUTO_SYNC_SECS` or `daemon_rag_sync`, clamped to 60..=86400 s; needs the HTTP API.
     /// Only the starting cadence: `POST /v1/rag/sync/config` changes it live.
     pub rag_auto_sync: Option<Duration>,
+    /// How to start the replacement after a requested restart. `None` when this run has
+    /// one-off overrides that a fresh start would lose.
+    pub relaunch: Option<super::RelaunchPlan>,
 }
 impl Options {
     /// Load options from the installed skill's config.json (HTTP switch, Phone PWA switch,
@@ -111,24 +145,55 @@ impl Options {
     }
 
     pub(super) fn for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
+        let mut options = Self::load_for_run(dir, args)?;
+        options.relaunch = args.relaunch_plan();
+        if args.web && !args.demo {
+            options.web_host.enabled = true;
+            options.http.enabled = true;
+            if args.port.is_none() && options.http.port == DEFAULT_HTTP_PORT {
+                options.http.port = DASHBOARD_PORT;
+            }
+        }
+        Ok(options)
+    }
+
+    fn load_for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
         if args.shared_state && !args.staging {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "--shared-state requires --staging",
             ));
         }
+        if args.demo {
+            if args.shared_state || args.config.is_some() {
+                return Err(invalid("--demo cannot use shared state or config"));
+            }
+            let mut options = Self::default();
+            options.apply_runtime_overrides(args.staging, args.port);
+            options.enable_demo_mode();
+            options.web_host.index_html_path = args.web_index.clone();
+            return Ok(options);
+        }
         let root = resolve_skill_dir_for_state_dir(dir);
         let skill = root.as_deref().unwrap_or(Path::new("."));
         if root.is_none() && args.config.is_none() && args.web_index.is_none() && !args.shared_state
         {
-            let mut options = Self::default();
+            let mut options = Self {
+                bridge_userdata: crate::t3_integration::userdata(),
+                web_host: WebHostRuntimeConfig::from_config_with_env(
+                    &Value::Null,
+                    skill,
+                    std::env::var_os(WEB_UI_DIR_ENV).as_deref(),
+                )?,
+                ..Self::default()
+            };
             options.apply_runtime_overrides(args.staging, args.port);
             return Ok(options);
         }
         let mut config = if let Some(path) = &args.config {
             let limits = fw_core::json::Limits::default();
             let bytes = read(path, limits.max_bytes)?;
-            let value = fw_core::json::parse_strict(&bytes, limits)
+            let value = fw_core::json::parse_config(&bytes, limits)
                 .map_err(|e| invalid(format!("--config: {e}")))?;
             if !value.is_object() {
                 return Err(invalid("--config must contain a JSON object"));
@@ -161,7 +226,13 @@ impl Options {
         let http = HttpConfig::from_config(&config)?;
         let phone_pwa = PhonePwaRuntimeConfig::from_config(&config)?;
         let t3_quota = if http.enabled {
-            T3QuotaConfig::from_config(&config)?
+            T3QuotaConfig::from_config(&config).unwrap_or_else(|err| {
+                eprintln!(
+                    "fw-daemon: invalid t3_provider_instance_ids ({:?}); disabling T3 provider bridge",
+                    err.kind()
+                );
+                T3QuotaConfig::disabled()
+            })
         } else {
             T3QuotaConfig::default()
         };
@@ -186,7 +257,10 @@ impl Options {
         } else {
             HookTimerConfig::default()
         };
-        let delegate_runner = DelegateRunnerConfig::from_config(&config)?;
+        // The same directory the web hook settings write to.
+        let hooks_dir = default_runtime_fw_dir().unwrap_or_else(|| skill.to_path_buf());
+        let delegate_runner =
+            DelegateRunnerConfig::from_config(&config)?.follow_hook(&config, &hooks_dir);
         let slot_refill = match crate::toggles::ToggleStore::new(dir).load() {
             Err(_) => false,
             Ok(t) => t.engine_settings.map_or_else(
@@ -257,6 +331,7 @@ impl Options {
         let mut options = Self {
             http,
             shared_state: args.shared_state,
+            demo_mode: false,
             coach_daemon_dir: if root.is_some()
                 && args
                     .config
@@ -277,6 +352,10 @@ impl Options {
             delegate_logs_enabled: endpoint_enabled("delegate_logs"),
             verify_endpoint_enabled: endpoint_enabled("verify_endpoint"),
             pr_watch_enabled: endpoint_enabled("pr_watch"),
+            pr_watch_config: args
+                .config
+                .clone()
+                .or_else(|| root.as_ref().map(|dir| dir.join("config.json"))),
             usage_limit_recovery: endpoint_enabled("usage_limit_recovery"),
             slot_refill,
             token_economics_summary,
@@ -294,7 +373,9 @@ impl Options {
             web_host,
             colab_keepwarm,
             colab_fw_dir: default_runtime_fw_dir(),
+            bridge_userdata: crate::t3_integration::userdata(),
             workspace_roots,
+            relaunch: None,
             rag_auto_sync: if http.enabled {
                 crate::rag_indexer::auto_sync_interval(
                     &config,
@@ -337,5 +418,47 @@ impl Options {
                 self.http.port = STAGING_DEFAULT_HTTP_PORT;
             }
         }
+    }
+
+    /// Enable explicit zero-key synthetic Demo mode. Disables external workers and
+    /// enables the loopback HTTP API so OSS users can preview without API keys.
+    pub fn enable_demo_mode(&mut self) {
+        *self = Self {
+            demo_mode: true,
+            http: HttpConfig {
+                enabled: true,
+                port: self.http.port,
+            },
+            environment: self.environment,
+            providers: crate::demo::synthetic_providers(),
+            ..Self::default()
+        };
+    }
+}
+
+impl crate::runtime_capabilities::CapabilityOptions for Options {
+    fn http_enabled(&self) -> bool {
+        self.http.enabled
+    }
+    fn harness_enabled(&self) -> bool {
+        self.harness.enabled
+    }
+    fn harness_targets_is_empty(&self) -> bool {
+        self.harness.targets.is_empty()
+    }
+    fn delegate_runner_enabled(&self) -> bool {
+        self.delegate_runner.enabled
+    }
+    fn pr_watch_enabled(&self) -> bool {
+        self.pr_watch_enabled
+    }
+    fn shared_state(&self) -> bool {
+        self.shared_state
+    }
+    fn hook_timers_enabled(&self) -> bool {
+        self.hook_timers.enabled
+    }
+    fn schedules_enabled(&self) -> bool {
+        self.schedules.enabled
     }
 }

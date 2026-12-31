@@ -1,13 +1,12 @@
 ﻿// @vitest-environment jsdom
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 const key = "fw.projects.v1";
 let source: string;
 const open = vi.fn();
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  source = fs.readFileSync("../web/index.html", "utf8")
+  source = dashboardHtml
     .split('<script id="fwProjectsOverhaulScript">')[1].split("</script>")[0];
 });
 

@@ -85,9 +85,8 @@ export function summarizeDurations(
 
 /** "<1m", "5m", "1h 05m". Never negative, never NaN. */
 export function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return "<1m";
+  if (!Number.isFinite(ms) || ms < MINUTE_MS) return "<1m";
   const mins = Math.ceil(ms / MINUTE_MS);
-  if (mins < 1) return "<1m";
   if (mins < 60) return `${mins}m`;
   const h = Math.floor(mins / 60);
   const m = mins % 60;

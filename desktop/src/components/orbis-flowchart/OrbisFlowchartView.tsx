@@ -10,6 +10,7 @@ import type {
   OrbisFlowSnapshot,
 } from "./orbisFlowchartState";
 import "./orbisFlowchart.css";
+import { startVisibleInterval } from "../../useIdlePreload";
 
 export interface OrbisFlowchartViewProps {
   /** Feed snapshots from the active source. Pass null on a fetch failure. */
@@ -238,9 +239,9 @@ function OrbisFlowchartSession({ snapshot, isDemo, dependencyNodes = NO_DEPENDEN
   useEffect(() => {
     if (incoming || !last) return;
     const started = Date.now();
-    const timer = window.setInterval(() => setStaleSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    const stop = startVisibleInterval(() => setStaleSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => {
-      window.clearInterval(timer);
+      stop();
       setStaleSeconds(0);
     };
   }, [incoming, last]);

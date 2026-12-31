@@ -8,6 +8,7 @@ fn status_returns_live_fields() {
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Running,
         gpu_tier: Some(GpuTier::A100),
         model: Some("deepseek-r1".into()),
@@ -17,6 +18,8 @@ fn status_returns_live_fields() {
         daily_cu_cap: Some(40.0),
         idle_timeout_s: Some(3600),
         always_active: true,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     });
     let ctrl: Arc<dyn ColabController> = mock;
@@ -87,6 +90,7 @@ fn status_sanitizes_non_finite_and_negative_cu_to_null_not_zero() {
         providers: &p,
     };
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Unknown,
         gpu_tier: None,
         model: None,
@@ -96,6 +100,8 @@ fn status_sanitizes_non_finite_and_negative_cu_to_null_not_zero() {
         daily_cu_cap: Some(0.0),
         idle_timeout_s: None,
         always_active: false,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     });
     let ctrl: Arc<dyn ColabController> = mock;
@@ -213,10 +219,11 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
     let auth = format!("Bearer {TEST_TOKEN}");
 
     // 1. Controller unavailable.
-    let resp_unavail = route_with_colab(
+    let dir = crate::storage::tests::TempDir::new("no-colab-controller");
+    let resp_unavail = crate::http::route_with_toggles(
         &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
         &snap,
-        None,
+        Some(&crate::toggles::ToggleStore::new(dir.path())),
         Some(&tok),
         Utc::now(),
     );
@@ -228,6 +235,7 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
 
     // 2. Settled CU at cap (50.0 >= 50.0).
     let at_cap = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Stopped,
         gpu_tier: Some(GpuTier::T4),
         model: None,
@@ -237,6 +245,8 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
         daily_cu_cap: Some(25.0),
         idle_timeout_s: None,
         always_active: false,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     });
     let ctrl_cap: Arc<dyn ColabController> = at_cap.clone();
@@ -256,6 +266,7 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
 
     // 3. Settled CU unknown (None) -> must NOT coerce to 0, must fail closed.
     let unknown_cu = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Stopped,
         gpu_tier: Some(GpuTier::T4),
         model: None,
@@ -265,6 +276,8 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
         daily_cu_cap: Some(25.0),
         idle_timeout_s: None,
         always_active: false,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     });
     let ctrl_unk: Arc<dyn ColabController> = unknown_cu.clone();
@@ -305,6 +318,7 @@ fn stop_triggers_shutdown_and_fails_closed_when_unavailable_or_body_present() {
     );
 
     let mock = MockColabController::new(ColabStatus {
+        fleet: None,
         status: ColabRuntimeState::Running,
         gpu_tier: Some(GpuTier::A100),
         model: Some("qwen3".into()),
@@ -314,6 +328,8 @@ fn stop_triggers_shutdown_and_fails_closed_when_unavailable_or_body_present() {
         daily_cu_cap: Some(25.0),
         idle_timeout_s: Some(900),
         always_active: false,
+        lock_held: false,
+        per_runtime_cu_cap: None,
         last_error: None,
     });
     let ctrl: Arc<dyn ColabController> = mock.clone();

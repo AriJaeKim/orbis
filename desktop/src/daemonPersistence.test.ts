@@ -26,8 +26,10 @@ import {
   saveDaemonProject,
   saveDaemonProvider,
 } from "./daemonPersistence";
+import { V1_ROUTES } from "./generated/v1-client";
 import { saveErrorText } from "./format";
 import { browserSetPacingMode, parsePacingModes, withPersistedModes } from "./pacingPersistence";
+import { changePacing } from "./providersPacing";
 import { DEMO_PROVIDERS_PACING } from "./demo";
 
 const project: CreatedProjectPayload = { id: "proj-1", name: "Launch", goal: "Ship it", priority: "p1", orchestrator: "auto" };
@@ -73,8 +75,12 @@ describe("daemon payload mapping", () => {
   });
 
   it("keeps only valid persisted pacing modes and overlays them on the registry rows", () => {
-    expect(parsePacingModes({ a: "hold", b: "turbo", c: "catch_up" })).toEqual({ a: "hold", c: "catch_up" });
+    expect(parsePacingModes({ a: "hold", b: "turbo", c: "catch_up", d: "auto", e: "slow" })).toEqual({ a: "hold", c: "catch_up", d: "auto", e: "slow" });
     expect(parsePacingModes(null)).toEqual({});
+    const single = { ...DEMO_PROVIDERS_PACING, pacing: [
+      { ...DEMO_PROVIDERS_PACING.pacing[0], provider_id: "anthropic" },
+    ] };
+    expect(withPersistedModes(single, { anthropic: "auto", claude: "hold" }).pacing[0].mode).toBe("hold");
     const view = withPersistedModes(DEMO_PROVIDERS_PACING, { "local-lm": "burn" });
     expect(view.overrides_persisted).toBe(true);
     expect(view.pacing.find((r) => r.provider_id === "local-lm")).toMatchObject({ mode: "burn", session_override: true });
@@ -127,7 +133,7 @@ describe("Desktop saves through the Tauri host (native daemon commands)", () => 
   });
 
   it("writes pacing through the native command and reads the daemon-persisted view back", async () => {
-    const view = { registry: DEMO_PROVIDERS_PACING.registry, pacing: DEMO_PROVIDERS_PACING.pacing, overrides_persisted: true };
+    const view = withPersistedModes(DEMO_PROVIDERS_PACING, { anthropic: "hold" });
     tauriMocks.invoke.mockResolvedValueOnce(view);
     const result = await api.setPacingMode("anthropic", "hold");
     expect(tauriMocks.invoke).toHaveBeenCalledWith("set_provider_pacing_mode", { providerId: "anthropic", mode: "hold" });
@@ -235,6 +241,38 @@ describe("Desktop saves through a daemon-hosted page", () => {
     expect(view.overrides_persisted).toBe(true);
     expect(view.pacing[0]).toMatchObject({ provider_id: "anthropic", configured_mode: "normal", mode: "hold", session_override: true });
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/status");
+  });
+
+  it("confirms an effective alias hold and never infers a saved mode from a registry default", async () => {
+    await activate();
+    const provider = DEMO_PROVIDERS_PACING.registry.providers.anthropic;
+    const registry = { schema_version: 1, providers: { anthropic: provider } };
+    const writeThenRead = (mode: string, modes: Record<string, string>) => {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ provider_pacing_modes: { anthropic: mode } }))
+        .mockResolvedValueOnce(jsonResponse(registry))
+        .mockResolvedValueOnce(jsonResponse({ schema_version: 1, status: { provider_pacing_modes: modes } }));
+    };
+    writeThenRead("hold", { claude: "hold" });
+    const view = await api.setPacingMode("anthropic", "hold");
+    expect(view.pacing[0]).toMatchObject({ provider_id: "anthropic", mode: "hold" });
+    writeThenRead("normal", { anthropic: "normal", claude: "hold" });
+    await expect(api.setPacingMode("anthropic", "normal")).rejects.toMatchObject({ code: "pacing_unconfirmed" });
+    writeThenRead("normal", {});
+    await expect(api.setPacingMode("anthropic", "normal")).rejects.toMatchObject({ code: "pacing_unconfirmed" });
+  });
+
+  it("only treats browser endpoint_unavailable as a definite refusal on HTTP 503", async () => {
+    await activate();
+    const body = { error: { code: "endpoint_unavailable" } };
+    fetchMock.mockResolvedValueOnce(jsonResponse(body, 503)).mockResolvedValueOnce(jsonResponse(body, 500));
+    const refused = await changePacing(null, "anthropic", "hold", false);
+    expect(fetchMock).toHaveBeenCalledWith(V1_ROUTES.postProvidersPacingMode, expect.objectContaining({ method: "POST" }));
+    expect(refused.actionError).toBe("Pacing not changed. The Fleet Watch daemon reported HTTP 503. (endpoint_unavailable)");
+    const uncertain = await changePacing(null, "anthropic", "hold", false);
+    expect(uncertain.actionError).toBe("The pacing change is unconfirmed. Refresh to check the active mode.");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
   });
 
   it("does not pretend a pacing change stuck when the daemon refuses it", async () => {

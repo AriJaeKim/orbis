@@ -5,7 +5,7 @@ use crate::guards::{
     advisory, envelope, in_workspace, normalized_tail, tool_path, windows_prefix, Checked, ALLOW,
 };
 use crate::token_guard::History;
-use fw_core::turn_meter::prompt_cache::{CacheIssue, PromptUsage, LARGE_PROMPT_TOKENS};
+use fw_core::turn_meter::prompt_cache::{CacheIssue, LARGE_PROMPT_TOKENS};
 use serde_json::Value;
 
 pub const MODULE_NAME: &str = "prompt_cache_guard";
@@ -27,39 +27,6 @@ const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cac
 const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
 const MISSES_HINT: &str = "Two consecutive large prompts had zero cache reads. Check for changing instructions or a changing prompt prefix.";
 const INVALIDATION_HINT: &str = "Cache reads dropped from a large prefix to zero. Check for an expired or invalidated prompt prefix.";
-
-fn usage(message: &Value) -> Option<PromptUsage> {
-    let counts = &message["usage"];
-    let cached_tokens = counts["cache_read_input_tokens"].as_u64()?;
-    let input_tokens = counts["input_tokens"]
-        .as_u64()?
-        .checked_add(counts["cache_creation_input_tokens"].as_u64()?)?
-        .checked_add(cached_tokens)?;
-    Some(PromptUsage {
-        input_tokens,
-        cached_tokens,
-    })
-}
-
-fn observed_issue(event: &Value) -> Option<CacheIssue> {
-    let history = History::load(event)?;
-    let mut replies = history.rows().filter(|row| row["type"] == "assistant");
-    let last = replies.next()?;
-    let latest = &last["message"];
-    let id = latest["id"].as_str().filter(|id| !id.is_empty())?;
-    let model = latest["model"].as_str().filter(|s| !s.is_empty())?;
-    for row in replies {
-        let previous = &row["message"];
-        if previous["model"] != model {
-            return None;
-        }
-        // A single streamed response can produce several transcript rows.
-        if previous["id"].as_str().filter(|s| !s.is_empty())? != id {
-            return usage(latest)?.issue_after(usage(previous)?);
-        }
-    }
-    None
-}
 
 fn strip_drive_prefix(path: &str) -> &str {
     match path.as_bytes() {
@@ -142,46 +109,6 @@ fn prefix_edit(event: &Value) -> Checked<bool> {
     cwd.map_or(Ok(true), |dir| in_workspace(raw_path, dir))
 }
 
-// An input error can leave only a prefix of the envelope. Inspect complete
-// top-level fields only, never a nested payload or a substring in the prompt.
-pub(crate) fn is_prompt_submit(data: &[u8]) -> bool {
-    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-
-    struct EventName<'a>(&'a mut bool);
-    impl<'de> Visitor<'de> for EventName<'_> {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a hook event")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-            let mut seen_name = false;
-            while let Some(key) = map.next_key::<String>()? {
-                match key.as_str() {
-                    "hook_event_name" if !seen_name => {
-                        seen_name = true;
-                        *self.0 = map.next_value::<String>()? == "UserPromptSubmit";
-                    }
-                    "hook_event_name" | "tool_name" | "tool_input" => {
-                        *self.0 = false;
-                        return Ok(());
-                    }
-                    _ => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut submit = false;
-    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
-    // The rest of the object may be incomplete after an I/O error.
-    let _ = serde_json::Deserializer::from_slice(data).deserialize_map(EventName(&mut submit));
-    submit
-}
-
 pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
     let name = event["hook_event_name"].as_str().unwrap_or_default();
     let tokens = event["active_context_tokens"]
@@ -196,10 +123,12 @@ pub(crate) fn evaluate(event: &Value, strict: bool) -> Checked<String> {
         return Ok(envelope(MODULE_NAME, "deny", "prefix_edit", EDIT_HINT));
     }
     let hint = if name == "UserPromptSubmit" {
-        observed_issue(event).map(|issue| match issue {
-            CacheIssue::RepeatedMiss => MISSES_HINT,
-            CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
-        })
+        History::load(event)
+            .and_then(|history| history.cache_issue())
+            .map(|issue| match issue {
+                CacheIssue::RepeatedMiss => MISSES_HINT,
+                CacheIssue::PossibleInvalidation => INVALIDATION_HINT,
+            })
     } else {
         edit.then_some(EDIT_HINT)
     };
@@ -388,11 +317,10 @@ mod tests {
             r#"{"hook_event_name":"UserPromptSubmit","tool_input":"#,
             r#"{"tool_name":"Edit","hook_event_name":"UserPromptSubmit"}"#,
         ] {
-            assert!(!is_prompt_submit(data.as_bytes()), "{data}");
+            assert!(!crate::event::prefix(data.as_bytes()).1, "{data}");
         }
-        assert!(is_prompt_submit(
-            br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#
-        ));
+        let partial = br#"{"hook_event_name":"UserPromptSubmit","nested":{"tool_input":{}},"prompt":""#;
+        assert!(crate::event::prefix(partial).1);
     }
 
     #[test]

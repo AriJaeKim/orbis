@@ -17,7 +17,9 @@ import {
 } from "./components/license/licenseModel";
 import type { OrbisDependencyNode, OrbisFlowSnapshot } from "./components/orbis-flowchart/orbisFlowchartState";
 import type { TokenEconomicsCardProps } from "./components/token-economics/TokenEconomicsCard";
-import { browserPersistedModes, browserSetPacingMode, withPersistedModes } from "./pacingPersistence";
+import {
+  browserPersistedModes, browserSetPacingMode, nativePersistedMode, PACING_UNCONFIRMED, withPersistedModes,
+} from "./pacingPersistence";
 import { sanitizeView } from "./registry";
 import type {
   DashboardSnapshot, DiagnosticsExport, LicenseStatus, PacingMode, ProviderConfig, ProvidersPacingView, ShellError,
@@ -63,26 +65,36 @@ async function providersCall(): Promise<ProviderConfig> {
   throw OFFLINE;
 }
 
-async function providersPacingCall(): Promise<ProvidersPacingView> {
+async function providersPacingCall(requiredProvider?: string): Promise<ProvidersPacingView> {
   if (isLiveTauri()) {
     return sanitizeView(await invoke<unknown>("get_providers_pacing"));
   }
   if (isBrowserDaemonActive()) {
     // The page is served by the daemon: lay the daemon's persisted modes (config.json + toggles) over the registry.
     const view = sanitizeView(await browserGetProvidersPacing());
-    return sanitizeView(withPersistedModes(view, await browserPersistedModes()));
+    return sanitizeView(withPersistedModes(view, await browserPersistedModes(requiredProvider)));
   }
   throw OFFLINE;
 }
 
 /** Persist one mode through the daemon (Tauri command or the daemon's own route), then re-read the shared state. */
 async function setPacingModeCall(providerId: string, mode: PacingMode): Promise<ProvidersPacingView> {
-  if (isLiveTauri()) return sanitizeView(await invoke<unknown>("set_provider_pacing_mode", { providerId, mode }));
-  if (isBrowserDaemonActive()) {
-    await browserSetPacingMode(providerId, mode);
-    return providersPacingCall();
+  const native = isLiveTauri();
+  if (!native && !isBrowserDaemonActive()) throw OFFLINE;
+  const reply = native
+    ? await invoke<unknown>("set_provider_pacing_mode", { providerId, mode })
+    : await browserSetPacingMode(providerId, mode);
+  if (native && nativePersistedMode(reply, providerId) !== mode) throw PACING_UNCONFIRMED;
+  let view: ProvidersPacingView;
+  try {
+    view = native ? sanitizeView(reply) : await providersPacingCall(providerId);
+  } catch {
+    // A refusal of the follow-up GET says nothing about the preceding POST.
+    throw PACING_UNCONFIRMED;
   }
-  throw OFFLINE;
+  const row = view.pacing.find(item => item.provider_id === providerId);
+  if (!view.overrides_persisted || view.effective_verified === false || row?.mode !== mode) throw PACING_UNCONFIRMED;
+  return view;
 }
 
 export const api = {

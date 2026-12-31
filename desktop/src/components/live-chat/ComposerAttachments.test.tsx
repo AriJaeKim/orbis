@@ -1,24 +1,19 @@
 // @vitest-environment jsdom
+import { asset, html as dashboard } from "../../webDashboardFixture";
 import { useReducer } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createInitialLiveChatState, liveChatReducer, LiveChatComposerView } from "./index";
+import { V1_ROUTES } from "../../generated/v1-client";
 
 afterEach(() => {
   cleanup();
   document.body.replaceChildren();
 });
 
-let page: Document;
-let html: string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
-  page = new DOMParser().parseFromString(html, "text/html");
-});
+const page = new DOMParser().parseFromString(dashboard, "text/html");
 
-function between(start: string, end: string) {
+function between(start: string, end: string, html = dashboard) {
   const from = html.indexOf(start);
   const to = html.indexOf(end, from);
   if (from < 0 || to < 0) throw new Error("Missing web script section " + start);
@@ -33,7 +28,7 @@ function setup() {
     doc.body.append(page.querySelector(selector)!.cloneNode(true));
   }
   const byId = (id: string) => doc.getElementById(id)!;
-  const win = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 780, location: { reload: vi.fn() } });
+  const win = Object.assign(new EventTarget(), { innerWidth: 390, innerHeight: 780, location: { reload: vi.fn() }, V1_ROUTES });
   const urls = { createObjectURL: vi.fn((file: File) => "blob:" + file.name), revokeObjectURL: vi.fn() };
   const fetch = vi.fn(async (url: string, _options: RequestInit) => ({
     ok: true,
@@ -48,8 +43,8 @@ function setup() {
     between("function formatAttachSize(", "const promptConsoleState ="),
     between("async function ingestAttachedFiles(", "// Composer Ask Clarifying"),
     between("async function submitComposer(", "const onboardingDraft ="),
-    between("const ovComp = ", "// Also mount matching toggle"),
-    page.getElementById("fwSafeAttachMenuScript")!.textContent,
+    between("const ovComp = ", "// Also mount matching toggle", asset("project_overview")),
+    asset("safe_attach_menu"),
     between("(function installPullToRefresh()", "  })();") + "})();",
     "return { attach: ingestAttachedFiles, send: submitComposer };",
   ].join("\n");

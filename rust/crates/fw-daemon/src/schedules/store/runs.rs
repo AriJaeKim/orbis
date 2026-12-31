@@ -1,7 +1,33 @@
 //! Manual runs, outcome binding and atomic collection of due schedules.
 
 use super::*;
-use crate::schedules::occurrence::classify_unbound_occurrence;
+use crate::schedules::occurrence::{classify_unbound_occurrence, fleet_once_id};
+use std::{collections::BTreeSet, io, path::PathBuf};
+
+/// Removes a freshly created `.started` claim marker if `persist_locked` fails
+/// before `schedules.json` records the pending occurrence.
+struct ClaimGuard {
+    lock: Option<crate::storage::FileLock>,
+    remove_on_drop: Option<PathBuf>,
+}
+
+impl ClaimGuard {
+    fn into_lock(mut self) -> Option<crate::storage::FileLock> {
+        self.remove_on_drop = None;
+        self.lock.take()
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        // Release the OS handle before unlinking so Windows allows removal.
+        self.lock.take();
+        if let Some(path) = self.remove_on_drop.take() {
+            let _ = crate::storage::remove_if_present(&path);
+            let _ = crate::storage::remove_if_present(&path.with_extension("claim"));
+        }
+    }
+}
 
 impl ScheduleStore {
     /// Record one manual run right now, outside the regular cadence: bump
@@ -13,7 +39,78 @@ impl ScheduleStore {
         id: &str,
         now_ms: i64,
     ) -> Result<(ScheduleRecord, DueScheduleRun), ScheduleError> {
-        self.mutate_and_persist(|staged| {
+        let (record, run, _) = self.run_now_with_claim(id, now_ms, false)?;
+        Ok((record, run))
+    }
+
+    /// Reclaim or clear an unlocked orphan `.started` marker for `next_run_count`
+    /// under the store writer lock before `schedules.json` persists the run.
+    fn prepare_occurrence_claim(
+        &self,
+        schedule_id: &str,
+        occurrence_id: &str,
+        has_persisted_run: bool,
+        preclaim: Option<&DueScheduleRun>,
+    ) -> Result<ClaimGuard, ScheduleError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(ClaimGuard {
+                lock: None,
+                remove_on_drop: None,
+            });
+        };
+        let marker = schedule_output::output_path(path, schedule_id, occurrence_id)?
+            .with_extension("started");
+        let Some(run) = preclaim else {
+            crate::storage::verify_parent_no_reparse(&marker)?;
+            if !crate::storage::regular_exists_no_follow(&marker)? {
+                return Ok(ClaimGuard {
+                    lock: None,
+                    remove_on_drop: None,
+                });
+            }
+            if has_persisted_run {
+                return Err(ScheduleError::Io(
+                    "schedule occurrence claim marker already exists".into(),
+                ));
+            }
+            let lock = crate::storage::lock(&marker)?
+                .ok_or_else(|| ScheduleError::Io("schedule occurrence already claimed".into()))?;
+            drop(lock);
+            crate::storage::remove_if_present(&marker)?;
+            let _ = crate::storage::remove_if_present(&marker.with_extension("claim"));
+            return Ok(ClaimGuard {
+                lock: None,
+                remove_on_drop: None,
+            });
+        };
+        crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
+        let existed = crate::storage::regular_exists_no_follow(&marker)?;
+        if existed && has_persisted_run {
+            return Err(ScheduleError::Io(
+                "schedule occurrence claim marker already exists".into(),
+            ));
+        }
+        let lock = crate::storage::lock(&marker)?
+            .ok_or_else(|| ScheduleError::Io("schedule occurrence already claimed".into()))?;
+        let guard = ClaimGuard {
+            lock: Some(lock),
+            remove_on_drop: Some(marker.clone()),
+        };
+        Self::write_claim_metadata(&marker, run)?;
+        Ok(guard)
+    }
+
+    /// Record a manual run and, when `preclaim` is set on a file-backed store,
+    /// atomically acquire the occurrence's `.started` file lock under the store
+    /// writer lock before `schedules.json` is persisted.
+    pub(in crate::schedules) fn run_now_with_claim(
+        &self,
+        id: &str,
+        now_ms: i64,
+        preclaim: bool,
+    ) -> Result<(ScheduleRecord, DueScheduleRun, Option<crate::storage::FileLock>), ScheduleError>
+    {
+        let (record, run, guard) = self.mutate_and_persist(|staged| {
             let record = staged
                 .get_mut(id)
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
@@ -22,17 +119,23 @@ impl ScheduleStore {
                     "a completed schedule cannot be run".into(),
                 ));
             }
+            let next_run_count = record.run_count.saturating_add(1);
+            let has_persisted_run = record
+                .run_history
+                .iter()
+                .any(|entry| entry.run_number == next_run_count);
             if !record.reserve_run_slot() {
                 return Err(ScheduleError::Backlogged);
             }
-            record.run_count = record.run_count.saturating_add(1);
+            record.run_count = next_run_count;
             record.last_run_at_ms = Some(now_ms);
             if record
                 .max_iterations
-                .is_some_and(|max| record.run_count >= max)
+                .is_some_and(|max| record.counted_runs() >= max)
             {
                 record.status = ScheduleStatus::Completed;
                 record.next_run_at_ms = None;
+                record.retry = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
             record.run_history.push(ScheduleRunRecord {
@@ -43,6 +146,8 @@ impl ScheduleStore {
                 finished_at_ms: None,
                 status: OccurrenceStatus::Pending,
                 summary: None,
+                manual: true,
+                tool_calls_attempted: None,
             });
             let run = DueScheduleRun {
                 core_id: record.core_id.clone(),
@@ -52,7 +157,10 @@ impl ScheduleStore {
                 prompt: schedule_prompt(record),
                 legacy_target: record.legacy_target,
                 execution_mode: record.execution_mode,
-                routing: ScheduleRouting::of(record),
+                routing: ScheduleRouting {
+                    fence_epoch: self.fleet_epoch().unwrap_or_default(),
+                    ..ScheduleRouting::of(record)
+                },
                 use_schedule_provider: record.use_schedule_provider,
                 target_thread_id: record.target_thread_id.clone(),
                 provider: record.provider.clone(),
@@ -63,7 +171,211 @@ impl ScheduleStore {
                 run_number: record.run_count,
                 occurrence_id,
             };
-            Ok((true, (record.clone(), run)))
+            let guard = self.prepare_occurrence_claim(
+                &record.id,
+                &run.occurrence_id,
+                has_persisted_run,
+                preclaim.then_some(&run),
+            )?;
+            Ok((true, (record.clone(), run, guard)))
+        })?;
+        Ok((record, run, guard.into_lock()))
+    }
+
+    pub(in crate::schedules) fn is_occurrence_pending(
+        &self,
+        schedule_id: &str,
+        occurrence_id: &str,
+    ) -> Result<bool, ScheduleError> {
+        let map = self.snapshot(true)?;
+        Ok(map.records.get(schedule_id).is_some_and(|record| {
+            record.run_history.iter().any(|entry| {
+                entry.occurrence_id == occurrence_id && entry.status == OccurrenceStatus::Pending
+            })
+        }))
+    }
+
+    fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let marker = schedule_output::output_path(path, id, occurrence)?.with_extension("started");
+        crate::storage::is_locked(&marker)
+    }
+
+    /// Settle abandoned occurrences without redispatching their prompts. A
+    /// marker alone survives crashes. Its nonblocking lock proves live ownership.
+    /// On success, expired retains only IDs that were settled or already absent.
+    pub(in crate::schedules) fn reconcile_pending(
+        &self,
+        now_ms: i64,
+        owned: &BTreeSet<&String>,
+        self_held: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
+        self.settle_pending(
+            now_ms,
+            |id| !owned.contains(id),
+            self_held,
+            expired,
+            "interrupted by scheduler restart or panic; outcome unknown, replay suppressed",
+            report,
+        )
+    }
+
+    /// Settle only the explicitly targeted occurrences owned by this daemon
+    /// (e.g. `EditOnly` manual runs), never touching another daemon's pending entries.
+    pub(in crate::schedules) fn reconcile_scoped_pending(
+        &self,
+        now_ms: i64,
+        targets: &BTreeSet<String>,
+        self_held: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
+        fallback_reason: &str,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
+        if targets.is_empty() {
+            return Ok((0, false, Vec::new()));
+        }
+        self.settle_pending(
+            now_ms, |id| targets.contains(id), self_held, expired, fallback_reason, report,
+        )
+    }
+
+    fn settle_pending(
+        &self,
+        now_ms: i64,
+        selected: impl Fn(&String) -> bool,
+        self_held: &BTreeSet<String>,
+        expired: &mut BTreeSet<String>,
+        fallback_reason: &str,
+        report: &mut ScheduleTickReport,
+    ) -> Result<(usize, bool, Vec<RecoveredOrphan>), ScheduleError> {
+        self.mutate_snapshot(|snapshot| {
+            let mut failed = 0;
+            let mut active = false;
+            let mut recovered = Vec::new();
+            for record in snapshot.records.values_mut() {
+                for index in 0..record.run_history.len() {
+                    let entry = &record.run_history[index];
+                    if entry.status != OccurrenceStatus::Pending
+                        || !selected(&entry.occurrence_id)
+                    {
+                        continue;
+                    }
+                    if !self_held.contains(&entry.occurrence_id) {
+                        match self.has_active_claim(&record.id, &entry.occurrence_id) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                active = true;
+                                expired.remove(&entry.occurrence_id);
+                                continue;
+                            }
+                            Err(err) => {
+                                report
+                                    .store_error
+                                    .get_or_insert_with(|| format_error_outcome(&err.into()));
+                                active = true;
+                                expired.remove(&entry.occurrence_id);
+                                continue;
+                            }
+                        }
+                    }
+                    let is_expired = expired.contains(&entry.occurrence_id);
+                    // Leave an unreadable claim pending without blocking other runs.
+                    if !is_expired {
+                        match self.orphan_record_for(record, &entry.occurrence_id) {
+                            Ok(orphan) => {
+                                // Commit the retry with Failed, even if the worker dies before
+                                // it can reach ThreadStore or the schedule is later retired.
+                                if self.path.is_some() {
+                                    snapshot.orphan_retries.insert(
+                                        orphan.delegate_root.clone(),
+                                        orphan.thread_ids.clone(),
+                                    );
+                                }
+                                recovered.push(orphan);
+                            }
+                            Err(err) => {
+                                report.store_error.get_or_insert_with(|| format_error_outcome(&err));
+                                active = true;
+                                continue;
+                            }
+                        }
+                    }
+                    let entry = &mut record.run_history[index];
+                    let reason = if is_expired {
+                        if record.execution_mode == ExecutionMode::Console
+                            && record.core_id.is_none() && record.route != RunRoute::Backlog
+                        {
+                            "error: timed out waiting for console admission"
+                        } else {
+                            "error: timed out waiting for schedule admission"
+                        }
+                    } else {
+                        fallback_reason
+                    };
+                    entry.status = OccurrenceStatus::Failed;
+                    entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
+                    entry.summary = Some(reason.into());
+                    let is_manual = entry.manual;
+                    let run_number = entry.run_number;
+                    let summary = entry.summary.clone();
+                    record.drop_retry_after(is_manual, run_number);
+                    if run_number == record.run_count {
+                        record.last_outcome = summary;
+                    }
+                    failed += 1;
+                }
+            }
+            Ok((failed > 0, (failed, active, recovered)))
+        })
+    }
+
+    // Serialize the claim with trim/delete, including across daemon processes.
+    // Fail closed after a crash between submission and outcome persistence.
+    pub(in crate::schedules) fn claim(
+        &self,
+        run: &DueScheduleRun,
+        now_ms: i64,
+    ) -> Result<Option<crate::storage::FileLock>, ScheduleError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(None);
+        };
+        let marker = schedule_output::output_path(path, &run.schedule_id, &run.occurrence_id)?
+            .with_extension("started");
+        self.mutate_and_persist(|records| {
+            let Some(record) = records.get_mut(&run.schedule_id) else {
+                return Ok((false, None));
+            };
+            let Some(entry) = record.run_history.iter_mut().find(|entry| {
+                entry.occurrence_id == run.occurrence_id
+                    && entry.status == OccurrenceStatus::Pending
+            }) else {
+                return Ok((false, None));
+            };
+            crate::storage::ensure_dir_no_reparse(marker.parent().unwrap())?;
+            let submitted = crate::storage::regular_exists_no_follow(&marker)?;
+            let Some(lock) = crate::storage::lock(&marker)? else {
+                return Ok((false, None));
+            };
+            if submitted {
+                let reason =
+                    "interrupted after claim; outcome unknown, replay suppressed".to_owned();
+                entry.status = OccurrenceStatus::Failed;
+                entry.finished_at_ms = Some(now_ms);
+                entry.summary = Some(reason.clone());
+                let is_manual = entry.manual;
+                let run_number = entry.run_number;
+                record.drop_retry_after(is_manual, run_number);
+                if record.run_count == run_number {
+                    record.last_outcome = Some(reason);
+                }
+                return Ok((true, None));
+            }
+            Self::write_claim_metadata(&marker, run)?;
+            Ok((false, Some(lock)))
         })
     }
 
@@ -122,6 +434,13 @@ impl ScheduleStore {
             run.summary = summary;
             let run = run.clone();
             stall::terminal(record, run.run_number, run.status, run.summary.as_deref().unwrap_or_default());
+            retry_ladder::terminal(record, retry_ladder::Finished {
+                run_number: run.run_number,
+                status: run.status,
+                finished_at_ms: outcome.finished_at_ms,
+                tool_calls_attempted: None,
+                no_change: false,
+            });
             Ok((
                 true,
                 OccurrenceOutcomeDisposition::Recorded { run },
@@ -144,7 +463,7 @@ impl ScheduleStore {
             return 0;
         }
         self.items.lock().map_or(0, |map| {
-            map.values()
+            map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
                 .filter(|record| record.next_run_at_ms.is_some_and(|due| due <= now_ms))
                 .count()
@@ -176,7 +495,7 @@ impl ScheduleStore {
             let map = self.snapshot(true)?;
             #[cfg(test)]
             self.scan_count.fetch_add(1, Ordering::SeqCst);
-            map.values()
+            map.records.values()
                 .filter(|record| record.status == ScheduleStatus::Active)
                 .filter_map(|record| record.next_run_at_ms)
                 .min()
@@ -210,18 +529,32 @@ impl ScheduleStore {
                     scheduled_for_ms,
                     now_ms,
                     quota_windows.schedule_reset_ms(record),
-                    record.category != ScheduleCategory::ModelCalibration
-                        && is_orchestrator(&record.name, record.target_thread_id.as_deref()),
+                    record.execution_role(),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
+                    // The booked rung no longer names the next fire.
+                    record.retry = None;
                     changed = true;
                     continue;
                 }
 
                 let next_run_count = record.run_count.saturating_add(1);
-                let (next_status, next_run_at_ms) = if record
+                let has_persisted_run = record
+                    .run_history
+                    .iter()
+                    .any(|entry| entry.run_number == next_run_count);
+                let epoch = self.fleet_epoch();
+                let occurrence_id = if epoch.is_some() {
+                    fleet_once_id(&record.id, scheduled_for_ms)
+                } else {
+                    occurrence_id_for(&record.id, next_run_count, scheduled_for_ms)
+                };
+                // A duplicate consumes no iteration, even at the iteration limit.
+                let duplicate = epoch.is_some()
+                    && record.run_history.iter().any(|run| run.occurrence_id == occurrence_id);
+                let (next_status, next_run_at_ms) = if !duplicate && record
                     .max_iterations
-                    .is_some_and(|max| next_run_count >= max)
+                    .is_some_and(|max| next_run_count.saturating_sub(record.free_runs) >= max)
                 {
                     (ScheduleStatus::Completed, None)
                 } else {
@@ -230,6 +563,7 @@ impl ScheduleStore {
                         Err(err) => {
                             record.status = ScheduleStatus::Paused;
                             record.next_run_at_ms = None;
+                            record.retry = None;
                             record.last_outcome = Some(format_error_outcome(&err));
                             changed = true;
                             continue;
@@ -238,6 +572,33 @@ impl ScheduleStore {
                 };
 
                 // Leave the same occurrence due until a terminal slot is available.
+                if record.run_history.len() >= MAX_RUN_HISTORY
+                    && !record
+                        .run_history
+                        .iter()
+                        .any(|r| r.status != OccurrenceStatus::Pending)
+                {
+                    continue;
+                }
+                // A clock rewind or a restored deadline must not reissue a slot.
+                if duplicate {
+                    record.next_run_at_ms = next_run_at_ms;
+                    record.retry = None;
+                    changed = true;
+                    continue;
+                }
+                if let Err(err) = self.prepare_occurrence_claim(
+                    &record.id,
+                    &occurrence_id,
+                    has_persisted_run,
+                    None,
+                ) {
+                    eprintln!(
+                        "fw-daemon: cannot prepare schedule claim for {}/{}: {err}",
+                        record.id, occurrence_id
+                    );
+                    continue;
+                }
                 if !record.reserve_run_slot() {
                     continue;
                 }
@@ -245,7 +606,6 @@ impl ScheduleStore {
                 record.last_run_at_ms = Some(now_ms);
                 record.status = next_status;
                 record.next_run_at_ms = next_run_at_ms;
-                let occurrence_id = occurrence_id_for(&record.id, next_run_count, scheduled_for_ms);
                 record.run_history.push(ScheduleRunRecord {
                     occurrence_id: occurrence_id.clone(),
                     run_number: next_run_count,
@@ -254,6 +614,8 @@ impl ScheduleStore {
                     finished_at_ms: None,
                     status: OccurrenceStatus::Pending,
                     summary: None,
+                    manual: false,
+                    tool_calls_attempted: None,
                 });
                 changed = true;
                 due.push(DueScheduleRun {
@@ -264,7 +626,10 @@ impl ScheduleStore {
                     prompt: schedule_prompt(record),
                     legacy_target: record.legacy_target,
                     execution_mode: record.execution_mode,
-                    routing: ScheduleRouting::of(record),
+                    routing: ScheduleRouting {
+                        fence_epoch: epoch.unwrap_or_default(),
+                        ..ScheduleRouting::of(record)
+                    },
                     use_schedule_provider: record.use_schedule_provider,
                     target_thread_id: record.target_thread_id.clone(),
                     provider: record.provider.clone(),

@@ -2,6 +2,18 @@
 
 use super::*;
 
+// The dispatch classifier has three tiers. Explicit CLI choices also support xhigh and max.
+fn append_prompt_effort(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
+    let Some(level) = request.effort.as_deref().filter(|s| super::request_validation::model_effort(request.model.as_deref(), s) && *s != "auto") else {
+        return;
+    };
+    match request.provider.as_str() {
+        "claude" => args.extend(["--effort".into(), level.into()]),
+        "codex" => args.extend(["-c".into(), format!("model_reasoning_effort=\"{level}\"")]),
+        _ => {}
+    }
+}
+
 pub(super) fn validate_cli_prompt_and_model(
     request: &ResolvedPromptRequest,
 ) -> Result<Option<String>, PromptError> {
@@ -13,6 +25,7 @@ pub(super) fn validate_cli_prompt_and_model(
             "prompt must not contain NUL bytes".into(),
         ));
     }
+    check_attempt_budget(request)?;
     match request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(model) => {
             if is_forbidden_model(model) {
@@ -35,11 +48,6 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let role = match msg.role {
-        ChatRole::System => "System",
-        ChatRole::User => "User",
-        ChatRole::Assistant => "Assistant",
-    };
     let mut body = String::new();
     let mut chars = trimmed.chars();
     for ch in chars.by_ref().take(MAX_CLI_HISTORY_MESSAGE_CHARS) {
@@ -48,50 +56,82 @@ pub(super) fn format_cli_history_turn(msg: &ChatMessage) -> Option<String> {
     if chars.next().is_some() {
         body.push_str("...");
     }
-    Some(format!("[{role}]: {body}"))
+    Some(format!("{}{body}", history_label(msg)))
 }
+
+fn history_label(msg: &ChatMessage) -> &'static str {
+    match msg.role {
+        ChatRole::System => "[System]: ",
+        ChatRole::User => "[User]: ",
+        ChatRole::Assistant => "[Assistant]: ",
+    }
+}
+
+/// Required history including role labels and line separators, without the frozen prefix.
+pub(super) fn protected_bytes(history: &[ChatMessage]) -> usize {
+    history_bytes(history.iter().filter(|m| m.protected()))
+}
+
+pub(crate) fn history_bytes<'a>(messages: impl Iterator<Item = &'a ChatMessage>) -> usize {
+    let mut bytes = 0;
+    for msg in messages {
+        bytes += usize::from(bytes > 0) + history_label(msg).len() + msg.content.len();
+    }
+    if bytes == 0 { 0 } else { HEADER.len() + bytes + CURRENT.len() }
+}
+
+/// Preserve the frozen prefix and all protected turns, then keep the newest
+/// contiguous suffix of optional turns that fits, including CLI framing.
+pub(crate) fn trim_restore_history(messages: &mut Vec<ChatMessage>, budget: usize) -> Result<(), &'static str> {
+    let (_, history) = crate::frozen_context::split_cli(messages);
+    let required = protected_bytes(history);
+    if required > budget {
+        return Err("protected_context_too_large");
+    }
+    let mut remaining = budget.saturating_sub(required.max(HEADER.len() + CURRENT.len()));
+    let mut separator = usize::from(required != 0);
+    let mut keep_from = messages.len();
+    for (index, msg) in messages.iter().enumerate().rev().filter(|(_, m)| !m.protected()) {
+        let cost = separator + history_label(msg).len() + msg.content.len();
+        let Some(left) = remaining.checked_sub(cost) else { break };
+        remaining = left;
+        separator = 1;
+        keep_from = index;
+    }
+    let mut index = 0;
+    messages.retain(|msg| {
+        let keep = msg.protected() || index >= keep_from;
+        index += 1;
+        keep
+    });
+    Ok(())
+}
+
+const CURRENT: &str = "\n\nCurrent user message:\n";
+const HEADER: &str = "Conversation history (oldest to newest):\n";
 
 /// Format bounded recent conversation turns ahead of `prompt` for single-shot CLI runners
 /// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
 /// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
 pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessage]) -> String {
+    format_history_with_budget(prompt, history, cli_history_limit(prompt))
+}
+
+/// Argv bytes left for history once `prompt` is reserved.
+pub(crate) fn cli_history_limit(prompt: &str) -> usize {
+    MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len())
+}
+
+/// Cap supplemental bytes separately. Delegates run on stdin with their own
+/// budget for project rules and context, independent of the CLI argv ceiling.
+pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], limit: usize) -> String {
     let (prefix, history) = crate::frozen_context::split_cli(history);
-    let plain = || format!("{prefix}{prompt}");
-    if history.is_empty() {
-        return plain();
+    let selected = select_cli_history(history, limit.saturating_sub(prefix.len()));
+    if selected.is_empty() {
+        return format!("{prefix}{prompt}");
     }
-    const HEADER: &str = "Conversation history (oldest to newest):\n";
-    const CURRENT: &str = "\n\nCurrent user message:\n";
-    let budget_bytes = MAX_CLI_HISTORY_BYTES.min(
-        MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prefix.len() + prompt.len() + HEADER.len() + CURRENT.len()),
-    );
-    if budget_bytes == 0 {
-        return plain();
-    }
-
-    let mut selected_rev = Vec::new();
-    let mut used_bytes = 0usize;
-    for turn in history
-        .iter()
-        .rev()
-        .filter_map(format_cli_history_turn)
-        .take(MAX_CLI_HISTORY_TURNS)
-    {
-        let extra = usize::from(!selected_rev.is_empty()) + turn.len();
-        if used_bytes.saturating_add(extra) > budget_bytes {
-            break;
-        }
-        used_bytes += extra;
-        selected_rev.push(turn);
-    }
-
-    if selected_rev.is_empty() {
-        return plain();
-    }
-    selected_rev.reverse();
-
     let mut out = format!("{prefix}{HEADER}");
-    for (idx, turn) in selected_rev.iter().enumerate() {
+    for (idx, (_, turn)) in selected.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -100,6 +140,59 @@ pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessag
     out.push_str(CURRENT);
     out.push_str(prompt);
     out
+}
+
+/// The turns a CLI prompt carries, as rendered text with their index in `history`
+/// (which excludes the frozen prefix), oldest first. Empty when none fit `available` bytes.
+pub(super) fn select_cli_history(history: &[ChatMessage], available: usize) -> Vec<(usize, String)> {
+    // Reserve every protected turn verbatim, then spend the remainder on recent history.
+    let required = protected_bytes(history);
+    if required > available {
+        return Vec::new();
+    }
+    let mut selected: Vec<_> = history.iter().enumerate()
+        .filter(|(_, m)| m.protected())
+        .map(|(i, m)| (i, format!("{}{}", history_label(m), m.content)))
+        .collect();
+    let mut remaining = MAX_CLI_HISTORY_BYTES.min(
+        available.saturating_sub(required.max(HEADER.len() + CURRENT.len())),
+    );
+    for (index, turn) in history.iter().enumerate().rev()
+        .filter(|(_, m)| !m.protected())
+        .filter_map(|(i, m)| format_cli_history_turn(m).map(|turn| (i, turn)))
+        .take(MAX_CLI_HISTORY_TURNS.saturating_sub(selected.len()))
+    {
+        let extra = usize::from(!selected.is_empty()) + turn.len();
+        if extra > remaining {
+            break;
+        }
+        remaining -= extra;
+        selected.push((index, turn));
+    }
+    selected.sort_unstable_by_key(|(index, _)| *index);
+    selected
+}
+
+pub(super) fn check_attempt_budget(request: &ResolvedPromptRequest) -> Result<(), PromptError> {
+    check_handoff_budget(request).map_err(|(_, code)| PromptError::InvalidInput(code.into()))
+}
+
+pub(super) fn check_handoff_budget(request: &ResolvedPromptRequest) -> Result<(), (u16, &'static str)> {
+    let (prefix, history) = crate::frozen_context::split_cli(&request.history);
+    let reserved = prefix.len() + protected_bytes(history);
+    if reserved > 0 {
+        let prompt = if request.provider == "codex" {
+            format_cli_prompt_with_history(&request.prompt, &request.history)
+        } else {
+            cli_prompt_with_image_names(request).map_err(|_| (400, "invalid_image"))?
+        };
+        if prompt.len() > MAX_CLI_ARGV_PROMPT_BYTES
+            || reserved > MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(request.prompt.len())
+        {
+            return Err((413, "protected_context_too_large"));
+        }
+    }
+    Ok(())
 }
 
 /// Build the allowlisted `(program, args)` invocation for a cloud CLI prompt without
@@ -142,17 +235,27 @@ pub(super) fn cli_prompt_with_image_names(
     Ok(prompt)
 }
 
+#[cfg(test)]
 pub(crate) fn build_cli_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>), PromptError> {
+    build_cli_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+}
+
+pub(super) fn build_cli_command_spec_for_runner(
+    runner: &StdCliPromptRunner,
+    request: &ResolvedPromptRequest,
+    stream_json: bool,
+) -> Result<(&'static str, Vec<String>), PromptError> {
+    runner.guard_prompt_effort(request, request.model.as_deref())?;
     let validated_model = validate_cli_prompt_and_model(request)?;
     let effective_prompt = if request.provider == "codex" {
         format_cli_prompt_with_history(&request.prompt, &request.history)
     } else {
         cli_prompt_with_image_names(request)?
     };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
+
 
     match request.provider.as_str() {
         "claude" => {
@@ -166,14 +269,12 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             push_claude_permission_mode(request, &mut args);
             Ok(("claude", args))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -181,9 +282,8 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
+            push_codex_permission(request.agy_mode.access, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -197,6 +297,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
+            push_gemini_permission(request.agy_mode.access, &mut args);
             Ok(("gemini", args))
         }
         _ => Err(PromptError::Unavailable(format!(
@@ -215,17 +316,27 @@ pub(crate) fn build_cli_stdin_command_spec(
     build_cli_stdin_command_spec_for_mode(request, false)
 }
 
+#[cfg(test)]
 pub(crate) fn build_cli_stdin_command_spec_for_mode(
     request: &ResolvedPromptRequest,
     stream_json: bool,
 ) -> Result<(&'static str, Vec<String>, String), PromptError> {
+    build_cli_stdin_command_spec_for_runner(&StdCliPromptRunner::new(), request, stream_json)
+}
+
+pub(super) fn build_cli_stdin_command_spec_for_runner(
+    runner: &StdCliPromptRunner,
+    request: &ResolvedPromptRequest,
+    stream_json: bool,
+) -> Result<(&'static str, Vec<String>, String), PromptError> {
+    runner.guard_prompt_effort(request, request.model.as_deref())?;
     let validated_model = validate_cli_prompt_and_model(request)?;
     let stdin_prompt = if request.provider == "codex" {
         format_cli_prompt_with_history(&request.prompt, &request.history)
     } else {
         cli_prompt_with_image_names(request)?
     };
-    let effort = request.effort.as_deref().and_then(EffortLevel::parse);
+
 
     match request.provider.as_str() {
         "claude" => {
@@ -239,14 +350,12 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("claude", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
             push_claude_permission_mode(request, &mut args);
             Ok(("claude", args, stdin_prompt))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -254,9 +363,8 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
-            if let Some(effort) = effort {
-                effort.append_cli_args("codex", &mut args);
-            }
+            append_prompt_effort(request, &mut args);
+            push_codex_permission(request.agy_mode.access, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -269,6 +377,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
+            push_gemini_permission(request.agy_mode.access, &mut args);
             Ok(("gemini", args, stdin_prompt))
         }
         _ => Err(PromptError::Unavailable(format!(
@@ -276,4 +385,99 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             request.provider
         ))),
     }
+}
+
+#[test]
+fn prompt_effort_extended_levels_are_model_specific() {
+    for (provider, model, level) in [
+        ("codex", "gpt-6.3-astra", "persistent"),
+        ("claude", "claude-fable-5-2", "ultrathink"),
+    ] {
+        let request = ResolvedPromptRequest {
+            prompt: "hello".into(), provider: provider.into(), model: Some(model.into()),
+            effort: Some(level.into()), project: None, attachments: vec![],
+            history: vec![], prompt_id: None, permission_mode: None,
+            agy_mode: Default::default(),
+        };
+        let result = build_cli_command_spec_for_mode(&request, false);
+        if level == "persistent" {
+            assert!(matches!(result, Err(PromptError::InvalidInput(_))));
+        } else {
+            assert!(result.unwrap().1.iter().any(|arg| arg.contains(level)));
+        }
+    }
+}
+
+#[test]
+fn prompt_effort_matches_cli_arguments_and_validator() {
+    for provider in ["codex", "claude"] {
+        for level in ["low", "medium", "high", "xhigh", "max", "auto", "ultra", "persistent", "ultrathink"] {
+            let request = ResolvedPromptRequest {
+                prompt: "hello".into(), provider: provider.into(), model: None,
+                effort: Some(level.into()), project: None, attachments: vec![],
+                history: vec![], prompt_id: None, permission_mode: None,
+                agy_mode: Default::default(),
+            };
+            let expected = matches!(level, "low" | "medium" | "high" | "xhigh" | "max");
+            assert_eq!(valid_effort(level), expected || level == "auto");
+            if matches!(level, "ultra" | "persistent") {
+                assert!(build_cli_command_spec_for_mode(&request, false).is_err());
+                assert!(build_cli_stdin_command_spec_for_mode(&request, true).is_err());
+                continue;
+            }
+            let (_, args) = build_cli_command_spec_for_mode(&request, false).unwrap();
+            let (_, stdin, _) = build_cli_stdin_command_spec_for_mode(&request, true).unwrap();
+            for argv in [args, stdin] {
+                assert_eq!(argv.iter().any(|arg| arg.contains(level)), expected, "{argv:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_command_spec_reserves_verified_handoff_before_recent_turns() {
+    let text = "verified snapshot ".repeat(300);
+    let mut history = vec![ChatMessage { verified_handoff: true, ..ChatMessage::assistant(&text) }];
+    history.extend((0..25).map(|i| ChatMessage::user(format!("turn-{i}"))));
+    let rendered = format_cli_prompt_with_history("next", &history);
+    assert!(rendered.contains(&text) && rendered.contains("turn-24"));
+    assert!(!rendered.contains("turn-0"));
+    assert_eq!(rendered.matches("[User]:").count(), MAX_CLI_HISTORY_TURNS - 1);
+    assert_eq!(format_history_with_budget("next", &history, text.len()), "next");
+}
+
+#[cfg(test)]
+pub(super) fn matching_prefix_prompt() -> String {
+    let prefix = format!("{HEADER}[Assistant]: verified snapshot");
+    format!("{prefix}{}", "x".repeat(MAX_CLI_ARGV_PROMPT_BYTES - prefix.len()))
+}
+
+#[test]
+fn cli_command_spec_rejects_lost_handoff_for_argv_and_stdin() {
+    let mut request = ResolvedPromptRequest {
+        prompt: "next".into(),
+        provider: "codex".into(),
+        model: None,
+        effort: None,
+        project: None,
+        attachments: vec![],
+        history: vec![ChatMessage {
+            verified_handoff: true,
+            ..ChatMessage::assistant("verified snapshot")
+        }],
+        prompt_id: None,
+        permission_mode: None,
+        agy_mode: Default::default(),
+    };
+    let overhead = format_cli_prompt_with_history("", &request.history).len();
+    request.prompt = "x".repeat(MAX_CLI_ARGV_PROMPT_BYTES - overhead);
+    assert!(build_cli_command_spec(&request).is_ok());
+    assert!(build_cli_stdin_command_spec(&request).is_ok());
+    request.prompt.push('x');
+    let expected = PromptError::InvalidInput("protected_context_too_large".into());
+    assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
+    assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
+    request.prompt = matching_prefix_prompt();
+    assert_eq!(build_cli_command_spec(&request).unwrap_err(), expected);
+    assert_eq!(build_cli_stdin_command_spec(&request).unwrap_err(), expected);
 }

@@ -19,7 +19,7 @@ use crate::storage::{
     atomic, ensure_dir_no_reparse, lock, read, regular_exists_no_follow, verify_dir_no_reparse,
 };
 use chrono::{DateTime, Utc};
-use fw_core::json::{Limits, parse_strict};
+use fw_core::json::{Limits, parse_config, parse_strict, strip_utf8_bom};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -103,8 +103,8 @@ impl DispatchLedgerStore {
         }
         let raw = read(&config_path, MAX_CONFIG_FILE_BYTES)
             .map_err(|_| DispatchLedgerError::StoreUnavailable)?;
-        let value = parse_strict(
-            strip_utf8_bom(&raw),
+        let value = parse_config(
+            &raw,
             Limits {
                 max_bytes: MAX_CONFIG_FILE_BYTES,
                 max_depth: MAX_JSON_DEPTH,
@@ -518,10 +518,6 @@ impl DispatchLedgerStore {
         self.save_unlocked(&mut doc, &stamp)?;
         Ok(removed)
     }
-}
-
-fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
 fn bound_closed_rows(doc: &mut DispatchLedgerDocument) {

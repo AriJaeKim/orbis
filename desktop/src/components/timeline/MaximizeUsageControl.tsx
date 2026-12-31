@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useOnReshow } from "../../KeepAlive";
+import { invoke } from "@tauri-apps/api/core";
+import { isLiveTauri } from "../../api";
+import { browserDaemonFetchJson } from "../../browserDaemonTransport";
+import { isObj } from "../../daemonValues";
+import { V1_ROUTES } from "../../generated/v1-client";
 import type {
   MaximizeUsageControlProps,
   MaximizeUsageLeverDef,
@@ -11,62 +17,91 @@ import type {
 } from "./types";
 
 export const MAX_USAGE_STORAGE_KEY = "fw_desktop_maximize_usage_v1";
-export const MAX_USAGE_BASELINE_PCT = 40;
-export const MAX_USAGE_MAX_PCT = 98;
-
 export const MAX_USAGE_LEVERS: readonly MaximizeUsageLeverDef[] = [
   {
     key: "kickoff",
     index: 1,
     label: "5h Window Kickoff",
     description: "Start rolling 5h clock early for 3 windows/day",
-    gain: 16,
   },
   {
     key: "glidePath",
     index: 2,
     label: "Weekly Glide Path",
     description: "Auto-escalate tier/effort when under pace, step down when ahead",
-    gain: 14,
   },
   {
     key: "endBurn",
     index: 3,
     label: "End-of-Window Burn",
     description: "Drain queued tests/docs/audits before reset",
-    gain: 11,
   },
   {
     key: "cacheBatch",
     index: 4,
     label: "Cache-Warmth Batching",
     description: "Group same-repo work inside 5-min prompt-cache TTL",
-    gain: 8,
   },
   {
     key: "spillover",
     index: 5,
     label: "Cross-Provider Spillover",
     description: "Route overflow to secondary provider or local compute at 85% of 5h window",
-    gain: 7,
   },
 ] as const;
+
+const DEFAULT_MODULES: MaximizeUsageModules = {
+  kickoff: true, glidePath: true, endBurn: true, cacheBatch: true, spillover: true,
+};
+const keys = Object.keys(DEFAULT_MODULES) as (keyof MaximizeUsageModules)[];
+
+type Usage = Omit<MaximizeUsageState, "telemetryUnknown">;
+
+async function toggles(update?: Usage, expected?: Usage): Promise<Usage | undefined> {
+  const payload = update && { maximize_usage: update, expected_maximize_usage: expected ?? null };
+  const reply: unknown = isLiveTauri()
+    ? await (payload ? invoke("daemon_patch_toggles", { payload }) : invoke("daemon_get_toggles"))
+    : await browserDaemonFetchJson({
+      method: payload ? "PATCH" : "GET",
+      path: payload ? V1_ROUTES.patchToggles : V1_ROUTES.getToggles,
+      body: payload,
+    });
+  if (!isObj(reply) || !isObj(reply.toggles) || reply.ok === false) throw Error();
+  const saved = reply.toggles.maximize_usage;
+  if (saved === undefined && !update) return undefined;
+  if (!isObj(saved) || typeof saved.enabled !== "boolean") throw Error();
+  const modules = saved.modules;
+  if (!isObj(modules) || keys.some(key => typeof modules[key] !== "boolean")) throw Error();
+  return { ...saved, enabled: saved.enabled, modules: modules as MaximizeUsageModules };
+}
+
+async function requestUsage(change?: { previous: Usage; next: Usage }): Promise<MaximizeUsageState | undefined> {
+  // The daemon replaces this whole object. Retain fields such as cache_quote.
+  const current = await toggles();
+  if (!change) return current && { ...current, telemetryUnknown: false };
+  const { previous, next } = change;
+  const latest = current ?? { enabled: false, modules: DEFAULT_MODULES };
+  if (previous.enabled !== latest.enabled || keys.some(key => previous.modules[key] !== latest.modules[key])) {
+    throw Error("Usage changed elsewhere. Reload before editing.");
+  }
+  const saved = await toggles({
+    ...current, enabled: next.enabled, modules: { ...current?.modules, ...next.modules },
+  }, current);
+  if (!saved || saved.enabled !== next.enabled ||
+      keys.some(key => saved.modules[key] !== next.modules[key])) {
+    throw Error("Daemon did not confirm Maximize Usage");
+  }
+  return { ...saved, telemetryUnknown: false };
+}
 
 export function createDefaultMaximizeUsageState(
   overrides?: Partial<MaximizeUsageState>,
 ): MaximizeUsageState {
-  const defaultModules: MaximizeUsageModules = {
-    kickoff: true,
-    glidePath: true,
-    endBurn: true,
-    cacheBatch: true,
-    spillover: true,
-  };
   return {
     enabled: overrides?.enabled ?? true,
     telemetryUnknown: overrides?.telemetryUnknown ?? false,
     modules: {
-      ...defaultModules,
+      ...DEFAULT_MODULES,
       ...(overrides?.modules ?? {}),
     },
   };
@@ -145,56 +180,22 @@ export function deriveTelemetryUnknownFromProviders(
   });
 }
 
+/** True when providers are present but none is metered, so there is no pacing window to fill. */
+export function hasOnlyUnmeteredProviders(providers?: ProviderQuotaPill[]): boolean {
+  return Boolean(providers?.length) && providers!.every((p) => p.metered === false);
+}
+
 export function computeMaximizeUsageProjection(
   state: MaximizeUsageState,
   externalTelemetryUnknown = false,
+  unmeteredOnly = false,
 ): MaximizeUsageProjection {
   const telemetryUnknown = Boolean(externalTelemetryUnknown || state.telemetryUnknown);
-  let activeCount = 0;
-  let gain = 0;
-  for (const lv of MAX_USAGE_LEVERS) {
-    if (state.modules[lv.key]) {
-      activeCount += 1;
-      if (state.enabled) gain += lv.gain;
-    }
-  }
-
-  if (telemetryUnknown) {
-    return {
-      mode: "HOLD",
-      telemetryUnknown: true,
-      enabled: state.enabled,
-      activeCount,
-      total: MAX_USAGE_LEVERS.length,
-      baseline: MAX_USAGE_BASELINE_PCT,
-      gain: 0,
-      projected: null,
-    };
-  }
-
-  if (!state.enabled || activeCount === 0) {
-    return {
-      mode: "OFF",
-      telemetryUnknown: false,
-      enabled: state.enabled,
-      activeCount,
-      total: MAX_USAGE_LEVERS.length,
-      baseline: MAX_USAGE_BASELINE_PCT,
-      gain: 0,
-      projected: MAX_USAGE_BASELINE_PCT,
-    };
-  }
-
-  const projected = Math.min(MAX_USAGE_MAX_PCT, MAX_USAGE_BASELINE_PCT + gain);
+  const activeCount = MAX_USAGE_LEVERS.filter(lv => state.modules[lv.key]).length;
+  const holdReason = telemetryUnknown ? "telemetry_unknown" : unmeteredOnly ? "unmetered_only" : null;
   return {
-    mode: "ON",
-    telemetryUnknown: false,
-    enabled: true,
-    activeCount,
-    total: MAX_USAGE_LEVERS.length,
-    baseline: MAX_USAGE_BASELINE_PCT,
-    gain,
-    projected,
+    mode: holdReason ? "HOLD" : state.enabled && activeCount ? "ON" : "OFF",
+    holdReason, telemetryUnknown, enabled: state.enabled, activeCount, total: MAX_USAGE_LEVERS.length,
   };
 }
 
@@ -218,7 +219,9 @@ export function getMaximizeUsageLiveCopy(
       pillClass: "maxu-live-pill is-unknown",
       ledTone: "amber",
       liveText:
-        "Maximize Usage: HOLD · Local readings unknown (≠ 0%)",
+        projection.holdReason === "unmetered_only"
+          ? "Maximize Usage: HOLD · Only unmetered providers, no pacing window to fill"
+          : "Maximize Usage: HOLD · Local readings UNKNOWN (≠ 0%)",
     };
   }
 
@@ -228,12 +231,10 @@ export function getMaximizeUsageLiveCopy(
       badgeTone: "neutral",
       pillClass: "maxu-live-pill is-off",
       ledTone: "idle",
-      liveText: `Maximize Usage: OFF · Illustrative baseline (~${projection.baseline}%)`,
+      liveText: "Maximize Usage: OFF · Standard pacing",
     };
   }
 
-  const projected = projection.projected ?? projection.baseline;
-  const isPeak = projected >= 90;
   const warmAndSpill = state.modules.cacheBatch && state.modules.spillover;
   const detail = warmAndSpill
     ? `Warm-cache batching + spillover (${spilloverRouteLabel})`
@@ -241,10 +242,10 @@ export function getMaximizeUsageLiveCopy(
 
   return {
     badgeText: "Maximize Usage: ON",
-    badgeTone: isPeak ? "ok" : "accent",
-    pillClass: `maxu-live-pill ${isPeak ? "is-on" : "is-partial"}`,
-    ledTone: isPeak ? "ok" : "accent",
-    liveText: `Maximize Usage: ON · Illustrative preview: ${detail}`,
+    badgeTone: "accent",
+    pillClass: "maxu-live-pill is-partial",
+    ledTone: "accent",
+    liveText: `Maximize Usage: ON · ${detail}`,
   };
 }
 
@@ -255,20 +256,22 @@ export function formatProviderQuotaSummary(
   const parts: string[] = [];
   if (providers && providers.length > 0) {
     for (const p of providers.slice(0, 2)) {
-      if (p.live === false || p.usedPct === null || !Number.isFinite(p.usedPct)) {
+      if (p.metered === false) {
+        parts.push(`${p.name} Unmetered`);
+      } else if (p.live === false || p.usedPct === null || !Number.isFinite(p.usedPct)) {
         parts.push(`${p.name} Unknown`);
       } else {
-        parts.push(`${p.name} ${Math.round(p.usedPct)}%`);
+        const window = p.windowLabel ? ` ${p.windowLabel}` : "";
+        parts.push(`${p.name}${window} ${Math.round(p.usedPct)}%`);
       }
     }
   }
   const tail =
     projection.mode === "HOLD"
-      ? "Unknown ≠ 0%"
-      : projection.mode === "ON" && projection.projected !== null
-        ? `Preview ~${projection.projected}%`
-        : `Baseline preview ~${projection.baseline}%`;
-  parts.push(tail);
+      ? projection.holdReason === "unmetered_only" ? "No pacing window" :
+        parts.length ? "Unknown ≠ 0%" : "UNKNOWN (≠ 0%)"
+      : "";
+  if (tail) parts.push(tail);
   return parts.join(" · ");
 }
 
@@ -286,11 +289,11 @@ export interface MaximizeUsageControlViewProps {
   providers?: ProviderQuotaPill[];
   defaultOpen?: boolean;
   spilloverRouteLabel?: string;
-  allowTelemetryUnknownToggle?: boolean;
-  externalTelemetryUnknown?: boolean;
+  disabled?: boolean;
+  scope?: string;
+  onRetry?: () => void;
   onToggleEnabled: () => void;
   onToggleLever: (key: MaximizeUsageLeverKey) => void;
-  onToggleTelemetryUnknown: () => void;
   children?: MaximizeUsageControlProps["children"];
 }
 
@@ -301,82 +304,22 @@ export function MaximizeUsageControlView({
   providers,
   defaultOpen = false,
   spilloverRouteLabel = "Primary → Secondary / Local Compute",
-  allowTelemetryUnknownToggle = true,
-  externalTelemetryUnknown = false,
+  disabled = false,
+  scope,
+  onRetry,
   onToggleEnabled,
   onToggleLever,
-  onToggleTelemetryUnknown,
   children,
 }: MaximizeUsageControlViewProps) {
   const liveCopy = getMaximizeUsageLiveCopy(state, projection, spilloverRouteLabel);
+  const status = disabled && scope ? scope : liveCopy.liveText;
   const quotaPillText = formatProviderQuotaSummary(providers, projection);
 
-  const isPeak = projection.mode === "ON" && (projection.projected ?? 0) >= 90;
-  const masterTagTone: "ok" | "accent" | "amber" | "neutral" =
-    projection.mode === "HOLD"
-      ? "amber"
-      : projection.mode === "OFF"
-        ? "neutral"
-        : isPeak
-          ? "ok"
-          : "accent";
-
-  const masterTagText =
-    projection.mode === "HOLD"
-      ? "UNKNOWN ≠ 0%"
-      : projection.mode === "OFF"
-        ? `OFF · ~${projection.baseline}% avg`
-        : `Preview ~${projection.baseline}% → ~${projection.projected}%`;
-
-  const bigValText =
-    projection.mode === "HOLD"
-      ? "UNKNOWN (≠ 0%)"
-      : `~${projection.projected ?? projection.baseline}%`;
-
-  const bigValClass =
-    projection.mode === "HOLD"
-      ? "maxu-big-val is-unknown"
-      : projection.mode === "OFF"
-        ? "maxu-big-val is-baseline"
-        : isPeak
-          ? "maxu-big-val"
-          : "maxu-big-val is-partial";
-
-  const deltaText =
-    projection.mode === "HOLD"
-      ? "Stale probe · not 0%"
-      : `+${projection.gain}% vs ~${projection.baseline}% avg`;
-
-  const statusBadgeText =
-    projection.mode === "HOLD"
-      ? "HOLD · Quota Readings Unavailable"
-      : projection.mode === "OFF"
-        ? "Baseline · Unoptimized"
-        : isPeak
-          ? "Preview Within Target Range"
-          : `Optimized · ${projection.activeCount}/${projection.total} levers`;
-
-  const fillClass =
-    projection.mode === "HOLD"
-      ? "maxu-fill is-unknown"
-      : projection.mode === "OFF"
-        ? "maxu-fill is-baseline"
-        : "maxu-fill";
-
-  const fillWidth =
-    projection.mode === "HOLD"
-      ? "100%"
-      : `${projection.projected ?? projection.baseline}%`;
-
-  const readoutSummaryText =
-    projection.mode === "HOLD"
-      ? `Local readings unknown — never coerced to 0%. ${projection.activeCount} / ${projection.total} levers armed once verified.`
-      : projection.mode === "OFF"
-        ? `${projection.enabled ? "0" : `Paused · ${projection.activeCount}`} / ${projection.total} levers active · Unoptimized subscription pace`
-        : `${projection.activeCount} / ${projection.total} levers ON · ${
-            isPeak ? "inside 90–98% target" : "toggle remaining levers to reach 90–98%"
-          } · Unknown ≠ 0% enforced`;
-
+  const unmeteredHold = projection.holdReason === "unmetered_only";
+  const masterTagTone = liveCopy.badgeTone;
+  const masterTagText = projection.mode === "HOLD"
+    ? unmeteredHold ? "HOLD · No Metered Provider" : "HOLD · Quota Readings Unavailable"
+    : projection.mode;
   return (
     <details
       className="timeline-quota-details"
@@ -404,7 +347,7 @@ export function MaximizeUsageControlView({
             className="timeline-quota-summary-sub"
             data-testid="timeline-quota-summary-sub"
           >
-            {liveCopy.liveText}
+            {status}
           </div>
         </div>
         <span className="timeline-quota-chevron" aria-hidden="true">
@@ -429,9 +372,9 @@ export function MaximizeUsageControlView({
                 </span>
               </div>
               <p className="maxu-desc">
-                Turns ~40% average subscription use into ~90–98% value without mid-day walls.
-                Toggle any of the 5 modular levers independently.
+                {!disabled && scope} {projection.activeCount} of {projection.total} levers selected.
               </p>
+              {onRetry && <button type="button" className="btn" onClick={onRetry}>Retry daemon</button>}
             </div>
             <button
               className="fw-hw-toggle"
@@ -440,56 +383,14 @@ export function MaximizeUsageControlView({
               data-maxu-master="true"
               aria-checked={state.enabled}
               aria-label="Toggle Maximize Usage Mode"
+              disabled={disabled}
               onClick={onToggleEnabled}
             />
           </div>
 
           <div className={liveCopy.pillClass} role="status" aria-live="polite" data-testid="maxu-live-pill">
             <span className={ledClass(liveCopy.ledTone)} aria-hidden="true" />
-            <span>{liveCopy.liveText}</span>
-          </div>
-
-          <div
-            className={`maxu-readout${projection.telemetryUnknown ? " is-unknown" : ""}`}
-            data-testid="maxu-readout"
-          >
-            <div className="maxu-readout-top">
-              <span className="maxu-readout-kicker">Illustrative Subscription Utilization</span>
-              <span className={tagClass(masterTagTone)} data-testid="maxu-status-badge">
-                {statusBadgeText}
-              </span>
-            </div>
-            <div className="maxu-readout-val-row">
-              <span className={bigValClass} data-testid="maxu-projected-val">
-                {bigValText}
-              </span>
-              <span className={tagClass(masterTagTone)} data-testid="maxu-delta-badge">
-                {deltaText}
-              </span>
-            </div>
-            <div className="maxu-track" aria-label="Projected subscription utilization meter">
-              <div className="maxu-target-zone" title="Target 90–98% value zone" />
-              <div className="maxu-baseline-tick" title="Typical ~40% unoptimized baseline" />
-              <div className={fillClass} style={{ width: fillWidth }} />
-            </div>
-            <div className="maxu-readout-foot">
-              <span data-testid="maxu-readout-summary">{readoutSummaryText}</span>
-              {allowTelemetryUnknownToggle && (
-                <button
-                  className={`fw-tl-mini-btn${projection.telemetryUnknown ? " is-active" : ""}`}
-                  type="button"
-                  data-maxu-telemetry-toggle="true"
-                  aria-pressed={projection.telemetryUnknown}
-                  disabled={externalTelemetryUnknown}
-                  title="Simulate stale/unknown local readings to verify Unknown ≠ 0% discipline"
-                  onClick={onToggleTelemetryUnknown}
-                >
-                  {projection.telemetryUnknown
-                    ? "Local Readings: Unknown ≠ 0%"
-                    : "Local Readings: Live"}
-                </button>
-              )}
-            </div>
+            <span>{status}</span>
           </div>
 
           <div
@@ -499,16 +400,12 @@ export function MaximizeUsageControlView({
           >
             {MAX_USAGE_LEVERS.map((lv) => {
               const isOn = Boolean(state.modules[lv.key]);
-              const activeGain = isOn && state.enabled;
               return (
                 <div className="maxu-mod-row" key={lv.key}>
                   <div className="maxu-mod-copy">
                     <div className="maxu-mod-head">
                       <span className="maxu-mod-name">
                         {lv.index}. {lv.label}
-                      </span>
-                      <span className={`maxu-mod-gain${activeGain ? "" : " is-off"}`}>
-                        {activeGain ? `+${lv.gain}%` : `+${lv.gain}% off`}
                       </span>
                     </div>
                     <div className="maxu-mod-desc">{lv.description}</div>
@@ -520,6 +417,7 @@ export function MaximizeUsageControlView({
                     data-maxu-mod={lv.key}
                     aria-checked={isOn}
                     aria-label={`Toggle ${lv.label}`}
+                    disabled={disabled}
                     onClick={() => onToggleLever(lv.key)}
                   />
                 </div>
@@ -540,33 +438,73 @@ export function MaximizeUsageControl({
   storage,
   initialState,
   spilloverRouteLabel,
-  allowTelemetryUnknownToggle = true,
+  demo = false,
+  connected = true,
   onStateChange,
   children,
 }: MaximizeUsageControlProps) {
-  const [state, setState] = useState<MaximizeUsageState>(() =>
-    loadMaximizeUsageState(storageKey, storage, initialState),
-  );
-
-  const providerUnknown = useMemo(
-    () => deriveTelemetryUnknownFromProviders(providers),
-    [providers],
-  );
-  const externalUnknown = Boolean(externalUnknownProp || providerUnknown);
-
-  const projection = useMemo(
-    () => computeMaximizeUsageProjection(state, externalUnknown),
-    [state, externalUnknown],
-  );
-
+  const [state, setState] = useState<MaximizeUsageState>(() => ({
+    ...(demo
+      ? loadMaximizeUsageState(storageKey, storage, initialState)
+      : createDefaultMaximizeUsageState({ enabled: false })),
+    // Ignore the retired simulated telemetry flag in old device preferences.
+    telemetryUnknown: false,
+  }));
+  const [phase, setPhase] = useState<"loading" | "ready" | "saving" | "error">("loading");
+  const [attempt, setAttempt] = useState(0);
+  const pending = useRef<ReturnType<typeof requestUsage> | null>(null);
+  const generation = useRef(0);
+  useOnReshow(() => setAttempt(n => n + 1));
+  // eslint-disable-next-line no-restricted-syntax -- Revalidate after a reconnect, reshow or explicit retry.
   useEffect(() => {
-    saveMaximizeUsageState(state, storageKey, storage);
-  }, [state, storageKey, storage]);
+    const id = ++generation.current;
+    if (demo || !connected) return;
+    setPhase("loading");
+    // A reshow during a save waits for that write before refreshing.
+    const read = pending.current ? pending.current.catch(() => undefined).then(() => requestUsage()) : requestUsage();
+    void read.then(saved => {
+      if (generation.current !== id) return;
+      // An absent setting means the daemon hasn't enabled this feature yet.
+      setState(saved ?? createDefaultMaximizeUsageState({ enabled: false }));
+      setPhase("ready");
+    }).catch(() => { if (generation.current === id) setPhase("error"); });
+    return () => { generation.current++; };
+  }, [attempt, demo, connected]);
 
-  const updateState = (next: MaximizeUsageState) => {
+  const externalUnknown = Boolean(externalUnknownProp || deriveTelemetryUnknownFromProviders(providers));
+  const unmeteredOnly = hasOnlyUnmeteredProviders(providers);
+  const projection = computeMaximizeUsageProjection(state, externalUnknown || (!demo && (!connected || phase !== "ready")), unmeteredOnly);
+  const scope = demo ? "Demo · saved on this device only." :
+    !connected ? "Disconnected. Changes disabled." :
+    phase === "loading" ? "Reading local daemon…" :
+    phase === "saving" ? "Saving to local daemon…" :
+    phase === "error" ? "Daemon setting unconfirmed. Changes disabled." :
+    "Changes apply to the connected daemon and Web.";
+
+  const updateState = async (next: MaximizeUsageState) => {
+    if (!demo && (!connected || phase !== "ready")) return;
+    if (demo) {
+      saveMaximizeUsageState(next, storageKey, storage);
+    } else {
+      if (pending.current) return;
+      setPhase("saving");
+      const id = generation.current;
+      try {
+        pending.current = requestUsage({ previous: state, next });
+        const saved = await pending.current;
+        if (generation.current !== id) return;
+        if (!saved) throw Error();
+        next = saved;
+        setPhase("ready");
+      } catch {
+        if (generation.current === id) setPhase("error");
+        return;
+      } finally {
+        pending.current = null;
+      }
+    }
     setState(next);
-    saveMaximizeUsageState(next, storageKey, storage);
-    onStateChange?.(next, computeMaximizeUsageProjection(next, externalUnknown));
+    onStateChange?.(next, computeMaximizeUsageProjection(next, externalUnknown, unmeteredOnly));
   };
 
   const handleToggleEnabled = () => {
@@ -588,14 +526,6 @@ export function MaximizeUsageControl({
     });
   };
 
-  const handleToggleTelemetryUnknown = () => {
-    if (externalUnknown) return;
-    updateState({
-      ...state,
-      telemetryUnknown: !state.telemetryUnknown,
-    });
-  };
-
   return (
     <MaximizeUsageControlView
       state={state}
@@ -603,11 +533,11 @@ export function MaximizeUsageControl({
       providers={providers}
       defaultOpen={defaultOpen}
       spilloverRouteLabel={spilloverRouteLabel}
-      allowTelemetryUnknownToggle={allowTelemetryUnknownToggle}
-      externalTelemetryUnknown={externalUnknown}
+      disabled={!demo && (!connected || phase !== "ready")}
+      scope={scope}
+      onRetry={!demo && connected && phase === "error" ? () => setAttempt(n => n + 1) : undefined}
       onToggleEnabled={handleToggleEnabled}
       onToggleLever={handleToggleLever}
-      onToggleTelemetryUnknown={handleToggleTelemetryUnknown}
     >
       {children}
     </MaximizeUsageControlView>

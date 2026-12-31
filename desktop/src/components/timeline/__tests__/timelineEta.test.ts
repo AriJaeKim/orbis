@@ -134,6 +134,10 @@ describe("estimateQueuedEta", () => {
 describe("formatDurationMs", () => {
   it("never renders 0m, negatives or NaN", () => {
     expect(formatDurationMs(0)).toBe("<1m");
+    // BL-0088: a positive sub-minute duration must not be rounded to a whole minute.
+    expect(formatDurationMs(1)).toBe("<1m");
+    expect(formatDurationMs(59_999)).toBe("<1m");
+    expect(formatDurationMs(MIN)).toBe("1m");
     expect(formatDurationMs(-5)).toBe("<1m");
     expect(formatDurationMs(NaN)).toBe("<1m");
     expect(formatDurationMs(65 * MIN)).toBe("1h 05m");

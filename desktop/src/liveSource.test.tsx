@@ -271,6 +271,35 @@ describe("manual refresh", () => {
     expect(html).toMatch(/<button type="button" class="btn" disabled="" aria-busy="true" aria-label="Refreshing usage data">Refreshing…<\/button>/);
   });
 
+  it("reuses unchanged JSON on reconnect, clears errors and applies changed readings", () => {
+    const previous = loaded(FILE_SNAPSHOT);
+    const refresh = (prev: LoadState<DashboardSnapshot>, value = { ...FILE_SNAPSHOT }) =>
+      applyLoadResult({ status: "fulfilled", value }, prev, () => demoSnapshot(), false);
+    expect(refresh(previous)).toBe(previous);
+    const recovered = refresh({ ...previous, error: "late", errorCode: "timeout" });
+    expect(recovered.data).toBe(previous.data);
+    expect(recovered.error).toBeNull();
+    expect(recovered.errorCode).toBeNull();
+    expect(refresh(previous, { ...FILE_SNAPSHOT, demo: !FILE_SNAPSHOT.demo }).data).not.toBe(previous.data);
+  });
+
+  it("shares equal meters across reordered status keys and age ticks, then renders a nested change", () => {
+    const data = liveViewToSnapshot(LIVE_VIEW, NOW);
+    const previous = loaded(data);
+    const refresh = (value: DashboardSnapshot) =>
+      applyLoadResult({ status: "fulfilled", value }, previous, demoSnapshot, false);
+    const reordered = { ...structuredClone(data), meters: data.meters.map(({ week, ...rest }) => ({ week, ...rest })) };
+    expect(refresh(reordered)).toBe(previous);
+    const aged = refresh({ ...reordered, snapshot_age_s: 99 });
+    expect(aged.data?.meters).toBe(data.meters);
+    expect(aged.data?.snapshot_age_s).toBe(99);
+    reordered.meters[0].week = 78;
+    const changed = refresh(reordered);
+    expect(overview(changed, { kind: "live", reason: null })).toContain("78%");
+    expect(data.meters[0].week).toBe(55);
+    expect(refresh({ ...reordered, meters: [] }).data?.meters).toEqual([]);
+  });
+
   it("a failed refresh keeps the last live data and source", () => {
     const prev = loaded(liveViewToSnapshot(LIVE_VIEW));
     const next = applyLoadResult<DashboardSnapshot>({ status: "rejected", reason: { code: "timeout", message: "late" } },

@@ -1,14 +1,32 @@
 //! `/v1/approvals` HTTP handlers over [`ApprovalInboxStore`], ready for route hookup.
 use super::*;
-use crate::http::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
+use crate::read_view::ReadView;
+use fw_http_proto::{Response, SCHEMA_VERSION, error, error_with_allow, json_response};
 
-fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
+pub(super) fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
     match err {
         ApprovalError::StoreUnavailable => error(HTTP_UNAVAILABLE, "store_unavailable"),
         ApprovalError::InvalidInput(code) => error(HTTP_BAD_REQUEST, code),
         ApprovalError::NotFound => error(HTTP_NOT_FOUND, "approval_not_found"),
         ApprovalError::AlreadyDecided => error(HTTP_CONFLICT, "already_decided"),
         ApprovalError::QueueFull => error(HTTP_TOO_MANY_REQUESTS, "approval_queue_full"),
+        ApprovalError::Expired => error(HTTP_CONFLICT, "approval_expired"),
+        ApprovalError::AlreadyConsumed => error(HTTP_CONFLICT, "approval_consumed"),
+        ApprovalError::NotGranted => error(HTTP_CONFLICT, "approval_not_granted"),
+        ApprovalError::FingerprintMismatch(field) => json_response(
+            HTTP_CONFLICT,
+            &json!({
+                "schema_version": SCHEMA_VERSION, "ok": false, "status": "stale",
+                "field": field, "error": {"code": "fingerprint_mismatch"},
+            }),
+        ),
+        ApprovalError::Cancelled { reason } => json_response(
+            HTTP_CONFLICT,
+            &json!({
+                "schema_version": SCHEMA_VERSION, "ok": false, "status": "cancelled",
+                "reason": reason, "error": {"code": "approval_cancelled"},
+            }),
+        ),
         ApprovalError::Stale { current_revision } => json_response(
             HTTP_CONFLICT,
             &json!({
@@ -21,7 +39,11 @@ fn map_error(err: &ApprovalError, attempt_id: &str) -> Response {
 }
 
 // Method and query guards shared by both handlers.
-fn preflight(method_ok: bool, allow: &'static str, query: Option<&str>) -> Option<Response> {
+pub(super) fn preflight(
+    method_ok: bool,
+    allow: &'static str,
+    query: Option<&str>,
+) -> Option<Response> {
     if !method_ok {
         return Some(error_with_allow(
             HTTP_METHOD_NOT_ALLOWED,
@@ -40,9 +62,15 @@ pub fn respond_approval_list(
     query: Option<&str>,
     store: Option<&ApprovalInboxStore>,
 ) -> Response {
-    if let Some(resp) = preflight(matches!(method, "GET" | "HEAD"), LIST_METHODS, query) {
+    if let Some(resp) = preflight(matches!(method, "GET" | "HEAD"), LIST_METHODS, None) {
         return resp;
     }
+    let view = match ReadView::parse(query, &[
+        "id", "revision", "category", "risk", "title", "summary", "requested_by", "requested_at", "state",
+    ]) {
+        Ok(view) => view,
+        Err(response) => return response,
+    };
     let Some(store) = store else {
         return error(HTTP_UNAVAILABLE, "endpoint_unavailable");
     };
@@ -51,10 +79,57 @@ pub fn respond_approval_list(
             HTTP_OK,
             &json!({
                 "schema_version": SCHEMA_VERSION, "ok": true, "count": pending.len(),
-                "pending": pending.iter().map(ApprovalRecord::to_wire).collect::<Vec<_>>(),
+                "pending": pending.iter().map(|record| {
+                    let mut row = record.to_wire();
+                    view.project(&mut row, &["id", "revision", "risk", "title", "state"], &["id", "risk", "title"]);
+                    row
+                }).collect::<Vec<_>>(),
             }),
         ),
         Err(err) => map_error(&err, ""),
+    }
+}
+
+/// The list for a signed-in person: the native approvals unchanged, plus what T3 waits for.
+pub(crate) fn respond_owner_list(
+    method: &str, store: Option<&ApprovalInboxStore>, t3: &fw_contract::payload::ApprovalSection,
+) -> Response {
+    let mut response = respond_approval_list(method, None, store);
+    if response.status == HTTP_OK {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&response.body) else {
+            return error(HTTP_UNAVAILABLE, "store_unavailable");
+        };
+        body["t3"] = json!(t3);
+        response.replace_json(&body);
+    }
+    response
+}
+
+#[test]
+fn inbox_views_preserve_full_and_reject_invalid_queries() {
+    let dir = crate::storage::tests::TempDir::new("inbox-views");
+    let store = ApprovalInboxStore::new(dir.path().to_owned());
+    let record = store.enqueue_approval(NewApproval {
+        category: ApprovalCategory::ProdDeploy, risk: ApprovalRisk::High,
+        title: "Deploy".into(), summary: "Review this deployment".into(), requested_by: "CI".into(),
+    }, 1000).unwrap();
+    let get = |q| respond_approval_list("GET", q, Some(&store));
+    let full = get(None);
+    assert_eq!(full.body, json_response(200, &json!({
+        "schema_version":SCHEMA_VERSION, "ok":true, "count":1, "pending":[record.to_wire()]
+    })).body);
+    for q in ["compact=1", "summary=1", "fields=id"] {
+        let res = get(Some(q));
+        assert_eq!(res.status, 200);
+        assert!(res.body.len() < full.body.len());
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(body["pending"][0]["id"], record.id);
+        if q == "fields=id" {
+            assert_eq!(body["pending"][0], json!({"id":record.id}));
+        }
+    }
+    for q in ["fields=", "fields=id,id", "fields=unknown", "summary=no", "compact=1&compact=1"] {
+        assert_eq!(get(Some(q)).status, 400);
     }
 }
 

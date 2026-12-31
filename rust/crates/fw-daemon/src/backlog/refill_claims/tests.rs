@@ -28,6 +28,7 @@ impl Fixture {
         let stamp = Utc::now().to_rfc3339();
         ledger.write(|tx| {
             tx.execute("UPDATE backlog_items SET status='in_progress', updated_at=? WHERE id=?",params![stamp,item])?;
+            event(tx, &item, &stamp, "auto_refill_claimed")?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
                 VALUES (?,?,?,?,?,?,?)",params![item,run,stamp,owner.pid,1,owner.epoch,owner.heartbeat_ms])?;
             Ok(())
@@ -67,17 +68,51 @@ impl Fixture {
 }
 
 #[test]
+fn slot_refill_durable_retry_delays_and_failure_cap() {
+    use crate::backlog::retry_allowed;
+    let mut f = Fixture::claim();
+    let now = Utc::now();
+    for (index, delay) in [60, 300, 86400].into_iter().enumerate() {
+        let at = now + chrono::Duration::hours(index as i64);
+        f.ledger.write(|tx| {
+            event(tx, &f.item, &at.to_rfc3339(), if index == 1 {
+                "auto_refill_failed"
+            } else {
+                "auto_refill_recovered"
+            })
+        }).unwrap();
+        let reopened = Ledger::open(f.store.state_dir()).unwrap();
+        let allowed = |secs| retry_allowed(&reopened.0, &f.item, at + chrono::Duration::seconds(secs)).unwrap();
+        assert!(!allowed(delay - 1));
+        assert_eq!(allowed(delay), index < 2);
+    }
+}
+
+#[test]
 fn durable_refill_boundary_kill_before_spawn_releases_only_owned_revision() {
     let mut f = Fixture::claim();
     f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
     assert_eq!(f.status(), "todo");
     let stub = Arc::new(StubAgentRunner::new());
     let svc = SessionService::new(f.store.clone(), stub.clone());
+    let checkout = f.store.state_dir().join("checkout");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&checkout).status().unwrap().success());
+    f.ledger.0.execute("UPDATE backlog_items SET worktree=? WHERE id=?",
+        params![checkout.to_string_lossy(), f.item]).unwrap();
+    let revision: String = f.ledger.0.query_row(
+        "SELECT updated_at FROM backlog_items WHERE id=?", [&f.item], |row| row.get(0)
+    ).unwrap();
     for _ in 0..2 {
         f.ledger
-            .refill(&f.item, |_| Ok(()), &svc, "codex", "gpt-5.3-codex")
+            .refill(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision)
             .unwrap();
         reconcile_refills(&f.store).unwrap();
+    }
+    assert!(stub.recorded_runs().is_empty(), "recovery must back off");
+    // An explicit edit releases the item. A second claim cannot launch a duplicate.
+    f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
+    for _ in 0..2 {
+        f.ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_| Ok(()), &svc, "codex", ("gpt-6.2-sol", None), &revision).unwrap();
     }
     assert_eq!(stub.recorded_runs().len(), 1);
     let edited = Fixture::claim();
@@ -136,7 +171,7 @@ fn durable_refill_terminal_receipt_never_requeues_success() {
         .transition_delegate(&f.run, DelegateState::Completed, None, Utc::now())
         .unwrap();
     reconcile_refills(&f.store).unwrap();
-    assert_eq!(f.status(), "in_progress");
+    assert_eq!(f.status(), "in_review");
     let count: i64 = f
         .ledger
         .0
@@ -188,4 +223,78 @@ fn durable_refill_live_owner_cannot_renew_missing_worker() {
     }
     assert_eq!(f.status(), "todo");
     assert!(begin_refill_launch(f.store.state_dir(), &f.run).is_err());
+}
+
+#[test]
+fn failover_previously_reserved_refill_never_launches_on_standby() {
+    let (a, b) = crate::failover_leases::tests::pair();
+    let mut f = Fixture::claim();
+    f.store.reconcile_interrupted_runs(Utc::now()).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(f.store.clone(), stub.clone());
+    let checkout = f.store.state_dir().join("checkout");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&checkout).status().unwrap().success());
+    f.ledger.0.execute("UPDATE backlog_items SET worktree=? WHERE id=?",
+        params![checkout.to_string_lossy(), f.item]).unwrap();
+    f.ledger.write(|tx| event(tx, &f.item, &Utc::now().to_rfc3339(), "upsert")).unwrap();
+    let revision: String = f.ledger.0.query_row(
+        "SELECT updated_at FROM backlog_items WHERE id=?", [&f.item], |row| row.get(0)
+    ).unwrap();
+    assert!(a.reserve_launch("backlog", &f.item, 0).is_ok());
+    crate::failover_leases::tests::transfer(&a, &b);
+    for (node, expected) in [(a, "lease_fenced"), (b, "conflict")] {
+        let result = f.ledger.refill_checked(&mut crate::worktrees::RefillChecks::unverified(), &f.item, |_, _| Ok(()),
+            &svc, "codex", ("gpt-6.2-sol", None), &revision, Some(&node), |_, _| true).unwrap();
+        assert_eq!(result, expected);
+    }
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn slot_refill_missing_row_is_conflict_but_sql_errors_propagate() {
+    let mut f = Fixture::claim();
+    let svc = SessionService::without_runner(f.store);
+    let attempt = |ledger: &mut Ledger| {
+        ledger.refill(&mut crate::worktrees::RefillChecks::unverified(), "missing", |_| panic!("unexpected admission"), &svc,
+            "codex", ("gpt-6.3-astra", None), "missing")
+    };
+    assert_eq!(attempt(&mut f.ledger).unwrap(), "conflict");
+    f.ledger.0.execute("ALTER TABLE backlog_items RENAME TO unavailable", []).unwrap();
+    assert!(attempt(&mut f.ledger).is_err());
+}
+
+#[test]
+fn terminal_refill_claims_transition_and_delete_atomically() {
+    for (state, expected) in [
+        (DelegateState::Completed, "in_review"),
+        (DelegateState::NoChange, "in_review"),
+        (DelegateState::Blocked, "blocked"),
+        (DelegateState::Cancelled, "blocked"),
+    ] {
+        let f = Fixture::claim();
+        f.delegate();
+        f.store.transition_delegate(&f.run, DelegateState::Working, None, Utc::now()).unwrap();
+        f.store.transition_delegate(&f.run, state, Some("result".into()), Utc::now()).unwrap();
+        let claims = || f.ledger.0.query_row("SELECT count(*) FROM refill_claims", [], |r| r.get::<_, i64>(0)).unwrap();
+        f.ledger.0.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON refill_claims
+            BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+        assert!(reconcile_refills(&f.store).is_err());
+        assert_eq!((f.status().as_str(), claims()), ("in_progress", 1));
+        f.ledger.0.execute_batch("DROP TRIGGER fail_delete").unwrap();
+        reconcile_refills(&f.store).unwrap();
+        assert_eq!((f.status().as_str(), claims()), (expected, 0));
+    }
+}
+
+#[test]
+fn orphaned_refill_claims_preserve_active_delegates_and_block_unknown_outcomes() {
+    for active in [true, false] {
+        let f = Fixture::claim();
+        if active {
+            f.delegate();
+        }
+        f.ledger.0.execute("DELETE FROM refill_claims", []).unwrap();
+        reconcile_refills(&f.store).unwrap();
+        assert_eq!(f.status(), if active { "in_progress" } else { "blocked" });
+    }
 }

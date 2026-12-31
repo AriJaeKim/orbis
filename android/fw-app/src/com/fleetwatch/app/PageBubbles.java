@@ -183,9 +183,11 @@ final class PageBubbles {
         try {
             if (!allowed(activity, CHANNEL_ID, page == null ? null : SHORTCUT_PREFIX + page.id)) return false;
             if (probe) return true;
+            String entry = BubblePage.entryUrl(MainActivity.savedUrl(activity));
+            if (entry == null) return false;
             String id = SHORTCUT_PREFIX + page.id;
             Intent target = new Intent(activity, PageBubbleActivity.class)
-                    .setAction(Intent.ACTION_VIEW).setIdentifier(id)
+                    .setAction(Intent.ACTION_VIEW).setIdentifier(page.intentIdentifier(entry))
                     .putExtra(EXTRA_PAGE, page.id);
             Icon icon = Icon.createWithResource(activity, R.mipmap.ic_launcher);
             LocusId locusId = new LocusId(id);

@@ -1,13 +1,23 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let page: Document;
 let html: string;
+let bottomNav: string;
+const styles = new Map<string, string>();
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
+  const nav = page.querySelector('script[src="assets/collapsible_bottom_nav.js"]')!;
+  bottomNav = fs.readFileSync("../web/" + nav.getAttribute("src"), "utf8");
+  for (const id of ["fwGeminiDesignSystem", "fwUnifiedDesignSystem"]) {
+    const links = page.querySelectorAll(`link#${id}, link#${id}B`);
+    expect(links).toHaveLength(2);
+    styles.set(id, Array.from(links, link => fs.readFileSync("../web/" + link.getAttribute("href"), "utf8")).join(""));
+  }
 });
 
 afterEach(() => document.body.replaceChildren());
@@ -41,6 +51,7 @@ function setupNavigation(inChats = true, width = 390) {
   const script = [
     "const state = {}, closeTransientMenus = () => {}, closeSettings = () => {};",
     "const renderCustomizeModal = () => {}, renderCoreConnect = () => {}, renderCompanionWidget = () => {};",
+    between("function fwAfterPaint(", "function fwOnReconnect("),
     between("let activeDrawer;", "// Native accordion groups"),
     between("let settingsSwipeCloseTimer", "let orbitSettingsHighlightTimer"),
     between('$("openSettingsBtn").addEventListener', "window.fwOpenSettings"),
@@ -48,10 +59,12 @@ function setupNavigation(inChats = true, width = 390) {
     'const newBtn = $("chatsNewThreadBtn"), titleEl = $("chatsActiveTitle"), streamEl = $("chatsMessageStream");',
     "let activeThreadId = 'thread'; const orchTitleEl = null, srcTagEl = null, isDockedOrch = false, allThreads = [];",
     "const renderThreadList = () => {}, setDrawerOpen = () => {};",
+    'const mainConsoleBtn = $("chatsMainConsoleBtn"), MAIN_CONSOLE_ID = "main-console";',
+    between("function setActiveChatThread(", "mainConsoleBtn.addEventListener("),
     between("function resetToNewChat()", "if (clearBtn) clearBtn.addEventListener"),
     between("(function initMobileChromeAndSwipeThreads()", "// 2. Top-right Settings") + "})();",
     page.getElementById("fwPass4PhonePolishScript")!.textContent,
-    between("(function initCollapsibleBottomNav()", "</script>"),
+    bottomNav,
     "return window.__fwOpenLeftDrawer;",
   ].join("\n");
   const openDrawer = new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);
@@ -73,7 +86,7 @@ function openMenu(inChats = true) {
 function applyStyles(doc: Document, width: number, ...ids: string[]) {
   // jsdom does not evaluate width queries. Flatten matching mobile rules in source order.
   const style = doc.head.appendChild(doc.createElement("style"));
-  style.textContent = ids.map(id => page.getElementById(id)!.textContent).join("\n");
+  style.textContent = ids.map(id => styles.get(id)).join("\n");
   function matchingRules(rules: CSSRuleList): string {
     return Array.from(rules, rule => {
       if (!(rule instanceof doc.defaultView!.CSSMediaRule)) return rule.cssText;
@@ -127,11 +140,11 @@ it("keeps Inbox and the original footer on desktop", () => {
 
 it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
   const { nav, mode, settings, newChat, doc, orb } = openMenu();
-  const orbis = nav.querySelector('[data-tab="constellation"]')!;
+  const tabs = Array.from(nav.querySelectorAll(".bottom-tab[data-tab]"));
   expect(orb.title).toContain("Mode, Settings, New Chat");
   const computed = applyStyles(doc, width, "fwGeminiDesignSystem");
   expect(computed(nav).gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))");
-  expect(computed(orbis).gridArea).toBe("1 / 3");
+  expect(tabs.map(tab => tab.getAttribute("data-tab"))).toEqual(["home", "chats", "work", "fleet", "usage"]);
   expect(computed(nav.querySelector("#fwNavPillClose")!).position).toBe("absolute");
   expect(computed(nav.querySelector("#fwNavPillClose")!).bottom).toBe("calc(100% + 8px)");
   const actions = [mode, settings, newChat];

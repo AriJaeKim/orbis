@@ -1,0 +1,338 @@
+/* Settings overhaul: section headers, subtitles, spacing and the Login & Remote Access card.
+   Pairs with assets/settings_sections.js (collapse) and assets/remote_access_status.js.
+   Collapse mechanics (.fw-sg-*) stay in polish-batch-8items.css; this file only sets
+   hierarchy, spacing and readability. */
+
+/* Match desktop antiSlopTokens. Neutral status pairs stay opaque over glass. */
+:root {
+  --fw-space-1: 4px;
+  --fw-space-2: 8px;
+  --fw-space-3: 12px;
+  --fw-space-4: 16px;
+  --fw-space-6: 24px;
+  --fw-row-pad-y: var(--fw-space-2);
+  --fw-row-pad-x: var(--fw-space-3);
+  --fw-neutral-bg: #181b21;
+  --fw-neutral-text: #c9d0d9;
+  --fw-neutral-edge: #96a1b2;
+}
+:root[data-theme="light"] {
+  --fw-neutral-bg: #f5f6fa;
+  --fw-neutral-text: #303845;
+  --fw-neutral-edge: #606b7b;
+}
+:root[data-design-theme="glass"] { --fw-control-radius: var(--fw-space-3); }
+:root[data-design-theme="gallery"] { --fw-control-radius: var(--fw-space-2); }
+:root[data-design-theme="instrument"] { --fw-control-radius: var(--fw-space-1); }
+:root[data-design-theme="material"] { --fw-control-radius: 999px; }
+
+#orbStageShell:not(:has(#fw5VizModeSelect)) #fwxVizModes { display: flex !important; }
+#orb-title-bar .fw5-viz-head { gap: var(--fw-space-2); }
+#fw5VizModeSelect, #fwxVizModes .fwx-viz-btn, #settingsSheetBody [data-design-theme-pick] {
+  border-radius: var(--fw-control-radius);
+  padding: var(--fw-row-pad-y) var(--fw-row-pad-x);
+}
+#fw5VizModeSelect, #fwxVizModes .fwx-viz-btn,
+:is(#simpleFleetQueueTag, #timelineQuotaSummaryPill, #pipelineGateTag).ok:not([data-fw-measured]),
+:is(.tag, .badge, .chip):is(.loading, .unknown, [data-status="unknown"], [data-status="loading"]) {
+  color: var(--fw-neutral-text) !important;
+  background: var(--fw-neutral-bg) !important;
+  border-color: var(--fw-neutral-edge) !important;
+}
+#fwxVizModes .fwx-viz-btn[aria-selected="true"] {
+  box-shadow: inset 0 0 0 2px currentColor;
+}
+
+/* ── 1. Section header: title + 1-line subtitle ───────────────────────── */
+#settingsSheetBody .fw-sg-head {
+  min-height: 32px;
+  align-items: flex-start !important;
+}
+#settingsSheetBody .fw-sg-head-right {
+  padding-top: 1px;
+}
+#settingsSheetBody .fw-sec-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+#settingsSheetBody .fw-sg-head .setting-group-label {
+  margin: 0 !important;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: 0.005em;
+  text-transform: none;
+  color: var(--u-ink, var(--ink));
+  overflow-wrap: anywhere;
+}
+/* Fold-card titles match plain-card titles. */
+#settingsSheetBody details.settings-fold > summary > .setting-group-label {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: 0.005em;
+  text-transform: none;
+  color: var(--u-ink, var(--ink));
+  min-width: 0;
+}
+#settingsSheetBody .fw-sec-sub {
+  font-size: 11.5px;
+  font-weight: 450;
+  line-height: 1.35;
+  color: var(--u-ink-3, var(--ink-3));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Expanded body: one gap above the first row, consistent row rhythm. */
+#settingsSheetBody .setting-group:not(.is-collapsed) > .fw-sg-body > .fw-sg-body-inner {
+  padding-top: var(--fw-space-3);
+  gap: var(--fw-space-3);
+}
+
+/* ── 2. Fold cards: subtitle under the summary title, chevron stays on line 1 ── */
+#settingsSheetBody .setting-group.is-fold-card > details.settings-fold > summary {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  line-height: 1.3;
+}
+#settingsSheetBody .setting-group.is-fold-card > details.settings-fold > summary::after {
+  order: 1;
+}
+#settingsSheetBody .setting-group.is-fold-card > details.settings-fold > summary > .fw-sec-sub {
+  order: 2;
+  flex: 1 0 100%;
+}
+#settingsSheetBody details.settings-fold > summary:focus-visible {
+  outline: 2px solid var(--u-accent, var(--accent));
+  outline-offset: 2px;
+  border-radius: var(--radius-md, 14px);
+}
+
+/* ── 3. Readable rows inside cards ────────────────────────────────────── */
+#settingsSheetBody .setting-row {
+  gap: var(--fw-space-2) var(--fw-space-3);
+  flex-wrap: wrap;
+}
+#settingsSheetBody .setting-row > .setting-name,
+#settingsSheetBody .setting-row > div > .setting-name {
+  line-height: 1.35;
+}
+#settingsSheetBody .setting-desc {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* ── 4. Filter mode: every matching card shows in full ────────────────── */
+#settingsSheet.is-searching .setting-group.is-collapsed > .fw-sg-body {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+#settingsSheet.is-searching .setting-group.is-collapsed .fw-sg-chevron-btn {
+  visibility: hidden;
+}
+
+/* ── 5. Desktop grid: wider tiles, no cramped 3-up at sheet width.
+   User-arranged Full Edit layouts (.fw-size-grid) keep their own grid. ── */
+@media (min-width: 1100px) {
+  html body #settingsSheet .settings-page.is-active:not(.fw-size-grid) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    gap: 16px 20px;
+  }
+}
+
+/* ── 6. Mobile: full-width rows, larger tap targets ───────────────────── */
+#settingsSheetBody .fwx-routing-summary {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+#settingsSheetBody .fwx-routing-summary-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+#settingsSheetBody .fwx-routing-summary-left > .setting-group-label {
+  flex: 1 1 160px;
+  min-width: 140px;
+  overflow-wrap: break-word;
+}
+#settingsSheetBody .fwx-routing-summary-left > .tag {
+  white-space: normal;
+  max-width: 100%;
+}
+@media (max-width: 768px) {
+  #settingsSheetBody .fw-sg-head {
+    min-height: 40px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  #settingsSheetBody .fw-sg-head .fw-sec-titles {
+    flex: 1 1 160px;
+    min-width: 140px;
+  }
+  #settingsSheetBody .fw-sg-head-right {
+    flex-wrap: wrap;
+  }
+  html body #settingsSheetBody .fw-sg-chevron-btn {
+    width: 32px !important;
+    height: 32px !important;
+    min-width: 32px !important;
+    min-height: 32px !important;
+    flex-basis: 32px !important;
+  }
+  #settingsSheetBody .fw-sec-sub {
+    white-space: normal;
+  }
+}
+
+/* ── 7. Interface styles ──────────────────────────────────────────────── */
+:root[data-design-theme="instrument"] #settingsSheetBody .fw-sg-head .setting-group-label {
+  letter-spacing: 0.02em;
+}
+:root[data-design-theme="glass"] #settingsSheetBody .fw-sec-sub {
+  color: var(--u-ink-2, var(--ink-2));
+}
+
+/* ── 8. Login & Remote Access card ────────────────────────────────────── */
+#settingsLoginAccessGroup .tag {
+  white-space: normal;
+  text-align: right;
+}
+#settingsLoginAccessGroup #fwLoginAccessOrigin {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ── 9. Reconnect pill when the host has Login off ────────────────────── */
+.fw-reconnect-pill[data-fw-state="login-required"] {
+  border-color: var(--danger-line, var(--amber-line));
+  max-width: min(560px, calc(100vw - 28px));
+  border-radius: 14px;
+}
+.fw-reconnect-pill[data-fw-state="login-required"] .fw-reconnect-text {
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.35;
+}
+.fw-reconnect-pill[data-fw-state="login-required"] .fw-reconnect-dot {
+  background: var(--danger, var(--amber));
+  animation: none;
+}
+
+/* The guide owns the retry action while setup is open. */
+#fwConnectPanel[hidden],
+body:where(.fw-connect-open):not(#_._) #fwTailscaleReconnectPill,
+body:where(.fw-auth-open):not(#_) #fwTailscaleReconnectPill {
+  display: none !important;
+}
+#fwConnectDismiss {
+  justify-self: end;
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 22px;
+}
+#fwConnectPanel {
+  position: fixed;
+  z-index: 9000;
+  inset: auto 16px 16px auto;
+  display: grid;
+  gap: 14px;
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  margin: 0;
+  padding: clamp(16px, 3vw, 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--bg-shell);
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  box-shadow: 0 16px 60px rgba(0, 0, 0, .36);
+}
+#fwConnectPanel[data-status="remote-setup"],
+#fwConnectPanel[data-status="local-setup"],
+#fwConnectPanel[data-status="remote-unknown"],
+#fwConnectPanel[data-status="remote-offline"] {
+  inset: 0;
+  height: fit-content;
+  margin: auto;
+  box-shadow: 0 16px 60px rgba(0, 0, 0, .4), 0 0 0 100vmax var(--backdrop);
+}
+.fw-setup-guide, .fw-setup-action, #fwSetupInstructions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.fw-setup-guide h2, .fw-setup-guide p, .fw-setup-steps { margin: 0; }
+.fw-setup-guide h2 { font-size: 21px; line-height: 1.25; }
+.fw-setup-steps {
+  display: flex;
+  gap: 6px;
+  padding: 0;
+  font-size: 12px;
+  list-style: none;
+}
+.fw-setup-steps li {
+  flex: 1;
+  border-top: 3px solid var(--line-strong);
+  padding-top: 6px;
+  color: var(--ink-2);
+}
+.fw-setup-steps li[aria-current] { color: inherit; border-color: var(--accent); font-weight: 650; }
+.fw-setup-steps li.fw-has-step-done { border-color: var(--ok); }
+.fw-step-done { color: var(--ok); }
+.fw-setup-link, #fwLoginAccessHelp a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.fw-setup-actions, .fw-setup-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fw-setup-guide .keycap-btn {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 36px;
+  height: auto;
+  padding: 7px 10px;
+  white-space: normal;
+}
+.fw-setup-tabs .keycap-btn { flex: 1 1 42%; }
+.fw-setup-tabs [aria-selected="true"] { border-color: var(--accent); color: var(--ink); }
+#fwSetupInstructions {
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--bg-inset);
+  border-radius: var(--radius-lg);
+}
+.fw-setup-guide code { user-select: all; white-space: pre-wrap; }
+.fw-setup-guide textarea { min-height: 96px; width: 100%; }
+#fwAuthLoginOverlay .fw-setup-link { color: #d8b4fe; }
+#fwAuthLoginOverlay .fw-setup-steps li { color: inherit; }
+#fwAuthLoginOverlay .fw-setup-guide { font-size: 13px; }
+#fwAuthInitCard .fw-setup-steps { margin: 12px 0; }
+#fwConnectRecovery { border-top: 1px solid var(--line-strong); padding-top: 12px; }
+@media (max-width: 420px) {
+  .fw-setup-tabs .keycap-btn { font-size: 12px; padding-inline: 4px; }
+  .fw-setup-actions .keycap-btn { width: 100%; }
+}

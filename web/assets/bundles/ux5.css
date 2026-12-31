@@ -1,0 +1,84 @@
+  .fwx-subtabs { display: inline-flex; gap: 2px; margin: 0 0 12px; }
+  .fwx-subtabs .seg-btn { padding: 7px 14px; font-size: 12px; font-weight: 600; }
+  .fwx-pane[hidden] { display: none !important; }
+  .fwx-prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+  .fwx-prov-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px;
+    border: 1px solid var(--line-strong); border-radius: var(--radius-lg, 12px);
+    background: var(--bg-card, var(--bg-raised)); }
+  .fwx-prov-card[data-on="0"] { opacity: .62; }
+  .fwx-prov-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .fwx-prov-name { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: 13px; color: var(--ink);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fwx-prov-meta { font-size: 11.5px; color: var(--ink-2); min-height: 16px; overflow-wrap: anywhere; }
+  .fwx-cmd { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .fwx-cmd code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; padding: 5px 8px; border-radius: var(--radius-xs, 6px);
+    background: var(--bg-well, rgba(127,127,127,.08)); border: 1px solid var(--line);
+    font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--ink); }
+  .fwx-prov-actions { display: flex; align-items: center; gap: 8px; }
+  .fwx-prov-result { font-size: 11.5px; color: var(--ink-2); min-height: 15px; }
+  .fwx-prov-result[data-tone="ok"] { color: var(--ok); }
+  .fwx-prov-result[data-tone="bad"] { color: var(--danger); }
+  .fwx-adv-list { display: flex; flex-direction: column; gap: 10px; }
+  .fwx-adv-card { border: 1px solid var(--line-strong); border-radius: var(--radius-lg, 12px);
+    padding: 12px; background: var(--bg-card, var(--bg-raised)); }
+  .fwx-adv-card > .fwx-prov-top { margin-bottom: 10px; }
+  .fwx-adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px 12px; }
+  .fwx-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .fwx-field > span { font-size: 10.5px; font-weight: 600; letter-spacing: .05em;
+    text-transform: uppercase; color: var(--ink-3, var(--ink-2)); }
+  .fwx-field .settings-input, .fwx-field .tool-select { width: 100%; box-sizing: border-box; }
+  .fwx-field-err { font-size: 11px; color: var(--danger); min-height: 0; }
+  .fwx-field-err:empty { display: none; }
+  .fwx-adv-saved { font-size: 11px; color: var(--ok); }
+  .fwx-apply-bar { position: sticky; bottom: 0; z-index: 6; display: flex; flex-wrap: wrap;
+    align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px;
+    padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius-lg, 12px);
+    background: var(--bg-raised); box-shadow: 0 -8px 22px rgba(0,0,0,.14); }
+  .fwx-apply-bar[data-dirty="1"] { border-color: var(--amber-line, var(--line-strong)); }
+  .fwx-apply-status { font-size: 12px; color: var(--ink-2); min-width: 0; }
+  .fwx-apply-bar[data-dirty="1"] .fwx-apply-status { color: var(--amber, var(--ink)); font-weight: 600; }
+  .fwx-apply-status[data-tone="ok"] { color: var(--ok); font-weight: 600; }
+  .fwx-apply-status[data-tone="bad"] { color: var(--danger); font-weight: 600; }
+  .fwx-apply-btns { display: flex; gap: 8px; }
+  .fwx-apply-bar button:disabled, .fwx-prov-actions button:disabled { opacity: .45; cursor: not-allowed; }
+  .fwx-hist { margin-top: 12px; padding: 12px; border: 1px solid var(--line);
+    border-radius: var(--radius-lg, 12px); background: var(--bg-card, transparent); }
+  .fwx-hist-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 8px; }
+  .fwx-hist-title { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--ink-2); }
+  .fwx-hist-pills .seg-btn { padding: 5px 10px; }
+  .fwx-hist-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: var(--ink-2);
+    margin-bottom: 6px; }
+  .fwx-hist-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+    margin-right: 5px; vertical-align: -1px; }
+  .fwx-hist-summary { font-size: 11.5px; color: var(--ink-2); margin-bottom: 8px;
+    font-family: var(--font-mono, ui-monospace, monospace); }
+  .fwx-hist-chart { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 150px;
+    padding: 0 0 2px; border-bottom: 1px solid var(--line-strong); }
+  .fwx-hist-bar { flex: 1 1 0; min-width: 2px; max-width: 44px; height: 100%; display: flex;
+    flex-direction: column; justify-content: flex-end; cursor: default; }
+  .fwx-hist-bar:hover { filter: brightness(1.15); }
+  .fwx-hist-seg { width: 100%; }
+  .fwx-hist-seg.is-uncached { background: #38bdf8; border-radius: 3px 3px 0 0; }
+  .fwx-hist-seg.is-cached { background: #10b981; }
+  .fwx-hist-axis { display: flex; justify-content: space-between; gap: 6px; margin-top: 4px;
+    font-size: 10.5px; color: var(--ink-3, var(--ink-2)); font-family: var(--font-mono, ui-monospace,
+    monospace); }
+  .fwx-hist-ymax { position: absolute; top: 0; left: 0; font-size: 10px; color: var(--ink-3,
+    var(--ink-2)); font-family: var(--font-mono, ui-monospace, monospace); pointer-events: none; }
+  .fwx-hist-empty { display: flex; align-items: center; justify-content: center; height: 150px;
+    font-size: 12px; color: var(--ink-2); border: 1px dashed var(--line-strong);
+    border-radius: var(--radius-xs, 6px); }
+
+  /* Desktop: open elements move up. A minimized half-width card yields its slot so open cards pack upward;
+     inside a provider/max-token pair, the open card takes the row and the minimized one stacks below it. */
+  @media (min-width: 1024px) {
+    html[data-mode] #tab-overview .simple-shell > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]),
+    html[data-mode] #tab-overview > .pro-only.stack > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]),
+    html[data-mode] #tab-overview .overview-live-work-stack > [data-min-id].is-minimized:not([data-overview-block="backlog"]) { order: 10; }
+    #tab-overview .overview-quota-pair.fw-pair-min.fw-pair-min { align-items: start; }
+    #tab-overview .overview-quota-pair > [data-overview-block]:not(.fw-has-minimized) { order: -1; }
+  }

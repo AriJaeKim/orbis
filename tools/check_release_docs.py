@@ -1,6 +1,7 @@
 """Offline release metadata and documentation checks (Python 3.11+)."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,11 @@ CURRENT = re.compile(
     rf"(?:\bOrbis\s+|\b(?:current|latest)\s+(?:release|version)[: ]+(?:is )?|"
     rf"^#+\s+(?:architecture|design)\s+)v?({VERSION})", re.I | re.M)
 OLD_NAME = re.compile(r"\b(?:Fleet Watch|Claude Usage Watch|claude-usage-watch)\b", re.I)
+ADVISORY_URL = "https://github.com/AriJaeKim/orbis/security/advisories/new"
+SECURITY_TXT = "docs/.well-known/security.txt"
+DISCLOSURE_DAYS = 90
+USES = re.compile(r"""(?:^[ \t]*(?:-[ \t]*)?|[{,][ \t]*)["']?uses["']?[ \t]*:[ \t]*["']?([^\s"'#,}]+)""", re.M)
+PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}|docker://[^@]+@sha256:[0-9a-f]{64}")
 
 
 def has_notes(text, version, strict):
@@ -114,6 +120,76 @@ def check(root=ROOT, strict=False, tag=""):
     return errors
 
 
+def check_security(root=ROOT, now=None):
+    """Validate SECURITY.md and the RFC 9116 security.txt."""
+    missing = [p for p in ("VERSION", "SECURITY.md", SECURITY_TXT) if not (root / p).is_file()]
+    if missing:
+        return [f"{path}: missing" for path in missing]
+    errors = []
+    policy = (root / "SECURITY.md").read_text(encoding="utf-8")
+    series = ".".join((root / "VERSION").read_text(encoding="utf-8").strip().split(".")[:2]) + ".x"
+    if not re.search(rf"^\|[ \t]*`{re.escape(series)}`[^|]*\|[ \t]*Yes\b", policy, re.M):
+        errors.append(f"SECURITY.md: {series} is not listed as supported")
+    for label, pattern in (("private advisory link", re.escape(ADVISORY_URL)),
+                           (f"{DISCLOSURE_DAYS}-day disclosure window", rf"\b{DISCLOSURE_DAYS}-day window"),
+                           ("response targets", r"^## Response targets"),
+                           ("safe harbor", r"^## Safe harbor")):
+        if not re.search(pattern, policy, re.M | re.I):
+            errors.append(f"SECURITY.md: missing {label}")
+
+    fields = {}
+    for line in (root / SECURITY_TXT).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        name, found, value = line.partition(":")
+        if not found or not value.strip():
+            errors.append(f"{SECURITY_TXT}: malformed line {line!r}")
+            continue
+        fields.setdefault(name.strip().lower(), []).append(value.strip())
+    for name in ("Contact", "Expires", "Preferred-Languages", "Policy", "Canonical"):
+        if name.lower() not in fields:
+            errors.append(f"{SECURITY_TXT}: missing {name}")
+    for name in ("Expires", "Preferred-Languages"):
+        if len(fields.get(name.lower(), [])) > 1:
+            errors.append(f"{SECURITY_TXT}: {name} must appear once")
+    for name in ("contact", "policy", "canonical"):
+        for value in fields.get(name, []):
+            if not value.startswith("https://"):
+                errors.append(f"{SECURITY_TXT}: {name} must be an https URL (no personal email)")
+    if "contact" in fields and ADVISORY_URL not in fields["contact"]:
+        errors.append(f"{SECURITY_TXT}: Contact must include {ADVISORY_URL}")
+    for value in fields.get("expires", []):
+        try:
+            expires = datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            expires = None
+        if expires is None or expires.tzinfo is None:
+            errors.append(f"{SECURITY_TXT}: Expires is not an RFC 3339 date-time")
+        elif expires <= (now or datetime.now(timezone.utc)):
+            errors.append(f"{SECURITY_TXT}: expired on {value}")
+    return errors
+
+
+def check_workflow_pins(root=ROOT):
+    """Require a full commit SHA (or image digest) on every non-local action."""
+    folder = root / ".github" / "workflows"
+    paths = sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")])
+    if not paths:
+        return [".github/workflows: no workflow files found"]
+    errors = []
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        for match in USES.finditer(text):
+            ref = match[1]
+            start = text.rfind("\n", 0, match.start(1)) + 1
+            if text[start:].lstrip().startswith("#") or ref.startswith("./"):
+                continue
+            if not PINNED.fullmatch(ref):
+                line = text.count("\n", 0, start) + 1
+                errors.append(f"{path.relative_to(root).as_posix()}:{line}: unpinned action {ref}")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict-release", action="store_true")
@@ -121,6 +197,7 @@ def main():
     args = parser.parse_args()
     try:
         errors = check(strict=args.strict_release, tag=args.tag)
+        errors += check_security() + check_workflow_pins()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors = [f"Invalid release input: {exc}"]
     for error in errors:

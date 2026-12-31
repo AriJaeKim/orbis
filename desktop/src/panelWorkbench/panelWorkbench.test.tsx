@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadHardware, loadRefill, loadRouting, loadPacing, mapRagPolicy } from "./panelFeeds";
+import { loadHardware, loadRefill, loadRouting, mapRagPolicy } from "./panelFeeds";
+import { ProviderPacingAndInstallPanel } from "../components/provider-pacing";
+import { loadPacing } from "./pacingFeed";
 import { api } from "../api";
 import { App } from "../App";
 import type { DataSourceKind } from "../daemonApi";
@@ -51,7 +53,10 @@ describe("registry coverage of audit Gap #5", () => {
       const mounted = registrySource.includes(`<${name} `) || registrySource.includes(`<${name}\n`);
       expect(mounted || consolidated.has(name), name).toBe(true);
     }
-    expect(WORKBENCH_PANELS.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
+    const additions = WORKBENCH_PANELS.filter(p =>
+      ["turn-events", "account-watch", "context-lifecycle", "thread-mailbox"].includes(p.id));
+    expect(additions).toHaveLength(4);
+    expect(WORKBENCH_PANELS.length - additions.length + WORKBENCH_CONSOLIDATED.length).toBe(AUDIT_UNMOUNTED.length);
     for (const c of WORKBENCH_CONSOLIDATED) {
       expect(WORKBENCH_PANELS.some((p) => p.id === c.reachableVia), c.component).toBe(true);
       expect(c.reason.length).toBeGreaterThan(10);
@@ -67,10 +72,10 @@ describe("registry coverage of audit Gap #5", () => {
 });
 
 describe("reachability from the Desktop shell", () => {
-  it("opens the Panels tab and navigates to every registered panel", async () => {
+  it("opens Settings and navigates to every registered panel", async () => {
     render(<App />);
     expect(screen.queryByTestId("panel-workbench")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Panels" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const nav = await screen.findByRole("navigation", { name: "Panel directory" });
 
     for (const panel of WORKBENCH_PANELS) {
@@ -191,7 +196,7 @@ describe("review fixes: stale live source, local-only routing, mobile nav column
   it("defines one single-row mobile bottom-nav column per shell view", () => {
     const { container } = render(<App />);
     const tabs = container.querySelectorAll(".bottom-nav button.bottom-tab").length;
-    expect(tabs).toBe(8);
+    expect(tabs).toBe(6);
     const css = fs.readFileSync("src/styles.css", "utf8") as string;
     const declarations = css.split("\n").filter((line) => /\.bottom-nav\s*\{[^}]*grid-template-columns/.test(line));
     expect(declarations.length).toBeGreaterThanOrEqual(2);
@@ -281,8 +286,10 @@ describe("live workbench writes", () => {
     const updated = await gates.save({ ...gates.value, storageGateFreeGb: 75 });
     expect(updated.value.storageGateFreeGb).toBe(75);
     const refill = await loadRefill();
-    expect(refill.value).toEqual({ enabled: true, minActiveStreams: 2, maxActiveStreams: null, ramCeilingPct: 90 });
-    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 72 };
+    expect(refill.value).toEqual({
+      enabled: true, minActiveStreams: 2, maxActiveStreams: null, burnMinStreams: null, ramCeilingPct: 90,
+    });
+    const next = { enabled: false, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: null, ramCeilingPct: 72 };
     expect((await refill.save(next)).value).toEqual(next);
     expect(patches[1]).toEqual({ engine_settings: {
       ...engine, disk_free_gb: 75, slot_refill: { enabled: false, min_active_streams: 3, max_active_streams: 6, max_ram_pct: 72 },
@@ -304,6 +311,55 @@ describe("live workbench writes", () => {
     expect(patches[1]).toMatchObject({ engine_settings: { slot_refill: { ...slot, max_active_streams: null } } });
   });
 
+  it("preserves burn_min_streams (including explicit 1) when saving the Refill panel", async () => {
+    for (const burnMin of [1, 3]) {
+      const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: burnMin };
+      const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+      const refill = await loadRefill();
+      const saved = await refill.save({ ...refill.value, minActiveStreams: 3, ramCeilingPct: 82 });
+      expect(saved.value).toEqual({
+        enabled: true, minActiveStreams: 3, maxActiveStreams: 6, burnMinStreams: burnMin, ramCeilingPct: 82,
+      });
+      expect(patches[0]).toEqual({
+        engine_settings: {
+          ...engine,
+          slot_refill: {
+            enabled: true,
+            min_active_streams: 3,
+            max_active_streams: 6,
+            max_ram_pct: 82,
+            burn_min_streams: burnMin,
+          },
+        },
+      });
+    }
+  });
+
+  it("sets and clears the burn-mode minimum through the daemon toggles", async () => {
+    const patches = daemon({ engine_settings: engine });
+    const refill = await loadRefill();
+    const set = await refill.save({ ...refill.value, burnMinStreams: 5 });
+    expect(set.value.burnMinStreams).toBe(5);
+    expect(patches[0]).toMatchObject({ engine_settings: { slot_refill: { burn_min_streams: 5 } } });
+    const cleared = await set.save({ ...set.value, burnMinStreams: null });
+    expect(cleared.value.burnMinStreams).toBeNull();
+    expect((patches[1].engine_settings as typeof engine).slot_refill).not.toHaveProperty("burn_min_streams");
+  });
+
+  it("rejects lowering maxActiveStreams below the burn-mode minimum with a clear error", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: 4 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    const refill = await loadRefill();
+    await expect(refill.save({ ...refill.value, maxActiveStreams: 3 }))
+      .rejects.toThrow("Burn-mode minimum streams cannot exceed Max Active Streams (3).");
+    expect(patches).toHaveLength(0);
+    const atFloor = await refill.save({ ...refill.value, maxActiveStreams: 4 });
+    expect(atFloor.value.maxActiveStreams).toBe(4);
+    expect(patches[0]).toMatchObject({
+      engine_settings: { slot_refill: { max_active_streams: 4, burn_min_streams: 4 } },
+    });
+  });
+
   it("rejects malformed refill limits before they can be replaced by defaults", async () => {
     const slot = { ...engine.slot_refill, max_active_streams: 1, max_ram_pct: 80 };
     const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
@@ -317,10 +373,59 @@ describe("live workbench writes", () => {
   it("preserves task tier, effort and keywords on rule edits", async () => {
     const rule = { id: "standard", label: "Review", tier: "standard", effort: "medium",
       match_keywords: ["review", "review changes"], model: "auto", enabled: true };
-    const patches = daemon({ auto_routing_rules: [rule] });
+    const pro = { id: "custom-1", task_match: "docs", primary: "codex", fallbacks: ["gemini"] };
+    const patches = daemon({ auto_routing_rules: [pro, rule] });
     const setting = await loadRouting();
+    expect(setting.value.rules.map(row => row.id)).toEqual(["standard"]);
     await setting.save({ ...setting.value, rules: [{ ...setting.value.rules[0], enabled: false }] });
-    expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }] }]);
+    expect(patches).toEqual([{ auto_routing_rules: [{ ...rule, enabled: false }, pro] }]);
+  });
+
+  it("applies an unrelated hold without rewriting a legacy alias stream cap", async () => {
+    const patches = daemon({ provider_pacing: { openai: { max_streams: 65 } } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "normal" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex.maxParallelStreams).toBe(65);
+    const draft = structuredClone(setting.value);
+    draft.claude.mode = "hold";
+    const apply = vi.fn(setting.save);
+    render(<ProviderPacingAndInstallPanel value={setting.value} draft={draft} onApply={apply} />);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(apply).toHaveBeenCalledOnce();
+    await apply.mock.results[0].value;
+    expect(patches).toEqual([{ provider_pacing: { claude: { mode: "hold" } } }]);
+  });
+
+  it("keeps registered Burn authoritative over an alias with normal pacing", async () => {
+    const patches = daemon({ provider_pacing: { openai: { mode: "normal" } } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "burn" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex.mode).toBe("burn");
+    const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto" } });
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "auto" } } }]);
+    expect(result.value.codex.mode).toBe("auto");
+    expect(result.note).toBeUndefined();
+  });
+
+  it("edits the effective cap and reserve under their existing aliases in one patch", async () => {
+    const patches = daemon({ provider_pacing: {
+      codex: { hard_cap_pct: 80, reserve_5h_pct: 5 }, openai: { hard_cap_pct: 90, reserve_5h_pct: 12 },
+    } });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "openai", mode: "normal" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.codex).toMatchObject({ hardCapPct: 80, reserve5hPct: 12 });
+    const result = await setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, hardCapPct: 85, reserve5hPct: 10 } });
+    expect(patches).toEqual([{ provider_pacing: {
+      codex: { hard_cap_pct: 85 }, openai: { reserve_5h_pct: 10 },
+    } }]);
+    expect(result.value.codex).toMatchObject({ hardCapPct: 85, reserve5hPct: 10 });
   });
 
   it("only patches edited provider fields and persists the pacing mode", async () => {
@@ -330,8 +435,131 @@ describe("live workbench writes", () => {
     const setting = await loadPacing();
     expect(setting.value.codex.reserve5hPct).toBe(73);
     await setting.save({ ...setting.value, codex: { ...setting.value.codex, mode: "auto", hardCapPct: 90 } });
-    expect(setMode).toHaveBeenCalledWith("codex", "normal");
-    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "normal", hard_cap_pct: 90 } } }]);
+    expect(setMode).not.toHaveBeenCalled();
+    expect(patches).toEqual([{ provider_pacing: { codex: { mode: "auto", hard_cap_pct: 90 } } }]);
+  });
+
+  it("keeps a hold and a tighter cap together when the daemon rejects the second provider", async () => {
+    vi.spyOn(api, "providersPacing").mockRejectedValue(Error("offline"));
+    const setMode = vi.spyOn(api, "setPacingMode");
+    const patches: unknown[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      if (init?.method === "PATCH") {
+        patches.push(JSON.parse(String(init.body)));
+        throw Error("gemini rejected");
+      }
+      return Response.json({ schema_version: 1, toggles: { provider_pacing: {
+        codex: { mode: "hold", hard_cap_pct: 95 }, gemini: { mode: "slow" },
+      } } });
+    });
+    const setting = await loadPacing();
+    await expect(setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, mode: "auto", hardCapPct: 85 },
+      gemini: { ...setting.value.gemini, mode: "burn" },
+    })).rejects.toThrow();
+    expect(patches).toEqual([{ provider_pacing: {
+      codex: { mode: "auto", hard_cap_pct: 85 }, gemini: { mode: "burn" },
+    } }]);
+    expect(setMode).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "PATCH", "GET"]);
+  });
+
+  it.each([["codex", "openai"], ["gemini", "antigravity"], ["gemini", "agy"], ["claude", "anthropic"]] as const)(
+    "keeps %s held when %s has an independent hold", async (id, alias) => {
+      daemon({ provider_pacing: { [id]: { mode: "normal" } } });
+      vi.spyOn(api, "providersPacing").mockResolvedValue({
+        pacing: [{ provider_id: id, mode: "normal" }, { provider_id: alias, mode: "hold" }],
+        effective_verified: true,
+      } as Awaited<ReturnType<typeof api.providersPacing>>);
+      const setting = await loadPacing();
+      expect(setting.value[id].mode).toBe("hold");
+      const result = await setting.save({ ...setting.value, [id]: { ...setting.value[id], mode: "auto" } });
+      expect(result.value[id].mode).toBe("hold");
+      expect(result.note).toContain("still in Hold");
+    },
+  );
+
+  it.each([true, false])("retains a separate hold after saving when registry refresh succeeds=%s", async refresh => {
+    daemon({ provider_pacing: { codex: { mode: "hold", hard_cap_pct: 95 } } });
+    const registry = vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [{ provider_id: "codex", mode: "hold" }], effective_verified: true,
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    if (!refresh) registry.mockRejectedValue(Error("offline"));
+    const result = await setting.save({ ...setting.value,
+      codex: { ...setting.value.codex, mode: "auto", hardCapPct: 85 },
+    });
+    expect(result.value.codex).toMatchObject({ mode: "hold", hardCapPct: 85 });
+    expect(result.note).toContain(refresh ? "codex is still in Hold" : "codex was last seen in Hold");
+    if (!refresh) expect(result.note).toContain("could not be verified");
+  });
+
+  it.each(["write response", "refresh"])("reconciles a lost %s without replaying the patch", async failure => {
+    vi.spyOn(api, "providersPacing").mockRejectedValue(Error("offline"));
+    let writes = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      if (init?.method === "PATCH") {
+        writes++;
+        if (failure === "write response") throw Error("connection lost");
+      } else if (writes && failure === "refresh") throw Error("refresh failed");
+      return Response.json({ schema_version: 1, ok: true, toggles: { provider_pacing: {
+        codex: { mode: "hold", hard_cap_pct: writes ? 85 : 95 },
+      } } });
+    });
+    const setting = await loadPacing();
+    const result = await setting.save({ ...setting.value, codex: { ...setting.value.codex, hardCapPct: 85 } });
+    expect(result.value.codex).toMatchObject({ mode: "hold", hardCapPct: 85 });
+    expect(result.note).toContain(failure === "refresh" ? "saved. Refresh failed" : "Save unconfirmed");
+    expect(writes).toBe(1);
+  });
+
+  it("includes registered and saved custom provider pacing keys alongside defaults and persists edits", async () => {
+    const patches = daemon({
+      provider_pacing: {
+        codex: { reserve_5h_pct: 75, max_streams: 65 },
+        openrouter: { mode: "slow", reserve_5h_pct: 68, hard_cap_pct: 88, max_streams: 3 },
+      },
+    });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [
+        { provider_id: "local_vllm", mode: "normal" } as Awaited<ReturnType<typeof api.providersPacing>>["pacing"][number],
+      ],
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setMode = vi.spyOn(api, "setPacingMode").mockResolvedValue({} as Awaited<ReturnType<typeof api.setPacingMode>>);
+    const setting = await loadPacing();
+    expect(setting.value.openrouter).toMatchObject({ mode: "slow", reserve5hPct: 68, hardCapPct: 88, maxParallelStreams: 3 });
+    expect(setting.value.local_vllm).toMatchObject({ mode: "normal", reserve5hPct: 80, hardCapPct: 95, maxParallelStreams: null });
+    expect(setting.value.codex.maxParallelStreams).toBe(65);
+    await setting.save({
+      ...setting.value,
+      codex: { ...setting.value.codex, hardCapPct: 92 },
+      openrouter: { ...setting.value.openrouter, mode: "burn", hardCapPct: 91 },
+    });
+    expect(setMode).not.toHaveBeenCalled();
+    expect(patches).toEqual([{
+      provider_pacing: {
+        codex: { hard_cap_pct: 92 },
+        openrouter: { mode: "burn", hard_cap_pct: 91 },
+      },
+    }]);
+  });
+
+  it("aliases antigravity to gemini so Desktop does not render a duplicate antigravity card", async () => {
+    daemon({
+      provider_pacing: {
+        gemini: { reserve_5h_pct: 72 },
+        antigravity: { reserve_5h_pct: 60 },
+      },
+    });
+    vi.spyOn(api, "providersPacing").mockResolvedValue({
+      pacing: [
+        { provider_id: "antigravity", mode: "slow" } as Awaited<ReturnType<typeof api.providersPacing>>["pacing"][number],
+      ],
+    } as Awaited<ReturnType<typeof api.providersPacing>>);
+    const setting = await loadPacing();
+    expect(setting.value.gemini).toBeDefined();
+    expect(setting.value.antigravity).toBeUndefined();
+    expect(setting.value.gemini.mode).toBe("slow");
   });
 
   it("writes RAG policy without replaying personal paths or overwriting other profiles", async () => {

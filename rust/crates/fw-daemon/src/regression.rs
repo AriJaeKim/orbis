@@ -2,8 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -11,14 +10,18 @@ use std::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::http::{Response, SCHEMA_VERSION, json_response};
-use crate::storage::{is_reparse_or_symlink, read as read_bounded_no_follow, verify_dir_no_reparse};
+use crate::storage::{
+    is_reparse_or_symlink, read as read_bounded_no_follow, verify_dir_no_reparse,
+};
+use fw_http_proto::{Response, SCHEMA_VERSION, json_response};
 
 /// Primary API route for recent regression/gate receipt summaries.
 pub const REGRESSION_SUMMARY_PATH: &str = "/v1/regression/summary";
 
-/// Maximum number of newest `.json` receipt files inspected per request.
+/// Maximum number of newest receipts, valid or corrupt, summarized per request.
 pub const MAX_REGRESSION_RECEIPTS: usize = 25;
+/// Maximum number of files opened per request, so stray records cannot unbound the scan.
+pub const MAX_REGRESSION_FILES_READ: usize = 4 * MAX_REGRESSION_RECEIPTS;
 const BYTES_PER_KIB: usize = 1024;
 /// Maximum size in bytes allowed for a single receipt file.
 pub const MAX_RECEIPT_FILE_BYTES: usize = 512 * BYTES_PER_KIB;
@@ -26,11 +29,18 @@ pub const MAX_RECEIPT_FILE_BYTES: usize = 512 * BYTES_PER_KIB;
 const GATES_DIR: &str = "gates";
 const RECEIPTS_DIR: &str = "receipts";
 const RECEIPT_EXTENSION: &str = ".json";
-const SIDECAR_SUFFIX: &str = ".gate.json";
+const SIDECAR_SUFFIXES: [&str; 3] = [".gate.json", ".sidecar.json", ".meta.json"];
 const HIDDEN_PREFIX: char = '.';
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const STATUS_PASSED: &str = "passed";
 const STATUS_FAILED: &str = "failed";
+const CANCELLED_STATUSES: [&str; 2] = ["cancelled", "canceled"];
+/// Default gate queue `cancel_receipt_prefix`.
+const CANCEL_RECORD_PREFIX: &str = "cancel-";
+/// Fields only a gate queue cancellation record has.
+const CANCEL_RECORD_FIELDS: [&str; 2] = ["slot_released", "terminated_at"];
+/// Lane reported for receipts that do not name one.
+const LANE_UNKNOWN: &str = "unknown";
 const EPOCH_FALLBACK_MS: u64 = 0;
 const ZERO_COUNT: usize = 0;
 const HTTP_OK: u16 = 200;
@@ -53,6 +63,13 @@ impl RegressionCounts {
             skipped_corrupt: ZERO_COUNT,
         }
     }
+}
+
+/// Pass and fail counts for the receipts of one test lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct LaneCounts {
+    pub passed: usize,
+    pub failed: usize,
 }
 
 /// Per-suite ran/failed/skipped totals extracted from a gate receipt.
@@ -81,6 +98,8 @@ pub struct RegressionSummaryResponse {
     pub ok: bool,
     pub available: bool,
     pub counts: RegressionCounts,
+    /// `counts` split by `core_lane`; receipts without a lane count under `unknown`.
+    pub lanes: BTreeMap<String, LaneCounts>,
     pub receipts: Vec<RegressionReceiptSummary>,
 }
 
@@ -96,6 +115,7 @@ fn unavailable_summary() -> RegressionSummaryResponse {
         ok: true,
         available: false,
         counts: RegressionCounts::empty(),
+        lanes: BTreeMap::new(),
         receipts: Vec::new(),
     }
 }
@@ -108,10 +128,31 @@ fn modified_ms_from_meta(meta: &fs::Metadata) -> u64 {
         .unwrap_or(EPOCH_FALLBACK_MS)
 }
 
+/// Same naming rule as the hook handoff snapshot: `<receipt>.json.<kind>.json` files (gate
+/// bindings, shard reports, shard timings) describe a receipt and are not receipts.
 fn is_receipt_filename(name: &str) -> bool {
     !name.starts_with(HIDDEN_PREFIX)
-        && name.ends_with(RECEIPT_EXTENSION)
-        && !name.ends_with(SIDECAR_SUFFIX)
+        && !SIDECAR_SUFFIXES.iter().any(|s| name.ends_with(s))
+        && name
+            .strip_suffix(RECEIPT_EXTENSION)
+            .is_some_and(|stem| !stem.contains(RECEIPT_EXTENSION))
+}
+
+/// A gate queue cancellation record, which reports no test run. Without a status it must be
+/// named or marked as one; any other object without a status is a damaged receipt.
+fn is_non_receipt_record(file: &str, value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| match obj.get("status") {
+            None => {
+                !obj.contains_key("suites")
+                    && (file.starts_with(CANCEL_RECORD_PREFIX)
+                        || CANCEL_RECORD_FIELDS.iter().any(|f| obj.contains_key(*f)))
+            }
+            Some(status) => status
+                .as_str()
+                .is_some_and(|s| CANCELLED_STATUSES.contains(&s)),
+        })
 }
 
 fn parse_suite_totals(value: &Value) -> Option<BTreeMap<String, SuiteTotals>> {
@@ -152,6 +193,7 @@ fn parse_receipt_summary(
     let core_lane = obj
         .get("core_lane")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let suites = match obj.get("suites") {
@@ -169,9 +211,10 @@ fn parse_receipt_summary(
     })
 }
 
-/// Read and summarize up to [`MAX_REGRESSION_RECEIPTS`] newest `.json` files under
-/// `<state_dir>/gates/receipts/`, failing closed on symlinks/reparse points and
-/// counting unreadable or corrupt files without crashing.
+/// Read and summarize up to [`MAX_REGRESSION_RECEIPTS`] newest receipts under
+/// `<state_dir>/gates/receipts/`. Sidecars and cancellation records are not receipts and take
+/// no slot in that sample. Fails closed on symlinks/reparse points and counts unreadable or
+/// corrupt files without crashing.
 pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse {
     let Some(base_dir) = state_dir else {
         return unavailable_summary();
@@ -228,10 +271,17 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
             .cmp(&a.modified_ms)
             .then_with(|| b.file.cmp(&a.file))
     });
-    candidates.truncate(MAX_REGRESSION_RECEIPTS);
+    candidates.truncate(MAX_REGRESSION_FILES_READ);
 
-    let mut receipts = Vec::with_capacity(candidates.len());
+    let mut lanes: BTreeMap<String, LaneCounts> = BTreeMap::new();
+    let mut receipts = Vec::with_capacity(candidates.len().min(MAX_REGRESSION_RECEIPTS));
+    let mut sampled = ZERO_COUNT;
     for candidate in candidates {
+        if sampled == MAX_REGRESSION_RECEIPTS {
+            break;
+        }
+        // Undone below for a file that turns out not to be a receipt.
+        sampled += 1;
         let Ok(raw_bytes) = read_bounded_no_follow(&candidate.path, MAX_RECEIPT_FILE_BYTES) else {
             counts.skipped_corrupt += 1;
             continue;
@@ -241,15 +291,23 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
             counts.skipped_corrupt += 1;
             continue;
         };
+        if is_non_receipt_record(&candidate.file, &parsed) {
+            sampled -= 1;
+            continue;
+        }
         let Some(summary) = parse_receipt_summary(&candidate.file, candidate.modified_ms, &parsed)
         else {
             counts.skipped_corrupt += 1;
             continue;
         };
+        let lane = summary.core_lane.as_deref().unwrap_or(LANE_UNKNOWN);
+        let lane_counts = lanes.entry(lane.to_string()).or_default();
         if summary.status == STATUS_PASSED {
             counts.passed += 1;
+            lane_counts.passed += 1;
         } else {
             counts.failed += 1;
+            lane_counts.failed += 1;
         }
         receipts.push(summary);
     }
@@ -260,6 +318,7 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
         ok: true,
         available: true,
         counts,
+        lanes,
         receipts,
     }
 }
@@ -272,156 +331,4 @@ pub(crate) fn respond_summary(state_dir: Option<&Path>) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{fs::FileTimes, time::Duration};
-
-    use super::*;
-    use crate::storage::tests::temp_root;
-
-    fn receipts_path(root: &Path) -> PathBuf {
-        root.join(GATES_DIR).join(RECEIPTS_DIR)
-    }
-
-    fn write_receipt_with_mtime(dir: &Path, name: &str, body: &str, mtime_secs: u64) {
-        let path = dir.join(name);
-        fs::write(&path, body).unwrap();
-        let ts = UNIX_EPOCH + Duration::from_secs(mtime_secs);
-        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_times(FileTimes::new().set_modified(ts)).unwrap();
-    }
-
-    #[test]
-    fn missing_receipts_dir_returns_unavailable_empty_summary() {
-        let root = temp_root("fw-reg-missing");
-        let resp = summarize_receipts(Some(&root));
-        assert!(resp.ok);
-        assert!(!resp.available);
-        assert_eq!(resp.counts, RegressionCounts::empty());
-        assert!(resp.receipts.is_empty());
-
-        let none_resp = summarize_receipts(None);
-        assert!(none_resp.ok);
-        assert!(!none_resp.available);
-        assert_eq!(none_resp.counts, RegressionCounts::empty());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn valid_pass_and_fail_receipts_sorted_newest_first() {
-        let root = temp_root("fw-reg-sorted");
-        let dir = receipts_path(&root);
-        fs::create_dir_all(&dir).unwrap();
-
-        const OLDER_MTIME_SECS: u64 = 1_700_000_100;
-        const NEWER_MTIME_SECS: u64 = 1_700_000_200;
-        const EXPECTED_TOTAL: usize = 2;
-        const EXPECTED_ONE: usize = 1;
-
-        write_receipt_with_mtime(
-            &dir,
-            "older-pass.json",
-            r#"{"status":"passed","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","core_lane":"full_core","suites":{"core":{"ran":10,"failed":0,"skipped":1}}}"#,
-            OLDER_MTIME_SECS,
-        );
-        write_receipt_with_mtime(
-            &dir,
-            "newer-fail.json",
-            r#"{"status":"failed","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","core_lane":"fast_rust","suites":{"core":{"ran":8,"failed":2,"skipped":0}}}"#,
-            NEWER_MTIME_SECS,
-        );
-        // Sidecar should be ignored, not counted as corrupt.
-        fs::write(dir.join("newer-fail.json.gate.json"), r#"{"schema_version":1}"#).unwrap();
-
-        let resp = summarize_receipts(Some(&root));
-        assert!(resp.ok);
-        assert!(resp.available);
-        assert_eq!(resp.counts.total, EXPECTED_TOTAL);
-        assert_eq!(resp.counts.passed, EXPECTED_ONE);
-        assert_eq!(resp.counts.failed, EXPECTED_ONE);
-        assert_eq!(resp.counts.skipped_corrupt, ZERO_COUNT);
-        assert_eq!(resp.receipts.len(), EXPECTED_TOTAL);
-        assert_eq!(resp.receipts[0].file, "newer-fail.json");
-        assert_eq!(resp.receipts[0].status, STATUS_FAILED);
-        assert_eq!(resp.receipts[0].core_lane.as_deref(), Some("fast_rust"));
-        assert_eq!(resp.receipts[0].suites["core"].failed, 2);
-        assert_eq!(resp.receipts[1].file, "older-pass.json");
-        assert_eq!(resp.receipts[1].status, STATUS_PASSED);
-        assert_eq!(resp.receipts[1].suites["core"].ran, 10);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn corrupt_json_and_oversized_files_are_skipped_safely() {
-        let root = temp_root("fw-reg-corrupt");
-        let dir = receipts_path(&root);
-        fs::create_dir_all(&dir).unwrap();
-
-        const VALID_MTIME_SECS: u64 = 1_700_000_300;
-        const CORRUPT_MTIME_SECS: u64 = 1_700_000_301;
-        const BAD_STATUS_MTIME_SECS: u64 = 1_700_000_302;
-        const OVERSIZED_MTIME_SECS: u64 = 1_700_000_303;
-        const EXPECTED_ONE: usize = 1;
-        const EXPECTED_THREE: usize = 3;
-
-        write_receipt_with_mtime(
-            &dir,
-            "valid.json",
-            r#"{"status":"passed","head":"cccccccccccccccccccccccccccccccccccccccc","suites":{"core":{"ran":5,"failed":0,"skipped":0}}}"#,
-            VALID_MTIME_SECS,
-        );
-        write_receipt_with_mtime(&dir, "corrupt.json", "{not valid json", CORRUPT_MTIME_SECS);
-        write_receipt_with_mtime(
-            &dir,
-            "bad-status.json",
-            r#"{"status":"unknown"}"#,
-            BAD_STATUS_MTIME_SECS,
-        );
-        let oversized = vec![b' '; MAX_RECEIPT_FILE_BYTES + 1];
-        fs::write(dir.join("oversized.json"), &oversized).unwrap();
-        let ts = UNIX_EPOCH + Duration::from_secs(OVERSIZED_MTIME_SECS);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join("oversized.json"))
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(ts))
-            .unwrap();
-
-        let resp = summarize_receipts(Some(&root));
-        assert!(resp.available);
-        assert_eq!(resp.counts.total, EXPECTED_ONE);
-        assert_eq!(resp.counts.passed, EXPECTED_ONE);
-        assert_eq!(resp.counts.failed, ZERO_COUNT);
-        assert_eq!(resp.counts.skipped_corrupt, EXPECTED_THREE);
-        assert_eq!(resp.receipts.len(), EXPECTED_ONE);
-        assert_eq!(resp.receipts[0].file, "valid.json");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bounded_cap_keeps_only_newest_max_receipts() {
-        let root = temp_root("fw-reg-cap");
-        let dir = receipts_path(&root);
-        fs::create_dir_all(&dir).unwrap();
-
-        const EXTRA_FILES: usize = 5;
-        const TOTAL_FILES: usize = MAX_REGRESSION_RECEIPTS + EXTRA_FILES;
-        const BASE_MTIME_SECS: u64 = 1_700_000_000;
-
-        for idx in 0..TOTAL_FILES {
-            let name = format!("receipt-{idx:02}.json");
-            let body = format!(r#"{{"status":"passed","head":"{idx:040x}","suites":{{}}}}"#);
-            write_receipt_with_mtime(&dir, &name, &body, BASE_MTIME_SECS + idx as u64);
-        }
-
-        let resp = summarize_receipts(Some(&root));
-        assert!(resp.available);
-        assert_eq!(resp.counts.total, MAX_REGRESSION_RECEIPTS);
-        assert_eq!(resp.counts.passed, MAX_REGRESSION_RECEIPTS);
-        assert_eq!(resp.receipts.len(), MAX_REGRESSION_RECEIPTS);
-        let newest_expected = format!("receipt-{:02}.json", TOTAL_FILES - 1);
-        let oldest_kept_expected = format!("receipt-{EXTRA_FILES:02}.json");
-        assert_eq!(resp.receipts.first().unwrap().file, newest_expected);
-        assert_eq!(resp.receipts.last().unwrap().file, oldest_kept_expected);
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+mod tests;

@@ -2,13 +2,241 @@
 
 use super::{WEB_UI_CONTENT_TYPE_CSS, WEB_UI_CONTENT_TYPE_JS};
 
+/// Served only at the dashboard entry point, never through the asset allowlist.
+pub(super) const EMBEDDED_WEB_UI_INDEX: &[u8] = include_bytes!("../../../../../../web/index.html");
+
 /// Bundled dashboard assets embedded for single-file installs without a separate `ui_dir/assets/`.
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "boot_requests.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/boot_requests.js"),
+    ),
+    (
+        "state_classes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/state_classes.js"),
+    ),
+    (
+        "notify_bubble_prefs.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/notify_bubble_prefs.js"),
+    ),
+    (
+        "styles/model-sheet-and-mobile-fix.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/model-sheet-and-mobile-fix.css"),
+    ),
+    (
+        "default_overview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/default_overview.js"),
+    ),
+    (
+        "safe_attach_menu.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/safe_attach_menu.js"),
+    ),
+    (
+        "webview_quick_wins.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/webview_quick_wins.js"),
+    ),
+    (
+        "slash_score.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/slash_score.js"),
+    ),
+    (
+        "command_palette.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/command_palette.js"),
+    ),
+    (
+        "prompt_budget_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/prompt_budget_panel.js"),
+    ),
+    (
+        "automation_blueprints.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/automation_blueprints.js"),
+    ),
+    (
+        "schedule_incidents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule_incidents.js"),
+    ),
+    (
+        "memory_pressure_banner.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/memory_pressure_banner.js"),
+    ),
+    (
+        "orch_thinking_pipeline.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/orch_thinking_pipeline.js"),
+    ),
+    (
+        "pace_goal.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pace_goal.js"),
+    ),
+    (
+        "ai_routing.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/ai_routing.js"),
+    ),
+    (
+        "pinned_blocks.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pinned_blocks.js"),
+    ),
+    (
+        "orbis_ux_fixes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/orbis_ux_fixes.js"),
+    ),
+    (
+        "header_and_gestures_polish.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/header_and_gestures_polish.js"),
+    ),
+    (
+        "t3_visuals_and_secrets.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_visuals_and_secrets.js"),
+    ),
+    (
+        "tools_mic_attach.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/tools_mic_attach.js"),
+    ),
+    (
+        "eight_item_polish.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/eight_item_polish.js"),
+    ),
+    (
+        "settings_sections.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/settings_sections.js"),
+    ),
+    (
+        "remote_access_status.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/remote_access_status.js"),
+    ),
+    (
+        "collapsible_bottom_nav.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/collapsible_bottom_nav.js"),
+    ),
+    (
+        "clarify_flow.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/clarify_flow.js"),
+    ),
+    (
+        "styles/pass4-phone-polish.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/pass4-phone-polish.css"),
+    ),
+    (
+        "oss_onboarding.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/oss_onboarding.js"),
+    ),
+    (
+        "connect_guide.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/connect_guide.js"),
+    ),
+    (
+        "peer_failover.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_failover.js"),
+    ),
+    (
+        "connect_onboarding.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/connect_onboarding.js"),
+    ),
+    (
+        "pairing_approval.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pairing_approval.js"),
+    ),
+    (
+        "runtime_approvals.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/runtime_approvals.js"),
+    ),
+    (
+        "t3_approval_cards.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_approval_cards.js"),
+    ),
+    (
+        "onboarding_cards.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/onboarding_cards.js"),
+    ),
+    (
+        "auth_init_card.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/auth_init_card.js"),
+    ),
+    (
         "backlog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/backlog_panel.js"),
+    ),
+    (
+        "chat_execution.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_execution.js"),
+    ),
+    (
+        "chat_viewport.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_viewport.js"),
+    ),
+    (
+        "thread_transcript.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_transcript.js"),
+    ),
+    (
+        "t3_sent_badges.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_sent_badges.js"),
+    ),
+    (
+        "subthreads_tray.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
+    ),
+    (
+        "thread_pages.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_pages.js"),
+    ),
+    (
+        "event_stream_cursor.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/event_stream_cursor.js"),
+    ),
+    (
+        "multitab_sse_mux.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/multitab_sse_mux.js"),
+    ),
+    (
+        "delegate_events.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delegate_events.js"),
     ),
     (
         "chats_delegate_recovery.js",
@@ -21,6 +249,21 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/customizability_router.js"),
     ),
     (
+        "fleet_graph.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/fleet_graph.js"),
+    ),
+    (
+        "fleet_visualizer.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/fleet_visualizer.js"),
+    ),
+    (
+        "generated/pacing-modes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/generated/pacing-modes.js"),
+    ),
+    (
         "generated/v1-routes.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/generated/v1-routes.js"),
@@ -31,9 +274,84 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/hooks_loops_controller.js"),
     ),
     (
+        "operator_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/operator_panel.js"),
+    ),
+    (
+        "model_drift_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_drift_panel.js"),
+    ),
+    (
+        "pr_watch_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pr_watch_panel.js"),
+    ),
+    (
+        "x_watch_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/x_watch_panel.js"),
+    ),
+    (
+        "restart_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/restart_panel.js"),
+    ),
+    (
+        "gpu_memory.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/gpu_memory.js"),
+    ),
+    (
+        "write_scan_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/write_scan_panel.js"),
+    ),
+    (
+        "pack_provenance.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pack_provenance.js"),
+    ),
+    (
+        "turn_events_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/turn_events_panel.js"),
+    ),
+    (
+        "styles/operator-panels.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/operator-panels.css"),
+    ),
+    (
+        "styles/options-sheet-opacity.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/options-sheet-opacity.css"),
+    ),
+    (
+        "styles/t3-text-threads.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/t3-text-threads.css"),
+    ),
+    (
         "model_catalog_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/model_catalog_panel.js"),
+    ),
+    (
+        "model_sheet.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet.js"),
+    ),
+    (
+        "model_sheet_catalog.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet_catalog.js"),
+    ),
+    (
+        "model_sheet_gestures.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/model_sheet_gestures.js"),
     ),
     (
         "monitor_visibility_gate.js",
@@ -41,9 +359,82 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/monitor_visibility_gate.js"),
     ),
     (
+        "schedule-run.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-run.js"),
+    ),
+    (
+        "schedule-state.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-state.js"),
+    ),
+    (
+        "dispatch_preview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/dispatch_preview.js"),
+    ),
+    (
+        "schedule-compute.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-compute.js"),
+    ),
+    ("media_lightbox.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/media_lightbox.js")),
+    ("media_players.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/media_players.js")),
+    ("html_preview_card.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/html_preview_card.js")),
+    ("artifact_cards.js", WEB_UI_CONTENT_TYPE_JS,
+     include_bytes!("../../../../../../web/assets/artifact_cards.js")),
+    ("styles/rich_media_cards.css", WEB_UI_CONTENT_TYPE_CSS,
+     include_bytes!("../../../../../../web/assets/styles/rich_media_cards.css")),
+    (
+        "thread_documents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_documents.js"),
+    ),
+    ("thread_media.js", WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_media.js"),
+    ),
+    (
+        "rich_text_markdown.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/rich_text_markdown.js"),
+    ),
+    (
+        "styles/thread_media.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
+    ),
+    (
+        "delivery_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delivery_panel.js"),
+    ),
+    (
         "ops_panels.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ops_panels.js"),
+    ),
+    (
+        "project_memory_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_memory_panel.js"),
+    ),
+    (
+        "project_orchestrator.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_orchestrator.js"),
+    ),
+    (
+        "project_create.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_create.js"),
+    ),
+    (
+        "project_overview.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_overview.js"),
     ),
     (
         "review_process_ui.js",
@@ -116,6 +507,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/t3-markdown-subagents.css"),
     ),
     (
+        "styles/subthreads-tray.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/subthreads-tray.css"),
+    ),
+    (
         "styles/fleet-mesh.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/fleet-mesh.css"),
@@ -171,6 +567,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/polish-batch-8items.css"),
     ),
     (
+        "styles/settings-overhaul.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/settings-overhaul.css"),
+    ),
+    (
         "styles/routing-rules-glass.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/routing-rules-glass.css"),
@@ -195,4 +596,204 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/orbis-trace-orbit-b.css"),
     ),
+    (
+        "styles/gemini-design-system-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/gemini-design-system-a.css"),
+    ),
+    (
+        "styles/gemini-design-system-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/gemini-design-system-b.css"),
+    ),
+    (
+        "styles/unified-design-system-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/unified-design-system-a.css"),
+    ),
+    (
+        "styles/unified-design-system-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/unified-design-system-b.css"),
+    ),
+    (
+        "styles/orch-thinking-pipeline-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/orch-thinking-pipeline-a.css"),
+    ),
+    (
+        "styles/orch-thinking-pipeline-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/orch-thinking-pipeline-b.css"),
+    ),
+    (
+        "styles/wave-abc-logo-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave-abc-logo-a.css"),
+    ),
+    (
+        "styles/wave-abc-logo-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave-abc-logo-b.css"),
+    ),
+    (
+        "styles/chat-main-design-system-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/chat-main-design-system-a.css"),
+    ),
+    (
+        "styles/chat-main-design-system-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/chat-main-design-system-b.css"),
+    ),
+    (
+        "styles/theme-surface-parity-20261211-a.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/theme-surface-parity-20261211-a.css"),
+    ),
+    (
+        "styles/theme-surface-parity-20261211-b.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/theme-surface-parity-20261211-b.css"),
+    ),
+    (
+        "styles/main-console-editorial.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/main-console-editorial.css"),
+    ),
+    (
+        "styles/wave9e-layout.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/wave9e-layout.css"),
+    ),
+    (
+        "styles/agent-rules-editor.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/agent-rules-editor.css"),
+    ),
+    (
+        "agent_rules_editor.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/agent_rules_editor.js"),
+    ),
+    (
+        "safety_guardrails_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/safety_guardrails_panel.js"),
+    ),
+    (
+        "token_efficiency.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/token_efficiency.js"),
+    ),
+    (
+        "t3_text_threads.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
+    ),
+    (
+        "mcp_servers_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/mcp_servers_panel.js"),
+    ),
+    (
+        "peer_nodes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_nodes.js"),
+    ),
+    (
+        "peer_security.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_security.js"),
+    ),
+    (
+        "project_pools.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_pools.js"),
+    ),
+    (
+        "styles/material3-expressive.css",
+        WEB_UI_CONTENT_TYPE_CSS,
+        include_bytes!("../../../../../../web/assets/styles/material3-expressive.css"),
+    ),
+    (
+        "ui_theme_sync.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
+    (
+        "host_labels.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/host_labels.js"),
+    ),
+    (
+        "thread_main_model.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_main_model.js"),
+    ),
+    (
+        "thread_context_actions.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_context_actions.js"),
+    ),
+    (
+        "context_lifecycle_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/context_lifecycle_panel.js"),
+    ),
+    (
+        "thread_mailbox_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_mailbox_panel.js"),
+    ),
+    (
+        "estop_banner.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/estop_banner.js"),
+    ),
+    (
+        "trace_inspector.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/trace_inspector.js"),
+    ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_assets_include_dispatch_preview() {
+        assert!(EMBEDDED_WEB_UI_ASSETS.iter().any(|(path, mime, bytes)|
+            *path == "dispatch_preview.js" && *mime == WEB_UI_CONTENT_TYPE_JS && !bytes.is_empty()
+        ));
+    }
+
+    #[test]
+    fn embedded_assets_include_rich_text_markdown_js() {
+        assert_script("rich_text_markdown.js");
+    }
+
+    fn assert_script(asset: &str) {
+        let entry = EMBEDDED_WEB_UI_ASSETS
+            .iter()
+            .find(|(path, _, _)| *path == asset)
+            .unwrap_or_else(|| panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS"));
+        assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+        assert!(!entry.2.is_empty());
+    }
+
+    #[test]
+    fn embedded_assets_include_standalone_panel_scripts() {
+        for asset in ["peer_security.js", "peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
+            assert_script(asset);
+        }
+    }
+
+    #[test]
+    fn embedded_assets_include_lifecycle_and_mailbox_panels() {
+        for asset in ["thread_context_actions.js", "context_lifecycle_panel.js", "thread_mailbox_panel.js", "estop_banner.js", "t3_approval_cards.js"] {
+            assert_script(asset);
+        }
+    }
+}

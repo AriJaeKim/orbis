@@ -148,28 +148,40 @@ impl NativeHarnessRunner {
             .iter()
             .take_while(|m| m.role == ChatRole::System)
             .count();
-        // Bound metadata independently of the byte budget (many tiny messages).
-        if count + request.tools.len() > 1024 {
-            return None;
-        }
-        let messages = payload["messages"].as_array()?;
-        let system_messages = messages.get(..count)?;
-        let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
-        let tools: Vec<_> = request.tools.iter().map(fingerprint).collect();
-        let mut hash = Sha256::new();
-        hash.update(b"v1");
-        hash.update(window.as_bytes());
-        hash.update((count as u64).to_be_bytes());
-        for h in system.iter().chain(&tools) {
-            hash.update(h);
-        }
-        let digest = format!("v1:{:x}", hash.finalize());
-        let mut frame = json!({"window":window, "digest":digest});
-        let previous = self.prefixes.lock().ok()?.get(&window).cloned();
-        if let Some(old) = previous.filter(|s| s.digest == receipt) {
-            frame["base"] = json!(receipt);
-            frame["system"] = positional_patch(&old.system, &system, system_messages);
-            frame["tools"] = positional_patch(&old.tools, &tools, &request.tools);
+        let (digest, system, tools, frame, is_delta) = {
+            let payload_tools: &[Value] = payload
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice);
+            // Bound metadata independently of the byte budget (many tiny messages).
+            if count + payload_tools.len() > 1024 {
+                return None;
+            }
+            let messages = payload["messages"].as_array()?;
+            let system_messages = messages.get(..count)?;
+            let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
+            let tools: Vec<_> = payload_tools.iter().map(fingerprint).collect();
+            let mut hash = Sha256::new();
+            hash.update(b"v1");
+            hash.update(window.as_bytes());
+            hash.update((count as u64).to_be_bytes());
+            for h in system.iter().chain(&tools) {
+                hash.update(h);
+            }
+            let digest = format!("v1:{:x}", hash.finalize());
+            let mut frame = json!({"window":window, "digest":digest});
+            let previous = self.prefixes.lock().ok()?.get(&window).cloned();
+            let is_delta = if let Some(old) = previous.filter(|s| s.digest == receipt) {
+                frame["base"] = json!(receipt);
+                frame["system"] = positional_patch(&old.system, &system, system_messages);
+                frame["tools"] = positional_patch(&old.tools, &tools, payload_tools);
+                true
+            } else {
+                false
+            };
+            (digest, system, tools, frame, is_delta)
+        };
+        if is_delta {
             payload["messages"].as_array_mut()?.drain(..count);
             payload.as_object_mut()?.remove("tools");
         }
@@ -188,6 +200,23 @@ impl NativeHarnessRunner {
     pub fn complete(
         &self,
         request: &NativeChatRequest,
+    ) -> Result<NativeChatResponse, NativeHarnessError> {
+        self.complete_until(request, self.deadline()?, &|| false, &mut || {})
+    }
+
+    pub(crate) fn deadline(&self) -> Result<Instant, NativeHarnessError> {
+        Instant::now().checked_add(self.request_timeout).ok_or_else(|| {
+            NativeHarnessError::InvalidConfig("invalid request timeout".into())
+        })
+    }
+
+    /// The caller shares one deadline across all candidates in a loopback dispatch.
+    pub(crate) fn complete_until(
+        &self,
+        request: &NativeChatRequest,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        handoff: &mut dyn FnMut(),
     ) -> Result<NativeChatResponse, NativeHarnessError> {
         let endpoint = request
             .target
@@ -235,13 +264,19 @@ impl NativeHarnessRunner {
         })?;
 
         let transport_req = ChatTransportRequest {
-            deadline: Instant::now() + self.request_timeout,
+            deadline: deadline.min(self.deadline()?),
             ..ChatTransportRequest::new(endpoint, body_json, authorization_bearer)
         };
 
+        if cancelled() {
+            return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));
+        }
+        if Instant::now() >= transport_req.deadline {
+            return Err(NativeHarnessError::TransportIo("HTTP request deadline exceeded".into()));
+        }
         let resp = self
             .transport
-            .post_chat_completions(&transport_req)
+            .post_with_handoff(&transport_req, cancelled, handoff)
             .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
 
         // Fail closed on a transport that ignored the byte limit or deadline, before the
@@ -267,9 +302,14 @@ impl NativeHarnessRunner {
             });
         }
 
-        let response =
+        let response = if transport_req.endpoint.is_loopback() && request.tools.is_empty() {
+            super::response::parse_response(&resp.body, request.target.model(), false, true)
+        } else {
             parse_chat_completions_response(&resp.body, request.target.model(), is_openrouter)
-                .map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
+        }.map_err(|err| sanitize_error(err, transport_req.authorization_bearer.as_ref()))?;
+        if cancelled() {
+            return Err(NativeHarnessError::TransportIo("prompt interrupted".into()));
+        }
         if let Some((key, snapshot)) = pending
             && let Ok(mut cache) = self.prefixes.lock()
         {

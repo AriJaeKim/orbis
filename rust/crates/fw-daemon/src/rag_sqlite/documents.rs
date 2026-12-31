@@ -26,7 +26,7 @@ pub(super) fn search(
          WHERE fw_doc_fts MATCH ? AND f.version=? AND {scope}
          ORDER BY fw_doc_fts.rank,c.id LIMIT ?"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         &*scope.params(&[&query, &VERSION], &[&(limit as i64)]),
         |row| {
@@ -59,15 +59,18 @@ pub(crate) fn tree_search(
 ) -> Option<Vec<RawRagProbeHit>> {
     use crate::tree_index::{MAX_TREE_BYTES, MAX_TREE_HITS, TreeIndex};
     let deadline = Instant::now() + Duration::from_millis(SQLITE_QUERY_DEADLINE_MS);
-    let mut conn = open_readonly_sqlite(db, deadline)?;
-    let tx = conn.transaction().ok()?;
+    let mut lease = reader::checkout(db, deadline)?;
+    let tx = lease.reader().conn.transaction().ok()?;
     let Some(fts) = build_fts_queries(terms).1 else {
         return Some(Vec::new());
     };
     let headings = format!("breadcrumb : ({fts})");
-    let candidates = search(&tx, &headings, project, MAX_TREE_HITS, false).ok()?;
+    // FTS ranks chunks, so repeated headings can fill a page before file deduplication.
+    const MAX_TREE_CANDIDATE_HITS: usize = 32;
+    let limit = limit.min(MAX_TREE_HITS);
+    let candidates = search(&tx, &headings, project, MAX_TREE_CANDIDATE_HITS, false).ok()?;
     let mut body = tx
-        .prepare(
+        .prepare_cached(
             "SELECT CAST(body AS TEXT) FROM fw_doc_files
          WHERE repo=? AND file=? AND version=? AND length(body)<=?",
         )

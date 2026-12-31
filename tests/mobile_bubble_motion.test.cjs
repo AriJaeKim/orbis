@@ -2,9 +2,9 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-const start = html.indexOf("  const ORB_POS_KEY =");
-const source = html.slice(start, html.indexOf("})();", start));
+const nav = fs.readFileSync(path.join(__dirname, "../web/assets/collapsible_bottom_nav.js"), "utf8");
+const start = nav.indexOf("  const ORB_POS_KEY =");
+const source = nav.slice(start, nav.indexOf("})();", start));
 const pill = { left: 12, top: 330, width: 400, height: 130 };
 
 function fixture(bubble, reduced = false) {

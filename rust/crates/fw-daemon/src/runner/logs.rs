@@ -49,7 +49,7 @@ impl DelegateLogPage {
 }
 
 impl DelegateLogTail {
-    pub(crate) const MAX_BYTES: usize = 64 * 1024;
+    pub(crate) const MAX_BYTES: usize = crate::ports::stream::MAX_LOG_BYTES;
 
     pub(crate) fn new(generation: u128) -> Self {
         Self {

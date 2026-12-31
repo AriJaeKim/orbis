@@ -7,7 +7,7 @@
 
   const UNKNOWN = "\u2014";
   const ACTIVE_STATES = new Set(["starting", "queued", "running", "working", "pending", "in_progress"]);
-  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+  const TERMINAL_STATES = new Set(["completed", "failed", "cancelled", "blocked", "no_change", "continued"]);
   const flag = (value, yes, no) => typeof value === "boolean" ? (value ? yes : no) : "Unknown";
   const REFRESH_INTERVAL_MS = 30000;
   // Served by fw-daemon (http.rs) but absent from docs/openapi.v1.json and so V1_ROUTES; the raw-literal
@@ -19,7 +19,7 @@
   const HINT_NO_HARNESSES = "No custom harnesses registered. Add one in Settings \u2192 Providers \u2192 Custom Harnesses.";
   // Daemon error codes that mean "off / not set up" rather than a transient failure: [tag, setup hint].
   const AVAILABILITY = Object.freeze({
-    pr_watch_unavailable: ["DISABLED", "PR watching is off. Set \"pr_watch\": {\"enabled\": true} in the fw-daemon config and restart it."],
+    pr_watch_unavailable: ["DISABLED", "PR watching is off. Enable it in Settings → PR Watch & CI Logs on the primary daemon."],
     sessions_unavailable: ["UNCONFIGURED", "Delegates need the fw-daemon session service, which is not attached. Restart fw-daemon with sessions enabled."],
     runner_unconfigured: ["UNCONFIGURED", "No delegate runner is configured. Install and sign in to a provider CLI under Settings \u2192 Providers."],
     harness_store_unavailable: ["UNAVAILABLE", "The custom harness registry is unavailable. Check that the fw-daemon state directory exists and is writable."]
@@ -58,7 +58,10 @@
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(opts.body);
     }
-    const res = await fetch(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
+    const privateRoute = /^\/v1\/(?:harnesses$|reviews(?:\/|$))/.test(url)
+      || (method !== "GET" && /^\/v1\/(?:wake\/|experiments(?:\/|$))/.test(url));
+    const send = privateRoute && window.fwPrivateFetch || fetch;
+    const res = await send(url, { method, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body });
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (!res.ok) {
@@ -111,13 +114,12 @@
     ]), ...(known ? [note(known[1])] : []));
   }
 
-  async function showDetail(pre, fn) {
+  async function showDetail(pre, fn, heading) {
     try {
       const data = await fn();
-      if (data !== undefined) { pre.hidden = false; pre.textContent = JSON.stringify(data, null, 2); }
+      if (data !== undefined) { pre.hidden = false; pre.textContent = [heading?.(data), JSON.stringify(data, null, 2)].filter(Boolean).join("\n\n"); }
     } catch (err) {
-      pre.hidden = false;
-      pre.textContent = formatErr(err);
+      pre.hidden = false; pre.textContent = formatErr(err);
     }
   }
 
@@ -125,7 +127,7 @@
     const host = target || document.getElementById("tab-monitor");
     if (!host) return null;
     const existing = document.getElementById("fwOpsPanels");
-    if (existing) existing.remove();
+    if (existing) { existing.dispose?.(); existing.remove(); }
 
     const state = { expSettings: null };
     const section = el("section", {
@@ -139,7 +141,6 @@
       ]),
       el("div", { className: "fw-head-right" }, [refreshAllBtn])
     ]));
-
     // 1. Resource Telemetry (/v1/telemetry/resources)
     const telemetryCard = makeCard("fwOpsTelemetry", "Resource Telemetry", () => loadTelemetry());
     async function loadTelemetry() {
@@ -163,10 +164,11 @@
         );
       } catch (err) { showUnavailable(telemetryCard, err); }
     }
-
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
     const wakeCard = makeCard("fwOpsWake", "Wake Router & Inbox", () => loadWake());
+    const deliveries = window.fwDeliveryPanel?.mount(wakeCard.card);
     async function loadWake() {
+      void deliveries?.load();
       const [statusRes, inboxRes] = await Promise.allSettled([
         request("/v1/wake/status"),
         request("/v1/wake/inbox")
@@ -188,6 +190,7 @@
           catch (err) { wakeCard.body.append(note(formatErr(err))); }
         })
       ])];
+      if (st && st.delivery_holds === null) rows.push(kv("Holds", UNKNOWN));
       for (const h of (st && Array.isArray(st.delivery_holds) ? st.delivery_holds : [])) {
         rows.push(el("div", { className: "list-row" }, [
           el("span", { className: "mono", textContent: "Hold: " + fmtText(h.target) + " (" + fmtText(h.reason) + ")" }),
@@ -213,7 +216,6 @@
       wakeCard.tag.textContent = st ? flag(st.running, "RUNNING", "IDLE") : "PARTIAL";
       wakeCard.body.replaceChildren(...rows);
     }
-
     // 3. Watched PRs & CI (/v1/prs, /v1/prs/watch, /v1/prs/watch/{id}, /v1/prs/{id}/ci-logs, /v1/prs/{id}/ci-rerun)
     const prsCard = makeCard("fwOpsPrs", "Watched PRs & CI", () => loadPrs());
     const prDetail = el("pre", { className: "mono", id: "fwOpsPrDetail", hidden: true });
@@ -224,7 +226,7 @@
         const url = String(urlInput.value || "").trim();
         if (!url) return;
         return showDetail(prDetail, async () => {
-          await request("/v1/prs/watch", { method: "POST", body: { url } });
+          await request("/v1/prs/watch", { method: "POST", body: window.FWOperatorPanel.prWatchBody(url) });
           if (urlInput.value.trim() === url) urlInput.value = "";
           await loadPrs();
         });
@@ -252,7 +254,6 @@
         }) : [note(HINT_NO_PRS)], false, gen);
       } catch (err) { showFetchError(prsCard, err, loadPrs, gen); }
     }
-
     // 4. Delegates (/v1/delegates, /v1/delegates/{id}, /v1/delegates/{id}/cancel)
     const delegatesCard = makeCard("fwOpsDelegates", "Delegates", () => loadDelegates());
     const delegateDetail = el("pre", { className: "mono", id: "fwOpsDelegateDetail", hidden: true });
@@ -260,7 +261,7 @@
     async function loadDelegates() {
       const gen = (delegatesCard.gen = (delegatesCard.gen || 0) + 1);
       try {
-        const data = await request("/v1/delegates");
+        const data = await request("/v1/delegates" + "?limit=200");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
         if (!list) throw new Error("invalid_delegates_payload");
         const states = list.map(d => String(d?.state || "").toLowerCase());
@@ -270,8 +271,9 @@
         for (const d of list.slice(0, 12)) {
           const actions = [btn("Inspect", () => showDetail(delegateDetail, async () => {
             const res = await request("/v1/delegates/" + encodeURIComponent(d.id));
-            return res && res.delegate ? res.delegate : res;
-          }))];
+            const { delegate, structured_output, provider_outage } = res || {};
+            return delegate ? { ...delegate, structured_output, provider_outage } : res;
+          }, d => window.FwChatsDelegateRecovery?.outageText(d?.provider_outage)))];
           if (ACTIVE_STATES.has(String(d && d.state || "").toLowerCase()) && d.id) {
             actions.push(btn("Cancel", () => showDetail(delegateDetail, async () => {
               await request("/v1/delegates/" + encodeURIComponent(d.id) + "/cancel", { method: "POST", body: {} });
@@ -280,13 +282,12 @@
           }
           nodes.push(el("div", { className: "list-row" }, [
             el("span", { className: "mono", textContent: fmtText(d.id) + " · " + fmtText(d.provider) + " · " + fmtText(d.state) }),
-            el("span", {}, actions)
-          ]));
+            el("span", {}, actions)]));
         }
+        if (list.length > 12) nodes.push(note("Showing 12 of " + (data.total ?? list.length) + " delegates."));
         renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
       } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }
-
     // 5. Custom harness registry (HARNESSES_PATH): enabled + installed means ready to run.
     const harnessCard = makeCard("fwOpsHarnesses", "Harnesses", () => loadHarnesses());
     listSlots(harnessCard, []);
@@ -303,7 +304,6 @@
         renderList(harnessCard, ready + " ready / " + rows.length, rows.length ? rows.map(row) : [note(HINT_NO_HARNESSES)], !known, gen);
       } catch (err) { showFetchError(harnessCard, err, loadHarnesses, gen); }
     }
-
     // 6. Experiments (/v1/experiments, /v1/experiments/settings, /v1/experiments/{id})
     const experimentsCard = makeCard("fwOpsExperiments", "Experiments", () => loadExperiments());
     const expDetail = el("pre", { className: "mono", id: "fwOpsExperimentDetail", hidden: true });
@@ -345,7 +345,6 @@
         experimentsCard.body.replaceChildren(...nodes);
       } catch (err) { showUnavailable(experimentsCard, err); }
     }
-
     // 7. Review Receipts (/v1/reviews, /v1/reviews/{id})
     const reviewsCard = makeCard("fwOpsReviews", "Review Receipts", () => {
       if (reviewIdInput.value.trim()) lookupReview(reviewIdInput.value.trim());
@@ -372,7 +371,11 @@
         renderReview(data.review);
       } catch (err) { showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, err); }
     }
-    const lookupReview = id => showReview(() => request("/v1/reviews/" + encodeURIComponent(id)));
+    const lookupReview = id => {
+      const clean = String(id || "").trim();
+      if (!clean) return showUnavailable({ tag: reviewsCard.tag, body: reviewOut }, new Error("missing_review_id"));
+      return showReview(() => request("/v1/reviews/" + encodeURIComponent(clean)));
+    };
     const createReview = payload => showReview(() => request("/v1/reviews", { method: "POST", body: payload }));
     reviewsCard.tag.textContent = "READY";
     reviewsCard.body.replaceChildren(
@@ -384,7 +387,6 @@
       })]),
       reviewOut
     );
-
     // 8. Diagnostics Export (/v1/diagnostics/export)
     const diagCard = makeCard("fwOpsDiagnostics", "Diagnostics Export", () => exportDiagnostics());
     const diagOut = el("div", { className: "stack", id: "fwOpsDiagOut" });
@@ -423,24 +425,24 @@
     );
     host.append(section);
 
+    let refreshing;
     function refreshAll() {
-      return Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()]);
+      return refreshing ??= Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()])
+        .finally(() => { refreshing = null; });
     }
-    if (typeof fwVisibleInterval === "function") fwVisibleInterval(refreshAll, REFRESH_INTERVAL_MS);
-
+    section.dispose = window.FwMonitorVisibilityGate?.watchPanel(host, refreshAll, REFRESH_INTERVAL_MS);
     return Object.freeze({
       section, refreshAll, loadTelemetry, loadWake, loadPrs,
       loadDelegates, loadHarnesses, loadExperiments, lookupReview, createReview, exportDiagnostics
     });
   }
-
-  window.fwOpsPanels = Object.freeze({ mount });
-  function boot() {
-    const mon = document.getElementById("tab-monitor");
-    if (mon) { const api = mount(mon); if (api) api.refreshAll(); }
+  let mounted;
+  function refreshPrivate() {
+    if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
   }
+  window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
+  function boot() { const mon = document.getElementById("tab-monitor"); if (mon) mounted = mount(mon); }
   if (typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
-    else boot();
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
   }
 })();

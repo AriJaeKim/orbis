@@ -1,3 +1,4 @@
+import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import { fetchFleetPeers, type FleetPeer, type FleetPeersResponse } from "../../daemonApi";
@@ -138,6 +139,7 @@ export function TailscalePairingCard(props: TailscalePairingCardProps) {
       void refresh();
     }
   }, [initialData, refresh]);
+  useOnReshow(() => { if (!initialData) void refresh(); });
 
   const info = useMemo(
     () => deriveTailscalePairingInfo(peersData, configuredHosts),

@@ -4,7 +4,8 @@
 Produces android/fw-app/build/fleet-watch-<version>.apk + fleet-watch.json manifest
 (or -unsigned.apk with --unsigned). Signed release builds require explicit release
 signing credentials via environment variables or --signing-properties and fail closed
-if credentials are absent or point to a debug keystore.
+if credentials are absent or point to a debug keystore. The dashboard in web/ is packed
+as assets/web-shell/ (see web_shell.py).
 """
 from __future__ import annotations
 
@@ -12,15 +13,24 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.parse
 import zipfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION_NAME = "0.2.1"
+sys.path.insert(0, HERE)
+try:
+    import web_shell
+finally:
+    sys.path.pop(0)
+VERSION_NAME = (Path(HERE).parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION_NAME):
+    raise ValueError("Expected major.minor.patch in VERSION")
 MIN_SDK = "26"
 BUILD_TOOLS = "35.0.0"
 PLATFORM = "android-35"
@@ -169,6 +179,7 @@ def write_build_config(gen_dir: str, default_url: str) -> str:
     with open(out_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("package com.fleetwatch.app;\n\n")
         f.write("final class BuildConfig {\n")
+        f.write(f'    static final String VERSION_NAME = "{VERSION_NAME}";\n')
         f.write(f'    static final String DEFAULT_URL = "{escaped}";\n')
         f.write("    private BuildConfig() {}\n")
         f.write("}\n")
@@ -309,7 +320,15 @@ def main(argv: list[str] | None = None) -> int:
 
     dex_path = os.path.join(dex_dir, "classes.dex")
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(dex_path, "classes.dex")
+        dex_info = zipfile.ZipInfo("classes.dex", web_shell.ZIP_TIME)
+        dex_info.external_attr = 0o644 << 16
+        with open(dex_path, "rb") as dex_file:
+            zf.writestr(dex_info, dex_file.read(), compress_type=zipfile.ZIP_DEFLATED)
+        try:
+            packed = web_shell.add_to_apk(zf, Path(HERE).parents[1] / "web")
+        except (OSError, ValueError) as exc:
+            raise Stop(f"Cannot pack the dashboard: {exc}") from exc
+    print(f"PACKED web-shell files={packed}")
 
     aligned_tmp = os.path.join(obj_dir, "aligned.apk")
     run([zipalign, "-p", "-f", "4", unaligned, aligned_tmp], env)

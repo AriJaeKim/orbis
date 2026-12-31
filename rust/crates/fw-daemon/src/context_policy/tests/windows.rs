@@ -85,7 +85,7 @@ fn warm_cache_compact_defaults_bounds_and_decision_helper() {
         default.effective_warm_cache_min_tokens(),
         DEFAULT_WARM_CACHE_MIN_TOKENS
     );
-    assert_eq!(DEFAULT_WARM_CACHE_TTL_SECS, 300);
+    assert_eq!(DEFAULT_WARM_CACHE_TTL_SECS, 3600);
     assert_eq!(MIN_WARM_CACHE_TTL_SECS, 60);
     assert_eq!(MAX_WARM_CACHE_TTL_SECS, 3600);
     assert_eq!(DEFAULT_WARM_CACHE_MIN_TOKENS, 20_000);

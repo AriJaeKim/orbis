@@ -2,7 +2,7 @@
 (function (root) {
   "use strict";
   const PHASES = ["observe", "dedup", "audit", "triage", "build"];
-  const AUTHORS = ["claude", "codex", "antigravity", "bonsai"];
+  const AUTHORS = ["claude", "codex", "antigravity", "gemini", "agy", "bonsai", "qwen4"];
   const MAX_STALL_COUNT = 0xffffffff;
   const FLAGS = { conflict: "Merge conflict", high_risk: "High risk", blind_review: "Blind review" };
 
@@ -54,14 +54,29 @@
     clear.type = "button";
     clear.className = "mini-btn";
     clear.textContent = "Clear compute context";
-    details.append(clear);
+    const previewBtn = doc.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "mini-btn";
+    previewBtn.textContent = "Preview route";
+    const previewOut = doc.createElement("div");
+    previewOut.className = "mono";
+    previewOut.textContent = "";
+    details.append(clear, previewBtn, previewOut);
     element.append(details);
     let original;
+    let unknownAuthor = false;
+    function isUntouched() {
+      if (!original) return !phase.value;
+      return phase.value === original.phase &&
+        stalls.value === String(original.stall_count) &&
+        author.value === (original.author_provider || "") &&
+        Object.keys(FLAGS).every((key) => flags[key].checked === !!original[key]);
+    }
     function sync() {
       details.hidden = !phase.value;
       stalls.disabled = details.hidden;
       stalls.required = !details.hidden;
-      author.required = !details.hidden && flags.blind_review.checked;
+      author.required = !details.hidden && flags.blind_review.checked && !(unknownAuthor && isUntouched());
     }
     function fill(value) {
       phase.value = value?.phase || "";
@@ -71,8 +86,28 @@
       sync();
     }
     function load(value) {
-      original = context(value);
-      fill(original);
+      unknownAuthor = false;
+      if (!value || typeof value !== "object") {
+        original = null;
+        fill(null);
+        return;
+      }
+      try {
+        original = context(value);
+        fill(original);
+      } catch {
+        const rawPhase = value.phase ?? "triage";
+        const safePhase = PHASES.includes(rawPhase) ? rawPhase : "";
+        const safeStalls = Number.isInteger(value.stall_count) && value.stall_count >= 0 &&
+          value.stall_count <= MAX_STALL_COUNT ? value.stall_count : 0;
+        const safeAuthor = AUTHORS.includes(value.author_provider) ? value.author_provider : "";
+        const fallback = { phase: safePhase, stall_count: safeStalls, author_provider: safeAuthor };
+        for (const key of Object.keys(FLAGS)) fallback[key] = value[key] === true;
+        fill(fallback);
+        original = read();
+        unknownAuthor = Boolean(original && value.author_provider && !AUTHORS.includes(value.author_provider));
+        sync();
+      }
     }
     function valid() {
       sync();
@@ -92,8 +127,33 @@
       }
     }
     phase.addEventListener("change", sync);
-    flags.blind_review.addEventListener("change", sync);
-    clear.addEventListener("click", () => fill(null));
+    stalls.addEventListener("input", sync);
+    stalls.addEventListener("change", sync);
+    author.addEventListener("change", sync);
+    for (const input of Object.values(flags)) input.addEventListener("change", sync);
+    clear.addEventListener("click", () => {
+      previewOut.textContent = "";
+      fill(null);
+    });
+    previewBtn.addEventListener("click", async () => {
+      previewBtn.disabled = true;
+      try {
+        const ctx = read();
+        if (!ctx) { previewOut.textContent = "Choose a phase first."; return; }
+        const helper = root.FWDispatchPreview;
+        if (!helper || typeof helper.evaluateDispatch !== "function") {
+          previewOut.textContent = "Dispatch preview helper unavailable.";
+          return;
+        }
+        previewOut.textContent = "Evaluating route…";
+        const { decision } = await helper.evaluateDispatch(ctx);
+        previewOut.textContent = helper.formatDecision(decision);
+      } catch (err) {
+        previewOut.textContent = "Preview failed: " + (err?.message || "request failed");
+      } finally {
+        previewBtn.disabled = false;
+      }
+    });
     load(null);
     return { element, load, valid, read, apply };
   }

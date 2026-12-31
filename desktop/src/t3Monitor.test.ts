@@ -1,12 +1,11 @@
 // @vitest-environment jsdom
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 let setup: Function;
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
   setup = new Function("document", "fetch",
     html.slice(html.indexOf("function isRunningStatus(st)"), html.indexOf("function isCompletedStatus(st)")) +
     html.slice(html.indexOf("const T3_ROOT ="), html.indexOf("  t3Monitor();")) +
@@ -17,8 +16,9 @@ const request = vi.fn();
 beforeEach(() => {
   request.mockReset();
   localStorage.clear();
+  const fullDoc = new DOMParser().parseFromString(html, "text/html");
   document.body.innerHTML = html.slice(html.indexOf('<div class="panel dfh-panel"'), html.indexOf("<!-- Maximize Usage Mode omitted")) +
-    html.slice(html.indexOf('<div class="setting-group" id="t3DisplaySettings"'), html.indexOf("<!-- Component Design Style"));
+    (fullDoc.getElementById("t3DisplaySettings")?.outerHTML ?? "");
 });
 const reply = (data: unknown) => ({ ok: true, json: async () => data });
 const read = (id: string) => document.getElementById(id)!.textContent!;

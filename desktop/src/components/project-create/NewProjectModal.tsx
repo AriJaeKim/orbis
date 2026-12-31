@@ -19,11 +19,14 @@ import "./newProject.css";
 const PROJECT_GOAL_ROWS = 3;
 
 export interface CreatedProjectPayload {
+  orchestratorThreadId?: string;
   id: string;
   name: string;
   goal: string;
   priority: TechnicalPriorityCode;
   orchestrator: string;
+  /** A daemon workspace root the project works in. Omitted when none was picked. */
+  workspace?: string;
 }
 
 export interface NewProjectModalProps {

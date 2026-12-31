@@ -69,6 +69,8 @@ impl ModelDriftStore {
         let mut transition = None;
         if let Some(entry) = file.models.get_mut(key) {
             entry.canary.settle(result, tokens, fail_code);
+            entry.canary.canary_id = Some(probe.nonce.clone());
+            entry.canary.last_checked_at = Some(now_ms);
             let assessment = entry.telemetry.assess();
             match result {
                 CanaryResult::Pass => {

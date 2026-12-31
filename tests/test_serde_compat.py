@@ -456,7 +456,9 @@ class Fixtures(unittest.TestCase):
         for required in ("schema_version", "auto_clear", "auto_restore", "ad_hoc_mode", "gate_queue_enabled",
                          "providers", "updated_at_ms"):
             self.assertIn(required, self.load("toggles.json"))
-        self.assertEqual(self.root_fields("schedules.json"), ["version", "items"])
+        schedules = self.root_fields("schedules.json")
+        self.assertLessEqual(set(self.load("schedules.json")), set(schedules))
+        self.assertIn("orphan_retries", schedules)
         self.assertEqual(set(self.load("schedules.json")), {"version", "items"})
         for store in ("toggles.json", "schedules.json"):
             self.assertNotIn(UNKNOWN_FIELD, self.root_fields(store))

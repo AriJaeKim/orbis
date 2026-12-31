@@ -5,12 +5,15 @@
 // so a change made here, in Web, or by the daemon shows identically everywhere. This module must not import `api.ts`.
 
 import { browserDaemonFetchJson } from "./browserDaemonTransport";
-import type { PacingMode, ProvidersPacingView } from "./types";
+import { PACING_MODES, pacingAliases } from "./registry";
+import type { PacingMode, ProvidersPacingView, ShellError } from "./types";
 
 export const ROUTE_PACING_MODE = "/v1/providers/pacing-mode";
 export const ROUTE_STATUS = "/v1/status";
-
-const PACING_MODES: readonly PacingMode[] = ["normal", "catch_up", "burn", "hold"];
+export const PACING_UNCONFIRMED: ShellError = {
+  code: "pacing_unconfirmed",
+  message: "The pacing change is unconfirmed. Refresh to check the active mode.",
+};
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -24,29 +27,43 @@ export function parsePacingModes(value: unknown): Record<string, PacingMode> {
   return out;
 }
 
+function persistedMode(modes: Record<string, PacingMode>, id: string): PacingMode | undefined {
+  return pacingAliases(id).some(alias => modes[alias] === "hold") ? "hold" : modes[id];
+}
+
+/** Read the requested provider before sanitizeView removes custom IDs from the persisted map. */
+export function nativePersistedMode(reply: unknown, providerId: string): PacingMode | undefined {
+  return isObj(reply) ? persistedMode(parsePacingModes(reply.persisted_modes), providerId) : undefined;
+}
+
 /** Registry rows with the daemon's effective modes laid over the configured ones; the view is now persisted. */
 export function withPersistedModes(view: ProvidersPacingView, modes: Record<string, PacingMode>): ProvidersPacingView {
   return {
     ...view,
     overrides_persisted: true,
+    persisted_modes: modes,
     pacing: view.pacing.map((row) => {
-      const mode = modes[row.provider_id] ?? row.configured_mode;
+      const mode = persistedMode(modes, row.provider_id) ?? row.configured_mode;
       return { ...row, mode, session_override: mode !== row.configured_mode };
     }),
   };
 }
 
-export async function browserPersistedModes(): Promise<Record<string, PacingMode>> {
+export async function browserPersistedModes(requiredProvider?: string): Promise<Record<string, PacingMode>> {
   const reply = await browserDaemonFetchJson({ method: "GET", path: ROUTE_STATUS, requireSchemaVersion: true });
-  return parsePacingModes(isObj(reply.status) ? reply.status.provider_pacing_modes : undefined);
+  const modes = parsePacingModes(isObj(reply.status) ? reply.status.provider_pacing_modes : undefined);
+  // A registry default may match the request even when status has no evidence of the write.
+  if (requiredProvider && !persistedMode(modes, requiredProvider)) throw PACING_UNCONFIRMED;
+  return modes;
 }
 
 /** Resolves only once the daemon has written the mode; rejects with the daemon's real reason otherwise. */
 export async function browserSetPacingMode(providerId: string, mode: PacingMode): Promise<void> {
-  await browserDaemonFetchJson({
+  const reply = await browserDaemonFetchJson({
     method: "POST",
     path: ROUTE_PACING_MODE,
     body: { provider_id: providerId, mode },
     requireSchemaVersion: false,
   });
+  if (!isObj(reply.provider_pacing_modes)) throw PACING_UNCONFIRMED;
 }

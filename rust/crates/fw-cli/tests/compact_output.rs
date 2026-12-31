@@ -162,7 +162,12 @@ fn write_skill(root: &Path) -> PathBuf {
         json!({
             "agent": format!("slot_{provider}"),
             "provider": provider,
-            "plan": "standard",
+            "plan": match provider {
+                "anthropic" => "pro",
+                "gemini" => "antigravity",
+                "openai" => "prolite",
+                _ => unreachable!(),
+            },
             "task_fits": true,
             "model_fits": true,
             "scope_complete": true,
@@ -318,8 +323,7 @@ fn default_off_outputs_are_byte_identical_to_goldens() {
     for (name, template) in GOLDEN_CASES {
         let args = case_args(template, &skill_s, &missing_s);
         let unset = transcript(&run_case(&args, &[]));
-        // Any env value other than "1" keeps the default mode.
-        for off in ["0", "", "true", "yes"] {
+        for off in ["0", "", " false ", "NO", "Off", "unknown"] {
             let other = transcript(&run_case(&args, &[(COMPACT_ENV, off)]));
             assert_eq!(
                 unset, other,
@@ -366,6 +370,9 @@ fn compact_json_is_single_line_and_semantically_identical() {
             flag_args.push("--compact");
             let by_flag = run_fw(&flag_args, &[]);
             let by_env = run_fw(&args, &[(COMPACT_ENV, "1")]);
+            for on in [" yEs ", "True", "ON"] {
+                assert_eq!(run_fw(&args, &[(COMPACT_ENV, on)]).stdout, by_flag.stdout);
+            }
 
             assert_eq!(
                 default.status.code(),
@@ -438,6 +445,7 @@ fn compact_text_status_keeps_signals_and_never_zeroes_unknowns() {
 fn compact_text_pace_keeps_pace_burn_reset_age_and_unknowns() {
     let tmp = TempDir::new("pace");
     let skill = write_skill(&tmp.path);
+    fs::write(skill.join("config.json"), "\u{feff}{\"burn_mode\":{\"openai\":true}}").unwrap();
     let skill_s = skill.to_string_lossy().to_string();
 
     let out = run_fw(
@@ -621,4 +629,30 @@ fn compact_output_is_measurably_smaller() {
             "{mode}: expected >={min_pct}% reduction, got {saved:.1}%"
         );
     }
+}
+
+#[test]
+fn pace_warns_only_for_an_invalid_config_and_preserves_json() {
+    let tmp = TempDir::new("pace-config");
+    let skill = write_skill(&tmp.path);
+    let path = skill.join("config.json");
+    let args = [
+        "pace",
+        "--json",
+        "--skill-dir",
+        skill.to_str().unwrap(),
+        "--now",
+        NOW_ISO,
+    ];
+    fs::remove_file(&path).unwrap();
+    let missing = run_fw(&args, &[]);
+    assert!(missing.status.success());
+    assert!(missing.stderr.is_empty());
+    fs::write(&path, r#"{"private-key":0,"private-key":1}"#).unwrap();
+    let invalid = run_fw(&args, &[]);
+    assert!(invalid.status.success());
+    assert_eq!(missing.stdout, invalid.stdout);
+    let warning = String::from_utf8(invalid.stderr).unwrap();
+    assert!(warning.contains("file=config.json reason=parse"));
+    assert!(!warning.contains("private-key"));
 }

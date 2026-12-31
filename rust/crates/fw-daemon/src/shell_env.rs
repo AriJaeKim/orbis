@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -448,7 +448,7 @@ fn run_bounded_probe(
     args: &[&str],
     timeout_ms: u64,
 ) -> Result<String, ProbeError> {
-    let mut cmd = Command::new(program);
+    let mut cmd = fw_core::child_env::command(program, fw_core::child_env::Child::Tool);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -545,8 +545,8 @@ fn apply_env_patch_single_threaded(patch: &BTreeMap<String, String>) {
 /// Call once at daemon startup before spawning background threads. Errors and
 /// timeouts are swallowed cleanly so daemon boot is never blocked.
 pub fn hydrate_login_shell_env() {
-    if env::var(SHELL_ENV_PREPARED_VAR).ok().as_deref() == Some("1")
-        || env::var(SKIP_SHELL_ENV_PROBE_VAR).ok().as_deref() == Some("1")
+    if fw_core::env_bool::enabled(SHELL_ENV_PREPARED_VAR)
+        || fw_core::env_bool::enabled(SKIP_SHELL_ENV_PROBE_VAR)
     {
         return;
     }

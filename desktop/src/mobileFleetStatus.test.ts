@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 let page: Document;
@@ -8,7 +9,7 @@ beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   readWebFile = (relPath: string) => fs.readFileSync(`../web/${relPath.replace(/^\/+/, "")}`, "utf8");
-  html = readWebFile("index.html");
+  html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
 });
 
@@ -32,7 +33,7 @@ function mountCoach() {
   const fetch = vi.fn();
   const initial = vi.fn();
   new Function("fwPanelRead", "window", "setTimeout", "setInterval", "fwVisibleInterval", "fwStopInterval",
-    between("(function initFleetCoachLoopCard()", "// Project Milestones widget")
+    between("(function initFleetCoachLoopCard()", "(function initUsageEffLevers()")
   )(async (url: string) => ({ data: await (await fetch(url)).json() }), {}, initial, vi.fn(), vi.fn(), vi.fn());
   const poll = initial.mock.calls[0][0] as () => Promise<void>;
   return { fetch, poll };
@@ -83,6 +84,7 @@ it("expands all six devices in one tap and preserves expansion on live updates",
   document.body.append(page.getElementById("dfhDevicesList")!.closest(".dfh-col")!.cloneNode(true));
   const render = new Function("$", "escapeHtml",
     between("const STALE_PR_WINDOW_MS", "function buildCompanionLocalReply") +
+    between("function fwNormalizeWorktrees(", "function saveInbox(") +
     between("let activeTipTrigger", "function syncPlainEnglishLabels") + "return renderDefaultFleetHubLive;"
   )(byId, String);
   const nodes = Array.from({ length: 6 }, (_, i) => ({ host: "peer-" + i, online: true }));
@@ -121,7 +123,7 @@ it("reports a RAG status check and labels cached results when the next refresh f
   expect(refresh.disabled).toBe(true);
   expect(refresh.textContent).toBe("Refreshing…");
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
-  expect(status()).toMatch(/Status refreshed.*no index rebuild.*Last checked.*\d/i);
+  expect(status()).toMatch(/Status refreshed.*Last checked.*\d/i);
   refresh.click();
   await vi.waitFor(() => expect(refresh.disabled).toBe(false));
   expect(status()).toMatch(/failed.*cached.*Last checked.*\d/i);

@@ -2,8 +2,9 @@ import { expect, it } from "vitest";
 
 const fsMod = "node:fs";
 const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
-const [dialogs, menus] = html.replaceAll("\r\n", "\n").split("@layer appearance-dialogs {")[1].split("@layer menu-surfaces {");
+const themeParityCss = fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-a.css", "utf8")
+  + "\n" + fs.readFileSync("../web/assets/styles/theme-surface-parity-20261211-b.css", "utf8");
+const [dialogs, menus] = themeParityCss.replaceAll("\r\n", "\n").split("@layer appearance-dialogs {")[1].split("@layer menu-surfaces {");
 
 it.each(["ultra_clear", "transparent"])("applies %s glass to both dialogs without repainting native choices", mode => {
   const surface = `[data-fw-surface="${mode}"]`;

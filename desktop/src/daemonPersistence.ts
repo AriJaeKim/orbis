@@ -68,6 +68,7 @@ export function projectToDaemon(project: CreatedProjectPayload): Json {
     goal: project.goal,
     priority: priorityToDaemon(project.priority),
     orchestrator: project.orchestrator,
+    ...(project.workspace ? { workspace: project.workspace } : {}),
   };
 }
 
@@ -75,13 +76,16 @@ export function projectFromDaemon(value: unknown): CreatedProjectPayload | null 
   if (!isObj(value)) return null;
   const id = str(value.id);
   const name = str(value.name);
+  const threadId = str(value.orchestrator_thread_id) ?? str(value.mainThreadId);
   if (id === null || name === null) return null;
   return {
     id,
     name,
+    ...(threadId ? { orchestratorThreadId: threadId } : {}),
     goal: typeof value.goal === "string" ? value.goal : "",
     priority: priorityFromDaemon(value.priority),
     orchestrator: str(value.orchestrator) ?? "auto",
+    ...(str(value.workspace) ? { workspace: str(value.workspace) as string } : {}),
   };
 }
 
@@ -96,6 +100,13 @@ export async function listDaemonProjects(): Promise<CreatedProjectPayload[]> {
   const reply = await daemonCall("daemon_list_projects", undefined, () => browserJson("GET", ROUTE_PROJECTS));
   const rows = Array.isArray(reply.projects) ? reply.projects : [];
   return rows.map(projectFromDaemon).filter((p): p is CreatedProjectPayload => p !== null);
+}
+
+/** Workspace folders the daemon allows a project to work in (`roots` in the daemon project list). */
+export async function listDaemonProjectRoots(): Promise<string[]> {
+  const reply = await daemonCall("daemon_list_projects", undefined, () => browserJson("GET", ROUTE_PROJECTS));
+  if (!Array.isArray(reply.roots)) throw new Error("Invalid project folders reply");
+  return reply.roots.filter((root): root is string => typeof root === "string" && root.length > 0);
 }
 
 // ---------------------------------------------------------------------------------------------- custom providers

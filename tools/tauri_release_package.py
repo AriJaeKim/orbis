@@ -26,7 +26,6 @@ duplicate entry.
 Exit 0 on success, 1 on any validation or verification failure, 2 on bad arguments.
 """
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -38,6 +37,9 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_tauri_bundle_config as bundle_gate  # noqa: E402
 
+from release_checksums import checksums, sha256_file  # noqa: E402
+
+SUMS = "SHA256SUMS.txt"
 MANIFEST_NAME = "release-manifest.json"
 MANIFEST_VERSION = 1
 MANIFEST_KIND = "fleet-watch-tauri-release"
@@ -47,7 +49,6 @@ WINDOWS_TARGET_MARKER = "-windows-"
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SOURCE_DATE_EPOCH_ENV = "SOURCE_DATE_EPOCH"
-HASH_CHUNK_BYTES = 1 << 20
 JSON_INDENT = 2
 
 # Files a Windows Tauri release may carry. Anything else in a stage dir is unexpected (fail closed).
@@ -138,7 +139,7 @@ def validate(root):
 
 def _safe_rel(rel):
     """Return rel as a normalized relative POSIX path; ReleaseError for absolute, drive, backslash or .. paths."""
-    if not isinstance(rel, str) or not rel or "\\" in rel or "\0" in rel or ":" in rel:
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\0" in rel or "\n" in rel or "\r" in rel or ":" in rel:
         raise ReleaseError(f"unsafe path {rel!r}")
     posix = PurePosixPath(rel)
     if posix.is_absolute() or any(part in ("", ".", "..") for part in rel.split("/")):
@@ -177,25 +178,28 @@ def _walk_files(base):
     return sorted(out)
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(HASH_CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _require_installers(entries):
+    """Recognize nonempty Tauri bundle outputs, excluding standalone executables."""
+    suffixes = set()
+    for name, size in entries:
+        path = PurePosixPath(name.lower())
+        if size and len(path.parts) == 2 and path.match("nsis/*-setup.exe"):
+            suffixes.add(".exe")
+        if size and len(path.parts) == 2 and path.match("msi/*.msi"):
+            suffixes.add(".msi")
+    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
+    if missing:
+        raise ReleaseError("missing installer types: " + ", ".join(missing))
 
 
 def _artifact_paths(base):
-    files = [p for p in _walk_files(base) if p != MANIFEST_NAME]
+    files = [p for p in _walk_files(base) if p not in (MANIFEST_NAME, SUMS)]
     unexpected = [p for p in files if PurePosixPath(p).suffix.lower() not in ARTIFACT_SUFFIXES]
     if unexpected:
         raise ReleaseError("unexpected files (not release artifacts): " + ", ".join(unexpected))
     if not files:
         raise ReleaseError("no release artifacts found")
-    suffixes = {PurePosixPath(p).suffix.lower() for p in files}
-    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
-    if missing:
-        raise ReleaseError("missing installer types: " + ", ".join(missing))
+    _require_installers((p, (Path(base) / p).stat().st_size) for p in files)
     return files
 
 
@@ -280,6 +284,7 @@ def stage(root, stage_dir, artifacts_dir=None, target=DEFAULT_TARGET, commit=Non
     manifest = build_manifest(conf, tauri_dir, base, files, target, commit, source_date_epoch)
     text = serialize(manifest)
     if not dry_run:
+        (stage_dir / SUMS).write_bytes(checksums({f["path"]: f["sha256"] for f in manifest["files"]}))
         (stage_dir / MANIFEST_NAME).write_text(text, encoding="utf-8", newline="\n")
     return text
 
@@ -333,7 +338,6 @@ def _check_schema(manifest):
     if not isinstance(files, list) or not files:
         raise ReleaseError("manifest files must be a non-empty array")
     seen = set()
-    suffixes = set()
     for index, entry in enumerate(files):
         if not isinstance(entry, dict) or set(entry) != FILE_KEYS:
             raise ReleaseError(f"files[{index}] must have exactly {sorted(FILE_KEYS)}")
@@ -343,7 +347,6 @@ def _check_schema(manifest):
         suffix = PurePosixPath(rel).suffix.lower()
         if suffix not in ARTIFACT_SUFFIXES:
             raise ReleaseError(f"files[{index}] suffix {suffix!r} is not an allowed release artifact type")
-        suffixes.add(suffix)
         if rel.lower() in seen:
             raise ReleaseError(f"duplicate path {rel}")
         seen.add(rel.lower())
@@ -352,9 +355,7 @@ def _check_schema(manifest):
             raise ReleaseError(f"files[{index}] size is not a non-negative integer")
         if not isinstance(entry["sha256"], str) or not SHA256_RE.match(entry["sha256"]):
             raise ReleaseError(f"files[{index}] sha256 is not 64 lowercase hex")
-    missing = [s for s in REQUIRED_INSTALLER_SUFFIXES if s not in suffixes]
-    if missing:
-        raise ReleaseError("missing installer types: " + ", ".join(missing))
+    _require_installers((item["path"], item["size"]) for item in files)
 
 
 def verify(verify_dir):
@@ -373,8 +374,11 @@ def verify(verify_dir):
             raise ReleaseError(f"{MANIFEST_NAME} is malformed: {error}") from None
         _check_schema(manifest)
         _check_redaction(raw_text)
-        present = set(_walk_files(base)) - {MANIFEST_NAME}
-    except ReleaseError as error:
+        present = set(_walk_files(base)) - {MANIFEST_NAME, SUMS}
+        expected = checksums({f["path"]: f["sha256"] for f in manifest["files"]})
+        if (base / SUMS).read_bytes() != expected:
+            return ["SHA256SUMS.txt mismatch"]
+    except (ReleaseError, OSError) as error:
         return [str(error)]
     problems = []
     listed = {entry["path"] for entry in manifest["files"]}

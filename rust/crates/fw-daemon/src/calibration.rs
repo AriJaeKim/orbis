@@ -24,7 +24,18 @@ use fw_core::policy_eval::compute::REPLAN_STALL_COUNT as STALL_LIMIT;
 const INVALID_REPORT: &str = "invalid_calibration_report";
 const STORE_ERROR: &str = "calibration_store_unavailable";
 
-pub(crate) const OUTPUT_CONTRACT: &str = r#"Return only JSON (no markdown) as {"stall_count":0,"models":[{"provider":"provider-id","model":"model-id","tier":null,"tool_calling":null,"samples":null,"passed":null,"latency_ms":null,"tool_success_rate":null,"error_rate":null,"fallback_rate":null}]}. Supply the actual consecutive stall count. At two stalls return replan_required. Use canonical IDs, one row per available model. The proposed tier is light, standard, complex or null. Use boolean or null for tool calling, integer counts and median milliseconds, rates from 0 to 1. Leave unavailable fields null. Do not include raw data."#;
+pub(crate) const OUTPUT_CONTRACT: &str = concat!(
+    r#"Return only JSON (no markdown) for this model calibration report as "#,
+    r#"{"stall_count":0,"models":[{"provider":"provider-id","model":"model-id","#,
+    r#""tier":null,"tool_calling":null,"samples":null,"passed":null,"#,
+    r#""latency_ms":null,"tool_success_rate":null,"error_rate":null,"#,
+    r#""fallback_rate":null}]}. Supply the actual consecutive stall count. "#,
+    r#"At two stalls return replan_required. Use canonical IDs, one row per "#,
+    r#"available model. The proposed tier is light, standard, complex or null. "#,
+    r#"Use boolean or null for tool calling, integer counts and median "#,
+    r#"milliseconds, rates from 0 to 1. Leave unavailable fields null. "#,
+    r#"Do not include raw data."#,
+);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

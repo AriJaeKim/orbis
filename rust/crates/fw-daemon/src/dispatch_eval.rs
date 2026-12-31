@@ -7,11 +7,7 @@
 //! Safety invariants:
 //! - **Fail-closed telemetry:** missing, `ok: false`, stale, expired, demo, or
 //!   out-of-range meters are never coerced to `0%`.
-//! - **5-hour 85% review reserve:** non-review tasks (`implementation`, `fix`,
-//!   `mechanical`, `research`) hold any metered provider with `session_pct >= 85%`
-//!   (`session_review_reserve`); review-class tasks can use the reserve. A verified
-//!   pre-reset burn window lifts the default reserve and 99% cap. Configured hard
-//!   caps, explicit holds and 100% exhaustion still block work.
+//! - Workers stop at 85% on either window, including reviews and burn windows.
 //! - **Blind review isolation:** when `task_kind == blind_review`,
 //!   `author_provider` is required (held with `missing_author_provider` when
 //!   omitted or `null`), and `author_provider` is never recommended or used as
@@ -20,10 +16,26 @@
 //!   `hooks`, `auth`, `secrets`, `install`, `neon_merge`, `gate_queue`,
 //!   `migrations`, `deploy`) automatically escalates `risk_level` to `high`.
 //! - **Task-aligned model catalog:** eliminates "always flagship high" habits
-//!   and never recommends forbidden models such as `gemini-4-carbon`.
+//!   and never recommends forbidden models.
 #![forbid(unsafe_code)]
 
 pub(crate) mod usage;
+mod models;
+pub(crate) mod effort_matrix;
+#[cfg(test)]
+mod catalog_tests;
+pub(crate) mod ml_isolation;
+#[cfg(test)]
+mod ml_isolation_tests;
+#[cfg(test)]
+mod quota_tests;
+mod request;
+pub(crate) use crate::ports::models::{ASTRA_MODEL, ModelTier, TERRA_MODEL};
+pub(crate) use models::{
+    canonical_id, capability_id, catalog_allows, model_burn_override, schedule_default, select_tier, tier_models,
+    valid_catalog_id,
+};
+use models::{RankedChoice, Selector};
 
 use crate::{
     host::{MemoryPressure, MemorySnapshot, classify_used_percent, snapshot_from_bytes},
@@ -34,7 +46,7 @@ use fw_core::{
     maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S,
     pacing::{
         DEFAULT_PRE_RESET_BURN_WINDOW_MINS, MAX_PRE_RESET_BURN_WINDOW_MINS,
-        MIN_PRE_RESET_BURN_WINDOW_MINS, QUOTA_EXHAUSTED_PCT, in_pre_reset_burn_window,
+        MIN_PRE_RESET_BURN_WINDOW_MINS, QUOTA_EXHAUSTED_PCT, pre_reset_burn_window_state,
     },
     routing_receipt::{RouteCandidate, prepare_eligible_menu},
     source_utilization::normalize_utilization_pct,
@@ -45,9 +57,8 @@ use serde_json::Value;
 /// Maximum JSON request body size accepted by `POST /v1/dispatch/evaluate` (16 KiB).
 pub const MAX_DISPATCH_EVAL_BODY_BYTES: usize = 16 * 1024;
 
-/// 5-hour session utilization percent at or above which non-review tasks hold a
-/// metered provider to preserve headroom for reviews and verification.
-pub const SESSION_REVIEW_RESERVE_PCT: f64 = 85.0;
+/// Worker quota is independent of the requesting session.
+pub use fw_core::pacing::burn_plan::WORKER_CAP_PCT;
 
 /// Hard session/weekly utilization cap matching Fleet Watch's 99% hold ceiling.
 pub const HARD_CAP_PCT: f64 = 99.0;
@@ -61,7 +72,11 @@ const MILLIS_PER_SECOND: f64 = 1000.0;
 const RESET_ROUNDING_TOLERANCE_S: f64 = 1.0;
 
 /// Models that must never be recommended by the deterministic evaluator.
-pub const FORBIDDEN_MODELS: [&str; 1] = ["gemini-4-carbon"];
+#[cfg(not(test))]
+pub const FORBIDDEN_MODELS: &[&str] = &[];
+// Keep denylist regression coverage independent of real provider availability.
+#[cfg(test)]
+pub const FORBIDDEN_MODELS: &[&str] = &["gemini-4-blocked"];
 
 /// Path markers that automatically escalate `risk_level` to `high`.
 pub const HIGH_RISK_PATH_MARKERS: [&str; 13] = [
@@ -80,95 +95,10 @@ pub const HIGH_RISK_PATH_MARKERS: [&str; 13] = [
     "deploy",
 ];
 
-/// Task categories accepted by `POST /v1/dispatch/evaluate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskKind {
-    Review,
-    BlindReview,
-    Implementation,
-    Fix,
-    Mechanical,
-    Research,
-    Verification,
-}
-
-impl TaskKind {
-    /// Returns `true` for review/verification tasks that may draw from the 85%-99%
-    /// session review reserve.
-    #[must_use]
-    pub const fn is_review_class(self) -> bool {
-        matches!(self, Self::Review | Self::BlindReview | Self::Verification)
-    }
-}
-
-/// Risk level of the requested task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-}
-
-/// Scope size of the requested task (defaults to `medium`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScopeSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
-}
-
+pub use fw_contract::dispatch::{DispatchTaskKind as TaskKind, RiskLevel, ScopeSize};
 pub use fw_core::policy_eval::compute::ProviderKind;
 
-/// Reasoning/compute effort level recommended for the selected model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffortLevel {
-    Low,
-    Medium,
-    High,
-}
-
-impl EffortLevel {
-    pub(crate) fn parse(effort: &str) -> Option<Self> {
-        match effort {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
-    pub(crate) fn append_cli_args(self, provider: &str, args: &mut Vec<String>) {
-        match provider {
-            "claude" => args.extend(["--effort".into(), self.as_str().into()]),
-            "codex" => args.extend([
-                "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", self.as_str()),
-            ]),
-            _ => {}
-        }
-    }
-}
-
-/// Internal model tier derived from task kind, escalated risk, and scope size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModelTier {
-    Flagship,
-    MidWeight,
-    Lightweight,
-}
+pub use fw_core::family_adapter::Effort as EffortLevel;
 
 /// Request payload for `POST /v1/dispatch/evaluate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,18 +108,16 @@ pub struct DispatchEvalRequest {
     pub risk_level: RiskLevel,
     #[serde(default)]
     pub scope_size: Option<ScopeSize>,
-    #[serde(default)]
+    #[serde(default, alias = "author")]
     pub author_provider: Option<ProviderKind>,
+    #[serde(default, alias = "reviewer_provider", skip_serializing_if = "Option::is_none")]
+    pub reviewer_family: Option<ProviderKind>,
     #[serde(default)]
     pub touched_paths: Option<Vec<String>>,
-}
-
-impl DispatchEvalRequest {
-    /// Effective scope size (`medium` when omitted or `null`).
-    #[must_use]
-    pub fn effective_scope(&self) -> ScopeSize {
-        self.scope_size.unwrap_or_default()
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touches_ml: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_context: Option<String>,
 }
 
 /// Backup provider/model recommendation when more than one provider is eligible.
@@ -212,9 +140,22 @@ pub struct ProviderConsideration {
     pub reason: String,
 }
 
+/// Compare only eligible candidates. The shadow winner never overrides a pin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowRouting {
+    pub baseline: ProviderKind,
+    pub suggested: ProviderKind,
+    pub selected: ProviderKind,
+    pub sample_count: usize,
+    pub demoted: Vec<ProviderKind>,
+    pub recovery_probe: Option<FallbackRoute>,
+}
+
 /// Structured routing decision returned by `POST /v1/dispatch/evaluate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowRouting>,
     pub allowed: bool,
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
@@ -224,51 +165,38 @@ pub struct DispatchDecision {
     pub reason: String,
     pub considered_providers: Vec<ProviderConsideration>,
     pub fallback: Option<FallbackRoute>,
+    #[serde(default)]
+    pub eligible_fallbacks: Vec<FallbackRoute>,
 }
 
 /// Returns `true` when `path` touches any high-risk marker in [`HIGH_RISK_PATH_MARKERS`].
 #[must_use]
 pub fn is_high_risk_path(path: &str) -> bool {
-    let normalized = path.trim().replace('\\', "/").to_ascii_lowercase();
+    // Fold the neon-merge and gate-queue aliases into the canonical markers.
+    let normalized = path.trim().replace('-', "_").to_ascii_lowercase();
     if normalized.is_empty() {
         return false;
     }
-    const SUBSTRING_MARKERS: [&str; 11] = [
-        "updater",
-        "hooks",
-        "secrets",
-        "release",
-        "rollback",
-        "neon_merge",
-        "neon-merge",
-        "gate_queue",
-        "gate-queue",
-        "migrations",
-        "deploy",
-    ];
-    if SUBSTRING_MARKERS.iter().any(|m| normalized.contains(m)) {
+    if HIGH_RISK_PATH_MARKERS.iter().any(|&marker| {
+        !matches!(marker, "auth" | "update" | "updates" | "install") && normalized.contains(marker)
+    }) {
         return true;
     }
     // Check `auth`, `update`/`updates`, and `install`/`installer` at token boundaries so
     // `auth.rs`, `auth/login.ts`, `auth_guard.rs`, `oauth.rs`, `desktop/src-tauri/src/updates.rs`,
     // `self_update.ps1`, `tools/install.py`, `scripts/install_daemon.ps1`, and `src/installer/mod.rs`
     // escalate while unrelated words like `author.rs`, `updated_at.rs`, or `installments.rs` do not.
-    normalized.split(['/', '.', '-', '_']).any(|tok| {
-        matches!(
+    normalized.split(['/', '\\', '.', '_']).any(|tok| {
+        HIGH_RISK_PATH_MARKERS.contains(&tok) || matches!(
             tok,
-            "auth"
-                | "oauth"
+            "oauth"
                 | "oauth2"
                 | "authn"
                 | "authz"
                 | "reauth"
                 | "unauth"
-                | "update"
-                | "updates"
-                | "updater"
                 | "selfupdate"
                 | "autoupdate"
-                | "install"
                 | "installer"
                 | "installers"
                 | "uninstall"
@@ -294,79 +222,6 @@ pub fn resolve_risk(req: &DispatchEvalRequest) -> (RiskLevel, bool) {
     }
 }
 
-pub(crate) fn select_tier(task_kind: TaskKind, effective_risk: RiskLevel, scope: ScopeSize) -> ModelTier {
-    if effective_risk == RiskLevel::High || task_kind == TaskKind::BlindReview {
-        ModelTier::Flagship
-    } else if task_kind == TaskKind::Mechanical
-        || (effective_risk == RiskLevel::Low && scope == ScopeSize::Small)
-    {
-        ModelTier::Lightweight
-    } else {
-        ModelTier::MidWeight
-    }
-}
-
-/// Maps `(provider, tier)` to its approved `(model, effort)` pair.
-/// Never returns any model in [`FORBIDDEN_MODELS`].
-pub(crate) fn model_for(provider: ProviderKind, tier: ModelTier) -> Option<(&'static str, EffortLevel)> {
-    let selected = match (tier, provider) {
-        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-5", EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::High)),
-        (ModelTier::Flagship, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::High))
-        }
-        (ModelTier::Flagship, ProviderKind::Bonsai) => None,
-
-        (ModelTier::MidWeight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-neon", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
-        (ModelTier::MidWeight, ProviderKind::Claude) => {
-            Some(("claude-sonnet-5-5", EffortLevel::Medium))
-        }
-        (ModelTier::MidWeight, ProviderKind::Bonsai) => None,
-
-        (ModelTier::Lightweight, ProviderKind::Bonsai) => {
-            Some(("bonsai-2.5-27b", EffortLevel::Low))
-        }
-        (ModelTier::Lightweight, ProviderKind::Antigravity) => {
-            Some(("gemini-4-hydrogen", EffortLevel::Medium))
-        }
-        (ModelTier::Lightweight, ProviderKind::Codex) => Some(("gpt-6-luna", EffortLevel::Low)),
-        (ModelTier::Lightweight, ProviderKind::Claude) => {
-            Some(("claude-haiku-5-5", EffortLevel::Low))
-        }
-    };
-    debug_assert!(
-        selected.is_none_or(|(m, _)| !FORBIDDEN_MODELS.contains(&m)),
-        "forbidden model selected"
-    );
-    selected
-}
-
-fn tier_tiebreak_rank(tier: ModelTier, provider: ProviderKind) -> u8 {
-    match tier {
-        ModelTier::Flagship => match provider {
-            ProviderKind::Claude => 0,
-            ProviderKind::Codex => 1,
-            ProviderKind::Antigravity => 2,
-            ProviderKind::Bonsai => 3,
-        },
-        ModelTier::MidWeight => match provider {
-            ProviderKind::Antigravity => 0,
-            ProviderKind::Codex => 1,
-            ProviderKind::Claude => 2,
-            ProviderKind::Bonsai => 3,
-        },
-        ModelTier::Lightweight => match provider {
-            ProviderKind::Bonsai => 0,
-            ProviderKind::Antigravity => 1,
-            ProviderKind::Codex => 2,
-            ProviderKind::Claude => 3,
-        },
-    }
-}
-
 pub(crate) fn is_demo_object(v: &Value) -> bool {
     v["demo"] == Value::Bool(true)
         || v["mode"]
@@ -387,7 +242,7 @@ fn valid_pct(v: &Value) -> Option<f64> {
 
 /// Parses a timestamp encoded as an RFC3339 string or a finite positive Unix epoch
 /// (in seconds) and returns seconds since the Unix epoch.
-fn parse_timestamp_s(raw: &Value) -> Option<f64> {
+pub(crate) fn parse_timestamp_s(raw: &Value) -> Option<f64> {
     match raw {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -418,9 +273,9 @@ enum WindowReading {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct QuotaWindow {
-    pct: f64,
-    reset_in_s: Option<f64>,
+pub(crate) struct QuotaWindow {
+    pub(crate) pct: f64,
+    pub(crate) reset_in_s: Option<f64>,
 }
 
 impl QuotaWindow {
@@ -472,19 +327,21 @@ fn read_window(window: &Value, expected_min: Option<u64>, now_s: f64) -> WindowR
     }
 }
 
-/// Extract the countdown from a window that has passed `read_window`. If the two
-/// timestamp encodings disagree, the usage percentage still applies to normal pacing.
-fn reset_countdown_s(window: &Value, now_s: f64, duration_mins: u64) -> Option<f64> {
+/// Conflicting timestamps leave the percentage usable for normal pacing.
+pub(crate) fn window_reset_s(window: &Value) -> Option<f64> {
     let epoch = window["resets_at_epoch"].as_f64();
     let timestamp = parse_timestamp_s(&window["resets_at"]);
-    let reset_at = match (epoch, timestamp) {
+    match (epoch, timestamp) {
         (Some(epoch), Some(timestamp)) => {
             ((epoch - timestamp).abs() <= RESET_ROUNDING_TOLERANCE_S)
                 .then_some(epoch.max(timestamp))
         }
         _ => epoch.or(timestamp),
-    }?;
-    let seconds = reset_at - now_s;
+    }
+}
+
+fn reset_countdown_s(window: &Value, now_s: f64, duration_mins: u64) -> Option<f64> {
+    let seconds = window_reset_s(window)? - now_s;
     (seconds <= duration_mins as f64 * SECONDS_PER_MINUTE).then_some(seconds)
 }
 
@@ -569,10 +426,11 @@ pub(crate) fn resolve_host_memory(
 fn provider_entry(providers: &Value, provider: ProviderKind) -> Option<&Value> {
     let map = providers.as_object()?;
     let keys: &[&str] = match provider {
-        ProviderKind::Claude => &["claude", "anthropic"],
+        ProviderKind::Claude => &["claude", "anthropic", "claudeAgent"],
         ProviderKind::Codex => &["codex", "openai"],
-        ProviderKind::Antigravity => &["antigravity", "gemini"],
+        ProviderKind::Antigravity => &["antigravity", "gemini", "agy"],
         ProviderKind::Bonsai => &["bonsai"],
+        ProviderKind::Qwen4 => &["qwen4", "qwen4_local"],
     };
     keys.iter().find_map(|k| map.get(*k))
 }
@@ -583,7 +441,28 @@ pub(crate) fn provider_is_disabled(providers: &Value, provider: ProviderKind) ->
         .is_some_and(|v| v == &Value::Bool(false))
 }
 
-fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Option<f64>) {
+/// Marks a disable that applies to one request, such as a policy filter or a failed attempt.
+const REQUEST_DISABLED_KEY: &str = "disabled_for_request";
+
+/// False for request filters, which say nothing about the provider itself.
+pub(crate) fn provider_is_disabled_by_operator(providers: &Value, provider: ProviderKind) -> bool {
+    provider_is_disabled(providers, provider)
+        && provider_entry(providers, provider)
+            .is_some_and(|entry| entry.get(REQUEST_DISABLED_KEY) != Some(&Value::Bool(true)))
+}
+
+/// Set `enabled:false` on one entry. `for_request` keeps it apart from an operator disable.
+pub(crate) fn disable_provider_entry(entry: &mut Value, for_request: bool) {
+    if !entry.is_object() {
+        *entry = serde_json::json!({});
+    }
+    entry["enabled"] = Value::Bool(false);
+    if for_request {
+        entry[REQUEST_DISABLED_KEY] = Value::Bool(true);
+    }
+}
+
+pub(crate) fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Option<f64>) {
     let Some(caps) = provider_entry(providers, provider).and_then(|e| e.get("caps")) else {
         return (None, None);
     };
@@ -593,7 +472,7 @@ fn provider_caps(providers: &Value, provider: ProviderKind) -> (Option<f64>, Opt
     )
 }
 
-enum MeterReading {
+pub(crate) enum MeterReading {
     Known {
         session: Option<QuotaWindow>,
         weekly: Option<QuotaWindow>,
@@ -641,130 +520,110 @@ fn quota_window_reset_ms(
     now: DateTime<Utc>,
     allow_reported_rate_limit: bool,
 ) -> Option<i64> {
-    let meters = &status["meters"];
-    let meter = match provider {
-        "claude" | "codex" => meters.get(provider)?,
-        "antigravity" => meters.get("antigravity")
-            .or_else(|| meters.get("gemini"))
-            .or_else(|| status.get("gemini_meter"))?,
-        _ => return None,
-    };
-    if is_demo_object(status)
-        || meter["ok"] != true
-        || meter["stale"] == true
-        || meter["reset_invalid"] == true
-        || is_demo_object(meter)
-        || is_timestamp_stale(&meter["as_of"], now)
-    {
+    if is_demo_object(status) {
         return None;
     }
+    let provider = match provider {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => return None,
+    };
+    let meter = cloud_meter(status, provider)?;
+    let selected = select_quota_windows(meter, provider, now).ok()?;
     let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
-    let windows = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
-        .iter()
-        .filter_map(|key| {
-            let window = &meter[*key];
-            let WindowReading::Valid(pct) = read_window(window, None, now_s) else {
-                return None;
-            };
-            let epoch = window.get("resets_at_epoch").and_then(Value::as_f64);
-            let timestamp = parse_timestamp_s(&window["resets_at"]);
-            let reset = match (epoch, timestamp) {
-                (Some(epoch), Some(timestamp))
-                    if (epoch - timestamp).abs() > RESET_ROUNDING_TOLERANCE_S =>
-                {
-                    return None;
-                }
-                (Some(epoch), Some(timestamp)) => Some(epoch.max(timestamp)),
-                _ => epoch.or(timestamp),
-            };
-            let reset = fw_core::providers::known_reset_at(reset)?;
-            Some((pct, (reset * MILLIS_PER_SECOND).ceil() as i64))
-        });
-    // Exhausted windows take precedence over the provider-level rate-limit
-    // flag, which does not identify the window or the cause of the limit.
-    let mut exhausted = None;
-    let mut reported = None;
-    let mut conflicting = false;
-    for (pct, reset) in windows {
-        if pct >= QUOTA_EXHAUSTED_PCT {
-            exhausted = Some(exhausted.map_or(reset, |previous: i64| previous.max(reset)));
-        }
-        conflicting |= reported.is_some_and(|previous| previous != reset);
-        reported = Some(reset);
+    // A known exhausted window can establish a hold even when its peer is
+    // missing or unusable. Dispatch still requires all applicable windows.
+    let exhausted = [selected.session, selected.weekly]
+        .into_iter()
+        .filter_map(|result| result.ok().flatten())
+        .filter(|window| window.pct >= QUOTA_EXHAUSTED_PCT)
+        .filter_map(|window| reset_ms(window.reset_in_s.map(|seconds| now_s + seconds)))
+        .max();
+    if exhausted.is_some()
+        || !allow_reported_rate_limit
+        || meter["limit_reached"] != "rate_limit_reached"
+    {
+        return exhausted;
     }
-    exhausted.or_else(|| {
-        (allow_reported_rate_limit
-            && !conflicting
-            && meter["limit_reached"] == "rate_limit_reached")
-            .then_some(reported)
-            .flatten()
-    })
+
+    // An explicit provider limit can report an unlabeled reset (e.g. Codex
+    // primary without window_min). Only use it when all known resets agree.
+    let mut resets = ["five_hour", "seven_day", "weekly", "primary", "secondary"]
+        .into_iter()
+        .filter_map(|key| {
+            let window = &meter[key];
+            // Unlabelled rate-limit resets are permitted, but a labelled
+            // generic slot must describe a window this provider actually uses.
+            let expected = match key {
+                "five_hour" => SESSION_WINDOW_MINS,
+                "primary" if !selected.weekly_only_codex => SESSION_WINDOW_MINS,
+                _ => WEEKLY_WINDOW_MINS,
+            };
+            if matches!(key, "primary" | "secondary") && window.get("window_min").is_some()
+                && window["window_min"].as_u64() != Some(expected)
+            {
+                return None;
+            }
+            if !matches!(read_window(window, None, now_s), WindowReading::Valid(_)) {
+                return None;
+            }
+            reset_ms(reset_countdown_s(window, now_s, expected).map(|s| now_s + s))
+        });
+    let first = resets.next()?;
+    resets.all(|reset| reset == first).then_some(first)
 }
 
-fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
-    let meters_obj = status.get("meters").and_then(Value::as_object);
-    let meter: Option<&Value> = match (meters_obj, provider) {
-        (Some(meters), ProviderKind::Claude) => meters.get("claude"),
-        (Some(meters), ProviderKind::Codex) => meters.get("codex"),
-        (Some(meters), ProviderKind::Antigravity) => meters
+fn reset_ms(reset_s: Option<f64>) -> Option<i64> {
+    fw_core::providers::known_reset_at(reset_s)
+        .map(|reset| (reset * MILLIS_PER_SECOND).ceil() as i64)
+}
+
+pub(crate) fn cloud_meter(status: &Value, provider: ProviderKind) -> Option<&Value> {
+    let meters = &status["meters"];
+    match provider {
+        ProviderKind::Antigravity => meters
             .get("antigravity")
             .or_else(|| meters.get("gemini"))
             .or_else(|| status.get("gemini_meter")),
-        (None, ProviderKind::Claude) => {
-            // Minimal legacy status without `meters` map: accept top-level Claude
-            // `session_pct` only when status has no error, is not stale, and is not demo.
-            if !status["error"].is_null()
-                || status["stale"] == Value::Bool(true)
-                || status["reset_invalid"] == Value::Bool(true)
-            {
-                return MeterReading::Unusable("unknown_telemetry");
-            }
-            if is_timestamp_stale(&status["snapshot_at"], now) {
-                return MeterReading::Unusable("stale_telemetry");
-            }
-            let Some(session_pct) = valid_pct(&status["session_pct"]) else {
-                return MeterReading::Unusable("unknown_telemetry");
-            };
-            let weekly_pct = valid_pct(&status["weekly_pct"]);
-            if provider.has_weekly_quota() && weekly_pct.is_none() {
-                return MeterReading::Unusable("unknown_telemetry");
-            }
-            return MeterReading::Known {
-                session: Some(QuotaWindow::without_reset(session_pct)),
-                weekly: weekly_pct.map(QuotaWindow::without_reset),
-                limit_reached: false,
-            };
-        }
-        (None, ProviderKind::Antigravity) => status.get("gemini_meter"),
-        (None, ProviderKind::Codex) => None,
-        (_, ProviderKind::Bonsai) => unreachable!("bonsai is evaluated as local provider"),
-    };
+        _ => meters.get(provider.as_str()),
+    }
+    .filter(|meter| meter.is_object())
+}
 
-    let Some(meter) = meter.filter(|v| v.is_object()) else {
-        return MeterReading::Unusable("unknown_telemetry");
-    };
+struct SelectedQuotaWindows {
+    session: Result<Option<QuotaWindow>, &'static str>,
+    weekly: Result<Option<QuotaWindow>, &'static str>,
+    weekly_only_codex: bool,
+}
+
+fn select_quota_windows(
+    meter: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> Result<SelectedQuotaWindows, &'static str> {
     if is_demo_object(meter) {
-        return MeterReading::Unusable("demo_telemetry");
+        return Err("demo_telemetry");
     }
     if meter["stale"] == Value::Bool(true) {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
     if meter["ok"] != Value::Bool(true) || meter["reset_invalid"] == Value::Bool(true) {
-        return MeterReading::Unusable("unknown_telemetry");
+        return Err("unknown_telemetry");
     }
     if is_timestamp_stale(&meter["as_of"], now) {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
     if let Some(age_min) = meter.get("age_min").and_then(Value::as_f64)
         && (!age_min.is_finite()
             || age_min * 60.0 > DEFAULT_MAX_TELEMETRY_AGE_S
             || age_min * 60.0 < -FUTURE_SKEW_S)
     {
-        return MeterReading::Unusable("stale_telemetry");
+        return Err("stale_telemetry");
     }
 
-    let now_s = now.timestamp_millis() as f64 / 1000.0;
-    let (session_pct, weekly_only_codex) = match resolve_window_group(
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let session = resolve_window_group(
         &[
             (&meter["five_hour"], None),
             (&meter["primary"], Some(SESSION_WINDOW_MINS)),
@@ -772,17 +631,12 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
         &meter["session_pct"],
         SESSION_WINDOW_MINS,
         now_s,
-    ) {
-        Ok(Some(pct)) => (Some(pct), false),
-        Ok(None) if provider == ProviderKind::Codex && is_confirmed_weekly_only_codex(meter) => {
-            (None, true)
-        }
-        Ok(None) => return MeterReading::Unusable("unknown_telemetry"),
-        Err(why) => return MeterReading::Unusable(why),
-    };
-
-    let weekly_pct = if weekly_only_codex {
-        match resolve_window_group(
+    );
+    let weekly_only_codex = matches!(session, Ok(None))
+        && provider == ProviderKind::Codex
+        && is_confirmed_weekly_only_codex(meter);
+    let weekly = if weekly_only_codex {
+        resolve_window_group(
             &[
                 (&meter["weekly"], Some(WEEKLY_WINDOW_MINS)),
                 (&meter["primary"], Some(WEEKLY_WINDOW_MINS)),
@@ -791,12 +645,9 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
             &Value::Null,
             WEEKLY_WINDOW_MINS,
             now_s,
-        ) {
-            Ok(pct) => pct,
-            Err(why) => return MeterReading::Unusable(why),
-        }
+        )
     } else {
-        match resolve_window_group(
+        resolve_window_group(
             &[
                 (&meter["seven_day"], None),
                 (&meter["weekly"], None),
@@ -805,16 +656,64 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
             &meter["weekly_pct"],
             WEEKLY_WINDOW_MINS,
             now_s,
-        ) {
-            Ok(pct) => pct,
-            Err(why) => return MeterReading::Unusable(why),
+        )
+    };
+    Ok(SelectedQuotaWindows {
+        session,
+        weekly,
+        weekly_only_codex,
+    })
+}
+
+pub(crate) fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
+    if provider == ProviderKind::Claude && !status["meters"].is_object() {
+        // Minimal legacy status without `meters` map: accept top-level Claude
+        // `session_pct` only when status has no error, is not stale, and is not demo.
+        if !status["error"].is_null()
+            || status["stale"] == Value::Bool(true)
+            || status["reset_invalid"] == Value::Bool(true)
+        {
+            return MeterReading::Unusable("unknown_telemetry");
         }
+        if is_timestamp_stale(&status["snapshot_at"], now) {
+            return MeterReading::Unusable("stale_telemetry");
+        }
+        let Some(session_pct) = valid_pct(&status["session_pct"]) else {
+            return MeterReading::Unusable("unknown_telemetry");
+        };
+        let weekly_pct = valid_pct(&status["weekly_pct"]);
+        if provider.has_weekly_quota() && weekly_pct.is_none() {
+            return MeterReading::Unusable("unknown_telemetry");
+        }
+        return MeterReading::Known {
+            session: Some(QuotaWindow::without_reset(session_pct)),
+            weekly: weekly_pct.map(QuotaWindow::without_reset),
+            limit_reached: false,
+        };
+    }
+    let Some(meter) = cloud_meter(status, provider) else {
+        return MeterReading::Unusable("unknown_telemetry");
+    };
+    let selected = match select_quota_windows(meter, provider, now) {
+        Ok(selected) => selected,
+        Err(why) => return MeterReading::Unusable(why),
+    };
+    let session_pct = match selected.session {
+        Ok(None) if !selected.weekly_only_codex => {
+            return MeterReading::Unusable("unknown_telemetry");
+        }
+        Ok(pct) => pct,
+        Err(why) => return MeterReading::Unusable(why),
+    };
+    let weekly_pct = match selected.weekly {
+        Ok(pct) => pct,
+        Err(why) => return MeterReading::Unusable(why),
     };
     if provider.has_weekly_quota() && weekly_pct.is_none() {
         return MeterReading::Unusable("unknown_telemetry");
     }
 
-    let limit_reached = meter
+    let limit_reached = meter["limit_reached"] == true || meter
         .get("limit_reached")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -827,12 +726,28 @@ fn read_cloud_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) 
     }
 }
 
+/// The lowest of the worker cap, the registry caps and the `saved` 5h and weekly caps.
+fn worker_caps(providers: &Value, provider: ProviderKind, saved: (f64, f64)) -> (f64, f64) {
+    let (session, weekly) = provider_caps(providers, provider);
+    let effective = |cap: Option<f64>, saved: f64| cap.unwrap_or(WORKER_CAP_PCT).min(WORKER_CAP_PCT).min(saved);
+    (effective(session, saved.0), effective(weekly, saved.1))
+}
+
+pub(crate) fn worker_capped(status: &Value, providers: &Value, name: &str, now: DateTime<Utc>) -> bool {
+    ProviderKind::ALL.into_iter().filter(|p| p.has_weekly_quota())
+        .find(|p| crate::web_host_routes::provider_name_aliases(p.as_str()).contains(&name))
+        .is_some_and(|kind| {
+            is_demo_object(status)
+                || check_cloud_quota(providers, kind, &read_cloud_meter(status, kind, now), Some(status)).is_err()
+        })
+}
+
 pub(crate) fn known_quota_exhausted(
     status: &Value,
     provider: ProviderKind,
     now: DateTime<Utc>,
 ) -> bool {
-    if is_demo_object(status) || provider == ProviderKind::Bonsai {
+    if is_demo_object(status) || !provider.has_weekly_quota() {
         return false;
     }
     match read_cloud_meter(status, provider, now) {
@@ -851,27 +766,60 @@ pub(crate) fn known_quota_exhausted(
     }
 }
 
+fn default_pre_reset_burn_window_mins(provider: ProviderKind) -> u64 {
+    if provider == ProviderKind::Claude {
+        DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+    } else {
+        MIN_PRE_RESET_BURN_WINDOW_MINS
+    }
+}
+
+fn pre_reset_burn_window_mins_with_toggles(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+) -> u64 {
+    let configured = match toggles {
+        Some(state) => crate::web_host_routes::provider_name_aliases(provider.as_str())
+            .iter()
+            .find_map(|&key| state.provider_pacing.get(key)?.pre_reset_burn_window_mins),
+        None => provider_entry(&status["provider_pre_reset_burn_windows"], provider)
+            .and_then(Value::as_u64),
+    };
+    configured.unwrap_or_else(|| default_pre_reset_burn_window_mins(provider))
+}
+
 fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
-    provider_entry(&status["provider_pre_reset_burn_windows"], provider)
-        .and_then(Value::as_u64)
-        .unwrap_or({
-            if provider == ProviderKind::Claude {
-                DEFAULT_PRE_RESET_BURN_WINDOW_MINS
-            } else {
-                MIN_PRE_RESET_BURN_WINDOW_MINS
-            }
-        })
+    pre_reset_burn_window_mins_with_toggles(status, None, provider)
+}
+
+pub(crate) fn meter_observation_s(status: &Value, provider: ProviderKind, now_s: f64) -> Option<f64> {
+    let meter = cloud_meter(status, provider)?;
+    fw_core::pacing::meter_observation_s(
+        status.as_object()?, meter.as_object()?, provider.as_str(), now_s, parse_timestamp_s,
+    )
 }
 
 fn pre_reset_burn_active(
     status: &Value,
     provider: ProviderKind,
     reading: &MeterReading,
+    now: DateTime<Utc>,
 ) -> Option<bool> {
-    if status["pre_reset_burn_settings_unavailable"] == true {
+    pre_reset_burn_active_with_toggles(status, None, provider, reading, now)
+}
+
+pub(crate) fn pre_reset_burn_active_with_toggles(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+    reading: &MeterReading,
+    now: DateTime<Utc>,
+) -> Option<bool> {
+    if toggles.is_none() && status["pre_reset_burn_settings_unavailable"] == true {
         return None;
     }
-    let window_mins = pre_reset_burn_window_mins(status, provider);
+    let window_mins = pre_reset_burn_window_mins_with_toggles(status, toggles, provider);
     if window_mins == MIN_PRE_RESET_BURN_WINDOW_MINS {
         return Some(false);
     }
@@ -883,27 +831,59 @@ fn pre_reset_burn_active(
     else {
         return None;
     };
-    let windows = [*session, *weekly];
-    let windows = windows.iter().flatten();
-    if *limit_reached || windows.clone().any(|w| w.pct >= QUOTA_EXHAUSTED_PCT) {
+    if *limit_reached
+        || [session, weekly].into_iter().flatten().any(|w| w.pct >= QUOTA_EXHAUSTED_PCT)
+    {
         return Some(false);
     }
-    if windows.clone().any(|w| w.reset_in_s.is_none()) {
-        return None;
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let age_s = now_s - meter_observation_s(status, provider, now_s)?;
+    let mut active = false;
+    for (window, minutes) in [(session, SESSION_WINDOW_MINS), (weekly, WEEKLY_WINDOW_MINS)] {
+        if let Some(window) = window {
+            active |= pre_reset_burn_window_state(
+                window.reset_in_s?, age_s, minutes as f64, window_mins,
+            )?;
+        }
     }
-    Some(
-        windows
-            .filter_map(|w| w.reset_in_s)
-            .any(|seconds| in_pre_reset_burn_window(seconds, window_mins)),
-    )
+    Some(active)
+}
+
+/// Burn slots are reserved for substantive worker models, including when
+/// a legacy settings file explicitly enables a lightweight model.
+pub(crate) fn burn_model_allowed(id: &str) -> bool {
+    !id.trim().is_empty() && !id.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+        ["haiku", "luna", "terra", "carbon", "hydrogen"]
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+    })
+}
+
+pub(crate) fn model_burn_modes(toggles: &ToggleState) -> Value {
+    let mut modes = serde_json::json!(toggles.burn_mode_models);
+    for key in toggles.burn_mode_models.keys() {
+        let legacy = key.trim().to_ascii_lowercase();
+        let current = effort_matrix::successor(&legacy);
+        if current != legacy {
+            // Resolve explicit current choices and conflicting legacy keys in one place.
+            modes[current] = toggles.is_model_burn_enabled("", current).into();
+        }
+    }
+    if let Some(entries) = modes.as_object_mut() {
+        entries.retain(|model, _| burn_model_allowed(model));
+    }
+    modes
 }
 
 pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &ToggleState) {
     if let Some(obj) = status.as_object_mut() {
+        usage::overlay_pacing_caps(obj, toggles);
+        obj.insert("model_burn_modes".into(), model_burn_modes(toggles));
         obj.insert(
-            "model_burn_modes".into(),
-            Value::Object(crate::toggles::pace_models(toggles).into_iter().filter_map(|row| {
-                Some((row["model"].as_str()?.to_owned(), row["burn_mode"].clone()))
+            "provider_burn_modes".into(),
+            Value::Object(ProviderKind::ALL.into_iter().map(|provider| {
+                let name = provider.as_str();
+                (name.into(), toggles.is_model_burn_enabled(name, "").into())
             }).collect()),
         );
         obj.insert(
@@ -912,9 +892,7 @@ pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &Toggl
                 toggles
                     .provider_pacing
                     .iter()
-                    .filter_map(|(provider, pacing)| {
-                        Some((provider.clone(), pacing.pre_reset_burn_window_mins?.into()))
-                    })
+                    .filter_map(|(key, p)| Some((key.clone(), p.pre_reset_burn_window_mins?.into())))
                     .collect(),
             ),
         );
@@ -961,7 +939,7 @@ pub(crate) fn pre_reset_burn_status(
                 "pre_reset_burn_active": if capped_or_held {
                     Some(false)
                 } else {
-                    pre_reset_burn_active(status, provider, &reading)
+                    pre_reset_burn_active(status, provider, &reading, now)
                 },
             }),
         );
@@ -973,11 +951,13 @@ pub(crate) fn pre_reset_burn_status(
     })
 }
 
-fn check_bonsai_online(
+pub(crate) fn check_local_online(
+    provider: ProviderKind,
     status: &Value,
     providers: &Value,
     now: DateTime<Utc>,
 ) -> Result<(), &'static str> {
+    let offline = if provider == ProviderKind::Qwen4 { "qwen4_offline" } else { "bonsai_offline" };
     let check_obj = |obj: &Value| -> Option<Result<(), &'static str>> {
         if !obj.is_object() {
             return None;
@@ -994,7 +974,7 @@ fn check_bonsai_online(
             || obj["reachable"] == Value::Bool(false)
             || obj["healthy"] == Value::Bool(false)
         {
-            return Some(Err("bonsai_offline"));
+            return Some(Err(offline));
         }
         if obj["ok"] == Value::Bool(true)
             || obj["online"] == Value::Bool(true)
@@ -1007,40 +987,47 @@ fn check_bonsai_online(
         {
             return Some(Ok(()));
         }
-        Some(Err("bonsai_offline"))
+        Some(Err(offline))
     };
 
     if let Some(res) = status
         .get("meters")
-        .and_then(|m| m.get("bonsai"))
+        .and_then(|m| m.get(provider.as_str()))
         .and_then(check_obj)
     {
         return res;
     }
-    if let Some(res) = status.get("bonsai").and_then(check_obj) {
+    if let Some(res) = status.get(provider.as_str()).and_then(check_obj) {
         return res;
     }
-    if let Some(res) = provider_entry(providers, ProviderKind::Bonsai).and_then(check_obj) {
+    if let Some(res) = provider_entry(providers, provider).and_then(check_obj) {
         return res;
     }
-    Err("bonsai_offline")
+    Err(offline)
 }
 
-fn pct_to_bps(pct: f64) -> u32 {
-    (pct.clamp(0.0, 100.0) * 100.0).round() as u32
-}
-
-struct RankedChoice {
+/// Exact schedule pins and ranked candidates share the same meter gates.
+pub(crate) fn check_cloud_quota(
+    providers: &Value,
     provider: ProviderKind,
-    model: &'static str,
-    effort: EffortLevel,
-    /// `0` for unmetered local Bonsai, `1` for metered cloud providers.
-    is_metered: u8,
-    auto_burn: bool,
-    effective_util_bps: u32,
-    session_bps: u32,
-    weekly_bps: u32,
-    tiebreak: u8,
+    reading: &MeterReading,
+    worker_status: Option<&Value>,
+) -> Result<(), &'static str> {
+    let (session, weekly, limit_reached) = match reading {
+        MeterReading::Unusable(why) => return Err(why),
+        MeterReading::Known { session, weekly, limit_reached } => {
+            (session, weekly.ok_or("unknown_telemetry")?, *limit_reached)
+        }
+    };
+    // Orchestrators bypass saved pacing limits, but never the registry or global cap.
+    let saved = worker_status.map_or((WORKER_CAP_PCT, WORKER_CAP_PCT), |status| {
+        usage::saved_worker_caps(status, None, provider)
+    });
+    let (hard_session, hard_week) = worker_caps(providers, provider, saved);
+    if limit_reached || session.is_some_and(|w| w.pct >= hard_session) || weekly.pct >= hard_week {
+        return Err("hard_cap");
+    }
+    Ok(())
 }
 
 /// Evaluates a dispatch request deterministically at `now` with an optional
@@ -1068,6 +1055,7 @@ pub fn evaluate_at(
 pub(crate) struct TierSelection<'a> {
     pub is_orchestrator: bool,
     pub tier: Option<ModelTier>,
+    pub rule: Option<&'a crate::auto_task_routing::AutoRoutingRule>,
     pub policy: Option<&'a crate::auto_router::AutoRoutePolicy>,
 }
 
@@ -1080,7 +1068,11 @@ pub(crate) fn evaluate_for_tier(
     selection: TierSelection<'_>,
     allows_provider: impl Fn(ProviderKind) -> bool,
 ) -> DispatchDecision {
-    let (effective_risk, escalated_risk) = resolve_risk(req);
+    let (mut effective_risk, mut escalated_risk) = resolve_risk(req);
+    if selection.policy.is_some_and(|p| p.is_high_risk) && effective_risk != RiskLevel::High {
+        effective_risk = RiskLevel::High;
+        escalated_risk = true;
+    }
     let tier = selection
         .tier
         .unwrap_or_else(|| select_tier(req.task_kind, effective_risk, req.effective_scope()));
@@ -1090,17 +1082,14 @@ pub(crate) fn evaluate_for_tier(
     let missing_author_provider =
         req.task_kind == TaskKind::BlindReview && req.author_provider.is_none();
 
+    let ml = req.has_ml_context() || selection.policy.is_some_and(|p| p.ml_isolation());
+    let ml = ml && selection.policy.is_none_or(|p| p.claude_ml_context_isolation);
+    let plan = effort_matrix::Plan::new(req, tier, &selection, ml, status, providers, now);
     let mut considerations = Vec::with_capacity(ProviderKind::ALL.len());
     let mut route_candidates = Vec::with_capacity(ProviderKind::ALL.len());
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = model_for(provider, tier);
-        let (model_name, effort) = match model_pair {
-            Some((m, e)) => (Some(m.to_owned()), Some(e)),
-            None => (None, None),
-        };
-
         // Track host-menu eligibility gates for fw_core::routing_receipt reuse.
         let mut installed = true;
         let mut enabled = true;
@@ -1110,7 +1099,8 @@ pub(crate) fn evaluate_for_tier(
         let mut session_pct = None;
         let mut weekly_pct = None;
         let mut reject_reason: Option<&'static str> = None;
-        let mut auto_burn = false;
+        let reading = provider.has_weekly_quota().then(|| read_cloud_meter(status, provider, now));
+        let choice = plan.first(provider);
 
         if snapshot_demo {
             login_valid = false;
@@ -1124,72 +1114,52 @@ pub(crate) fn evaluate_for_tier(
         } else if req.task_kind == TaskKind::BlindReview && req.author_provider == Some(provider) {
             within_quota = false;
             reject_reason = Some("blind_review_same_provider");
-        } else if model_pair.is_none() {
-            within_budget = false;
-            reject_reason = Some("tier_mismatch");
-        } else if !allows_provider(provider) || provider_is_disabled(providers, provider)
-            || selection.policy.is_some_and(|p| !crate::managed::allows(p.managed.as_ref(), provider.as_str()))
+        } else if req.task_kind == TaskKind::BlindReview
+            && (req.reviewer_family != Some(provider) || !provider.has_weekly_quota())
         {
             enabled = false;
-            reject_reason = Some("provider_disabled");
+            reject_reason = Some(if req.reviewer_family.is_none() {
+                "missing_reviewer_family"
+            } else {
+                "reviewer_family_mismatch"
+            });
+        } else if choice.is_none() {
+            within_budget = false;
+            reject_reason = Some("tier_mismatch");
         } else if !selection.is_orchestrator
             && crate::web_host_routes::endpoint_is_held(status, providers, None, provider.as_str())
         {
             within_quota = false;
             reject_reason = Some("provider_pacing_hold");
-        } else if provider == ProviderKind::Bonsai {
-            match check_bonsai_online(status, providers, now) {
-                Ok(()) => {}
-                Err(why) => {
-                    installed = false;
-                    login_valid = false;
-                    reject_reason = Some(why);
-                }
+        } else if !allows_provider(provider) || provider_is_disabled(providers, provider)
+            || selection.policy.is_some_and(|p| !crate::managed::allows(p.managed.as_ref(), provider.as_str()))
+        {
+            enabled = false;
+            reject_reason = Some("provider_disabled");
+        } else if provider == ProviderKind::Qwen4 && ram.is_none_or(|m| m.used_percent >= f64::from(fw_core::policy_eval::compute::LOCAL_RAM_CEILING_PCT)) {
+            within_budget = false;
+            reject_reason = Some("local_ram_unavailable");
+        } else if let Some(reading) = reading {
+            if let MeterReading::Known { session, weekly, .. } = &reading {
+                session_pct = session.map(|w| w.pct);
+                weekly_pct = weekly.map(|w| w.pct);
             }
-        } else {
-            let reading = read_cloud_meter(status, provider, now);
-            auto_burn = pre_reset_burn_active(status, provider, &reading) == Some(true);
-            match reading {
-                MeterReading::Unusable(why) => {
+            let worker_status = (!selection.is_orchestrator).then_some(status);
+            if let Err(why) = check_cloud_quota(providers, provider, &reading, worker_status) {
+                if why == "hard_cap" {
+                    within_quota = false;
+                } else {
                     login_valid = false;
-                    reject_reason = Some(why);
                 }
-                MeterReading::Known {
-                    session,
-                    weekly,
-                    limit_reached,
-                } => {
-                    session_pct = session.map(|w| w.pct);
-                    weekly_pct = weekly.map(|w| w.pct);
-                    let (cfg_five_cap, cfg_week_cap) = provider_caps(providers, provider);
-                    let ceiling = if auto_burn {
-                        QUOTA_EXHAUSTED_PCT
-                    } else {
-                        HARD_CAP_PCT
-                    };
-                    let hard_session = cfg_five_cap.map_or(ceiling, |cap| cap.min(ceiling));
-                    let hard_week = cfg_week_cap.map_or(ceiling, |cap| cap.min(ceiling));
-
-                    if provider.has_weekly_quota() && weekly_pct.is_none() {
-                        login_valid = false;
-                        reject_reason = Some("unknown_telemetry");
-                    } else if !selection.is_orchestrator && (limit_reached
-                        || session_pct.is_some_and(|s| s >= hard_session)
-                        || weekly_pct.is_some_and(|w| w >= hard_week))
-                    {
-                        within_quota = false;
-                        reject_reason = Some("hard_cap");
-                    } else if !selection.is_orchestrator && !auto_burn
-                        && !req.task_kind.is_review_class()
-                        && session_pct.is_some_and(|s| s >= SESSION_REVIEW_RESERVE_PCT)
-                    {
-                        within_quota = false;
-                        reject_reason = Some("session_review_reserve");
-                    }
-                }
+                reject_reason = Some(why);
             }
+        } else if let Err(why) = check_local_online(provider, status, providers, now) {
+            installed = false;
+            login_valid = false;
+            reject_reason = Some(why);
         }
-
+        let model_name = choice.as_ref().map(|c| c.model.to_owned());
+        let effort = choice.as_ref().map(|c| c.effort);
         let candidate_id = format!(
             "{}:{}",
             provider.as_str(),
@@ -1217,30 +1187,8 @@ pub(crate) fn evaluate_for_tier(
             reason: reject_reason.unwrap_or("eligible").to_owned(),
         });
 
-        if eligible && let Some((m, e)) = model_pair {
-            let (is_metered, eff_bps, sess_bps, week_bps) = if provider == ProviderKind::Bonsai {
-                (0, 0, 0, 0)
-            } else {
-                let w = weekly_pct.unwrap_or(100.0);
-                let s = session_pct.unwrap_or(w);
-                let eff = session_pct.map_or(w, |sess| sess.max(w));
-                (1, pct_to_bps(eff), pct_to_bps(s), pct_to_bps(w))
-            };
-            ranked.push((
-                candidate_id,
-                RankedChoice {
-                    provider,
-                    model: m,
-                    effort: e,
-                    is_metered,
-                    // Model preferences affect ranking only, after eligibility checks.
-                    auto_burn: auto_burn || status["model_burn_modes"][m] == true,
-                    effective_util_bps: eff_bps,
-                    session_bps: sess_bps,
-                    weekly_bps: week_bps,
-                    tiebreak: tier_tiebreak_rank(tier, provider),
-                },
-            ));
+        if eligible && let Some(choice) = choice {
+            ranked.push((candidate_id, choice));
         }
     }
 
@@ -1249,18 +1197,9 @@ pub(crate) fn evaluate_for_tier(
     let menu_ids: std::collections::BTreeSet<&str> = menu.iter().map(|c| c.id.as_str()).collect();
     ranked.retain(|(id, _)| menu_ids.contains(id.as_str()));
 
-    let priority = |c: &RankedChoice| {
-        (
-            !c.auto_burn,
-            c.is_metered,
-            c.effective_util_bps,
-            c.session_bps,
-            c.weekly_bps,
-        )
-    };
-    ranked.sort_by_key(|(_, c)| (priority(c), c.tiebreak));
+    ranked.sort_by_key(|(_, c)| c.key());
     if let Some(policy) = selection.policy {
-        for peers in ranked.chunk_by_mut(|a, b| priority(&a.1) == priority(&b.1)) {
+        for peers in ranked.chunk_by_mut(|a, b| a.1.rank == b.1.rank) {
             policy.calibration.break_tie(peers, |(_, c)| {
                 (c.provider.as_str().to_owned(), c.model.to_owned())
             });
@@ -1272,26 +1211,58 @@ pub(crate) fn evaluate_for_tier(
         }
     }
 
+    let mut shadow = None;
+    if let Some(policy) = selection.policy
+        && let Some((_, baseline)) = ranked.first()
+        && !selection.rule.is_some_and(|rule| rule.is_pinned())
+    {
+        use crate::model_drift::routing::GatewayHealth;
+        let feedback = &policy.feedback;
+        let baseline = baseline.provider;
+        let health = |p| feedback.health.get(&p).copied().unwrap_or(GatewayHealth::Normal);
+        let demoted: Vec<_> = ranked.iter().map(|(_, c)| c.provider)
+            .filter(|&p| health(p) != GatewayHealth::Normal).collect();
+        let sample_count = ranked.iter().filter_map(|(_, c)| {
+            feedback.quality.get(&(c.provider, c.model.into())).map(|&(_, n)| n)
+        }).sum();
+        if sample_count > 0 || !demoted.is_empty() {
+            let recovery_probe = ranked.iter().find(|(_, c)| health(c.provider) == GatewayHealth::ProbeDue)
+                .map(|(_, c)| FallbackRoute {provider:c.provider, model:c.model.into(), effort:c.effort});
+            let quality = |c: &RankedChoice| {
+                const NEUTRAL_BPS: u32 = 5_000;
+                std::cmp::Reverse(feedback.score(c.provider, c.model).unwrap_or(NEUTRAL_BPS))
+            };
+            // Quality breaks utilization ties. A gateway outage demotes the provider across tiers.
+            ranked.sort_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, c.rank, quality(c)));
+            let selected = ranked[0].1.provider;
+            let suggested = ranked.iter().min_by_key(|(_, c)| (health(c.provider) != GatewayHealth::Normal, quality(c)))
+                .expect("nonempty eligible set").1.provider;
+            shadow = Some(ShadowRouting {baseline, selected, suggested, sample_count, demoted, recovery_probe});
+        }
+    }
+    plan.order(&mut ranked);
     if let Some((_, primary)) = ranked.first() {
-        let fallback = ranked.get(1).map(|(_, fb)| FallbackRoute {
+        let eligible_fallbacks: Vec<_> = ranked.iter().skip(1).map(|(_, fb)| FallbackRoute {
             provider: fb.provider,
             model: fb.model.to_owned(),
             effort: fb.effort,
-        });
+        }).collect();
         let reason = if primary.provider == ProviderKind::Bonsai {
             "selected_local_bonsai"
         } else if escalated_risk {
             "selected_flagship_escalated_risk"
-        } else if req.task_kind == TaskKind::BlindReview {
-            "selected_flagship_blind_review"
+        } else if primary.provider == ProviderKind::Qwen4 {
+            "selected_local_qwen4"
         } else {
             match tier {
-                ModelTier::Flagship => "selected_flagship_high_risk",
+                ModelTier::Flagship if effective_risk == RiskLevel::High => "selected_flagship_high_risk",
+                ModelTier::Flagship => "selected_complex",
                 ModelTier::MidWeight => "selected_midweight",
                 ModelTier::Lightweight => "selected_lightweight",
             }
         };
         DispatchDecision {
+            shadow,
             allowed: true,
             provider: Some(primary.provider),
             model: Some(primary.model.to_owned()),
@@ -1300,7 +1271,8 @@ pub(crate) fn evaluate_for_tier(
             escalated_risk,
             reason: reason.to_owned(),
             considered_providers: considerations,
-            fallback,
+            fallback: eligible_fallbacks.first().cloned(),
+            eligible_fallbacks,
         }
     } else {
         let reason = summarize_hold_reason(
@@ -1310,6 +1282,7 @@ pub(crate) fn evaluate_for_tier(
             &considerations,
         );
         DispatchDecision {
+            shadow: None,
             allowed: false,
             provider: None,
             model: None,
@@ -1319,6 +1292,7 @@ pub(crate) fn evaluate_for_tier(
             reason: reason.to_owned(),
             considered_providers: considerations,
             fallback: None,
+            eligible_fallbacks: Vec::new(),
         }
     }
 }
@@ -1343,23 +1317,16 @@ fn summarize_hold_reason(
         .filter(|c| {
             !matches!(
                 c.reason.as_str(),
-                "tier_mismatch" | "bonsai_offline" | "blind_review_same_provider"
+                "tier_mismatch" | "local_ram_unavailable" | "qwen4_offline" | "bonsai_offline" | "blind_review_same_provider" | "reviewer_family_mismatch"
             )
         })
         .map(|c| c.reason.as_str())
         .collect();
-    if !relevant.is_empty() && relevant.iter().all(|r| *r == "session_review_reserve") {
-        return "session_review_reserve";
+    if relevant.contains(&"missing_reviewer_family") {
+        return "missing_reviewer_family";
     }
     if !relevant.is_empty() && relevant.iter().all(|r| *r == "hard_cap") {
         return "hard_cap";
-    }
-    if !relevant.is_empty()
-        && relevant
-            .iter()
-            .all(|r| matches!(*r, "session_review_reserve" | "hard_cap"))
-    {
-        return "session_review_reserve";
     }
     if !relevant.is_empty()
         && relevant.iter().all(|r| {
@@ -1379,13 +1346,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn now() -> DateTime<Utc> {
+    pub(super) fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-06T18:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
     }
 
-    fn healthy_meters(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
+    pub(super) fn healthy_meters(claude_5h: f64, codex_5h: f64, agy_5h: f64) -> Value {
         json!({
             "meters": {
                 "claude": {
@@ -1413,14 +1380,39 @@ mod tests {
         })
     }
 
-    fn req(task_kind: TaskKind, risk_level: RiskLevel) -> DispatchEvalRequest {
+    pub(super) fn req(task_kind: TaskKind, risk_level: RiskLevel) -> DispatchEvalRequest {
         DispatchEvalRequest {
             task_kind,
             risk_level,
             scope_size: None,
             author_provider: None,
+            reviewer_family: None,
             touched_paths: None,
+            touches_ml: None,
+            prompt_context: None,
         }
+    }
+
+    #[test]
+    fn never_hold_only_skips_meter_pacing() {
+        let request = req(TaskKind::Implementation, RiskLevel::Medium);
+        let reason = |snapshot: &Value| {
+            evaluate_at(&request, snapshot, &json!({}), None, now())
+                .considered_providers.into_iter()
+                .find(|row| row.provider == ProviderKind::Claude).unwrap().reason
+        };
+        let mut snapshot = healthy_meters(20.0, 10.0, 10.0);
+        snapshot["meters"]["claude"]["pacing_mode"] = json!("hold");
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        for mode in ["never_hold", "never_hold_slow", "never_hold_auto"] {
+            snapshot["provider_pacing_modes"] = json!({"anthropic":mode});
+            assert_eq!(reason(&snapshot), "eligible", "{mode}");
+        }
+        snapshot["meters"]["claude"]["hold"] = json!(true);
+        assert_eq!(reason(&snapshot), "provider_pacing_hold");
+        let mut capped = healthy_meters(85.0, 10.0, 10.0);
+        capped["provider_pacing_modes"] = json!({"claude":"never_hold"});
+        assert_eq!(reason(&capped), "hard_cap");
     }
 
     #[test]
@@ -1432,6 +1424,7 @@ mod tests {
         let at_s = at.timestamp();
         let window = |used| {
             let mut snapshot = healthy_meters(used, 10.0, 10.0);
+            snapshot["meters"]["claude"]["as_of"] = json!(at_s);
             snapshot["meters"]["claude"]["five_hour"]["resets_at_epoch"] = json!(at_s + deadline_s);
             snapshot["meters"]["claude"]["seven_day"]["resets_at_epoch"] =
                 json!(at_s + deadline_s + 1);
@@ -1452,7 +1445,7 @@ mod tests {
             )
         };
 
-        let active = window(99.5);
+        let active = window(84.5);
         assert_eq!(
             inspect(&active),
             (Some(ProviderKind::Claude), "eligible".into(), json!(true))
@@ -1463,7 +1456,7 @@ mod tests {
         assert_ne!(provider, Some(ProviderKind::Claude));
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", json!(false))
+            ("hard_cap", json!(false))
         );
 
         let mut disabled = window(90.0);
@@ -1471,7 +1464,7 @@ mod tests {
         let (_, reason, status) = inspect(&disabled);
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", json!(false))
+            ("hard_cap", json!(false))
         );
 
         let mut missing = window(90.0);
@@ -1479,13 +1472,13 @@ mod tests {
         let (_, reason, status) = inspect(&missing);
         assert_eq!(
             (reason.as_str(), status),
-            ("session_review_reserve", Value::Null)
+            ("hard_cap", Value::Null)
         );
 
         let mut conflicting_reset = window(90.0);
         conflicting_reset["meters"]["claude"]["five_hour"]["resets_at"] = json!(at_s + deadline_s + 2);
         let (_, reason, status) = inspect(&conflicting_reset);
-        assert_eq!((reason.as_str(), status), ("session_review_reserve", Value::Null));
+        assert_eq!((reason.as_str(), status), ("hard_cap", Value::Null));
 
         let mut stale = window(90.0);
         stale["meters"]["claude"]["stale"] = json!(true);
@@ -1502,6 +1495,18 @@ mod tests {
             (reason.as_str(), status),
             ("provider_pacing_hold", json!(false))
         );
+    }
+
+    #[test]
+    fn declared_risk_markers_and_aliases_are_active_on_both_path_styles() {
+        for marker in HIGH_RISK_PATH_MARKERS.into_iter().chain([
+            "neon-merge", "gate-queue", "oauth2", "uninstall", "autoupdate",
+        ]) {
+            let windows = format!(r"SRC\{}\main.rs", marker.to_uppercase());
+            assert!(is_high_risk_path(&windows), "{windows}");
+            assert!(is_high_risk_path(&format!("src/{marker}.rs")), "{marker}");
+        }
+        assert!(!is_high_risk_path("gate/queue.rs"));
     }
 
     #[test]
@@ -1537,7 +1542,7 @@ mod tests {
             assert!(
                 matches!(
                     decision.model.as_deref(),
-                    Some("claude-opus-5-5" | "gpt-6.2-sol" | "gemini-4-neon")
+                    Some("claude-opus-5-6" | "gpt-6.3-astra" | "gemini-helium")
                 ),
                 "unexpected model for {path}: {:?}",
                 decision.model
@@ -1570,7 +1575,7 @@ mod tests {
         assert!(!decision.escalated_risk);
         assert_eq!(decision.provider, Some(ProviderKind::Antigravity));
         assert_eq!(decision.model.as_deref(), Some("gemini-4-hydrogen"));
-        assert_eq!(decision.effort, Some(EffortLevel::Medium));
+        assert_eq!(decision.effort, Some(EffortLevel::Low));
         assert_eq!(
             decision.fallback,
             Some(FallbackRoute {
@@ -1615,63 +1620,27 @@ mod tests {
         let r = req(TaskKind::Implementation, RiskLevel::Medium);
         let d = evaluate_at(&r, &snap, &json!({}), None, now());
         assert!(d.allowed);
-        assert_eq!(d.effort, Some(EffortLevel::Medium));
+        assert_eq!(d.effort, Some(EffortLevel::High));
         assert!(matches!(
             d.model.as_deref(),
-            Some("gemini-4-neon" | "gpt-6.2-sol" | "claude-sonnet-5-5")
+            Some("gemini-helium" | "gpt-6.2-sol" | "claude-sonnet-5-6")
         ));
     }
 
     #[test]
-    fn five_hour_85_review_reserve_holds_non_review_and_allows_review() {
-        let snap = healthy_meters(85.0, 91.0, 88.5);
-
-        for non_review in [
-            TaskKind::Implementation,
-            TaskKind::Fix,
-            TaskKind::Mechanical,
-            TaskKind::Research,
-        ] {
-            let d = evaluate_at(
-                &req(non_review, RiskLevel::Medium),
-                &snap,
-                &json!({}),
-                None,
-                now(),
-            );
-            assert!(!d.allowed, "{non_review:?} must be held at >= 85%");
-            assert_eq!(d.reason, "session_review_reserve");
-            assert!(d.provider.is_none());
-            for c in &d.considered_providers {
-                if c.provider != ProviderKind::Bonsai {
-                    assert!(!c.eligible);
-                    assert_eq!(c.reason, "session_review_reserve");
-                }
+    fn worker_cap_applies_to_orchestrators_reviews_and_both_windows() {
+        for kind in [TaskKind::Review, TaskKind::Implementation, TaskKind::Verification] {
+            for window in ["five_hour", "seven_day"] {
+                let mut snap = healthy_meters(5., 10., 15.);
+                snap["meters"]["claude"][window]["pct"] = json!(85.);
+                let d = evaluate_for_tier(&req(kind, RiskLevel::Medium), &snap, &json!({}),
+                    None, now(), TierSelection { is_orchestrator: true, ..Default::default() }, |_| true);
+                assert!(d.allowed);
+                assert_ne!(d.provider, Some(ProviderKind::Claude));
+                assert!(d.eligible_fallbacks.iter().all(|f| f.provider != ProviderKind::Claude));
+                assert_eq!(d.considered_providers[0].reason, "hard_cap");
             }
         }
-
-        // Review, blind_review, and verification are allowed up to 99%.
-        for review_kind in [
-            TaskKind::Review,
-            TaskKind::BlindReview,
-            TaskKind::Verification,
-        ] {
-            let mut r_review = req(review_kind, RiskLevel::Medium);
-            if review_kind == TaskKind::BlindReview {
-                r_review.author_provider = Some(ProviderKind::Antigravity);
-            }
-            let d = evaluate_at(&r_review, &snap, &json!({}), None, now());
-            assert!(d.allowed, "{review_kind:?} must be allowed in 85..99%");
-            assert_eq!(d.provider, Some(ProviderKind::Claude)); // 85% < 88.5% < 91%
-        }
-
-        // At 99% hard_cap, even blind_review is held.
-        let capped = healthy_meters(99.0, 99.5, 100.0);
-        let mut r_capped = req(TaskKind::BlindReview, RiskLevel::High);
-        r_capped.author_provider = Some(ProviderKind::Codex);
-        let d_capped = evaluate_at(&r_capped, &capped, &json!({}), None, now());
-        assert!(!d_capped.allowed);
-        assert_eq!(d_capped.reason, "hard_cap");
     }
 
     #[test]
@@ -1680,17 +1649,17 @@ mod tests {
         let snap = healthy_meters(5.0, 60.0, 70.0);
         let mut r = req(TaskKind::BlindReview, RiskLevel::Medium);
         r.author_provider = Some(ProviderKind::Claude);
+        assert!(!evaluate_at(&r, &snap, &json!({}), None, now()).allowed);
+        r.reviewer_family = Some(ProviderKind::Codex);
 
         let d = evaluate_at(&r, &snap, &json!({}), None, now());
         assert!(d.allowed);
         assert_ne!(d.provider, Some(ProviderKind::Claude));
         assert_eq!(d.provider, Some(ProviderKind::Codex));
-        assert_eq!(d.model.as_deref(), Some("gpt-6.2-sol"));
-        assert_eq!(d.effort, Some(EffortLevel::High));
-        assert_eq!(
-            d.fallback.as_ref().map(|f| f.provider),
-            Some(ProviderKind::Antigravity)
-        );
+        assert_eq!(d.model.as_deref(), Some(ASTRA_MODEL));
+        assert_eq!(d.effort, Some(EffortLevel::Medium));
+        assert!(d.fallback.is_none());
+        assert!(d.eligible_fallbacks.is_empty());
         let claude = d
             .considered_providers
             .iter()
@@ -1739,18 +1708,16 @@ mod tests {
             );
         }
 
-        // Same fixture with author_provider = "claude" -> Codex primary, Antigravity fallback, zero Claude routes.
+        // Same fixture with author_provider = "claude" -> only the assigned Codex family.
         let r_claude: DispatchEvalRequest = serde_json::from_str(
-            r#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"claude"}"#,
+            r#"{"task_kind":"blind_review","risk_level":"medium","author_provider":"claude","reviewer_family":"codex"}"#,
         )
         .unwrap();
         let d_claude = evaluate_at(&r_claude, &snap, &json!({}), None, now());
         assert!(d_claude.allowed);
         assert_eq!(d_claude.provider, Some(ProviderKind::Codex));
-        assert_eq!(
-            d_claude.fallback.as_ref().map(|f| f.provider),
-            Some(ProviderKind::Antigravity)
-        );
+        assert!(d_claude.fallback.is_none());
+        assert!(d_claude.eligible_fallbacks.is_empty());
         let claude = d_claude
             .considered_providers
             .iter()
@@ -1850,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_4_carbon_is_never_recommended_for_any_input() {
+    fn gemini_4_blocked_is_never_recommended_for_any_input() {
         let snap = healthy_meters(95.0, 95.0, 5.0);
         for task_kind in [
             TaskKind::Review,
@@ -1868,15 +1835,18 @@ mod tests {
                         risk_level,
                         scope_size: Some(scope),
                         author_provider: None,
+                        reviewer_family: None,
                         touched_paths: None,
+                        touches_ml: None,
+                        prompt_context: None,
                     };
                     let d = evaluate_at(&r, &snap, &json!({}), None, now());
-                    assert_ne!(d.model.as_deref(), Some("gemini-4-carbon"));
+                    assert_ne!(d.model.as_deref(), Some("gemini-4-blocked"));
                     if let Some(fb) = &d.fallback {
-                        assert_ne!(fb.model, "gemini-4-carbon");
+                        assert_ne!(fb.model, "gemini-4-blocked");
                     }
                     for c in &d.considered_providers {
-                        assert_ne!(c.model.as_deref(), Some("gemini-4-carbon"));
+                        assert_ne!(c.model.as_deref(), Some("gemini-4-blocked"));
                     }
                 }
             }
@@ -2298,7 +2268,7 @@ mod tests {
         assert_eq!(agy.reason, "unknown_telemetry");
     }
 
-    fn codex_from_app_server(reply: Value) -> Value {
+    pub(super) fn codex_from_app_server(reply: Value) -> Value {
         let zone = crate::clock::Zone::utc();
         let now_s = now().timestamp() as f64 - 120.0;
         crate::meters::codex_meter(&Ok(reply), &zone, now_s)

@@ -3,7 +3,9 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 
 const mod = require(path.join(__dirname, "../web/assets/hooks_loops_controller.js"));
-const GUARD_KEYS = ["guard_protected_branches", "guard_paths", "guard_commands", "prompt_cache_guard", "surgical_read_guard"];
+const { V1_ROUTES } = require(path.join(__dirname, "../web/assets/generated/v1-routes.js"));
+const HOOK_TOGGLE_ROUTE = V1_ROUTES.postHookModulesToggle;
+const GUARD_KEYS = ["guard_protected_branches", "guard_paths", "guard_commands", "prompt_cache_guard", "surgical_read_guard", "write_security_scan"];
 const CALIBRATION_PROMPT = "Calibrate Auto Mode using read-only local evidence.";
 
 function catalogEntry(id, over) {
@@ -34,7 +36,7 @@ function createServer(opts) {
   const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
   const route = (method, url, body) => {
     const [p] = url.split("?");
-    if (p === "/api/hooks/toggle" && method === "POST") {
+    if (p === HOOK_TOGGLE_ROUTE && method === "POST") {
       if (!GUARD_KEYS.includes(body.hook)) return json(400, { error: "invalid_hook" });
       s.toggles[body.hook] = body.enabled;
       return json(200, { ok: true, hook: body.hook, enabled: body.enabled, hooks: hooksReport() });
@@ -107,10 +109,10 @@ function fakeDoc() {
 }
 const find = (node, pred, out = []) => { if (pred(node)) out.push(node); (node.children || []).forEach(c => find(c, pred, out)); return out; };
 
-// ---------- 12 hook modes ----------
-test("resolveHookModes renders all 12 modes instead of the 3-guard filter", () => {
+// ---------- 15 hook modes ----------
+test("resolveHookModes renders all 15 modes instead of the 3-guard filter", () => {
   const rows = mod.resolveHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: k === "guard_paths" })) });
-  assert.equal(mod.HOOK_MODES.length, 12);
+  assert.equal(mod.HOOK_MODES.length, 15);
   assert.deepEqual(rows.map(r => r.key), mod.HOOK_MODES.map(m => m.key));
   const editable = rows.filter(r => r.editable).map(r => r.key);
   assert.deepEqual(editable, GUARD_KEYS);
@@ -122,7 +124,8 @@ test("resolveHookModes renders all 12 modes instead of the 3-guard filter", () =
     assert.ok([mod.CAP_SELF_OPT_IN, mod.CAP_CLIENT_INSTALL].includes(r.capability));
     assert.equal(r.note, mod.CAPABILITY_NOTES[r.capability]);
   }
-  assert.deepEqual(rows.filter(r => r.capability === mod.CAP_SELF_OPT_IN).map(r => r.key), ["handoff_snapshot", "lesson_prompt_inject"]);
+  assert.deepEqual(rows.filter(r => r.capability === mod.CAP_SELF_OPT_IN).map(r => r.key), ["handoff_snapshot", "child_checkpoint", "lesson_prompt_inject", "post_build_hygiene"]);
+  assert.equal(rows.find(r => r.key === "handoff_snapshot").event, "Stop, PreCompact, PostToolUse, SessionStart");
   assert.equal(rows.filter(r => r.capability === mod.CAP_CLIENT_INSTALL).length, 5);
 });
 
@@ -134,19 +137,19 @@ test("server capability fields override the static table and extra modules are k
   ] });
   assert.equal(rows.find(r => r.key === "handoff_snapshot").editable, true);
   assert.equal(rows.find(r => r.key === "guard_paths").editable, false);
-  assert.equal(rows.length, 13);
-  assert.equal(rows[12].label, "Future Guard");
+  assert.equal(rows.length, mod.HOOK_MODES.length + 1);
+  assert.equal(rows.at(-1).label, "Future Guard");
 });
 
 test("unavailable hook report leaves every mode read-only and unknown", () => {
   for (const report of [null, { available: false }, { available: true }]) {
     const rows = mod.resolveHookModes(report);
-    assert.equal(rows.length, 12);
+    assert.equal(rows.length, 15);
     assert.ok(rows.every(r => !r.editable && r.enabled === null));
   }
 });
 
-test("setHookMode toggles each daemon guard and refuses the other 7 modes without a request", async () => {
+test("setHookMode toggles each daemon guard and refuses the other modes without a request", async () => {
   const srv = createServer();
   const c = mod.createController({ fetch: srv.fetch });
   c.loadHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: false })) });
@@ -162,19 +165,19 @@ test("setHookMode toggles each daemon guard and refuses the other 7 modes withou
   }
   assert.equal((await c.setHookMode("nope", true)).error, "unknown_hook_mode");
   assert.equal(srv.calls.length, before);
-  assert.equal(c.state.hookRows.length, 12, "server reply re-resolves all 12 modes");
+  assert.equal(c.state.hookRows.length, 15, "server reply re-resolves all 15 modes");
 });
 
 test("failed hook mode write rolls back the optimistic switch", async () => {
   const srv = createServer();
   const c = mod.createController({ fetch: srv.fetch });
   c.loadHookModes({ available: true, modules: [{ key: "guard_commands", enabled: false }] });
-  srv.failNext.set("POST /api/hooks/toggle", 503);
+  srv.failNext.set("POST " + HOOK_TOGGLE_ROUTE, 503);
   const res = await c.setHookMode("guard_commands", true);
   assert.equal(res.ok, false);
   assert.equal(res.error, "store_unavailable: try later");
   assert.equal(c.state.hookRows.find(r => r.key === "guard_commands").enabled, false);
-  srv.failNext.set("POST /api/hooks/toggle", 0);
+  srv.failNext.set("POST " + HOOK_TOGGLE_ROUTE, 0);
   assert.equal((await c.setHookMode("guard_commands", true)).error, "offline");
   assert.equal(c.state.hookRows.find(r => r.key === "guard_commands").enabled, false);
 });
@@ -184,14 +187,14 @@ test("renderHookModes draws switches for togglable modes and states for the rest
   const toggled = [];
   const rows = mod.resolveHookModes({ available: true, modules: GUARD_KEYS.map(k => ({ key: k, enabled: true })) });
   mod.renderHookModes(doc, doc.host, rows, (k, v) => toggled.push([k, v]));
-  assert.equal(doc.host.children.length, 12);
+  assert.equal(doc.host.children.length, 15);
   const switches = find(doc.host, n => n.getAttribute("role") === "switch");
-  assert.equal(switches.length, 5);
+  assert.equal(switches.length, 6);
   assert.ok(switches.every(sw => sw.getAttribute("aria-checked") === "true"));
   switches[0].click();
   assert.deepEqual(toggled, [["guard_protected_branches", false]]);
   const states = find(doc.host, n => n.className === "fw-hook-mode-state");
-  assert.equal(states.length, 7);
+  assert.equal(states.length, mod.HOOK_MODES.length - GUARD_KEYS.length);
   assert.ok(states.every(n => n.textContent === "Unknown"));
 });
 
@@ -331,9 +334,11 @@ test("catalog Run Now uses one paused single-run schedule and never a recurring 
   assert.deepEqual(rec.cadence, { kind: "cron", expression: "0 4 */3 * *" });
   assert.equal(rec.runs, 1);
   const second = await c.runLoopNow("model-capability-calibration");
-  assert.equal(second.scheduleId, first.scheduleId, "reuses the one-shot record");
-  assert.equal(rec.runs, 2);
-  assert.equal(srv.calls.filter(x => x.method === "POST" && x.url === "/v1/schedules").length, 1);
+  assert.equal(rec.auto_retire, true);
+  assert.notEqual(second.scheduleId, first.scheduleId, "a queued run consumes its one iteration");
+  assert.equal(rec.runs, 1);
+  assert.equal(srv.schedules.get(second.scheduleId).runs, 1);
+  assert.equal(srv.calls.filter(x => x.method === "POST" && x.url === "/v1/schedules").length, 2);
   assert.ok([...srv.schedules.values()].every(s => s.status !== "active"));
   assert.equal(c.state.loops.get("model-capability-calibration").schedule_id, undefined);
   assert.equal(c.state.customLoops.size, 0, "one-shot records are not custom loops");
@@ -370,6 +375,7 @@ test("custom loops are rebuilt from server records after a clean reload", async 
   await a.runLoopNow("design_cohesiveness_auditor");
   await a.setLoopEnrollment("design_cohesiveness_auditor", true);
 
+  srv.schedules.set("sched-temp", { id: "sched-temp", name: "Temporary", category: "custom", auto_retire: true });
   const b = mod.createController({ fetch: srv.fetch, storage: { fw_loop_overrides_v1: "{\"custom\":{\"ghost\":{}}}" } });
   await b.reload();
   const loops = [...b.state.customLoops.values()];
@@ -435,7 +441,7 @@ const overriding = (srv, method, prefix, body) => async (u, i) =>
 test("P1: 2xx replies without an authoritative record or state are failures that roll back", async () => {
   for (const body of [{}, null, { ok: true }]) {
     const srv = createServer();
-    const hooks = mod.createController({ fetch: overriding(srv, "POST", "/api/hooks/toggle", body) });
+    const hooks = mod.createController({ fetch: overriding(srv, "POST", HOOK_TOGGLE_ROUTE, body) });
     hooks.loadHookModes({ available: true, modules: [{ key: "guard_paths", enabled: false }] });
     const toggled = await hooks.setHookMode("guard_paths", true);
     assert.equal(toggled.ok, false);
@@ -475,7 +481,8 @@ test("P1: missing or null opted_in/effective_active render as unknown, not OFF o
   c.state.customLoops.set("s1", { id: "s1", name: "Odd", cadence: "1h", active: null, status: "unknown" });
   const doc = fakeDoc();
   mod.renderLoops(doc, doc.host, c, {});
-  assert.deepEqual(find(doc.host, n => n.getAttribute("role") === "switch").map(s => s.getAttribute("aria-checked")), ["mixed", "mixed"]);
+  assert.equal(find(doc.host, n => n.getAttribute("role") === "switch").length, 0);
+  assert.equal(find(doc.host, n => n.textContent === "Unknown").length, 2);
   assert.equal(find(doc.host, n => /Status unknown$/.test(n.textContent)).length, 2);
 });
 
@@ -493,7 +500,7 @@ test("P1: schedules with a missing or unrecognised status load as unknown custom
 
 test("P2: an available report with an empty module list enables no guard edits", async () => {
   const rows = mod.resolveHookModes({ available: true, modules: [] });
-  assert.equal(rows.length, 12);
+  assert.equal(rows.length, 15);
   assert.ok(rows.every(r => !r.editable && r.enabled === null));
   assert.ok(rows.filter(r => GUARD_KEYS.includes(r.key)).every(r => r.note === "Not reported by the daemon."));
   const partial = mod.resolveHookModes({ available: true, modules: [{ key: "guard_paths", enabled: true }] });
@@ -522,7 +529,8 @@ test("P2: Run Now never reuses a one-shot schedule whose provider or category is
   const third = await c.runLoopNow(id);
   assert.notEqual(third.scheduleId, second.scheduleId);
   assert.equal(srv.schedules.get(third.scheduleId).category, "autopilot");
-  assert.equal((await c.runLoopNow(id)).scheduleId, third.scheduleId, "a fully matching record is reused");
+  await c.loadSchedules();
+  assert.equal((await c.runLoopNow(id)).scheduleId, third.scheduleId, "matching unconsumed daemon record is reused");
 });
 
 test("status constants are exported and drive request bodies", async () => {
@@ -532,4 +540,38 @@ test("status constants are exported and drive request bodies", async () => {
   await c.createCustomLoop({ name: "L", prompt: "p", cadence: "1h", active: false });
   assert.equal(srv.calls.at(-1).body.status, mod.STATUS_PAUSED);
   assert.equal((await c.setHookMode("nope", true)).status, mod.NO_HTTP_STATUS);
+});
+
+test("custom and Run Now schedules pin explicit providers only", async () => {
+  const srv = createServer(), id = "design_cohesiveness_auditor";
+  srv.loops.get(id).provider = "gemini";
+  const c = mod.createController({ fetch: srv.fetch });
+  await c.loadCatalog();
+  for (const provider of ["auto", "codex"]) {
+    const { item } = await c.createCustomLoop({ name: "Check", prompt: "Review", cadence: "1h", provider });
+    assert.equal(srv.schedules.get(item.id).use_schedule_provider, provider !== "auto");
+  }
+  const first = await c.runLoopNow(id);
+  const rec = srv.schedules.get(first.scheduleId);
+  assert.equal(rec.use_schedule_provider, true);
+  rec.use_schedule_provider = false;
+  await c.loadSchedules();
+  const next = await c.runLoopNow(id);
+  assert.notEqual(next.scheduleId, first.scheduleId);
+  assert.equal(srv.schedules.get(next.scheduleId).use_schedule_provider, true);
+});
+
+test("Run Now upgrades legacy custom providers and stops on failed upgrade", async () => {
+  const srv = createServer();
+  const c = mod.createController({ fetch: srv.fetch });
+  const { item } = await c.createCustomLoop({ name: "Legacy", prompt: "Check fleet", cadence: "1d", provider: "gemini" });
+  const rec = srv.schedules.get(item.id);
+  rec.use_schedule_provider = false;
+  await c.loadSchedules();
+  srv.failNext.set("PATCH /v1/schedules/" + item.id, 503);
+  assert.equal((await c.runLoopNow(item.id)).ok, false);
+  assert.equal(rec.runs, 0);
+  assert.equal((await c.runLoopNow(item.id)).ok, true);
+  assert.equal(rec.use_schedule_provider, true);
+  assert.equal(rec.runs, 1);
 });

@@ -171,6 +171,25 @@
     CONSUMER_CONSOLE,
     CONSUMER_RUNNING,
     decideMonitorTick,
+    watchPanel(host, refresh, period) {
+      let timer;
+      const sync = () => {
+        if (!host.classList.contains("is-active")) {
+          if (timer) fwStopInterval(timer);
+          timer = null;
+        } else if (!timer) {
+          timer = fwVisibleInterval(refresh, period);
+          if (!document.hidden) refresh();
+        }
+      };
+      const observer = new MutationObserver(sync);
+      observer.observe(host, { attributes: true, attributeFilter: ["class"] });
+      sync();
+      return () => {
+        observer.disconnect();
+        if (timer) fwStopInterval(timer);
+      };
+    },
     createMonitorVisibilityGate
   };
 });

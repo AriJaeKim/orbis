@@ -38,15 +38,22 @@ pub(crate) fn registered_roots(
         rag_sqlite::first_col(&cols, &["path", "root"]).ok_or(rusqlite::Error::InvalidQuery)?;
     let mut stmt = conn.prepare(&format!("SELECT {name},{path} FROM {table} LIMIT ?"))?;
     let rows = stmt.query_map([(MAX_REPOS + 1) as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let root = row.get_ref(1)?.as_str().ok().map(str::to_owned);
+        Ok((row.get::<_, String>(0)?, root))
     })?;
     let mut roots = BTreeMap::new();
-    for row in rows {
+    for (index, row) in rows.enumerate() {
+        if index >= MAX_REPOS {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let (name, root) = row?;
-        if !personal_rag::valid_path(&root)
-            || roots.len() >= MAX_REPOS
-            || roots.insert(name, root.into()).is_some()
-        {
+        let Some(root) = root.filter(|s| personal_rag::valid_path(s)) else {
+            if table == "repos" {
+                continue;
+            }
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        if roots.insert(name, root.into()).is_some() {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }
@@ -76,21 +83,23 @@ impl Disclosure {
         db: Option<&Path>,
         config: &RagPolicyConfig,
     ) -> Option<Self> {
+        Self::with_policy(db, config, load(dir).ok()?)
+    }
+
+    pub(crate) fn with_policy(
+        db: Option<&Path>,
+        config: &RagPolicyConfig,
+        policy: FilePolicy,
+    ) -> Option<Self> {
         let mut roots = BTreeMap::new();
         let mut doc_roots = BTreeMap::new();
         if let Some(db) = db {
             let deadline =
                 Instant::now() + Duration::from_millis(rag_sqlite::SQLITE_QUERY_DEADLINE_MS);
-            let conn = rag_sqlite::open_readonly_sqlite(db, deadline)?;
-            if conn.table_exists(None, "repos").ok()? {
-                roots = registered_roots(&conn, "repos").ok()?;
-            }
+            roots = rag_sqlite::reader::roots(db, "repos", deadline)?;
             let docs = db.with_file_name("docs.sqlite3");
             if storage::regular_exists_no_follow(&docs).ok()? {
-                let docs = rag_sqlite::open_readonly_sqlite(&docs, deadline)?;
-                if docs.table_exists(None, "roots").ok()? {
-                    doc_roots = registered_roots(&docs, "roots").ok()?;
-                }
+                doc_roots = rag_sqlite::reader::roots(&docs, "roots", deadline)?;
             }
         }
         Some(Self {
@@ -98,7 +107,7 @@ impl Disclosure {
             doc_roots,
             withdrawn: personal_rag::Withdrawals::new(config).ok()?,
             excluded: personal_rag::exclusion_keys(&config.excluded_paths).ok()?,
-            policy: load(dir).ok()?,
+            policy,
         })
     }
 

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useOnReshow } from "./KeepAlive";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isLiveTauri } from "./api";
 import { ErrorBanner, OfflineBanner } from "./Banners";
 import { bytes, UNKNOWN } from "./format";
@@ -88,6 +89,7 @@ function AutoUpdater() {
   }, []);
 
   useEffect(() => { void request(); }, [request]);
+  useOnReshow(() => { if (!busy) void request(); });
 
   return (
     <article className="card">
@@ -155,6 +157,7 @@ export interface UpdatesViewProps {
   airgap: boolean;
   checking: boolean;
   result: CheckState | null;
+  embedded?: boolean;
   onPath?: (v: string) => void;
   onChannel?: (v: string) => void;
   onAirgap?: (v: boolean) => void;
@@ -163,63 +166,67 @@ export interface UpdatesViewProps {
 
 /// Pure view for tests and the stateful panel.
 export function UpdatesView(p: UpdatesViewProps) {
-  return (
-    <SettingsPage className="fw-updates">
-      <section>
+  const body = (
+    <section>
+      {!p.embedded && (
         <div className="head">
           <div>
             <h1>Updates</h1>
             <p className="muted">Check a signed release manifest from a local file. Nothing is downloaded or installed here.</p>
           </div>
         </div>
-        <div className="grid two">
-          <StatusCards status={p.status} />
+      )}
+      <div className="grid two">
+        <StatusCards status={p.status} />
+      </div>
+      <AutoUpdater />
+      <article className="card fw-check-card">
+        <div className="card-head"><h2>Check a manifest</h2></div>
+        <SettingRow label="Release channel" description="Which signed release stream the manifest is checked against." htmlFor="update-channel">
+          <select id="update-channel" value={p.channel} onChange={(e) => p.onChannel?.(e.target.value)} aria-label="Release channel">
+            {CHANNELS.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </SettingRow>
+        <SettingRow label="Airgap mode" description="Local files only; no network access is attempted." htmlFor="update-airgap">
+          <input id="update-airgap" className="fw-toggle" type="checkbox" checked={p.airgap} onChange={(e) => p.onAirgap?.(e.target.checked)} aria-label="Airgap mode" />
+        </SettingRow>
+        <SettingRow label="Manifest file" description="Full path to a signed .json manifest." htmlFor="manifest-path" wide>
+          <input
+            id="manifest-path"
+            type="text"
+            value={p.path}
+            maxLength={MAX_SOURCE_CHARS}
+            placeholder="C:\releases\fleet-watch-manifest.json"
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(e) => p.onPath?.(e.target.value)}
+          />
+        </SettingRow>
+        <div className="fw-settings-actions">
+          <button type="button" className="btn primary" onClick={p.onCheck} disabled={p.checking}>{p.checking ? "Checking…" : "Check Update"}</button>
         </div>
-        <AutoUpdater />
-        <article className="card fw-check-card">
-          <div className="card-head"><h2>Check a manifest</h2></div>
-          <SettingRow label="Release channel" description="Which signed release stream the manifest is checked against." htmlFor="update-channel">
-            <select id="update-channel" value={p.channel} onChange={(e) => p.onChannel?.(e.target.value)} aria-label="Release channel">
-              {CHANNELS.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-          </SettingRow>
-          <SettingRow label="Airgap mode" description="Local files only; no network access is attempted." htmlFor="update-airgap">
-            <input id="update-airgap" className="fw-toggle" type="checkbox" checked={p.airgap} onChange={(e) => p.onAirgap?.(e.target.checked)} aria-label="Airgap mode" />
-          </SettingRow>
-          <SettingRow label="Manifest file" description="Full path to a signed .json manifest." htmlFor="manifest-path" wide>
-            <input
-              id="manifest-path"
-              type="text"
-              value={p.path}
-              maxLength={MAX_SOURCE_CHARS}
-              placeholder="C:\releases\fleet-watch-manifest.json"
-              spellCheck={false}
-              autoComplete="off"
-              onChange={(e) => p.onPath?.(e.target.value)}
-            />
-          </SettingRow>
-          <div className="fw-settings-actions">
-            <button type="button" className="btn primary" onClick={p.onCheck} disabled={p.checking}>{p.checking ? "Checking…" : "Check Update"}</button>
+        {p.result?.error && (
+          <div className="banner error fw-result-block" role="alert" aria-live="polite">
+            <strong>Check failed.</strong> {p.result.error}
           </div>
-          {p.result?.error && (
-            <div className="banner error fw-result-block" role="alert" aria-live="polite">
-              <strong>Check failed.</strong> {p.result.error}
-            </div>
-          )}
-          {p.result?.check && <div className="fw-result-block"><CheckResult check={p.result.check} /></div>}
-        </article>
-      </section>
-    </SettingsPage>
+        )}
+        {p.result?.check && <div className="fw-result-block"><CheckResult check={p.result.check} /></div>}
+      </article>
+    </section>
   );
+  if (p.embedded) return <div className="fw-updates">{body}</div>;
+  return <SettingsPage className="fw-updates">{body}</SettingsPage>;
 }
 
-export function UpdatesPanel() {
+export function UpdatesPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const [status, setStatus] = useState<StatusState | null>(null);
   const [path, setPath] = useState("");
   const [channel, setChannel] = useState<string>(DEFAULT_CHANNEL);
   const [airgap, setAirgap] = useState(DEFAULT_AIRGAP);
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<CheckState | null>(null);
+  const checkGeneration = useRef(0);
+  useOnReshow(() => { void loadUpdateStatus(null, !isLiveTauri()).then(setStatus); });
 
   useEffect(() => {
     let live = true;
@@ -230,15 +237,19 @@ export function UpdatesPanel() {
   }, []);
 
   const onCheck = useCallback(async () => {
+    const generation = ++checkGeneration.current;
     setChecking(true);
     try {
-      setResult(await runUpdateCheck(path, channel, airgap, !isLiveTauri()));
+      const next = await runUpdateCheck(path, channel, airgap, !isLiveTauri());
+      if (generation === checkGeneration.current) setResult(next);
     } finally {
-      setChecking(false);
+      if (generation === checkGeneration.current) setChecking(false);
     }
   }, [path, channel, airgap]);
 
   const clear = <T,>(set: (v: T) => void) => (v: T) => {
+    checkGeneration.current += 1;
+    setChecking(false);
     set(v);
     setResult(null);
   };
@@ -251,6 +262,7 @@ export function UpdatesPanel() {
       airgap={airgap}
       checking={checking}
       result={result}
+      embedded={embedded}
       onPath={clear(setPath)}
       onChannel={clear(setChannel)}
       onAirgap={clear(setAirgap)}

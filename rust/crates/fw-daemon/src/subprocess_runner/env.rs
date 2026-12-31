@@ -2,7 +2,7 @@ use super::config::SubprocessRunnerConfig;
 use crate::runner::{AgentProvider, CommandPlan, RunnerError};
 use fw_core::direct_cli_runner::{
     CLAUDE_ENABLE_TOOL_SEARCH_ENV, ensure_claude_resume_prompt, is_claude_resume_args,
-    resolve_claude_tool_search_env,
+    CLAUDE_DEFAULTS, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, claude_env_value,
 };
 use std::{
     collections::BTreeMap,
@@ -10,58 +10,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// provider subprocesses. No daemon secrets or unrelated provider credentials are inherited.
-#[cfg(windows)]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "SYSTEMDRIVE",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "TEMP",
-    "TMP",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-];
-
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// provider subprocesses. No daemon secrets or unrelated provider credentials are inherited.
-#[cfg(not(windows))]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-];
 
 /// Provider-specific environment variables allowed through `env_clear()` for a single
 /// [`AgentProvider`]. Cross-provider credentials are strictly isolated.
@@ -75,6 +23,7 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             CLAUDE_ENABLE_TOOL_SEARCH_ENV,
+            CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
         ],
         AgentProvider::Codex => &[
             "OPENAI_API_KEY",
@@ -87,6 +36,8 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_HOME",
+            "ANTIGRAVITY_APP_DATA_DIR",
             "AGY_HOME",
             "AGY_CONFIG_DIR",
         ],
@@ -116,13 +67,13 @@ pub(super) fn sanitize_path_env(raw: &OsStr) -> Option<OsString> {
     }
 }
 
-pub(super) fn build_child_env(
+pub(crate) fn build_child_env(
     provider: AgentProvider,
     plan_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> BTreeMap<OsString, OsString> {
     let mut env_map = BTreeMap::new();
-    for &key in BASELINE_ALLOWED_ENV_VARS {
+    for &key in fw_core::child_env::BASELINE_ENV_VARS {
         if let Some(val) = lookup(key) {
             if key.eq_ignore_ascii_case("PATH") {
                 if let Some(clean_path) = sanitize_path_env(&val) {
@@ -142,13 +93,10 @@ pub(super) fn build_child_env(
         env_map.insert(OsString::from(key), OsString::from(val));
     }
     if provider == AgentProvider::Claude {
-        let explicit = env_map
-            .get(OsStr::new(CLAUDE_ENABLE_TOOL_SEARCH_ENV))
-            .map(OsString::as_os_str);
-        env_map.insert(
-            OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_ENV),
-            resolve_claude_tool_search_env(explicit),
-        );
+        for (key, default) in CLAUDE_DEFAULTS {
+            let explicit = env_map.get(OsStr::new(key)).map(OsString::as_os_str);
+            env_map.insert(OsString::from(key), claude_env_value(explicit, default));
+        }
     }
     env_map
 }
@@ -200,8 +148,9 @@ pub(super) fn is_allowed_env_key(key: &str) -> bool {
 pub(super) fn is_allowed_plan_env_key(provider: AgentProvider, key: &str) -> bool {
     is_allowed_env_key(key)
         || (provider == AgentProvider::Claude
-            && (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV
-                || (cfg!(windows) && key.eq_ignore_ascii_case(CLAUDE_ENABLE_TOOL_SEARCH_ENV))))
+            && CLAUDE_DEFAULTS.iter().any(|&(name, _)| {
+                key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name))
+            }))
 }
 
 pub(super) fn is_executable_file(path: &Path) -> bool {
@@ -219,7 +168,7 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub(super) fn resolve_bare_program_in_path(
+pub(crate) fn resolve_bare_program_in_path(
     program: &str,
     path_var: Option<&OsStr>,
 ) -> Result<PathBuf, RunnerError> {
@@ -327,6 +276,22 @@ pub(super) fn resolve_spawn_target(
     resolve_bare_program_in_path(program, path).map(|exe| (exe, None))
 }
 
+pub(super) fn resolve_program(
+    program: &str,
+    config: &SubprocessRunnerConfig,
+) -> Result<(PathBuf, Option<PathBuf>), RunnerError> {
+    match config.program_paths.get(program) {
+        Some(configured) => {
+            canonicalize_allowed_executable(configured).map(|exe| (exe, None))
+        }
+        None => resolve_spawn_target(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+        ),
+    }
+}
+
 pub(super) fn validate_plan_for_spawn(
     plan: &CommandPlan,
     config: &SubprocessRunnerConfig,
@@ -370,16 +335,7 @@ pub(super) fn validate_plan_for_spawn(
             .iter()
             .any(|allowed| allowed == program)
         {
-            return match config.program_paths.get(program) {
-                Some(configured) => {
-                    canonicalize_allowed_executable(configured).map(|exe| (exe, None))
-                }
-                None => resolve_spawn_target(
-                    program,
-                    std::env::var_os("PATH").as_deref(),
-                    std::env::var_os("APPDATA").as_deref(),
-                ),
-            };
+            return resolve_program(program, config);
         }
         return Err(RunnerError::InvalidInput(format!(
             "program '{program}' is not in the subprocess runner allowlist"

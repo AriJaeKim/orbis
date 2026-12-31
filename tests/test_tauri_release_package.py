@@ -177,6 +177,15 @@ class ValidateTests(Fixture):
 
 
 class StageTests(Fixture):
+    def test_sorted_installer_checksums_and_tamper_detection(self):
+        self.staged()
+        sums = self.stage_dir / "SHA256SUMS.txt"
+        expected = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                           for name, data in sorted(ARTIFACTS.items()))
+        self.assertEqual(sums.read_bytes(), expected.encode())
+        sums.write_bytes(b"changed")
+        self.assertIn("SHA256SUMS.txt mismatch", trp.verify(self.stage_dir))
+
     def test_stage_writes_manifest_with_hashes_and_metadata(self):
         text = self.staged(source_date_epoch="1700000000")
         manifest = json.loads((self.stage_dir / trp.MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -246,6 +255,23 @@ class StageTests(Fixture):
                 trp.stage(self.root, self.tmp / "s", self.bundle, dry_run=True, **{"commit": COMMIT, **kw})
         self.assertEqual(json.loads(self.staged(target="aarch64-pc-windows-msvc"))["target"], "aarch64-pc-windows-msvc")
 
+    def test_nested_installers_do_not_satisfy_bundle_requirements(self):
+        for folder, suffix in (("nsis/", ".exe"), ("msi/", ".msi")):
+            entries = [("extra/" + name if name.startswith(folder) else name, len(data))
+                       for name, data in ARTIFACTS.items()]
+            with self.subTest(folder=folder), self.assertRaisesRegex(trp.ReleaseError, "missing installer types: " + suffix):
+                trp._require_installers(entries)
+
+    def test_raw_binary_or_empty_setup_cannot_replace_nsis(self):
+        setup = next((self.bundle / "nsis").glob("*.exe"))
+        setup.write_bytes(b"")
+        with self.assertRaisesRegex(trp.ReleaseError, "missing installer types: .exe"):
+            self.staged()
+        setup.rename(self.bundle / "nsis" / "app.exe")
+        (self.bundle / "nsis" / "app.exe").write_bytes(b"raw")
+        with self.assertRaisesRegex(trp.ReleaseError, "missing installer types: .exe"):
+            self.staged()
+
     def test_unexpected_or_missing_artifacts(self):
         (self.bundle / "notes.txt").write_text("x", encoding="utf-8")
         with self.assertRaisesRegex(trp.ReleaseError, "unexpected files"):
@@ -306,6 +332,13 @@ class VerifyTests(Fixture):
     def assert_problem(self, needle):
         problems = trp.verify(self.stage_dir)
         self.assertTrue(any(needle in p for p in problems), problems)
+
+    def test_manifest_requires_both_tauri_installer_paths(self):
+        original = self.manifest()
+        for folder, suffix in (("nsis/", ".exe"), ("msi/", ".msi")):
+            files = [entry for entry in original["files"] if not entry["path"].startswith(folder)]
+            self.write_manifest({**original, "files": files})
+            self.assert_problem("missing installer types: " + suffix)
 
     def test_clean_stage_verifies(self):
         self.assertEqual(trp.verify(self.stage_dir), [])

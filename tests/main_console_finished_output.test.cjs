@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function section(start, end) {
   const from = html.indexOf(start);
@@ -46,7 +46,7 @@ function feed({ running = [], allThreads = [], cache = new Map(), activeThreadId
     localStorage: { setItem() {} }, collectRunningItems: () => running.map(it => ({ ...it })),
     t3RunningThreads: () => [], collectOrchestratorOutputItems: () => [], t3Outputs: () => [],
     isRunningStatus: s => s === "running", loadThread: id => loaded.push(id), t3Open() {},
-    allThreads, localThreadsCache: cache, window: win
+    optimisticSideChats: new Map(), allThreads, localThreadsCache: cache, window: win
   });
   const render = vm.runInContext(section("let lastMainFeedSig =", "function restoreMainConsoleView") + "renderMainConsoleLiveFeed", ctx);
   const finish = detail => listeners["fw:orch-prompt-finished"]({ detail });

@@ -8,11 +8,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
+mod cancel_intent;
 mod capacity;
+mod checkpoint;
 mod commands;
 mod isolation;
 mod lifecycle;
 mod policy;
+mod restart_launch;
+mod scripted;
 mod subscribers;
 
 fn sample_request(provider: AgentProvider, model: &str) -> RunRequest {
@@ -119,7 +123,7 @@ impl AgentRunner for CappedStubRunner {
     }
 }
 
-fn parent_thread(svc: &SessionService, id: &str) {
+pub(in crate::runner) fn parent_thread(svc: &SessionService, id: &str) {
     svc.create_thread(
         NewThread {
             id: Some(id.into()),
@@ -133,7 +137,7 @@ fn parent_thread(svc: &SessionService, id: &str) {
     .unwrap();
 }
 
-fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
+pub(in crate::runner) fn delegate_request(id: &str, parent: &str) -> StartDelegateRequest {
     StartDelegateRequest {
         id: Some(id.into()),
         parent_thread_id: parent.into(),

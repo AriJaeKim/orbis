@@ -130,7 +130,8 @@ fn providers_test_enforces_allowlist_and_body_bounds() {
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
-    let services = LiveServices::new().with_provider_tester(Arc::new(StubTester));
+    let dir = crate::storage::tests::TempDir::new("test-provider");
+    let services = LiveServices::new().with_provider_tester(Arc::new(StubTester)).with_daemon_dir(dir.path());
 
     // Allowed provider on the test route
     {
@@ -264,6 +265,17 @@ fn rag_contents_and_probe_routes_bound_queries_and_fail_closed() {
     assert_eq!(pbody["hits"].as_array().unwrap().len(), 1);
     assert_eq!(pbody["savings_pct_est"], 90.0);
 
+    let scoped = route_with_live_services(
+        &http_get("/v1/rag/probe?q=http&project=unrelated", &auth_hdr()),
+        &snap,
+        Some(&services),
+        Some(&token),
+        Utc::now(),
+    );
+    assert_eq!(scoped.status, 200);
+    let body: Value = serde_json::from_slice(&scoped.body).unwrap();
+    assert_eq!(body["hits"], json!([]));
+
     // Oversized query -> 400
     let long_q = format!("/v1/rag/probe?q={}", "a".repeat(MAX_RAG_QUERY_BYTES + 10));
     let too_long = route_with_live_services(
@@ -321,6 +333,11 @@ fn provider_script_next_hint_offers_update_or_install_for_cli_providers() {
         let hint = provider_script_next_hint(provider, "not_installed").unwrap();
         assert!(hint.starts_with("Update or install"), "{provider}: {hint}");
     }
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    for (provider, package) in [("codex", "@openai/codex"), ("gemini", "@google/gemini-cli")] {
+        let hint = provider_script_next_hint(provider, "not_installed").unwrap();
+        assert!(hint.contains(&format!("({npm} install -g {package}@latest)")));
+    }
     assert!(
         provider_script_next_hint("claude", "auth_required")
             .unwrap()
@@ -337,7 +354,9 @@ fn provider_script_route_returns_steps_and_validates_provider() {
         status: &status,
         providers: &providers,
     };
+    let dir = crate::storage::tests::TempDir::new("script-provider");
     let live = LiveServices {
+        daemon_dir: Some(dir.path().to_owned()),
         provider_tester: Some(Arc::new(StubTester)),
         ..LiveServices::default()
     };

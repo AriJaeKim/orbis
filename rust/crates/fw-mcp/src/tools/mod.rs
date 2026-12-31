@@ -1,26 +1,41 @@
 //! Fleet Watch MCP tools, compact JSON schemas, and projection helpers.
 
 pub mod collab_tools;
+mod byte_budget;
 mod daemon_client;
+mod delegate_batch;
+mod delegate_lineage;
+mod delegate_target;
 pub mod delegate_tools;
+mod dispatch_evaluate;
+mod environment_link;
+mod dispatch_t3;
 pub mod device_tools;
+pub mod html_render_tools;
 pub mod lesson_tools;
+mod local_endpoint;
 pub mod mcp_manager_tools;
+pub mod message_tools;
 mod orchestrator_tools;
 pub mod pace_status;
+pub mod permission_gate;
 pub mod pr_tools;
 pub mod preview_tools;
 pub mod queue_status;
+mod project_memory;
 mod rag_document;
 pub mod rag_search;
 mod schedule_tools;
 pub mod secret_tools;
 pub mod team_gate;
+pub mod theme_tools;
 mod thread_tools;
 pub mod usage_history;
 pub mod usage_status;
 mod worktree_tools;
+mod backlog_tools;
 
+use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptors;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -99,13 +114,19 @@ pub fn parse_fields(value: &Value) -> Result<Vec<String>, BadArguments> {
     Ok(fields)
 }
 
-/// Select only the requested top-level keys (always preserving `available` and `reason` if present).
+/// Select only the requested top-level keys (always preserving `available`, `reason`,
+/// `untrusted_external_content`, and `content_notice` if present).
 pub fn project_payload(payload: Value, fields: &[String]) -> Value {
     let Value::Object(map) = payload else {
         return payload;
     };
     let mut out = Map::new();
-    let mut wanted: Vec<&str> = vec!["available", "reason"];
+    let mut wanted: Vec<&str> = vec![
+        "available",
+        "reason",
+        "untrusted_external_content",
+        "content_notice",
+    ];
     for f in fields {
         if !wanted.contains(&f.as_str()) {
             wanted.push(f.as_str());
@@ -187,16 +208,24 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
         tools.push(team_gate::descriptor());
     }
     tools.extend(delegate_tools::descriptors());
+    tools.push(dispatch_evaluate::tool());
+    tools.push(environment_link::tool());
+    tools.push(dispatch_t3::tool());
+    tools.extend(project_memory::NAMES.iter().map(|name| project_memory::tool(name)));
     tools.push(orchestrator_tools::tool());
     tools.extend(thread_tools::NAMES.iter().map(|name| thread_tools::tool(name)));
+    tools.extend(message_tools::NAMES.iter().map(|name| message_tools::tool(name)));
     tools.extend(schedule_tools::NAMES.iter().map(|name| schedule_tools::tool(name)));
+    tools.extend(backlog_tools::NAMES.iter().map(|name| backlog_tools::tool(name)));
     tools.extend(worktree_tools::NAMES.iter().map(|name| worktree_tools::tool(name)));
     tools.extend(device_tools::descriptors());
     tools.extend(preview_tools::descriptors());
+    tools.extend(html_render_tools::descriptors());
+    tools.push(theme_tools::descriptor());
     if pr_tools::enabled(skill_dir) {
         tools.extend(pr_tools::descriptors());
     }
-    tools
+    sanitize_mcp_tool_descriptors(tools)
 }
 
 /// Dispatch one `tools/call` by name.
@@ -215,6 +244,7 @@ pub fn call_tool(
         "rag_document" => rag_document::handle_call(skill_dir, args),
         "rag_search" => rag_search::handle_call(skill_dir, args),
         "request_secret" => secret_tools::handle_call(skill_dir, args),
+        "theme_set" => theme_tools::handle_call(skill_dir, args),
         "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {
             mcp_manager_tools::handle_call(skill_dir, args)
         }
@@ -222,15 +252,25 @@ pub fn call_tool(
         tool if delegate_tools::is_delegate_tool(tool) => {
             delegate_tools::handle_call(tool, args, skill_dir)
         }
+        "dispatch_t3" => dispatch_t3::handle_call(args, skill_dir),
+        "environment_link" => environment_link::handle_call(args, skill_dir),
+        "dispatch_evaluate" => dispatch_evaluate::handle_call(args, skill_dir),
         "orchestrator_capabilities" => orchestrator_tools::handle_call(args, skill_dir),
-        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(name, args, skill_dir),
+        name if project_memory::NAMES.contains(&name) => project_memory::handle_call(name, args, skill_dir),
+        name if thread_tools::NAMES.contains(&name) => thread_tools::handle_call(
+            name, args, skill_dir, crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES),
+        name if message_tools::NAMES.contains(&name) => message_tools::handle_call(name, args, skill_dir),
         name if schedule_tools::NAMES.contains(&name) => schedule_tools::handle_call(name, args, skill_dir),
+        name if backlog_tools::NAMES.contains(&name) => backlog_tools::handle_call(name, args, skill_dir),
         name if worktree_tools::NAMES.contains(&name) => worktree_tools::handle_call(name, args, skill_dir),
         name if device_tools::is_device_tool(name) => {
             device_tools::handle_call(name, args, skill_dir)
         }
         name if preview_tools::is_preview_tool(name) => {
             preview_tools::handle_call(name, args, skill_dir)
+        }
+        name if html_render_tools::is_html_render_tool(name) => {
+            html_render_tools::handle_call(name, args, skill_dir)
         }
         name if pr_tools::is_pr_tool(name) => pr_tools::handle_call(name, args, skill_dir),
         _ => Err(BadArguments("unknown tool".to_owned())),
@@ -242,7 +282,7 @@ pub fn call_tool(
 pub fn list_tools_for(skill_dir: &Path, collab_file: Option<&Path>) -> Vec<Value> {
     let mut tools = list_tools(skill_dir);
     if collab_file.is_some() {
-        tools.extend(collab_tools::descriptors(skill_dir));
+        tools.extend(sanitize_mcp_tool_descriptors(collab_tools::descriptors(skill_dir)));
     }
     tools
 }
@@ -274,11 +314,79 @@ pub fn list_tools_with_context(
     pinned_agent: Option<&str>,
 ) -> Vec<Value> {
     let mut tools = list_tools_for(skill_dir, collab_file);
-    tools.extend(lesson_tools::descriptors(skill_dir, pinned_agent));
+    tools.extend(sanitize_mcp_tool_descriptors(lesson_tools::descriptors(
+        skill_dir,
+        pinned_agent,
+    )));
     tools
 }
 
+/// Look up the single unsanitized descriptor for `name` without building or sanitizing
+/// the full catalog. Returns `None` when the tool is unknown or disabled by config.
+pub fn raw_tool_descriptor_with_context(
+    name: &str,
+    skill_dir: &Path,
+    collab_file: Option<&Path>,
+    pinned_agent: Option<&str>,
+) -> Option<Value> {
+    if lesson_tools::is_lesson_tool(name) {
+        return lesson_tools::descriptors(skill_dir, pinned_agent)
+            .into_iter()
+            .find(|tool| tool["name"] == name);
+    }
+    if collab_file.is_some() && collab_tools::is_collab_tool(name) {
+        return collab_tools::descriptors(skill_dir)
+            .into_iter()
+            .find(|tool| tool["name"] == name);
+    }
+    match name {
+        "usage_status" => Some(usage_status::descriptor()),
+        "queue_status" => Some(queue_status::descriptor()),
+        "usage_history" => Some(usage_history::descriptor()),
+        "pace_status" => Some(pace_status::descriptor()),
+        "rag_search" => Some(rag_search::descriptor()),
+        "rag_document" => Some(rag_document::descriptor()),
+        "request_secret" => Some(secret_tools::descriptor()),
+        "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {
+            Some(mcp_manager_tools::descriptor())
+        }
+        "team_gate" if team_gate::mcp_tool_enabled(skill_dir) => Some(team_gate::descriptor()),
+        tool if delegate_tools::is_delegate_tool(tool) => delegate_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == tool),
+        "dispatch_evaluate" => Some(dispatch_evaluate::tool()),
+        "environment_link" => Some(environment_link::tool()),
+        "dispatch_t3" => Some(dispatch_t3::tool()),
+        name if project_memory::NAMES.contains(&name) => Some(project_memory::tool(name)),
+        "orchestrator_capabilities" => Some(orchestrator_tools::tool()),
+        name if thread_tools::NAMES.contains(&name) => Some(thread_tools::tool(name)),
+        name if message_tools::NAMES.contains(&name) => Some(message_tools::tool(name)),
+        name if schedule_tools::NAMES.contains(&name) => Some(schedule_tools::tool(name)),
+        name if backlog_tools::NAMES.contains(&name) => Some(backlog_tools::tool(name)),
+        name if worktree_tools::NAMES.contains(&name) => Some(worktree_tools::tool(name)),
+        name if device_tools::is_device_tool(name) => device_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        name if preview_tools::is_preview_tool(name) => preview_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        name if html_render_tools::is_html_render_tool(name) => html_render_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        "theme_set" => Some(theme_tools::descriptor()),
+        name if pr_tools::is_pr_tool(name) && pr_tools::enabled(skill_dir) => {
+            pr_tools::descriptor_for(name)
+        }
+        _ => None,
+    }
+}
+
 /// [`call_tool_for`] plus Coach Lesson tools when enabled in `config.json`.
+///
+/// Every production `tools/call` passes through here. A `permission_mode` other than
+/// `full_access` reaches only read-only tools and the acknowledgement allowlist, whatever
+/// the individual tool checks. See [`permission_gate`].
+#[allow(clippy::too_many_arguments)]
 pub fn call_tool_with_context(
     name: &str,
     args: &Map<String, Value>,
@@ -287,9 +395,21 @@ pub fn call_tool_with_context(
     collab_file: Option<&Path>,
     pinned_agent: Option<&str>,
     now: f64,
+    permission_mode: Option<&str>,
+    max_text_bytes: usize,
 ) -> Result<ToolOutput, BadArguments> {
+    if let Some(mode) = permission_gate::limited(permission_mode) {
+        let descriptor = raw_tool_descriptor_with_context(name, skill_dir, collab_file, pinned_agent)
+            .ok_or_else(|| BadArguments("unknown tool".to_owned()))?;
+        if !permission_gate::open_to_limited_callers(&descriptor) {
+            return Ok(permission_gate::refusal(name, mode));
+        }
+    }
     if lesson_tools::is_lesson_tool(name) {
         return lesson_tools::handle_call(name, args, skill_dir, pinned_agent, now);
+    }
+    if thread_tools::NAMES.contains(&name) {
+        return thread_tools::handle_call(name, args, skill_dir, max_text_bytes);
     }
     call_tool_for(name, args, skill_dir, queue_file, collab_file, now)
 }

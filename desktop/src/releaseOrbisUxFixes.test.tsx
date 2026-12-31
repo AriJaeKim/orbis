@@ -367,10 +367,13 @@ describe("Release Blocker 2(d) — Orchestrator defaults and locks to Automatic 
     expect(screen.queryByRole("button", { name: /Auto-Delegate/i })).toBeNull();
     fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Ship release" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSendPrompt).toHaveBeenCalledTimes(1);
     expect(onSendPrompt).toHaveBeenCalledWith({
       text: "Ship release",
       clarify: false,
       delegate: { mode: "smart", streams: "auto" },
+      onRequestId: expect.any(Function),
+      onRecorded: expect.any(Function),
     });
 
     // 3. LiveChatComposerPanel

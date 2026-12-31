@@ -111,6 +111,8 @@ fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
     let router = DynamicRagRouter::new(automatic_policy());
     let paths = ["notes.md".to_owned()];
     for (prompt, project, touched_paths, engine) in [
+        ("Tell me about Orbis", None, &[][..], RagEngineKind::Hybrid),
+        ("How does Orbis work?", None, &[][..], RagEngineKind::Hybrid),
         ("Fix this", None, &[][..], RagEngineKind::SymbolAst),
         (
             "Find the earlier thread",
@@ -141,6 +143,20 @@ fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
             ..RagRouteInput::for_prompt(prompt)
         });
         assert_eq!(decision.engine, engine, "{prompt}");
+    }
+}
+
+#[test]
+fn orbis_recall_with_inline_context_still_retrieves() {
+    let router = DynamicRagRouter::new(automatic_policy());
+    for (prompt, active) in [("Recall Orbis", true), ("Describe Orbis", false)] {
+        let decision = router.route(&RagRouteInput {
+            has_inline_file_context: true,
+            category: Some(CATEGORY_GENERAL_CHAT),
+            ..RagRouteInput::for_prompt(prompt)
+        });
+        assert_eq!(decision.engine.is_active(), active, "{prompt}");
+        assert_eq!(decision.max_inject_bytes > 0, active, "{prompt}");
     }
 }
 
@@ -380,4 +396,31 @@ fn explicit_recall_runs_rag_with_real_topic_and_skips_when_topicless() {
         has_inline_file_context: false,
     });
     assert_eq!(d_orbit.engine, RagEngineKind::Hybrid);
+}
+
+#[test]
+fn conceptual_queries_with_passive_code_keywords_route_to_hybrid() {
+    let router = DynamicRagRouter::new(automatic_policy());
+    for prompt in [
+        "How does the rust authentication function work?",
+        "Explain the python endpoint module architecture",
+        "Compare typescript and rust struct layouts across the repo",
+    ] {
+        let decision = router.route(&RagRouteInput {
+            prompt,
+            category: Some(CATEGORY_GENERAL_CHAT),
+            touched_paths: &[],
+            project: Some("fleet-watch"),
+            mode: Some("default"),
+            device_tier_override: None,
+            rag_auto_inject_override: None,
+            has_inline_file_context: false,
+        });
+        assert_eq!(
+            decision.engine,
+            RagEngineKind::Hybrid,
+            "passive code keyword must not preempt conceptual Hybrid routing for {prompt:?}: {decision:?}"
+        );
+        assert_eq!(decision.reason, "task_conceptual_hybrid");
+    }
 }

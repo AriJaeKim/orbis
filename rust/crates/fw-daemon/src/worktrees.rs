@@ -15,17 +15,109 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fmt, io,
+    io,
     path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
 
+mod refill;
+pub(crate) use refill::RefillRepos;
+
+/// Planning scans and claim-time rechecks have separate budgets.
+/// Missing directories never spawn Git and do not spend a probe.
+pub(crate) struct RefillChecks {
+    pub repos: RefillRepos,
+    remaining: usize,
+    time_left: Duration,
+}
+
+impl Default for RefillChecks {
+    fn default() -> Self {
+        Self {
+            repos: Default::default(),
+            remaining: 8,
+            #[cfg(test)]
+            time_left: DEFAULT_GIT_TIMEOUT,
+            #[cfg(not(test))]
+            time_left: Duration::from_secs(1),
+        }
+    }
+}
+
+impl RefillChecks {
+    #[cfg(test)]
+    pub(crate) fn unverified() -> Self {
+        Self { repos: RefillRepos::unverified(), ..Default::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_probes(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0 || self.time_left.is_zero()
+    }
+
+    /// Skip absent paths before spending a classification. A positive result
+    /// never replaces the checkout verification after routing or at claim time.
+    pub(crate) fn missing(path: &std::path::Path) -> bool {
+        matches!(validation::validate_existing_safe_dir(path, "worktree"), Err(WorktreeError::NotFound(_)))
+    }
+
+    pub(crate) fn checkout(&mut self, path: &std::path::Path) -> Option<String> {
+        if self.exhausted() {
+            return None;
+        }
+        let root = validation::validate_existing_safe_dir(path, "worktree").ok()?;
+        if !root.join(".git").exists() {
+            return None;
+        }
+        self.remaining -= 1;
+        let start = std::time::Instant::now();
+        let result = git::verify_repo_root(&root, self.time_left);
+        self.time_left = self.time_left.saturating_sub(start.elapsed());
+        result.ok()?;
+        validation::path_for_git(&root).to_str().map(str::to_owned)
+    }
+}
+
 pub(crate) mod cleanup;
 mod diff;
 mod git;
+
+/// Read one local Git fact without fetching, running hooks or forwarding stderr.
+pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<String> {
+    if !root.is_absolute() {
+        return None;
+    }
+    use fw_core::git_read::Repository;
+    let fact = match args {
+        ["symbolic-ref", "--short", "HEAD"] => Repository::open(root)?.branch()?,
+        ["rev-parse", "--verify", "HEAD"] => Repository::open(root)?.head()?,
+        ["config", "--local", "--no-includes", "--get", "remote.origin.url"] => {
+            Repository::open(root)?.local_origin()?
+        }
+        _ => return handoff_command(root, args),
+    };
+    (fact.len() < 512).then(|| fact.trim_end().to_owned())
+}
+
+fn handoff_command(root: &std::path::Path, args: &[&str]) -> Option<String> {
+    let mut cmd = git::git_command(root);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(args);
+    let result =
+        git::run_git_bounded_with_timeout(cmd, 512, 512, std::time::Duration::from_secs(2)).ok()?;
+    if !result.status.success() || result.stdout_truncated {
+        return None;
+    }
+    Some(String::from_utf8(result.stdout).ok()?.trim_end().to_owned())
+}
 mod lifecycle;
-mod redaction;
+use crate::ports::diff_redaction as redaction;
 mod service;
 mod validation;
 
@@ -292,74 +384,7 @@ impl WorktreeConfig {
     }
 }
 
-/// Errors produced by worktree validation, containment checks, or Git operations.
-#[derive(Debug)]
-pub enum WorktreeError {
-    InvalidInput(String),
-    ForbiddenPath(String),
-    NotFound(String),
-    AlreadyExists(String),
-    Conflict(String),
-    /// Non-force teardown found ignored untracked files; filenames are intentionally omitted.
-    IgnoredUntrackedFiles {
-        count: usize,
-    },
-    /// Non-force teardown could not establish a complete ignored-file inventory.
-    IgnoredInventoryIncomplete,
-    TimedOut(String),
-    /// Git output hit a byte cap before the answer could be confirmed (never treated as
-    /// a complete result).
-    LimitExceeded(String),
-    GitFailed {
-        code: Option<i32>,
-        message: String,
-    },
-    Io(io::Error),
-}
-
-impl fmt::Display for WorktreeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
-            Self::ForbiddenPath(msg) => write!(f, "forbidden path: {msg}"),
-            Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
-            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
-            Self::IgnoredUntrackedFiles { count } => write!(
-                f,
-                "ignored untracked files prevent non-force removal (count: {count})"
-            ),
-            Self::IgnoredInventoryIncomplete => {
-                write!(
-                    f,
-                    "ignored-file inventory incomplete; refusing non-force removal"
-                )
-            }
-            Self::TimedOut(msg) => write!(f, "git timed out: {msg}"),
-            Self::LimitExceeded(msg) => write!(f, "git output limit exceeded: {msg}"),
-            Self::GitFailed { code, message } => match code {
-                Some(c) => write!(f, "git failed (exit {c}): {message}"),
-                None => write!(f, "git failed: {message}"),
-            },
-            Self::Io(err) => write!(f, "worktree I/O error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for WorktreeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for WorktreeError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
+pub use crate::ports::review_diff::WorktreeError;
 
 // The file-size policy pins the dynamic environment keys to this source path.
 fn git_command_base() -> Command {
@@ -426,6 +451,7 @@ fn git_command_base() -> Command {
 
 #[cfg(test)]
 thread_local! {
+    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only override of [`MAX_LIST_BYTES`] so the truncation path is reachable with a
     /// small fixture.
     static LIST_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
@@ -434,7 +460,7 @@ thread_local! {
     /// small fixture.
     static STAT_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    /// Test-only counter of `git worktree list` registry launches on the current thread.
+    /// Test-only counter of worktree registry reads on the current thread.
     static WORKTREE_LIST_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Test-only injected failure/truncation in the ignored-file inventory scan.
     static IGNORED_SCAN_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
@@ -449,3 +475,12 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+impl crate::reviews::ReviewSource for WorktreeService {
+    fn review_diff(
+        &self,
+        input: &crate::reviews::ReviewRequest,
+    ) -> Result<crate::ports::review_diff::ReviewDiff, WorktreeError> {
+        self.review_diff(input)
+    }
+}

@@ -1,9 +1,8 @@
 ﻿// @vitest-environment jsdom
 import { expect, it } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
-const fsMod = "node:fs";
-const fs = await import(/* @vite-ignore */ fsMod);
-const html = fs.readFileSync("../web/index.html", "utf8");
+const html = dashboardHtml;
 function between(start: string, end: string) {
   const from = html.indexOf(start);
   const to = html.indexOf(end, from);
@@ -66,7 +65,7 @@ it("uses the newer state for a duplicate and distinguishes unavailable counts", 
   expect(mount([], false).stream.textContent).toContain("unavailable");
   const { toggle } = mount([{ id: "a", status: "completed", updated_at: "2026-01-01" }], true,
     [{ id: "a", state: "starting", updated_at: "2026-01-02" }]);
-  expect(toggle().textContent).toContain("1 in progress · 0 to do · 1 total");
+  expect(toggle().textContent).toContain("1 in progress · 0 to do · 0 done · 1 total");
 });
 
 it("shows model and status for children beyond the old 12-row cutoff", () => {
@@ -75,13 +74,19 @@ it("shows model and status for children beyond the old 12-row cutoff", () => {
   const children = Array.from({ length: 14 }, (_, i) => ({
     thread_id: String(i), model: "example", state: i < 12 ? "completed" : i === 12 ? "starting" : "todo",
   }));
+  // Exercise the inspector's live child list. Chats owns the conversation stream.
   const script = between("function classifySubStatus(item)", "</script>")
-    + between("const kids = Array.isArray(th.children)", "stream.scrollTop = stream.scrollHeight");
-  new Function("stream", "th", script)(stream, { children });
+    + between("function fmtThreadTime(node)", "function isScheduledNode(node)")
+    + between("function renderSubNode(sub,", "function agentStatus(node)")
+    + between("if (th.children && th.children.length)", "    } catch (e)");
+  const opened: string[] = [];
+  new Function("body", "th", "loadDetail", script)(stream, { children }, (id: string) => opened.push(id));
   expect(stream.querySelector("button")?.textContent).toContain("1 in progress · 1 to do");
-  const badges = stream.querySelectorAll(".tag");
-  expect(badges).toHaveLength(14);
-  expect(badges[13].textContent).toBe("example · todo");
+  const rows = stream.querySelectorAll<HTMLButtonElement>(".fw-ti-sub-row");
+  expect(rows).toHaveLength(14);
+  expect([...rows[13].querySelectorAll(".tag")].map(badge => badge.textContent)).toEqual(["example", "todo"]);
+  rows[13].click();
+  expect(opened).toEqual(["13"]);
 });
 
 it("keeps category counts, focus and independent disclosure choices across refreshes", () => {

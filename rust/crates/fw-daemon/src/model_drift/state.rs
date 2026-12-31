@@ -139,14 +139,14 @@ impl LoadTracker {
                 }
             }
             LoadState::Throttled => {
-                if !dwell_ok || !s.throttle_clear {
+                if !dwell_ok || !s.throttle_clear || a.health.is_none() {
                     None
-                } else if s.degraded_enter {
-                    self.enter(LoadState::Degraded, now_ms)
                 } else if s.healthy {
                     self.enter(LoadState::Recovering, now_ms)
                 } else {
-                    None
+                    // Errors cleared, but health is low or still inside the hysteresis
+                    // band: no longer throttled, and not yet healthy enough to recover.
+                    self.enter(LoadState::Degraded, now_ms)
                 }
             }
             LoadState::Recovering => {

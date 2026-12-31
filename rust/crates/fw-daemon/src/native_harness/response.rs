@@ -117,6 +117,15 @@ pub(super) fn parse_chat_completions_response(
     requested_model: &str,
     is_openrouter: bool,
 ) -> Result<NativeChatResponse, NativeHarnessError> {
+    parse_response(body, requested_model, is_openrouter, false)
+}
+
+pub(super) fn parse_response(
+    body: &[u8],
+    requested_model: &str,
+    is_openrouter: bool,
+    text_only: bool,
+) -> Result<NativeChatResponse, NativeHarnessError> {
     let limits = Limits {
         max_bytes: MAX_RESPONSE_BYTES,
         max_depth: MAX_RESPONSE_JSON_DEPTH,
@@ -159,6 +168,15 @@ pub(super) fn parse_chat_completions_response(
         .ok_or_else(|| {
             NativeHarnessError::InvalidResponse("choices[0] missing 'message' object".into())
         })?;
+    if text_only && (choices.len() != 1
+        || root.get("error").is_some_and(|v| !v.is_null())
+        || message.get("role").is_some_and(|v| v != "assistant")
+        || message.get("tool_calls").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        || message.get("function_call").is_some_and(|v| !v.is_null())
+        || message.get("refusal").is_some_and(|v| !v.is_null()))
+    {
+        return Err(NativeHarnessError::InvalidResponse("invalid text completion".into()));
+    }
     let content = message
         .get("content")
         .and_then(Value::as_str)

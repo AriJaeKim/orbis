@@ -1,14 +1,26 @@
 //! Fleet Watch desktop shell: typed Tauri commands over the headless Fleet Watch JSON contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod contract;
+pub mod crash_report;
 pub mod daemon_client;
+pub mod daemon_start;
 pub mod daemon_state;
+pub mod deep_link;
+pub mod human_ipc;
 pub mod license_diag;
+pub mod lifecycle_ipc;
+pub mod mailbox_ipc;
+mod media_ipc;
+mod media_protocol;
 pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
 pub mod runner;
+pub mod single_instance;
 pub mod updates;
+pub mod window_shell;
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
@@ -138,6 +150,10 @@ pub fn read_config_bytes(skill: &Path) -> Result<Option<Vec<u8>>, ShellError> {
         .map_err(|_| ShellError::new(ShellErrorCode::ConfigUnreadable))?;
     if bytes.len() as u64 > runner::MAX_CONFIG_BYTES {
         return Err(ShellError::new(ShellErrorCode::ConfigUnreadable));
+    }
+    const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+    if bytes.starts_with(UTF8_BOM) {
+        bytes.drain(..UTF8_BOM.len());
     }
     Ok(Some(bytes))
 }
@@ -452,7 +468,7 @@ async fn get_daemon_live_view() -> Result<daemon_client::DaemonLiveView, ShellEr
     blocking(daemon_client::live_view).await
 }
 
-async fn blocking_daemon<T: Send + 'static>(
+pub(crate) async fn blocking_daemon<T: Send + 'static>(
     work: impl FnOnce(&daemon_client::LocalApi) -> Result<T, daemon_client::DaemonClientError> + Send + 'static,
 ) -> Result<T, daemon_client::DaemonClientError> {
     tauri::async_runtime::spawn_blocking(move || daemon_client::with_local_api(work))
@@ -473,6 +489,13 @@ async fn daemon_panel_request(request: panel_ipc::PanelRequest) -> Result<serde_
 #[tauri::command]
 async fn daemon_list_threads() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(daemon_client::list_threads).await
+}
+
+#[tauri::command]
+async fn daemon_list_thread_summaries(
+    cursor: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_thread_summaries(api, cursor.as_deref())).await
 }
 
 #[tauri::command]
@@ -522,6 +545,11 @@ async fn daemon_list_delegates() -> Result<serde_json::Value, daemon_client::Dae
 }
 
 #[tauri::command]
+async fn daemon_list_delegate_directory(limit: u16) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_delegate_directory(api, limit)).await
+}
+
+#[tauri::command]
 async fn daemon_create_delegate(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::create_delegate(api, &payload)).await
 }
@@ -540,17 +568,77 @@ async fn daemon_cancel_delegate(
 }
 
 #[tauri::command]
+async fn daemon_upload_attachment(
+    data_url: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::media::upload_attachment(api, &data_url, name.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_read_image(
+    kind: String,
+    value: String,
+) -> Result<String, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::media::read_image(api, &kind, &value)).await
+}
+
+#[tauri::command]
+async fn daemon_steer_thread(
+    thread_id: String,
+    message: String,
+    request_id: String,
+    expected_request_id: Option<String>,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| {
+        daemon_client::steer::steer_thread(
+            api,
+            &thread_id,
+            &message,
+            &request_id,
+            expected_request_id.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_web_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::post_web_prompt(api, &payload)).await
+}
+
+#[tauri::command]
 async fn daemon_harness_prompt(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::post_harness_prompt(api, &payload)).await
 }
 
 #[tauri::command]
 async fn daemon_poll_events(
+    events: tauri::State<'_, daemon_client::EventStream>,
+    stream_id: Option<String>,
     last_event_id: Option<String>,
     max_events: Option<usize>,
     timeout_ms: Option<u64>,
 ) -> Result<daemon_client::SsePollResult, daemon_client::DaemonClientError> {
-    blocking_daemon(move |api| daemon_client::poll_events(api, last_event_id.as_deref(), max_events, timeout_ms)).await
+    let events = events.inner().clone();
+    blocking_daemon(move |api| match stream_id {
+        Some(id) => events.poll(id, api, last_event_id.as_deref(), max_events, timeout_ms),
+        None => daemon_client::poll_events(api, last_event_id.as_deref(), max_events, timeout_ms),
+    }).await
+}
+
+#[tauri::command]
+async fn daemon_close_events(
+    events: tauri::State<'_, daemon_client::EventStream>,
+    stream_id: String,
+) -> Result<(), daemon_client::DaemonClientError> {
+    let events = events.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || events.close(&stream_id))
+        .await
+        .map_err(|_| daemon_client::DaemonClientError::new(daemon_client::DaemonErrorCode::Unconfigured))
 }
 
 #[tauri::command]
@@ -568,6 +656,18 @@ async fn daemon_patch_toggles(
 #[tauri::command]
 async fn daemon_get_fleet_peers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(daemon_client::get_fleet_peers).await
+}
+
+#[tauri::command]
+async fn daemon_get_peers() -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(daemon_client::get_peers).await
+}
+
+#[tauri::command]
+async fn daemon_change_peer_config(
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::change_peer_config(api, &payload)).await
 }
 
 #[tauri::command]
@@ -637,27 +737,56 @@ async fn export_diagnostics_bundle() -> Result<DiagnosticsExport, ShellError> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash_report::install();
+    let startup_view = deep_link::from_args(std::env::args_os().skip(1));
+    let context = tauri::generate_context!();
+    let local_data = runner::process_env("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join(&context.config().identifier));
+    let Some(instance) = single_instance::claim(local_data.as_deref(), startup_view) else {
+        return;
+    };
     tauri::Builder::default()
+        .manage(daemon_client::EventStream::default())
+        .manage(human_ipc::OwnerJar::default())
+        .manage(window_shell::ShellState::new(startup_view))
+        .register_asynchronous_uri_scheme_protocol(media_protocol::SCHEME, media_protocol::handle)
+        .setup(move |app| {
+            window_shell::setup(app, instance);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            human_ipc::on_window_event(window, event);
+            window_shell::on_window_event(window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             get_daemon_live_view,
             daemon_schedule,
             daemon_panel_request,
             daemon_list_threads,
+            daemon_list_thread_summaries,
             daemon_create_thread,
             daemon_get_thread,
             daemon_change_thread,
             daemon_get_thread_page,
             daemon_append_thread_message,
             daemon_list_delegates,
+            daemon_list_delegate_directory,
             daemon_create_delegate,
             daemon_get_delegate,
             daemon_cancel_delegate,
             daemon_harness_prompt,
+            daemon_steer_thread,
+            daemon_web_prompt,
+            daemon_upload_attachment,
+            daemon_read_image,
+            media_ipc::daemon_probe_media, media_ipc::daemon_prepare_html_preview, media_ipc::daemon_download_media, media_ipc::daemon_read_workspace_file, media_ipc::open_external_url,
             daemon_poll_events,
+            daemon_close_events,
             daemon_get_toggles,
             daemon_patch_toggles,
             daemon_get_fleet_peers,
+            daemon_get_peers,
+            daemon_change_peer_config,
             get_provider_config,
             get_providers_pacing,
             set_provider_pacing_mode,
@@ -669,20 +798,34 @@ pub fn run() {
             daemon_put_balance_policy,
             get_license_status,
             export_diagnostics_bundle,
-            license_diag::get_license_details,
-            license_diag::verify_license_token,
-            license_diag::activate_license_token,
-            license_diag::export_diagnostics_report,
-            release_ipc::get_daemon_license_status,
-            release_ipc::import_license_json,
-            release_ipc::get_token_economics,
-            release_ipc::get_orbis_snapshot,
-            updates::get_update_status,
-            updates::check_update_manifest
+            license_diag::get_license_details, license_diag::verify_license_token,
+            license_diag::activate_license_token, license_diag::export_diagnostics_report,
+            release_ipc::get_daemon_license_status, release_ipc::import_license_json,
+            release_ipc::get_token_economics, release_ipc::get_orbis_snapshot,
+            updates::get_update_status, updates::check_update_manifest,
+            lifecycle_ipc::daemon_get_thread_profile,
+            lifecycle_ipc::daemon_patch_thread_profile,
+            lifecycle_ipc::daemon_get_thread_health, lifecycle_ipc::daemon_get_thread_bookmark,
+            lifecycle_ipc::daemon_save_thread_bookmark,
+            lifecycle_ipc::daemon_clear_thread,
+            lifecycle_ipc::daemon_change_thread_context,
+            lifecycle_ipc::daemon_restore_thread_bookmark,
+            lifecycle_ipc::daemon_evaluate_thread_lifecycle,
+            mailbox_ipc::daemon_list_messages, mailbox_ipc::daemon_send_message, mailbox_ipc::daemon_ack_message,
+            mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread,
+            human_ipc::owner_login, human_ipc::owner_logout, human_ipc::owner_list_approvals,
+            human_ipc::owner_respond_approval, human_ipc::owner_check_approval,
+            human_ipc::owner_list_secrets, human_ipc::owner_submit_secret, human_ipc::owner_cancel_secret,
+            daemon_start::start_local_daemon,
+            window_shell::take_deep_link
         ])
-        .run(tauri::generate_context!())
-        .expect("the Fleet Watch window could not start");
+        .build(context)
+        .expect("the Fleet Watch window could not start")
+        .run(window_shell::on_run_event);
 }
+
+#[cfg(test)]
+mod config_reader_tests;
 
 #[cfg(test)]
 mod tests {
@@ -691,7 +834,7 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_test_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_test_dir(tag: &str) -> PathBuf {
         let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("fw-desktop-test-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -750,90 +893,6 @@ mod tests {
         // The legacy reader keeps its lenient last-key-wins parse for other settings.
         assert!(read_config(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn config_reader_bounds_and_errors() {
-        let dir = temp_test_dir("cfg");
-        assert_eq!(read_config(&dir).unwrap(), None);
-        std::fs::write(dir.join(runner::CONFIG_FILE), b"{\"meters\": []}").unwrap();
-        assert!(read_config(&dir).unwrap().is_some());
-        std::fs::write(dir.join(runner::CONFIG_FILE), b"[]").unwrap();
-        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-        std::fs::write(dir.join(runner::CONFIG_FILE), b"{not json").unwrap();
-        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-        std::fs::write(dir.join(runner::CONFIG_FILE), vec![b' '; (runner::MAX_CONFIG_BYTES + 2) as usize]).unwrap();
-        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn config_reader_rejects_non_regular_and_links() {
-        let dir = temp_test_dir("cfg-links");
-        let cfg_path = dir.join(runner::CONFIG_FILE);
-
-        // Directory at config.json must be rejected before opening.
-        std::fs::create_dir(&cfg_path).unwrap();
-        assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-        std::fs::remove_dir(&cfg_path).unwrap();
-
-        // Symlink / Windows directory junction at config.json must be rejected (both live and dangling).
-        let target = dir.join("outside_target");
-        #[cfg(windows)]
-        {
-            std::fs::create_dir(&target).unwrap();
-            let status = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(&cfg_path)
-                .arg(&target)
-                .status()
-                .unwrap();
-            assert!(status.success(), "expected Windows junction creation to succeed");
-            assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            // Dangling junction must also be rejected (never treated as Ok(None)).
-            std::fs::remove_dir(&target).unwrap();
-            assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            // Remove junction itself with remove_dir (never recursively through a junction).
-            std::fs::remove_dir(&cfg_path).unwrap();
-
-            // Junction at the skill directory itself must fail closed even when config.json is absent.
-            let real_skill = dir.join("real_skill");
-            let linked_skill = dir.join("linked_skill");
-            std::fs::create_dir(&real_skill).unwrap();
-            let j_status = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(&linked_skill)
-                .arg(&real_skill)
-                .status()
-                .unwrap();
-            assert!(j_status.success(), "expected Windows junction creation for skill dir");
-            assert_eq!(read_config(&linked_skill).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            assert_eq!(license_status_in(&linked_skill).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            std::fs::remove_dir(&linked_skill).unwrap();
-        }
-        #[cfg(unix)]
-        {
-            std::fs::write(&target, b"{\"license\": {\"enforce\": false}}").unwrap();
-            std::os::unix::fs::symlink(&target, &cfg_path).unwrap();
-            assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            // Dangling symlink must also be rejected via O_NOFOLLOW (never treated as Ok(None)).
-            std::fs::remove_file(&target).unwrap();
-            assert_eq!(read_config(&dir).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            std::fs::remove_file(&cfg_path).unwrap();
-
-            let real_skill = dir.join("real_skill");
-            let linked_skill = dir.join("linked_skill");
-            std::fs::create_dir(&real_skill).unwrap();
-            std::os::unix::fs::symlink(&real_skill, &linked_skill).unwrap();
-            assert_eq!(read_config(&linked_skill).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            assert_eq!(license_status_in(&linked_skill).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-            std::fs::remove_file(&linked_skill).unwrap();
-        }
-
-        // Missing skill directory must fail closed with ConfigUnreadable, not Ok(None).
-        assert_eq!(read_config(&dir.join("does_not_exist")).unwrap_err().code, ShellErrorCode::ConfigUnreadable);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -8,7 +8,8 @@ pub(super) fn read_object(path: &Path, limits: Limits) -> io::Result<Option<Valu
         return Ok(None);
     }
     let bytes = storage_read(path, limits.max_bytes)?;
-    let doc = parse_strict(&bytes, limits).map_err(|_| invalid("invalid hook configuration"))?;
+    let doc = fw_core::json::parse_config(&bytes, limits)
+        .map_err(|_| invalid("invalid hook configuration"))?;
     if !doc.is_object() {
         return Err(invalid("expected configuration object"));
     }

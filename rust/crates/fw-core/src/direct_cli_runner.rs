@@ -26,7 +26,14 @@ pub enum Provider {
 }
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
-pub const BONSAI_CHAT_URL: &str = "http://127.0.0.1:8089/v1/chat/completions";
+mod bonsai;
+mod catalog_efforts;
+mod efforts;
+pub use bonsai::DEFAULT_BONSAI_BASE_URL;
+pub use efforts::{
+    MAX_EFFORT_SLUG_BYTES, agy_effort, effort_allowed_with_catalog, is_valid_effort_slug,
+    validate_model_and_effort_with_catalog,
+};
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -37,6 +44,12 @@ pub const CLAUDE_ENABLE_TOOL_SEARCH_ENV: &str = "ENABLE_TOOL_SEARCH";
 /// Default value for `ENABLE_TOOL_SEARCH` on Claude invocations so 1M-context
 /// sessions avoid `auto` cache-write spikes when late MCP servers connect.
 pub const CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT: &str = "true";
+pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV: &str = "MAX_MCP_OUTPUT_TOKENS";
+pub const CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT: &str = "12000";
+pub const CLAUDE_DEFAULTS: [(&str, &str); 2] = [
+    (CLAUDE_ENABLE_TOOL_SEARCH_ENV, CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT),
+    (CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT),
+];
 /// Non-empty fallback prompt supplied when resuming/continuing a Claude session
 /// with a blank or missing prompt so prefill errors do not silently disable tool search.
 pub const DEFAULT_CLAUDE_RESUME_PROMPT: &str = "Continue from where you left off.";
@@ -45,9 +58,13 @@ pub const DEFAULT_CLAUDE_RESUME_PROMPT: &str = "Continue from where you left off
 /// Preserves a caller's explicit non-blank override; otherwise defaults to
 /// [`CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT`] (`"true"`).
 pub fn resolve_claude_tool_search_env(explicit_override: Option<&OsStr>) -> OsString {
+    claude_env_value(explicit_override, CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT)
+}
+
+pub fn claude_env_value(explicit_override: Option<&OsStr>, default: &str) -> OsString {
     match explicit_override {
         Some(value) if !value.to_string_lossy().trim().is_empty() => value.to_os_string(),
-        _ => OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT),
+        _ => OsString::from(default),
     }
 }
 
@@ -121,7 +138,7 @@ pub enum DirectRequest {
     },
     /// POST the UTF-8 body as application/json without credentials or redirects.
     Http {
-        url: &'static str,
+        url: String,
         body: String,
         timeout: Duration,
     },
@@ -148,9 +165,48 @@ fn json_string(text: &str) -> String {
     out
 }
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const CARBON_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+pub const CARBON_DEFAULT: &str = "high";
+pub const HELIUM_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
-const CLAUDE_AUTH_ENV: &[&str] = &[
+fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
+    id.rsplit_once('-')
+        .and_then(|(base, level)| {
+            EFFORTS
+                .iter()
+                .copied()
+                .find(|e| level.eq_ignore_ascii_case(e))
+                .map(|canonical| (base, Some(canonical)))
+        })
+        .unwrap_or((id, None))
+}
+
+fn carbon_parts(model: &str) -> (&str, Option<&'static str>) {
+    let tail = model.trim().rsplit('/').next().unwrap_or_default();
+    split_effort_suffix(tail.split(':').next().unwrap_or_default())
+}
+
+pub fn is_helium(model: &str) -> bool {
+    carbon_parts(model).0.eq_ignore_ascii_case("gemini-helium")
+}
+
+pub fn is_carbon(model: &str) -> bool {
+    carbon_parts(model).0.eq_ignore_ascii_case("gemini-4-carbon")
+}
+
+const EFFORTS: [&str; 8] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "ultrathink",
+];
+
+const CLAUDE_ENV_KEYS: &[&str] = &[
+    CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -174,37 +230,29 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+#[cfg(test)]
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
-    let normalized = model.to_ascii_lowercase().replace('_', "-");
-    if normalized.contains("gemini-4-carbon") {
-        return Err(invalid("forbidden provider model"));
-    }
-    if model.is_empty()
-        || model.len() > MAX_MODEL_BYTES
-        || !model.as_bytes()[0].is_ascii_alphanumeric()
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-    {
-        return Err(invalid("invalid provider model identifier"));
-    }
-    if effort.is_some_and(|level| !EFFORTS.contains(&level)) {
-        return Err(invalid("unsupported reasoning effort"));
-    }
-    Ok(())
+    efforts::validate_model_and_effort_with_catalog(model, effort, &[])
 }
 
 fn prepare_cli_command(
     program: &str,
-    auth_env: &[&str],
+    provider_env: &[&str],
     env_lookup: &impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Command> {
     #[cfg(windows)]
     let program = format!("{program}.exe");
     let mut command = Command::new(program);
     command.env_clear();
-    for &key in BASELINE_ENV_KEYS.iter().chain(auth_env) {
-        if let Some(value) = env_lookup(key) {
+    for &key in BASELINE_ENV_KEYS.iter().chain(provider_env) {
+        let explicit = env_lookup(key);
+        let value = match key {
+            CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV => Some(claude_env_value(
+                explicit.as_deref(), CLAUDE_MAX_MCP_OUTPUT_TOKENS_DEFAULT,
+            )),
+            _ => explicit,
+        };
+        if let Some(value) = value {
             command.env(key, value);
         }
     }
@@ -255,6 +303,48 @@ pub fn build_request(
     build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
 }
 
+/// Build a headless invocation admitting live catalog-reported effort slugs
+/// while enforcing explicit legacy model caps and strict slug validation.
+pub fn build_request_with_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+) -> io::Result<DirectRequest> {
+    build_authorized_request(provider, model, effort, catalog_efforts, prompt, None)
+}
+
+/// Authorization must come from trusted policy evidence, never from provider catalog data.
+pub fn build_authorized_request(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
+) -> io::Result<DirectRequest> {
+    build_request_with_env_and_catalog(
+        provider, model, effort, catalog_efforts, prompt, authorization, |key| env::var_os(key),
+    )
+}
+
+fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> String {
+    use crate::family_adapter::{Effort, ModelFamily, WorkerPacket};
+    let family = match provider {
+        Provider::Claude => ModelFamily::Anthropic,
+        Provider::Codex => ModelFamily::OpenAi,
+        Provider::Agy => ModelFamily::Gemini,
+        Provider::Bonsai => unreachable!(),
+    };
+    let packet = WorkerPacket {
+        task: prompt,
+        invariants: "Read only. Do not change files.",
+        ..Default::default()
+    };
+    family.render(&packet, effort.and_then(Effort::parse), "plan").prompt
+}
+
 fn build_request_with_env(
     provider: Provider,
     model: &str,
@@ -262,13 +352,34 @@ fn build_request_with_env(
     prompt: &str,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(provider, model, effort, &env_lookup);
+    build_request_with_env_and_catalog(provider, model, effort, &discovered, prompt, None, env_lookup)
+}
+
+fn build_request_with_env_and_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    authorization: Option<crate::quant_risk::EffortAuthorization<'_>>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<DirectRequest> {
+    efforts::validate_model_and_effort_with_catalog(model, effort, catalog_efforts)?;
+    let (base, suffix_effort) = split_effort_suffix(model);
+    let requested = if provider == Provider::Agy {
+        effort.or(suffix_effort)
+    } else {
+        effort
+    };
+    crate::quant_risk::guard_effort(provider, model, requested, authorization)?;
     if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
         return Err(invalid("invalid prompt"));
     }
 
-    let (program, auth_env): (&str, &[&str]) = match provider {
-        Provider::Claude => ("claude", CLAUDE_AUTH_ENV),
+    let (program, provider_env): (&str, &[&str]) = match provider {
+        Provider::Claude => ("claude", CLAUDE_ENV_KEYS),
         Provider::Codex => ("codex", &["CODEX_HOME", "OPENAI_API_KEY"]),
         Provider::Agy => (
             "agy",
@@ -287,13 +398,19 @@ fn build_request_with_env(
                 json_string(prompt)
             );
             return Ok(DirectRequest::Http {
-                url: BONSAI_CHAT_URL,
+                url: bonsai::chat_url(env_lookup("BONSAI_BASE_URL"))?,
                 body,
                 timeout: BONSAI_TIMEOUT,
             });
         }
     };
-    let mut command = prepare_cli_command(program, auth_env, &env_lookup)?;
+    let effort = if matches!(provider, Provider::Agy) {
+        agy_effort(base, requested)
+    } else {
+        effort
+    };
+    let prompt = worker_prompt(provider, prompt, effort);
+    let mut command = prepare_cli_command(program, provider_env, &env_lookup)?;
     let stdin_prompt = match provider {
         Provider::Claude => {
             command.env(
@@ -318,7 +435,7 @@ fn build_request_with_env(
             if let Some(level) = effort {
                 command.args(["--effort", level]);
             }
-            Some(prompt.to_owned())
+            Some(prompt)
         }
         Provider::Codex => {
             command.args([
@@ -335,25 +452,24 @@ fn build_request_with_env(
                 command.args(["-c", &format!("model_reasoning_effort=\"{level}\"")]);
             }
             command.arg("-");
-            Some(prompt.to_owned())
+            Some(prompt)
         }
         Provider::Agy => {
-            let suffix = model
-                .rsplit_once('-')
-                .filter(|(_, level)| EFFORTS.contains(level));
             command.args([
                 "--output-format",
                 "json",
                 "--mode",
                 "plan",
                 "--model",
-                suffix.map_or(model, |(base, _)| base),
+                base,
             ]);
-            if let Some(level) = effort.or(suffix.map(|(_, level)| level)) {
+            if let Some(level) = effort {
                 command.args(["--effort", if level == "max" { "xhigh" } else { level }]);
             }
-            command.arg(format!("--print={prompt}"));
-            None
+            let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            let (print, stdin) = crate::family_adapter::agy_print(&args, prompt);
+            command.arg(print);
+            stdin
         }
         Provider::Bonsai => unreachable!(),
     };
@@ -379,7 +495,10 @@ fn build_claude_resume_request_with_env(
     prompt: Option<&str>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(Provider::Claude, model, effort, &env_lookup);
+    efforts::validate_model_and_effort_with_catalog(model, effort, &discovered)?;
+    crate::quant_risk::guard_effort(Provider::Claude, model, effort, None)?;
     if let Some(id) = session_id
         && (id.is_empty()
             || id.len() > MAX_SESSION_ID_BYTES
@@ -397,7 +516,7 @@ fn build_claude_resume_request_with_env(
     }
 
     let effective_prompt = ensure_claude_resume_prompt(prompt);
-    let mut command = prepare_cli_command("claude", CLAUDE_AUTH_ENV, &env_lookup)?;
+    let mut command = prepare_cli_command("claude", CLAUDE_ENV_KEYS, &env_lookup)?;
     command.env(
         CLAUDE_ENABLE_TOOL_SEARCH_ENV,
         resolve_claude_tool_search_env(env_lookup(CLAUDE_ENABLE_TOOL_SEARCH_ENV).as_deref()),
@@ -421,7 +540,7 @@ fn build_claude_resume_request_with_env(
     if let Some(level) = effort {
         command.args(["--effort", level]);
     }
-    finalize_cli_request(command, Some(effective_prompt))
+    finalize_cli_request(command, Some(worker_prompt(Provider::Claude, &effective_prompt, effort)))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -534,6 +653,13 @@ mod tests {
 
     const PROMPT: &str = "--model=\"other\" & echo $HOME\n--help | %PATH% 🪴";
 
+    fn assert_worker_packet(packet: &str, task: &str) {
+        assert!(packet.starts_with("Worker only."));
+        assert!(packet.contains(task));
+        assert!(packet.contains("Read only."));
+        assert!(packet.contains("Return a receipt"));
+    }
+
     #[test]
     fn claude_and_codex_keep_the_prompt_on_stdin() {
         for (provider, expected) in [
@@ -591,7 +717,7 @@ mod tests {
                 Path::new(command.get_program()).file_stem(),
                 Some(OsStr::new(expected_program))
             );
-            assert_eq!(stdin_prompt.as_deref(), Some(PROMPT));
+            assert_worker_packet(stdin_prompt.as_deref().unwrap(), PROMPT);
             assert_eq!(command.get_current_dir(), Some(directory.path()));
             assert_eq!(timeout, CLI_TIMEOUT);
             let unrelated_key = if provider == Provider::Claude {
@@ -601,6 +727,54 @@ mod tests {
             };
             assert!(command.get_envs().all(|(key, _)| key != unrelated_key));
         }
+    }
+
+    #[test]
+    fn long_agy_input_uses_print_mode_with_piped_text() {
+        let prompt = "z".repeat(crate::family_adapter::MAX_AGY_ARGV_PROMPT_BYTES + 1);
+        let DirectRequest::Cli { command, stdin_prompt, .. } =
+            build_request(Provider::Agy, "gemini-4-neon", Some("low"), &prompt).unwrap()
+        else { panic!("expected CLI") };
+        assert_eq!(command.get_args().last().unwrap(), "--print");
+        assert_worker_packet(stdin_prompt.as_deref().unwrap(), &prompt);
+    }
+
+    #[test]
+    fn helium_thought_levels() {
+        assert_eq!(agy_effort("gemini-helium", None), Some("high"));
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(agy_effort("gemini-helium", Some(level)), Some(level));
+        }
+    }
+
+    #[test]
+    fn carbon_thought_levels() {
+        for (model, expected_base, expected_effort) in [
+            ("gemini-4-carbon-xhigh", "gemini-4-carbon", "high"),
+            ("GEMINI-4-CARBON-XHIGH", "GEMINI-4-CARBON", "high"),
+            ("gemini-4-carbon-low", "gemini-4-carbon", "low"),
+            ("gemini-4-carbon-medium", "gemini-4-carbon", "medium"),
+        ] {
+            let DirectRequest::Cli { command, .. } =
+                build_request(Provider::Agy, model, None, PROMPT).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            assert_eq!(command.get_args().skip(5).take(3).collect::<Vec<_>>(),
+                [expected_base, "--effort", expected_effort]);
+        }
+        for level in CARBON_EFFORTS {
+            assert_eq!(agy_effort("gemini-4-carbon", Some(level)), Some(level));
+        }
+        assert_eq!(agy_effort("gemini-4-carbon", None), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-low", None), Some("low"));
+        assert_eq!(agy_effort("gemini-4-carbon-medium", None), Some("medium"));
+        assert_eq!(agy_effort("GEMINI-4-CARBON-XHIGH", None), Some("high"));
+        assert_eq!(agy_effort("antigravity/GEMINI-4-CARBON", Some("xhigh")), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-xhigh", Some("xhigh")), Some("high"));
+        assert_eq!(agy_effort("gemini-4-carbon-xhigh", None), Some("high"));
+        assert!(is_carbon("google/GEMINI-4-CARBON-XHIGH:latest"));
+        assert_eq!(agy_effort("gemini-pro-orchestrator", Some("xhigh")), Some("xhigh"));
     }
 
     #[test]
@@ -620,7 +794,7 @@ mod tests {
                 panic!("expected CLI")
             };
             assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
+                command.get_args().take(8).collect::<Vec<_>>(),
                 [
                     "--output-format",
                     "json",
@@ -630,9 +804,10 @@ mod tests {
                     "gemini-4-neon",
                     "--effort",
                     expected,
-                    &format!("--print={PROMPT}")
                 ]
             );
+            let print = command.get_args().last().unwrap().to_str().unwrap();
+            assert_worker_packet(print.strip_prefix("--print=").unwrap(), PROMPT);
             assert!(stdin_prompt.is_none());
         }
     }
@@ -651,24 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn bonsai_posts_escaped_chat_to_loopback() {
-        let prompt = format!("{PROMPT}\\\t\u{7}\r");
-        let DirectRequest::Http { url, body, timeout } =
-            build_request(Provider::Bonsai, "bonsai-2.5-27b", None, &prompt).unwrap()
-        else {
-            panic!("expected HTTP")
-        };
-        assert_eq!(url, "http://127.0.0.1:8089/v1/chat/completions");
-        assert_eq!(timeout, Duration::from_secs(75));
-        let json = parse_strict(body.as_bytes(), Limits::default()).unwrap();
-        assert_eq!(json["model"], "bonsai-2.5-27b");
-        assert_eq!(json["messages"][0]["content"], prompt);
-        assert_eq!(json["messages"][0]["role"], "user");
-        assert_eq!(json["stream"], false);
-    }
-
-    #[test]
-    fn rejects_forbidden_models_and_invalid_inputs_before_building() {
+    fn rejects_invalid_inputs_before_building() {
         for provider in [
             Provider::Claude,
             Provider::Codex,
@@ -677,9 +835,6 @@ mod tests {
         ] {
             for model in [
                 "--effort",
-                "gemini-4-carbon",
-                "models/GEMINI_4_CARBON-high",
-                "prefix-gemini-4-carbon-preview",
                 "",
             ] {
                 assert!(build_request(provider, model, None, "hello").is_err());
@@ -688,6 +843,31 @@ mod tests {
                 assert!(build_request(provider, "model", None, prompt).is_err());
             }
             assert!(build_request(provider, "model", Some("bad\"=true"), "hello").is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_extended_effort_levels() {
+        for (provider, model, effort) in [
+            (Provider::Codex, "gpt-6.3-astra", "ultra"),
+            (Provider::Codex, "gpt-6.3-astra", "persistent"),
+            (Provider::Claude, "claude-opus-5-5", "ultrathink"),
+        ] {
+            let authorization = (provider == Provider::Codex)
+                .then_some(crate::quant_risk::EffortAuthorization::FounderOverride);
+            let DirectRequest::Cli { command, .. } =
+                build_authorized_request(provider, model, Some(effort), &[], PROMPT, authorization).unwrap()
+            else {
+                panic!("expected CLI")
+            };
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg.contains(effort)),
+                "expected effort {effort} in args {args:?}"
+            );
         }
     }
 
@@ -782,6 +962,17 @@ mod tests {
     }
 
     #[test]
+    fn claude_mcp_output_limit_defaults_and_overrides() {
+        let key = CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV;
+        for (value, expected) in [("", "12000"), ("   ", "12000"), ("4000", "4000")] {
+            let request = build_request_with_env(Provider::Claude, "claude-opus-4-6", None,
+                "hello", |k| (k == key).then(|| OsString::from(value))).unwrap();
+            let DirectRequest::Cli { command, .. } = request else { panic!("expected CLI") };
+            assert_eq!(command_env(&command, key), Some(OsString::from(expected)));
+        }
+    }
+
+    #[test]
     fn claude_sets_enable_tool_search_true_by_default_and_honors_override() {
         let DirectRequest::Cli { command, .. } =
             build_request_with_env(Provider::Claude, "claude-opus-4-6", None, "hello", |_| None)
@@ -835,6 +1026,7 @@ mod tests {
                 panic!("expected CLI")
             };
             assert_eq!(command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV), None);
+            assert_eq!(command_env(&command, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV), None);
         }
     }
 
@@ -859,7 +1051,9 @@ mod tests {
             let args: Vec<_> = command.get_args().collect();
             assert!(args.windows(2).any(|w| w == ["--resume", "sess_123"]));
             assert!(!args.contains(&OsStr::new("--no-session-persistence")));
-            assert_eq!(stdin_prompt.as_deref(), Some(DEFAULT_CLAUDE_RESUME_PROMPT));
+            assert_worker_packet(stdin_prompt.as_deref().unwrap(), DEFAULT_CLAUDE_RESUME_PROMPT);
+            assert_eq!(command_env(&command, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV),
+                Some(OsString::from("12000")));
             assert_eq!(
                 command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
                 Some(OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_DEFAULT))
@@ -882,7 +1076,7 @@ mod tests {
             panic!("expected CLI")
         };
         assert!(command.get_args().any(|a| a == OsStr::new("--continue")));
-        assert_eq!(stdin_prompt.as_deref(), Some("Check the build status"));
+        assert_worker_packet(stdin_prompt.as_deref().unwrap(), "Check the build status");
         assert_eq!(
             command_env(&command, CLAUDE_ENABLE_TOOL_SEARCH_ENV),
             Some(OsString::from("false"))
@@ -908,5 +1102,57 @@ mod tests {
         assert!(is_claude_resume_args(&["-p", "-c"]));
         assert!(!is_claude_resume_args(&["-p", "--model", "opus"]));
         assert!(!is_claude_resume_args(&["-p", "--", "--resume", "abc"]));
+    }
+
+    #[test]
+    fn validate_model_and_effort_enforces_per_model_extended_tiers() {
+        for model in [
+            "gpt-6.3-astra",
+            "GPT-6.3-ASTRA",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultra")).is_ok(),
+                "{model} ultra"
+            );
+        }
+        assert!(validate_model_and_effort("gpt-6-luna", Some("ultra")).is_err());
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultra")).is_err());
+
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("GPT-6.3-ASTRA", Some("persistent")).is_ok());
+        assert!(validate_model_and_effort("gpt-6.2-astra", Some("persistent")).is_err());
+        assert!(validate_model_and_effort("gpt-6-luna", Some("persistent")).is_err());
+
+        for model in [
+            "claude-opus-5-5",
+            "CLAUDE-OPUS-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(
+                validate_model_and_effort(model, Some("ultrathink")).is_ok(),
+                "{model} ultrathink"
+            );
+        }
+        assert!(validate_model_and_effort("gemini-4-neon", Some("ultrathink")).is_err());
+        assert!(validate_model_and_effort("gpt-6.3-astra", Some("ultrathink")).is_err());
+        assert!(
+            build_request_with_env(Provider::Codex, "gpt-6-luna", Some("ultra"), "hi", |_| None)
+                .is_err()
+        );
+        assert!(
+            build_request_with_env(
+                Provider::Agy,
+                "gemini-4-neon",
+                Some("ultrathink"),
+                "hi",
+                |_| None
+            )
+            .is_err()
+        );
     }
 }

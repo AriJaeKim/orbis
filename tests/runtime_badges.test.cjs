@@ -5,7 +5,7 @@ const path = require("node:path");
 
 const { V1_ROUTES } = require("../web/assets/generated/v1-routes.js");
 const mod = require(path.join(__dirname, "../web/assets/runtime_badges.js"));
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 // Minimal DOM: elements know their children, class names, ids and tag names.
 function fakeDoc() {

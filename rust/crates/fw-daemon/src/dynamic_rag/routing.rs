@@ -3,13 +3,10 @@ use super::{
     META_CHAT_MAX_WORDS, MIN_RAG_STAGE_TIMEOUT_MS, ModeRagDefaults, ProjectRagOverride,
     RAG_STAGE_TIMEOUT_MS, RagEngineKind, RagPolicyConfig, RagUiMode, THIN_WEARABLE_TOKEN_BUDGET,
     TRIVIAL_PROMPT_MAX_CHARS, TRIVIAL_PROMPT_MAX_WORDS,
+    intent::{QueryIntent, classify_query_intent},
 };
 use crate::{
-    auto_policy::{
-        CATEGORY_CODING_REFACTORING, CATEGORY_GENERAL_CHAT, CATEGORY_HIGH_RISK_SENSITIVE,
-        CATEGORY_RESEARCH_ANALYSIS, CATEGORY_REVIEW_QA, CATEGORY_TESTING_VERIFICATION,
-        CATEGORY_WRITING_COMMS,
-    },
+    auto_policy::{CATEGORY_GENERAL_CHAT, CATEGORY_WRITING_COMMS},
     thread_rag::extract_substantive_terms,
 };
 use serde::{Deserialize, Serialize};
@@ -262,6 +259,13 @@ impl DynamicRagRouter {
         self.route_with_selection(input, None)
     }
 
+    pub(super) fn project_override(&self, input: &RagRouteInput<'_>) -> Option<&ProjectRagOverride> {
+        input.project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| self.config.project_overrides.get(pid))
+    }
+
     pub(super) fn route_with_selection(
         &self,
         input: &RagRouteInput<'_>,
@@ -271,11 +275,7 @@ impl DynamicRagRouter {
             .mode
             .and_then(RagUiMode::parse)
             .unwrap_or(RagUiMode::Default);
-        let project_override = input
-            .project
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|pid| self.config.project_overrides.get(pid));
+        let project_override = self.project_override(input);
 
         let device_tier = input
             .device_tier_override
@@ -341,7 +341,8 @@ impl DynamicRagRouter {
         let has_substantive_topic = !substantive_terms.is_empty();
         let has_recall_cue = contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES);
         let has_recall_with_topic = has_recall_cue && has_substantive_topic;
-        let has_code_or_doc_cue = !input.touched_paths.is_empty()
+        let orbis = contains_any_phrase(&prompt_lower, &["orbis", "fleet watch", "fleet-watch"]);
+        let has_code_or_doc_cue = orbis || !input.touched_paths.is_empty()
             || contains_any_phrase(&prompt_lower, CODE_KEYWORDS)
             || contains_any_phrase(&prompt_lower, DOC_THREAD_KEYWORDS)
             || contains_any_phrase(&prompt_lower, CROSS_REPO_SEARCH_CUES)
@@ -359,7 +360,7 @@ impl DynamicRagRouter {
             && !contains_any_phrase(&prompt_lower, CONCEPTUAL_KEYWORDS);
         let skip_reason = if no_domain_cue && is_trivial_greeting(&prompt_lower) {
             Some("trivial_prompt")
-        } else if input.has_inline_file_context && should_skip_for_inline_file(&prompt_lower) {
+        } else if input.has_inline_file_context && !(orbis && has_recall_cue) && should_skip_for_inline_file(&prompt_lower) {
             Some("exact_file_provided")
         } else if no_domain_cue && is_meta_conversation_prompt(&prompt_lower) {
             Some("meta_conversation_prompt")
@@ -391,52 +392,20 @@ impl DynamicRagRouter {
             };
         }
 
-        // Project policy takes priority over the global choice and auto heuristics.
+        // Explicit off remains off. A thin device with a peer must never run a local
+        // content engine with metadata_only=false, even under a project override.
         let project_engine = project_override.and_then(|o| o.forced_engine);
-        if let Some(forced) = project_engine.or(selection) {
-            let active = forced.is_active();
-            return RagRouteDecision {
-                engine: forced,
-                token_budget: if active { token_budget } else { 0 },
-                max_inject_bytes: if active { max_inject_bytes } else { 0 },
-                max_hits: if active { max_hits } else { 0 },
-                timeout_ms,
-                metadata_only,
-                device_tier,
-                mode,
-                reason: if project_engine.is_some() {
-                    "project_override"
-                } else {
-                    "rag_engine_selection"
-                }
-                .to_owned(),
-                custom_source_ids: if active {
-                    custom_source_ids
-                } else {
-                    Vec::new()
-                },
-            };
-        }
-
-        // Thin / wearable / low-RAM device prefers Federated Tailscale Peer RAG when available.
-        if device_tier == DeviceTier::ThinWearable && self.config.federated_peer_available {
-            return RagRouteDecision {
-                engine: RagEngineKind::Federated,
-                token_budget,
-                max_inject_bytes,
-                max_hits,
-                timeout_ms,
-                metadata_only: false,
-                device_tier,
-                mode,
-                reason: "thin_device_federated".to_owned(),
-                custom_source_ids,
-            };
-        }
-
-        // Task-aware engine selection when auto_select is enabled; otherwise mode default.
-        let (engine, reason) = if mode_defaults.auto_select {
+        let (engine, reason) = if project_engine == Some(RagEngineKind::None) {
+            (RagEngineKind::None, "project_override")
+        } else if device_tier == DeviceTier::ThinWearable && self.config.federated_peer_available {
+            (RagEngineKind::Federated, "thin_device_federated")
+        } else if let Some(forced) = project_engine {
+            (forced, "project_override")
+        } else if let Some(selected) = selection {
+            (selected, "rag_engine_selection")
+        } else if mode_defaults.auto_select {
             select_engine_for_task(
+                trimmed,
                 &prompt_lower,
                 input.category,
                 input.touched_paths,
@@ -507,6 +476,7 @@ impl DynamicRagRouter {
 }
 
 fn select_engine_for_task(
+    prompt: &str,
     prompt_lower: &str,
     category: Option<&str>,
     touched_paths: &[String],
@@ -515,42 +485,35 @@ fn select_engine_for_task(
     let has_code_path = touched_paths.iter().any(|p| is_code_path(p));
     let has_doc_path = !touched_paths.is_empty() && touched_paths.iter().all(|p| is_doc_path(p));
 
-    if has_doc_path && !contains_any_phrase(prompt_lower, CODE_KEYWORDS) {
-        return (RagEngineKind::DocThread, "task_spec_doc_thread");
+    match classify_query_intent(prompt, category, touched_paths) {
+        QueryIntent::Conceptual => (RagEngineKind::Hybrid, "task_conceptual_hybrid"),
+        QueryIntent::ErrorDiagnostic => (RagEngineKind::Hybrid, "task_diagnostic_hybrid"),
+        QueryIntent::DocThread => (RagEngineKind::DocThread, "task_spec_doc_thread"),
+        QueryIntent::CodeAction => (RagEngineKind::SymbolAst, "task_code_symbol_ast"),
+        QueryIntent::ExactIdentifier => {
+            if has_code_path {
+                (RagEngineKind::SymbolAst, "task_code_symbol_ast")
+            } else {
+                (mode_default, "task_exact_identifier")
+            }
+        }
+        QueryIntent::PathScoped => {
+            if has_doc_path {
+                (RagEngineKind::DocThread, "task_spec_doc_thread")
+            } else if has_code_path {
+                (RagEngineKind::SymbolAst, "task_code_symbol_ast")
+            } else {
+                (mode_default, "task_path_scoped")
+            }
+        }
+        QueryIntent::General => {
+            if contains_any_phrase(prompt_lower, RECALL_SEARCH_CUES) {
+                (RagEngineKind::Hybrid, "task_recall_hybrid")
+            } else {
+                (mode_default, "mode_default")
+            }
+        }
     }
-
-    if has_code_path
-        || matches!(
-            category,
-            Some(
-                CATEGORY_CODING_REFACTORING
-                    | CATEGORY_REVIEW_QA
-                    | CATEGORY_TESTING_VERIFICATION
-                    | CATEGORY_HIGH_RISK_SENSITIVE
-            )
-        )
-        || contains_any_phrase(prompt_lower, CODE_KEYWORDS)
-    {
-        return (RagEngineKind::SymbolAst, "task_code_symbol_ast");
-    }
-
-    if matches!(category, Some(CATEGORY_WRITING_COMMS))
-        || contains_any_phrase(prompt_lower, DOC_THREAD_KEYWORDS)
-    {
-        return (RagEngineKind::DocThread, "task_spec_doc_thread");
-    }
-
-    if matches!(category, Some(CATEGORY_RESEARCH_ANALYSIS))
-        || contains_any_phrase(prompt_lower, CONCEPTUAL_KEYWORDS)
-    {
-        return (RagEngineKind::Hybrid, "task_conceptual_hybrid");
-    }
-
-    if contains_any_phrase(prompt_lower, RECALL_SEARCH_CUES) {
-        return (RagEngineKind::Hybrid, "task_recall_hybrid");
-    }
-
-    (mode_default, "mode_default")
 }
 
 fn is_trivial_greeting(prompt_lower: &str) -> bool {
@@ -583,6 +546,17 @@ fn should_skip_for_inline_file(prompt_lower: &str) -> bool {
     }
     let word_count = prompt_lower.split_whitespace().count();
     word_count <= INLINE_CONTEXT_SKIP_MAX_WORDS
+}
+
+/// True when `text` names code, documents, earlier threads or this workspace.
+pub(crate) fn has_workspace_cue(text: &str) -> bool {
+    const WORKSPACE: &[&str] = &[
+        "orbis", "fleet watch", "fleet-watch", "repo", "repository", "project", "our", "we", "my",
+    ];
+    let lower = text.to_ascii_lowercase();
+    [WORKSPACE, CODE_KEYWORDS, DOC_THREAD_KEYWORDS, CROSS_REPO_SEARCH_CUES, RECALL_SEARCH_CUES]
+        .iter().any(|cues| contains_any_phrase(&lower, cues))
+        || has_domain_identifier_cue(text)
 }
 
 fn has_domain_identifier_cue(text: &str) -> bool {
@@ -641,4 +615,152 @@ fn phrase_matches_boundary(haystack_lower: &str, needle: &str) -> bool {
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    fn policy(forced_engine: Option<RagEngineKind>) -> RagPolicyConfig {
+        let mut config = RagPolicyConfig {
+            rag_auto_inject: true,
+            ..Default::default()
+        };
+        config.project_overrides.insert(
+            "demo".into(),
+            ProjectRagOverride {
+                forced_engine,
+                max_tokens: Some(800),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn thin_device_enforces_federation_or_metadata_and_respects_off() {
+        let input = RagRouteInput {
+            project: Some("demo"),
+            device_tier_override: Some(DeviceTier::ThinWearable),
+            ..RagRouteInput::for_prompt("Explain the architecture of the daemon router")
+        };
+        let mut config = policy(Some(RagEngineKind::SymbolAst));
+        let local = DynamicRagRouter::new(config.clone()).route(&input);
+        assert_eq!(local.engine, RagEngineKind::SymbolAst);
+        assert!(local.metadata_only);
+        config.federated_peer_available = true;
+        let router = DynamicRagRouter::new(config);
+        let peer = router.route_with_selection(&input, Some(RagEngineKind::Hybrid));
+        assert_eq!(peer.engine, RagEngineKind::Federated);
+        assert!(!peer.metadata_only);
+        assert_eq!(peer.token_budget, THIN_WEARABLE_TOKEN_BUDGET);
+        assert_eq!(
+            router
+                .route_with_selection(&input, Some(RagEngineKind::None))
+                .engine,
+            RagEngineKind::None
+        );
+        let mut off = policy(Some(RagEngineKind::None));
+        off.federated_peer_available = true;
+        assert_eq!(
+            DynamicRagRouter::new(off).route(&input).engine,
+            RagEngineKind::None
+        );
+    }
+
+    #[test]
+    fn budget_only_override_preserves_intent() {
+        let router = DynamicRagRouter::new(policy(None));
+        for (prompt, engine) in [
+            (
+                "Explain the architecture of the daemon router",
+                RagEngineKind::Hybrid,
+            ),
+            (
+                "What did we decide in the earlier thread about UI layout spec?",
+                RagEngineKind::DocThread,
+            ),
+        ] {
+            let decision = router.route(&RagRouteInput {
+                project: Some("demo"),
+                ..RagRouteInput::for_prompt(prompt)
+            });
+            assert_eq!(decision.engine, engine);
+            assert_eq!(decision.token_budget, 800);
+        }
+    }
+
+    #[test]
+    fn persisted_external_backend_cannot_replace_project_or_wearable_retrieval() {
+        use crate::dynamic_rag::{
+            DynamicRagStage, RagPolicyStore, RagRetrievalOutcome, RagRetriever,
+        };
+        use crate::modular_choices::{ModularChoicesStore, RagEngineUpdate};
+        use std::{
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<(RagEngineKind, bool)>>);
+        impl RagRetriever for Recorder {
+            fn retrieve(
+                &self,
+                engine: RagEngineKind,
+                _: &str,
+                _: Option<&str>,
+                _: usize,
+                metadata_only: bool,
+                _: Duration,
+            ) -> RagRetrievalOutcome {
+                self.0.lock().unwrap().push((engine, metadata_only));
+                RagRetrievalOutcome::Hits(vec![])
+            }
+        }
+
+        let dir = crate::storage::tests::TempDir::new("rag-project-route");
+        let store = RagPolicyStore::new(dir.path());
+        let mut config = policy(Some(RagEngineKind::Hybrid));
+        let policy_path = store.policy_path();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        ModularChoicesStore::new(dir.path())
+            .set_rag_engine(
+                &RagEngineUpdate {
+                    engine: "external_http".into(),
+                    external_url: Some(format!("http://{}/query", listener.local_addr().unwrap())),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let stage = DynamicRagStage::with_policy_store(store, Some(recorder.clone()));
+        for (project, tier, peer) in [
+            (Some("demo"), DeviceTier::Desktop, true),
+            (None, DeviceTier::ThinWearable, true),
+            (None, DeviceTier::ThinWearable, false),
+        ] {
+            config.federated_peer_available = peer;
+            std::fs::write(&policy_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            let input = RagRouteInput {
+                project,
+                device_tier_override: Some(tier),
+                ..RagRouteInput::for_prompt("Explain the architecture of the daemon router")
+            };
+            let _ = stage.execute(&input, input.prompt);
+        }
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [
+                (RagEngineKind::Hybrid, false),
+                (RagEngineKind::Federated, false),
+                (RagEngineKind::Hybrid, true),
+            ]
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

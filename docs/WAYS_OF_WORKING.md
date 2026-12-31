@@ -36,7 +36,7 @@ Anything in Orbis that is configurable **must** be both directly editable and al
 
 ## 3. Code & Architecture Standards
 
-- **Memory safety:** Every Rust crate and module uses `#![forbid(unsafe_code)]`.
+- **Memory safety:** Use `#![forbid(unsafe_code)]` by default. Where platform FFI requires `unsafe`, isolate it behind a safe Rust interface and document each block's safety assumptions in a `// SAFETY:` comment. See the [boot clock](../rust/crates/fw-core/src/boot_clock.rs) for examples on Windows, Linux and Apple platforms.
 - **No magic numbers:** Never write unexplained numeric literals (timeouts, limits, thresholds, intervals, ports, weights, byte caps). Always declare clearly named constants with units and intent (e.g., `CLAUDE_PRE_RESET_BURN_WINDOW_MINS`, `MAX_PAGE_BYTES`).
 - **Fail closed at untrusted boundaries:** Validate all HTTP inputs (`#[serde(deny_unknown_fields)]`), file paths (canonicalize, reject traversal and reparse/symlinks where required), MIME types (magic-byte sniffing via `html_render_safety`, never trust extensions), and subprocess arguments (`windows_spawn` verbatim quoting on Windows; reject `\r`, `\n`, `\0`, `%` for batch shims).
 - **Bounded resources:** Cap request bodies, file reads, log buffers, history rings, and SQLite maintenance slices.
@@ -55,13 +55,13 @@ Anything in Orbis that is configurable **must** be both directly editable and al
 
 ## 5. Git, PR, Review & Gate Workflow
 
-1. **Isolated worktrees:** Develop in dedicated git worktrees outside the user's primary `Documents` workspace (e.g., `~/orbis-wt/<task>`), branched from `origin/main`.
-2. **Draft PRs first:** Open PRs as drafts targeting `main`, using the PR template below. Never push directly to `main`.
+1. **Isolated worktrees:** Develop in dedicated git worktrees outside the user's primary `Documents` workspace (e.g., `~/orbis-wt/<task>`), branched from `origin/dev`.
+2. **Draft PRs first:** Open PRs as drafts targeting `dev`, using the PR template below. Never push directly to `dev` or `main`.
 3. **Exact-head verification:** Run affected unit tests and `python -I -B -X utf8 tools/verify.py --suite core` at the exact PR head SHA. Update the PR body whenever the head or base moves.
 4. **Risk-tiered review:**
    - **High-risk PRs** (install/update/release/rollback, hooks, destructive pruning, delivery/lock/gate safety, APK/IPA signing, security/auth/migrations) require independent blind dual review (`ACCEPT`/`REVISE` with severity, `file:line`, and rationale).
    - **Routine low-risk PRs** require an independent single review at the exact head SHA.
-5. **Merge & post-merge hygiene:** Merge only through the verified merge script (`neon_merge.py <pr> --dry-run`, then live). After merge, verify remaining open PRs for conflicts and dispatch rebases immediately.
+5. **Merge & post-merge hygiene:** Merge only through the verified merge script (`neon_merge.py <pr> --base dev --dry-run`, then live). After merge, verify remaining open PRs for conflicts and dispatch rebases immediately.
 6. **Headless local installs:** Back up live binaries and `index.html` with dated `.bak-*` files before hot-swapping, record rollback SHAs, spawn zero visible windows, and respect host RAM ceilings (`<= 90%`, `<= 2` heavy local jobs).
 
 ---

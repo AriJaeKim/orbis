@@ -1,7 +1,7 @@
 import { useEffect, useId, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-
 import "./agent-brain.css";
 import { useSkillSettings, type loadSkills } from "./skillSettings";
+import { mcpApplyCaveat } from "./mcpServerKey";
 import {
   agentBrainReducer,
   buildPersonalityPreview,
@@ -1076,7 +1076,7 @@ function McpToolsSubView({
               }}
             >
               <option value="stdio">stdio</option>
-              <option value="http">http</option>
+              <option value="http">http (local draft only)</option>
             </select>
           </div>
         </div>
@@ -1286,9 +1286,8 @@ export function AgentBrainPanel({
       if (request.section === "mcp") {
         const statuses = confirmedMcpStatuses(request.servers, result.mcpStatuses);
         setAppliedMcp({ snapshot: state.mcpServers, statuses });
-        if (Object.keys(statuses).length !== request.servers.length) {
-          setApplyMessage({ section, text: "Awaiting host confirmation for some MCP servers." });
-        }
+        const caveat = mcpApplyCaveat(request.servers, statuses);
+        if (caveat) setApplyMessage({ section, text: caveat });
       }
     } catch {
       setApplyMessage({ section, text: "The host could not apply this draft." });

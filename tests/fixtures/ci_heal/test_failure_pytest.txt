@@ -1,0 +1,7 @@
+2026-12-25T10:44:10.011Z ============================= test session starts ==============================
+2026-12-25T10:44:10.502Z collected 18 items
+2026-12-25T10:44:11.900Z tests/test_store_registry.py::test_all_stores_registered FAILED          [100%]
+2026-12-25T10:44:11.904Z =================================== FAILURES ===================================
+2026-12-25T10:44:11.905Z E       AssertionError: missing store registration for new file
+2026-12-25T10:44:11.906Z =========================== short test summary info ============================
+2026-12-25T10:44:11.906Z FAILED tests/test_store_registry.py::test_all_stores_registered - AssertionError: missing store registration

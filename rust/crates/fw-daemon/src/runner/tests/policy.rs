@@ -23,12 +23,13 @@ fn refill_denial_precedes_claim_and_parent_creation() {
         ("{bad", crate::managed::UNAVAILABLE),
     ] {
         fs::write(&svc.managed_policy_path, policy).unwrap();
-        let outcome = ledger.refill(
+        let outcome = ledger.refill(&mut Default::default(),
             &id,
             |_| panic!("unexpected claim"),
             &svc,
             "claude",
-            "sonnet",
+            ("sonnet", None),
+            "unclaimed",
         );
         assert_eq!(outcome.unwrap(), expected);
         assert_eq!(svc.list_threads().unwrap(), before);
@@ -85,6 +86,7 @@ fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     request.permission_mode = Some(PermissionMode::AutoAcceptEdits);
     let (_, accepted) = svc.create_delegate(request, now).unwrap();
     assert_eq!(accepted.env["FW_PERMISSION_MODE"], "auto_accept_edits");
+    assert_eq!(accepted.env["FW_MCP_TOOL_PROFILE"], "implementation");
 
     set_parent(PermissionMode::ReadOnly);
     let mut request = delegate_request("child-plan", parent);
@@ -92,6 +94,7 @@ fn live_delegate_dispatch_checks_managed_and_parent_modes_before_starting() {
     request.parent_permission_ceiling = Some(PermissionMode::FullAccess);
     let (_, planned) = svc.create_delegate(request, now).unwrap();
     assert_eq!(planned.env["FW_PERMISSION_MODE"], "read_only");
+    assert_eq!(planned.env["FW_MCP_TOOL_PROFILE"], "research");
 
     fs::write(
         &svc.managed_policy_path,

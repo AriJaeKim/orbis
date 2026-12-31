@@ -2,12 +2,14 @@
 
 use super::*;
 
-pub(super) fn representation(
+pub(super) fn representation_for(
     res: Resource<'_>,
+    query: Option<&str>,
     snap: &Snapshot,
     environment: RuntimeEnvironment,
     now: DateTime<Utc>,
 ) -> (Value, &'static str) {
+    let demo = crate::demo::is_demo_query(query) || crate::demo::is_demo_snapshot(snap.status);
     match res {
         Resource::Capabilities => (
             json!({
@@ -17,24 +19,79 @@ pub(super) fn representation(
             }),
             "no-store",
         ),
-        Resource::Health => (health_value(environment), "no-store"),
-        Resource::Status => (
-            json!({
-                "schema_version": SCHEMA_VERSION,
-                "environment": environment.as_str(),
-                "status": sanitized_status(snap),
-            }),
-            "no-cache",
-        ),
-        Resource::Pacing => (
-            json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
-            "no-cache",
-        ),
-        Resource::Providers => (
-            json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
-            "no-cache",
-        ),
-        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::Bookmarks | Resource::Skills | Resource::RagTelemetry
+        Resource::Health => (health_value_for(snap, environment), "no-store"),
+        Resource::Status => {
+            if demo {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "environment": environment.as_str(),
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "status": crate::demo::synthetic_status(now),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "environment": environment.as_str(),
+                        "status": sanitized_status(snap),
+                    }),
+                    "no-cache",
+                )
+            }
+        }
+        Resource::Pacing => {
+            if demo {
+                let status = crate::demo::synthetic_status(now);
+                let providers = crate::demo::synthetic_providers();
+                let demo_snap = Snapshot {
+                    status: &status,
+                    providers: &providers,
+                };
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "pacing": derived_pacing(&demo_snap, now),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({"schema_version":SCHEMA_VERSION,"pacing":derived_pacing(snap, now)}),
+                    "no-cache",
+                )
+            }
+        }
+        Resource::Providers => {
+            if demo {
+                (
+                    json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "demo_mode": true,
+                        "synthetic": true,
+                        "demo_banner": crate::demo::DEMO_BANNER,
+                        "providers": crate::demo::synthetic_providers(),
+                    }),
+                    "no-store",
+                )
+            } else {
+                (
+                    json!({"schema_version":SCHEMA_VERSION,"providers":providers_view(snap)}),
+                    "no-cache",
+                )
+            }
+        }
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        | Resource::ApprovalRespond(_) | Resource::ApprovalCheck(_)
+        | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry
+        | Resource::Traces | Resource::Trace(_) | Resource::TracePolicy
         | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud
         | Resource::DashboardSnapshot
         | Resource::Ready
@@ -49,10 +106,15 @@ pub(super) fn representation(
         | Resource::ColabClearLock
         | Resource::ColabSettings
         | Resource::TokenEconomics
+        | Resource::AnalyticsScorecard | Resource::AnalyticsExport | Resource::AnalyticsWeeklyDigest
         | Resource::TelemetryResources
+        | Resource::Peers
+        | Resource::PeerIdentity | Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
+        | Resource::Doctor
         | Resource::StandaloneCutover
         | Resource::CoachLessons
         | Resource::CoachLessonsPropose
@@ -70,6 +132,7 @@ pub(super) fn representation(
         | Resource::Experiments(_)
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
         | Resource::ReviewProcess(_)
         | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
 
@@ -82,6 +145,11 @@ pub(super) fn representation(
         | Resource::Threads
         | Resource::Thread(_)
         | Resource::ThreadTail(_)
+        | Resource::ThreadHealth(_)
+        | Resource::ThreadProfile(_)
+        | Resource::ThreadBookmark(_)
+        | Resource::ThreadLifecycle(_)
+        | Resource::ThreadRestore(_) | Resource::ThreadContext(_)
         | Resource::ThreadMessages(_)
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
@@ -94,37 +162,55 @@ pub(super) fn representation(
         | Resource::DelegateCancel(_)
         | Resource::DelegateLogs(_)
         | Resource::Verify
+        | Resource::HygieneStatus | Resource::HygieneRun | Resource::HygieneConfig
         | Resource::WorktreePrune
         | Resource::Worktrees
         | Resource::Worktree(_)
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
+        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate
+        | Resource::DispatchT3
         | Resource::DispatchLedger
         | Resource::SafeConsoleCheck
-        | Resource::FleetPeers
+        | Resource::FleetPeers | Resource::FleetThreads
+        | Resource::Estop | Resource::PeerEstop
         | Resource::WakeStatus
         | Resource::WakePoll
         | Resource::WakeDelivery
         | Resource::WakeInbox
+        | Resource::Messages
+        | Resource::MessageAck(_)
+        | Resource::Deliveries(_)
         | Resource::PrWatches
+        | Resource::PrWatchSettings
         | Resource::PrWatchCreate
         | Resource::PrUnwatch(_)
+        | Resource::PrLinkCreate
+        | Resource::PrUnlink(_)
         | Resource::PrCiLogs(_)
         | Resource::PrCiRerun(_)
+        | Resource::MergeTrainPlan | Resource::MergeTrainBuild
         | Resource::SchedulePreview
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleNotepad(_)
+        | Resource::ScheduleIncidents
+        | Resource::ScheduleIncident(_)
         | Resource::ScheduleArtifact(..)
+        | Resource::ScheduleBlueprints
+        | Resource::ScheduleBlueprint(_)
+        | Resource::ScheduleBlueprintInstantiate(_)
+        | Resource::PromptBudget
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback
         | Resource::WebUiAsset(_)
+        | Resource::WebUiVendorThree(_)
         | Resource::ApkDownload
         | Resource::ApkDownloadNamed(_)
         | Resource::ApkManifest
@@ -138,19 +224,30 @@ pub(super) fn representation(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::HooksWriteScan
+        | Resource::EfficiencyStatus
+        | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback
+        | Resource::HooksHealth
+        | Resource::HooksRepair
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::TurnEvents
+        | Resource::TurnSettlement
         | Resource::PromptSteer
         | Resource::ThreadOutput
         | Resource::Projects
         | Resource::Project(_) | Resource::ProjectRules(_)
+        | Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _)
         | Resource::ProjectDesignDoc(_)
         | Resource::MemoryFiles
         | Resource::MemoryFile(_)
         | Resource::WorkspaceTree
+        | Resource::LocalMedia | Resource::MediaProbe
+        | Resource::T3Attachment(_)
         | Resource::WorkspaceFile
         | Resource::WorkspaceGit
         | Resource::Live
@@ -172,6 +269,8 @@ pub(super) fn representation(
         | Resource::Cores
         | Resource::CoreVerify
         | Resource::Grants
+        | Resource::AgentRules
+        | Resource::XWatch
         | Resource::LoopsCatalog
         | Resource::LoopsToggle
         | Resource::AutoPolicy
@@ -186,7 +285,7 @@ pub(super) fn representation(
         | Resource::ProviderEval
         | Resource::ProviderOutcome
         | Resource::ModelDrift(_)
-        | Resource::LegacyThreadDetail
+        | Resource::Onboarding(_)
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
         | Resource::ImportService
@@ -195,6 +294,7 @@ pub(super) fn representation(
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::HookTimers
         | Resource::HookTimer(_)
         | Resource::HookTimerRun(_)
@@ -210,7 +310,9 @@ pub(super) fn representation(
         | Resource::PreviewStatus
         | Resource::PreviewOpen
         | Resource::PreviewScreenshot
-        | Resource::PreviewHtmlValidate => {
+        | Resource::PreviewSnapshot
+        | Resource::PreviewFetch
+        | Resource::PreviewHtmlValidate | Resource::PreviewHtmlPrepare => {
             unreachable!("route handled by dedicated responder")
         }
     }

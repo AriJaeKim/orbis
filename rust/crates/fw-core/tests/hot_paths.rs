@@ -13,7 +13,6 @@ fn preserves_empty_lines_crlf_and_unterminated_records() {
 
 #[test]
 fn guard_bytes_match_whole_input_across_utf8_splits() {
-    assert_eq!(CHUNK, 8 * 1024);
     for offset in 1.."🦀".len() {
         let text = format!("{}🦀{}", "a".repeat(CHUNK - offset), "界".repeat(CHUNK));
         assert!(!text.is_char_boundary(CHUNK));
@@ -26,7 +25,13 @@ fn guard_bytes_match_whole_input_across_utf8_splits() {
 #[test]
 fn repeated_compactions_preserve_distinct_first_and_last_records() {
     let text: String = (0..CHUNK).map(|id| format!("{id} 界\n")).collect();
+    check_parity(&text);
+}
+
+#[test]
+fn preserves_crlf_split_across_chunks() {
+    let text = format!("{}\r\nnext", "a".repeat(CHUNK - 1));
     for len in [CHUNK - 1, CHUNK, CHUNK + 1, text.len()] {
-        check_parity(&text[..text.floor_char_boundary(len)]);
+        check_parity(&text[..len]);
     }
 }

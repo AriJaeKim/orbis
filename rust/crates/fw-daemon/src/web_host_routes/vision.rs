@@ -24,7 +24,7 @@ pub(crate) fn vision_error_response(err: &PromptError) -> Response {
 }
 
 pub(crate) fn is_vision_provider(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "gemini" | "antigravity")
+    matches!(provider, "claude" | "codex" | "gemini" | "antigravity" | "agy")
         || fw_core::providers::codex_api_id(provider).is_some()
 }
 
@@ -52,12 +52,13 @@ pub(crate) fn select_vision_candidate_from_map(
     status: &Value,
     providers: &Value,
     executor: Option<&dyn PromptExecutor>,
+    task_policy: &AutoRoutePolicy,
     risk: RiskLevel,
     toggles: Option<&ToggleState>,
     now: DateTime<Utc>,
-) -> Result<(String, Option<String>), PromptError> {
-    let mut policy = AutoRoutePolicy::fail_safe_cloud(VISION_UNAVAILABLE_CODE);
-    // Constrain eligibility independently of the task's tier preference.
+) -> Result<TaskRoute, PromptError> {
+    // Override tier preference for vision, retaining task, isolation and managed policy.
+    let mut policy = task_policy.clone();
     policy.is_high_risk = false;
     policy.allowed_providers = ["claude", "codex", "antigravity"]
         .into_iter()
@@ -69,7 +70,7 @@ pub(crate) fn select_vision_candidate_from_map(
         })
         .map(str::to_owned)
         .collect();
-    let (mut selected, model) = select_cloud_candidate(
+    let route = select_cloud_candidate(
         status,
         providers,
         risk,
@@ -82,6 +83,7 @@ pub(crate) fn select_vision_candidate_from_map(
         "forbidden_model" => PromptError::ForbiddenModel(code.into()),
         _ => vision_unavailable(),
     })?;
+    let mut selected = route.provider.as_str().to_owned();
     if selected == "antigravity"
         && executor.is_some_and(|exec| {
             !exec.vision_provider_available("antigravity")
@@ -90,5 +92,10 @@ pub(crate) fn select_vision_candidate_from_map(
     {
         selected = "gemini".to_owned();
     }
-    Ok((selected, model))
+    Ok(TaskRoute {
+        provider: selected,
+        model: route.model,
+        effort: route.effort,
+        alternatives: Vec::new(),
+    })
 }

@@ -111,11 +111,11 @@ fn token_guards_use_registered_modes_and_leave_range_reads_untouched() {
     let output = &hint["hookSpecificOutput"];
     assert!(output["additionalContext"].as_str().unwrap().contains("outline"));
     assert!(output.get("permissionDecision").is_none() && output.get("updatedInput").is_none());
-    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}),
-                      json!({"offset":10}), json!({"limit":1})] {
+    for mut input in [json!({"StartLine":1,"EndLine":10}), json!({"offset":0,"limit":50}), json!({"limit":1})] {
         input["file_path"] = json!(file);
         assert_eq!(invoke(read, "Read", input), json!({}));
     }
+    assert_eq!(invoke(read, "Read", json!({"file_path":file,"offset":10})), hint);
     assert_eq!(invoke(read, "Write", whole), json!({}));
     assert_eq!(invoke(read, "Read", json!({"file_path":"missing.rs"})), json!({}));
     let denied = invoke(cache, "Edit", json!({"file_path":"GEMINI.md"}));
@@ -158,6 +158,17 @@ fn advisory_errors_allow_and_strict_tool_failures_ask() {
             } else {
                 assert_eq!(output, ALLOW);
             }
+        }
+        if strict {
+            let agy = br#"{"hookEventName":"PreInvocation","sessionId":"agy","activeContextTokens":100001,"idleSecs":301}"#;
+            let hint: Value = serde_json::from_str(&guards::run_with_reader(&cli, &agy[..])).unwrap();
+            assert_eq!(hint["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+            assert!(hint["hookSpecificOutput"]["additionalContext"].is_string());
+            let partial = br#"{"hookEventName":"PreInvocation","prompt":""#;
+            assert_eq!(guards::run_with_reader(&cli, partial.as_slice().chain(InterruptedInput)), ALLOW);
+            let mixed = br#"{"hookEventName":"PreInvocation","hook_event_name":"PreToolUse"}"#;
+            let result: Value = serde_json::from_str(&guards::run_with_reader(&cli, &mixed[..])).unwrap();
+            assert_eq!(result["hookSpecificOutput"]["permissionDecision"], "ask");
         }
         let submit = br#"{"hook_event_name":"UserPromptSubmit","stop_hook_active":"bad"}"#;
         assert_eq!(guards::run_with_reader(&cli, submit.as_slice()), ALLOW);
@@ -667,6 +678,20 @@ fn usage_hook_event_framing_with_trailing_newline() {
         assert_eq!(doc["hookSpecificOutput"]["hookEventName"], event);
     }
 
+    let mut agy = Vec::new();
+    let first = br#"{"sessionId":"agy","hookEventName":"PreInvocation"}"#;
+    uh::run_io(skill, &first[..], &mut agy);
+    let doc: Value = serde_json::from_slice(&agy).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+    for input in [
+        r#"{"sessionId":"agy","hookEventName":"Stop"}"#,
+        r#"{"sessionId":"agy","session_id":"other","hookEventName":"PreInvocation"}"#,
+    ] {
+        let mut out = Vec::new();
+        uh::run_io(skill, input.as_bytes(), &mut out);
+        assert!(out.is_empty());
+    }
+
     // Non-context event emits nothing.
     let mut out = Vec::new();
     uh::run_io(
@@ -986,6 +1011,41 @@ fn saved_view_projection_and_hysteresis_end_to_end() {
     bad_status.insert("interval_s".to_owned(), json!(1e308));
     let bad_win = saved_view::project_saved_windows(Some(&claude), Some(&bad_status), NOW);
     assert!(bad_win.iter().all(|w| w.freshness == "unknown"));
+}
+
+#[test]
+fn team_gate_pre_reset_burn_requires_a_valid_poll_and_no_future_failed_check() {
+    let cfg = json!({"dispatch_gate": {"pools": {"workers": {
+        "agents": ["Worker"], "dispatchers": ["Coordinator"], "meters": ["openai/weekly"]
+    }}}});
+    let (mut settings, _) = tg::settings(cfg.as_object().unwrap());
+    let (pools, errors) = tg::load_pools(cfg.as_object().unwrap());
+    assert!(errors.is_empty());
+    settings.provider_pacing = json!({"codex": {"pre_reset_burn_window_mins": 30}});
+    let mut status = json!({
+        "updated_at": NOW - 20.0, "interval_s": 120,
+        "meters": {"codex": {
+            "ok": true, "stale": false, "as_of": NOW - 50.0, "checked_at": NOW - 40.0,
+            "primary": {"pct": 15, "window_min": 300, "resets_at_epoch": NOW + 900.0},
+            "secondary": {"pct": 80, "window_min": 10080, "resets_at_epoch": NOW + 4.0 * 86400.0}
+        }}
+    });
+    let check = |status: &Value, burn: bool| {
+        let rows = saved_view::project_saved_windows(None, status.as_object(), NOW);
+        let gate = tg::decide(&rows, &pools, &settings, NOW, None, &[]);
+        assert_eq!(gate.meters["openai/weekly"].burn_mode, burn);
+        assert_eq!(gate.pools["workers"].state, if burn { tg::OPEN } else { tg::HOLD });
+    };
+    check(&status, true);
+    status["error"] = json!(fw_core::pacing::NO_CLAUDE_USAGE);
+    check(&status, true);
+    status["error"] = json!("poll failed");
+    check(&status, false);
+    status["error"] = Value::Null;
+    status["meters"]["codex"]["last_error"] = json!({"error": "timeout", "checked_at": NOW + 1.0});
+    check(&status, false);
+    status["meters"]["codex"]["last_error"]["checked_at"] = json!(NOW - 25.0);
+    check(&status, true);
 }
 
 #[test]
@@ -1468,20 +1528,14 @@ fn auto_refill_shim_requires_opt_in_and_fresh_snapshot() {
         }]
     });
     fs::write(&state, observation.to_string()).unwrap();
-    let invoke = || {
-        let (code, out, err) = run_shim(
-            &[
-                "--module",
-                "auto_refill",
-                "--skill-dir",
-                skill.to_str().unwrap(),
-            ],
-            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#,
-        );
+    let invoke_with = |input: &[u8]| {
+        let args = ["--module", "auto_refill", "--skill-dir", skill.to_str().unwrap()];
+        let (code, out, err) = run_shim(&args, input);
         assert_eq!(code, 0);
         assert!(err.is_empty());
         out
     };
+    let invoke = || invoke_with(br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}"#);
     assert!(invoke().is_empty());
     fs::write(
         &config,
@@ -1503,6 +1557,11 @@ fn auto_refill_shim_requires_opt_in_and_fresh_snapshot() {
             }
         })
     );
+    let native = invoke_with(br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/tmp/demo"}}}"#);
+    let doc: Value = serde_json::from_slice(&native).unwrap();
+    assert_eq!(doc["decision"], "allow");
+    assert!(doc["reason"].as_str().unwrap().contains("build-42"));
+    assert!(doc.get("hookSpecificOutput").is_none());
     for observed_at in [now - 61, now + 3600] {
         observation["observed_at"] = json!(observed_at);
         fs::write(&state, observation.to_string()).unwrap();
@@ -2516,10 +2575,26 @@ fn protected_branches_unknown_wrappers_ask_while_benign_git_paths_allow() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    for wrapped in [
+    for known_wrapped in [
         "stdbuf -oL git push origin main",
-        "find . -exec git push origin main ;",
         "doas git push origin main",
+        "unbuffer git push origin main",
+    ] {
+        let stdout = run(known_wrapped);
+        let doc: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{known_wrapped}: {e} ({stdout})"));
+        assert_eq!(
+            doc["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "known wrapper must deny protected push: {known_wrapped}"
+        );
+    }
+
+    for wrapped in [
+        "find . -exec git push origin main ;",
+        "stdbuf --unknown git push origin main",
+        "proxychains git push origin main",
+        "custom-wrapper --opt git push origin main",
     ] {
         let stdout = run(wrapped);
         let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{wrapped}: {e} ({stdout})"));
@@ -2541,140 +2616,5 @@ fn protected_branches_unknown_wrappers_ask_while_benign_git_paths_allow() {
     }
 }
 
-#[test]
-fn lesson_prompt_inject_shim_matches_live_lessons_and_handles_broken_pipe() {
-    let dir = TempDir::new("lpi-shim");
-    let skill = dir.path();
-    let daemon = skill.join("daemon");
-    fs::create_dir_all(&daemon).unwrap();
-
-    fs::write(
-        daemon.join("coach-lessons.json"),
-        serde_json::to_vec(&json!({
-            "schema_version": 1,
-            "available": true,
-            "lessons": [
-                {
-                    "id": "L000001",
-                    "claim": "Always run targeted cargo clippy checks before opening a PR",
-                    "category": "engineering",
-                    "op": "add_check_step",
-                    "state": "active",
-                    "nodes": ["clippy-gate"]
-                },
-                {
-                    "id": "L000002",
-                    "claim": "Proposed draft clippy reminder should never be injected",
-                    "category": "engineering",
-                    "state": "proposed",
-                    "nodes": ["clippy-gate"]
-                }
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let hooks_cfg = skill.join("hooks-config.json");
-    fs::write(
-        &hooks_cfg,
-        serde_json::to_vec(&json!({
-            "enabled": true,
-            "modules": {
-                "lesson_prompt_inject": {
-                    "enabled": true,
-                    "skill_dir": skill.to_string_lossy()
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let prompt_event = serde_json::to_vec(&json!({
-        "hook_event_name": "UserPromptSubmit",
-        "prompt": "Run cargo clippy checks on this engineering PR"
-    }))
-    .unwrap();
-
-    // 1) --module lesson_prompt_inject --skill-dir DIR emits compact JSON + newline.
-    let (code, out, err) = run_shim(
-        &[
-            "--module",
-            "lesson_prompt_inject",
-            "--skill-dir",
-            skill.to_str().unwrap(),
-        ],
-        &prompt_event,
-    );
-    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-    assert!(out.ends_with(b"\n"));
-    let doc: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
-    let ctx = doc["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(ctx.contains("L000001"));
-    assert!(!ctx.contains("L000002"));
-
-    // 2) --module lesson_prompt_inject --config PATH also dispatches cleanly.
-    let (cfg_code, cfg_out, cfg_err) = run_shim(
-        &[
-            "--module",
-            "lesson_prompt_inject",
-            "--config",
-            hooks_cfg.to_str().unwrap(),
-        ],
-        &prompt_event,
-    );
-    assert_eq!(cfg_code, 0, "stderr: {}", String::from_utf8_lossy(&cfg_err));
-    let cfg_doc: Value = serde_json::from_slice(&cfg_out).unwrap();
-    assert!(cfg_doc["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap()
-        .contains("L000001"));
-
-    // 3) Invalid JSON stdin fails closed with exit 0 and zero bytes on stdout.
-    let (bad_code, bad_out, _) = run_shim(
-        &[
-            "--module",
-            "lesson_prompt_inject",
-            "--skill-dir",
-            skill.to_str().unwrap(),
-        ],
-        b"{invalid json",
-    );
-    assert_eq!(bad_code, 0);
-    assert!(bad_out.is_empty());
-
-    // 4) Missing --config and --skill-dir fails CLI validation with exit 2.
-    let (usage_code, _, _) = run_shim(&["--module", "lesson_prompt_inject"], &prompt_event);
-    assert_eq!(usage_code, 2);
-
-    // 5) Broken stdout pipe must exit 0 without panic.
-    let mut child = Command::new(shim_bin())
-        .args([
-            "--module",
-            "lesson_prompt_inject",
-            "--skill-dir",
-            skill.to_str().unwrap(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn fw-hook-shim");
-    drop(child.stdout.take());
-    {
-        use std::io::Write;
-        let mut s = child.stdin.take().unwrap();
-        let _ = s.write_all(&prompt_event);
-    }
-    let broken_out = child.wait_with_output().expect("wait fw-hook-shim");
-    assert_eq!(
-        broken_out.status.code(),
-        Some(0),
-        "broken stdout pipe must exit 0, stderr: {}",
-        String::from_utf8_lossy(&broken_out.stderr)
-    );
-}
+#[path = "lesson_prompt_inject.rs"]
+mod lesson_prompt_inject;

@@ -110,7 +110,13 @@ fn check_withdrawal(withdraw: impl FnOnce(&AutoFixture)) {
         let probe = backend.probe(&terms);
         assert!(probe.available);
         assert_eq!(!probe.hits.is_empty(), visible);
-        match provider.search(TERM, Some("demo"), false, 5) {
+        match provider.search_until(
+            TERM,
+            Some("demo"),
+            false,
+            5,
+            Instant::now() + Duration::from_secs(5),
+        ) {
             VectorSearch::Verified { hits, stale: 0 } | VectorSearch::Hits(hits) => {
                 assert_eq!(hits.len(), usize::from(visible))
             }
@@ -304,13 +310,14 @@ fn source_tombstones_survive_restart_and_cancel_on_readd() {
 fn symbol_embeddings_are_removed_when_file_is_excluded() {
     let fx = indexed();
     let db = Connection::open(&fx.path).unwrap();
-    db.execute_batch(
-        "ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';
-        UPDATE symbols SET embed_digest='sym';",
-    )
-    .unwrap();
+    let digest = db
+        .query_row("SELECT embed_digest FROM symbols", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    assert!(!digest.is_empty());
     let root = fx.fw_dir.join("index/vectors");
-    put_for_test(&root, None, "symbols", "model", "sym", &VECTOR);
+    put_for_test(&root, None, "symbols", "model", &digest, &VECTOR);
     fx.store
         .replace_sources(
             vec![fx.root.display().to_string()],
@@ -483,14 +490,20 @@ fn nocase_inventory_and_projection_deletes_use_exact_source_and_filename() {
 }
 
 #[test]
+fn missing_registered_root_preserves_symbols_documents_and_vectors() {
+    let fx = indexed();
+    let db = fx.symbols_db();
+    db.execute("UPDATE repos SET root=?", [fx.root.join("offline").to_str().unwrap()])
+        .unwrap();
+    fx.sync().unwrap();
+    assert_rows(&fx, 1);
+}
+
+#[test]
 fn inaccessible_repo_parent_aborts_symbol_and_vector_pruning() {
     let fx = indexed();
     let db = Connection::open(&fx.path).unwrap();
-    db.execute_batch(
-        "ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';
-         UPDATE symbols SET embed_digest='live';",
-    )
-    .unwrap();
+    db.execute_batch("UPDATE symbols SET embed_digest='live';").unwrap();
     let vectors = fx.fw_dir.join("index/vectors");
     put_for_test(&vectors, None, "symbols", "model", "live", &VECTOR);
     let shard = Connection::open(vectors.join("symbols.vectors.sqlite3")).unwrap();
@@ -560,11 +573,7 @@ fn unreadable_parent_defers_document_purge_but_not_a_missing_file() {
 fn docs_database_failure_does_not_rollback_symbols_or_lose_live_vectors() {
     let fx = indexed();
     let db = Connection::open(&fx.path).unwrap();
-    db.execute_batch(
-        "ALTER TABLE symbols ADD COLUMN embed_digest TEXT DEFAULT '';
-        UPDATE symbols SET embed_digest='live';",
-    )
-    .unwrap();
+    db.execute_batch("UPDATE symbols SET embed_digest='live';").unwrap();
     let vectors = fx.fw_dir.join("index/vectors");
     put_for_test(&vectors, None, "symbols", "model", "live", &VECTOR);
     let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();

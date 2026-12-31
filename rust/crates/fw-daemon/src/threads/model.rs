@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::context_policy::ContextPolicy;
+use fw_contract::delegation_contract::{
+    CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH, ResultReceipt, TaskPacket,
+};
+use fw_contract::work::DelegateCheckpoint;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
 
@@ -16,6 +20,14 @@ pub const MAX_DELEGATE_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_CLEAR_EVENTS: usize = 64;
 /// Upper bound on a single persisted clear-events sidecar file (64 KiB).
 pub const MAX_CLEAR_EVENTS_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on a single persisted thread bookmark file (`.json`, `.md`, or custom `.md`) (64 KiB).
+pub const MAX_BOOKMARK_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on an optional bookmark next-step note (4 KiB).
+pub const MAX_BOOKMARK_NEXT_STEP_BYTES: usize = 4 * 1024;
+/// Maximum items in any bookmark list field (`active_goals`, `pending_tasks`, `open_files`, `key_decisions`).
+pub const MAX_BOOKMARK_LIST_ITEMS: usize = 32;
+/// Maximum byte length of a single bookmark list item (1 KiB).
+pub const MAX_BOOKMARK_ITEM_BYTES: usize = 1024;
 /// Maximum length of a path-safe record identifier.
 pub const MAX_ID_LEN: usize = 64;
 /// Maximum length of a project identifier.
@@ -37,11 +49,10 @@ pub const MAIN_CONSOLE_THREAD_ID: &str = "main-console";
 pub const MAIN_CONSOLE_THREAD_TITLE: &str = "Main Console";
 /// Thread `role` marking the Main Console (pinned first, never deletable or archivable).
 pub const MAIN_CONSOLE_ROLE: &str = "main";
-/// Harness target recorded on the auto-created Main Console thread: the daemon's real
-/// default target, so default-config sends never hit `unknown_target`.
-pub const MAIN_CONSOLE_PROVIDER: &str = crate::harness_api::DEFAULT_HARNESS_TARGET;
-/// Harness model recorded on the auto-created Main Console thread (the default target's model).
-pub const MAIN_CONSOLE_MODEL: &str = crate::native_harness::DEFAULT_BONSAI_MODEL;
+/// Leave routing open until dispatch chooses a concrete target.
+pub const MAIN_CONSOLE_PROVIDER: &str = "auto";
+/// Auto is a valid nonempty model identifier.
+pub const MAIN_CONSOLE_MODEL: &str = "auto";
 
 /// True when `id` names the permanent Main Console thread.
 pub fn is_main_console_id(id: &str) -> bool {
@@ -59,7 +70,7 @@ pub const MAX_MODEL_LEN: usize = 128;
 /// Maximum length of a single message body (128 KiB).
 pub const MAX_MESSAGE_CONTENT_BYTES: usize = 128 * 1024;
 /// Maximum length of a delegate summary (32 KiB).
-pub const MAX_SUMMARY_BYTES: usize = 32 * 1024;
+pub use crate::ports::summary::MAX_SUMMARY_BYTES;
 /// Chunk size (16 KiB) for reverse-EOF seeking in bounded thread tail reads (`#48522`, `#48472`, `#48483`).
 pub const TAIL_SEEK_CHUNK_BYTES: usize = 16 * 1024;
 /// Default maximum character count for compacted settled delegate previews (`#48506`).
@@ -69,6 +80,7 @@ pub(super) const SESSIONS_DIR: &str = "sessions";
 pub(super) const THREADS_DIR: &str = "threads";
 pub(super) const DELEGATES_DIR: &str = "delegates";
 pub(super) const CLEAR_EVENTS_DIR: &str = "clear-events";
+pub(super) const BOOKMARKS_DIR: &str = "bookmarks";
 
 /// Allowed message roles within a thread.
 pub const VALID_MESSAGE_ROLES: [&str; 4] = ["user", "assistant", "system", "delegate"];
@@ -86,8 +98,12 @@ pub enum DelegateState {
     Starting,
     Working,
     Completed,
+    Blocked,
+    NoChange,
     Failed,
     Cancelled,
+    /// Ended at a context checkpoint. A fresh run carries the task on.
+    Continued,
 }
 
 impl DelegateState {
@@ -96,23 +112,36 @@ impl DelegateState {
             Self::Starting => "starting",
             Self::Working => "working",
             Self::Completed => "completed",
+            Self::Blocked => "blocked",
+            Self::NoChange => "no_change",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Continued => "continued",
         }
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        !matches!(self, Self::Starting | Self::Working)
+    }
+
+    pub(crate) fn succeeded(self) -> bool {
+        matches!(self, Self::Completed | Self::NoChange)
+    }
+
+    /// A blocked worker delivered a report even though the task did not succeed.
+    pub(crate) fn has_reply(self) -> bool {
+        self.succeeded() || matches!(self, Self::Blocked | Self::Continued)
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Starting => matches!(
-                next,
-                Self::Working | Self::Completed | Self::Failed | Self::Cancelled
-            ),
-            Self::Working => matches!(next, Self::Completed | Self::Failed | Self::Cancelled),
-            Self::Completed | Self::Failed | Self::Cancelled => false,
+            Self::Starting => next == Self::Working || next.is_terminal(),
+            Self::Working => next.is_terminal(),
+            // Only while its fresh run has not started yet.
+            Self::Continued => matches!(next, Self::Blocked | Self::Cancelled),
+            Self::Completed | Self::Blocked | Self::NoChange | Self::Failed | Self::Cancelled => {
+                false
+            }
         }
     }
 }
@@ -145,10 +174,43 @@ pub struct ThreadMessage {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// The saved permission ceiling as callers see it. `supervised` limits a headless
+/// CLI only when `permission_ceiling_user_selected` is true. A missing or invalid
+/// saved ceiling reads as `read_only` and not selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCeiling {
+    pub permission_ceiling: String,
+    #[serde(default)]
+    pub permission_ceiling_user_selected: bool,
+}
+
+impl ThreadCeiling {
+    pub(crate) fn new(mode: crate::runner::PermissionMode, user_selected: bool) -> Self {
+        Self {
+            permission_ceiling: mode.as_str().to_owned(),
+            permission_ceiling_user_selected: user_selected,
+        }
+    }
+
+    /// The ceiling every new thread starts with.
+    pub(crate) fn unset() -> Self {
+        Self::new(crate::runner::PermissionMode::Supervised, false)
+    }
+}
+
+impl std::ops::Deref for ThreadCeiling {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.permission_ceiling
+    }
+}
+
 /// Persistent standalone conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ThreadRecord {
+    #[serde(skip)]
+    pub(crate) pending_title: bool,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -162,8 +224,15 @@ pub struct ThreadRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(flatten)]
+    pub permission_ceiling: Option<ThreadCeiling>,
+    /// The saved reasoning effort. None uses the provider or model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -172,6 +241,18 @@ pub struct ThreadRecord {
 
 impl ThreadRecord {
     pub(crate) fn post_clear_messages(&self) -> (&[ThreadMessage], bool) {
+        let (history, active) = self.history_from_boundary();
+        Self::without_reset(history, active)
+    }
+
+    pub(super) fn without_reset(history: &[ThreadMessage], active: bool) -> (&[ThreadMessage], bool) {
+        if active && history[0].is_context_reset() {
+            return (&history[1..], false);
+        }
+        (history, active)
+    }
+
+    pub(super) fn history_from_boundary(&self) -> (&[ThreadMessage], bool) {
         match self.clear_events.last() {
             Some(clear) => match self
                 .messages
@@ -188,19 +269,46 @@ impl ThreadRecord {
     }
 }
 
-/// Changes to a thread's display and organization metadata.
+/// Changes to a thread's routing, display and organization metadata.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPatch {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub permission_ceiling: Option<String>,
+    /// Omitted keeps the saved level. Null or "" clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::toggles::deserialize_double_option"
+    )]
+    pub effort: Option<Option<String>>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
+    pub settled: Option<bool>,
     pub starred: Option<bool>,
     pub archived: Option<bool>,
+}
+
+impl ThreadPatch {
+    /// Whether this changes how prompts run, which an external thread's owner controls.
+    pub(crate) fn changes_route(&self) -> bool {
+        self.provider.is_some()
+            || self.model.is_some()
+            || self.permission_ceiling.is_some()
+            || self.effort.is_some()
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThreadPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort: Option<String>,
     pub(super) title: Option<String>,
     pub(super) pinned: bool,
     pub(super) starred: bool,
@@ -233,9 +341,57 @@ pub struct DelegateRun {
     pub state: DelegateState,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
+    /// Server-assigned role. A delegated run is always a worker; the field is
+    /// stored so that a restart or rename can never turn it into an orchestrator.
+    #[serde(default)]
+    pub execution_role: ExecutionRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Records written before lineage existed are direct orchestrator children.
+    #[serde(default = "legacy_delegation_depth")]
+    pub delegation_depth: u8,
+    #[serde(default)]
+    pub capability_grant: CapabilityGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_packet: Option<TaskPacket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_receipt: Option<ResultReceipt>,
+    /// Digest of the original keyed prompt, retained beyond journal expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<DelegateCheckpoint>,
+}
+
+/// Depth given to delegate records stored before lineage was tracked. Every
+/// such record was started by the orchestrator, so it sits at the depth limit
+/// and may not delegate further.
+pub(crate) const fn legacy_delegation_depth() -> u8 {
+    MAX_DELEGATION_DEPTH
+}
+
+/// Verified lineage attached to a delegate when it is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateLineage {
+    pub prompt_fingerprint: Option<String>,
+    pub seat_id: Option<String>,
+    /// `None` uses the new run's id as the root task.
+    pub root_task_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub delegation_depth: u8,
+    pub capability_grant: CapabilityGrant,
+    pub task_packet: Option<TaskPacket>,
+    /// Set when the run starts from another run's checkpoint.
+    pub checkpoint: Option<DelegateCheckpoint>,
 }
 
 /// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).
@@ -333,75 +489,4 @@ impl From<io::Error> for StoreError {
     }
 }
 
-/// On-disk thread body without `clear_events`, keeping thread files readable by
-/// older `#[serde(deny_unknown_fields)]` parsers on rollback.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StoredThreadBody {
-    pub(super) id: String,
-    pub(super) title: String,
-    pub(super) provider: String,
-    pub(super) model: String,
-    pub(super) created_at: String,
-    pub(super) updated_at: String,
-    pub(super) messages: Vec<ThreadMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) role: Option<String>,
-}
-
-impl From<&ThreadRecord> for StoredThreadBody {
-    fn from(thread: &ThreadRecord) -> Self {
-        Self {
-            id: thread.id.clone(),
-            title: thread.title.clone(),
-            provider: thread.provider.clone(),
-            model: thread.model.clone(),
-            created_at: thread.created_at.clone(),
-            updated_at: thread.updated_at.clone(),
-            messages: thread.messages.clone(),
-            project_id: thread.project_id.clone(),
-            role: thread.role.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StoredThread {
-    pub(super) schema_version: u8,
-    pub(super) thread: StoredThreadBody,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) message_count: Option<usize>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StoredPermissionCeiling {
-    pub(super) schema_version: u8,
-    pub(super) permission_ceiling: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StoredClearEvents {
-    pub(super) schema_version: u8,
-    pub(super) thread_id: String,
-    pub(super) clear_events: Vec<ThreadClearEvent>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct StoredDelegate {
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(super) pending_delivery: bool,
-    pub(super) schema_version: u8,
-    pub(super) delegate: DelegateRun,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct StoredContextPolicy {
-    pub(super) schema_version: u8,
-    pub(super) context_policy: ContextPolicy,
-}
+include!("model/persisted.rs");

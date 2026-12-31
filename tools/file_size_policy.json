@@ -179,6 +179,9 @@
     "android/**/res/raw/**",
     "android/**/res/raw-*/**"
   ],
+  "site_roots": [
+    "web"
+  ],
   "symlink_allowlist": [],
   "test_cap": 1000,
   "test_patterns": [
@@ -187,5 +190,12 @@
     "**/__tests__/**",
     "*.test.*",
     "*.spec.*"
-  ]
+  ],
+  "vendored_roots": {
+    "web/vendor/three": {
+      "manifest_sha256": [
+        "633ecfabdec1f340c7ba3f0ceefe7f5562f24c98132bb73acd8661d285ee5b64"
+      ]
+    }
+  }
 }

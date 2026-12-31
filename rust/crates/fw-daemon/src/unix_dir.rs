@@ -1,4 +1,4 @@
-//! Descriptor-relative operations for Unix quarantine cleanup.
+//! Descriptor-relative operations for Unix file staging and quarantine cleanup.
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
     fs::File,
@@ -67,6 +67,48 @@ fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<Fil
     }
     // SAFETY: openat returned a fresh owned descriptor, transferred exactly once.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Stage and publish relative to one descriptor, even if an ancestor is renamed.
+pub(crate) fn atomic_private_checked(
+    parent: &Path,
+    name: &OsStr,
+    bytes: &[u8],
+    mut validate: impl FnMut() -> io::Result<()>,
+    published: &mut bool,
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let dir = open_root(parent)?;
+    use rustix::fs::{Mode, OFlags, openat, renameat};
+    let target = component(name)?;
+    let temp = format!(".fw-{}.tmp", crate::storage::nonce()?);
+    let source = component(OsStr::new(&temp))?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = File::from(openat(
+        &dir,
+        source.as_c_str(),
+        flags,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let pinned = dir.metadata()?;
+        let current = open_root(parent)?.metadata()?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(io::Error::other("media directory replaced"));
+        }
+        validate()?;
+        renameat(&dir, source.as_c_str(), &dir, target.as_c_str())?;
+        *published = true;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink(&dir, OsStr::new(&temp), &file);
+    }
+    result?;
+    dir.sync_all()
 }
 
 // Linux bind mounts can share st_dev with their parent. Compare mount IDs
@@ -155,6 +197,24 @@ pub(crate) fn unlink(parent: &File, name: &OsStr, pinned: &File) -> io::Result<(
     Ok(())
 }
 
+pub(crate) enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+pub(crate) fn unlink_symlink(parent: &File, name: &OsStr) -> io::Result<()> {
+    let name = component(name)?;
+    if stat_child(parent, &name)?.st_mode & libc::S_IFMT != libc::S_IFLNK {
+        return Err(io::Error::other("symlink entry changed"));
+    }
+    // SAFETY: parent and the NUL-terminated child name remain live; flags=0 never removes dirs or follows symlinks.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn stat_child(parent: &File, name: &CStr) -> io::Result<libc::stat> {
     let mut stat = std::mem::MaybeUninit::uninit();
     // SAFETY: both arguments live through fstatat, which initializes stat on success.
@@ -220,6 +280,41 @@ pub(crate) fn entries<E: From<io::Error>>(
     }
 }
 
+pub(crate) fn graveyard_entries<E: From<io::Error>>(
+    dir: &File,
+    mut charge: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<(OsString, EntryKind)>, E> {
+    let mut children = Vec::new();
+    let copy = dir.try_clone()?;
+    // SAFETY: transfer ownership of the duplicate only on success.
+    let raw = unsafe { libc::fdopendir(copy.as_raw_fd()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    std::mem::forget(copy);
+    let stream = Stream(raw);
+    loop {
+        // SAFETY: exclusive stream; use d_name only until the next readdir.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            return Ok(children);
+        }
+        // SAFETY: the non-null entry owns a terminated name valid until readdir/closedir.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        charge()?;
+        let kind = match stat_child(dir, name)?.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => EntryKind::Dir,
+            libc::S_IFREG => EntryKind::File,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => return Err(io::Error::other("unsafe quarantine entry").into()),
+        };
+        children.push((OsStr::from_bytes(name.to_bytes()).to_owned(), kind));
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn worktree_walk_refuses_proc_mount() {
@@ -245,5 +340,36 @@ fn worktree_unlink_rejects_name_swapped_after_open() {
     assert_eq!(std::fs::read(&child).unwrap(), b"replacement");
     unlink(&parent, OsStr::new("old"), &pinned).unwrap();
     std::fs::remove_file(child).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn unix_dir_staging_is_private_and_replaces_only_the_named_entry() {
+    fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        atomic_private_checked(parent, name, bytes, || Ok(()), &mut false)
+    }
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("orbis-stage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let target = root.join("media");
+    let other = root.join("other");
+    atomic_private(&root, OsStr::new("other"), b"unchanged").unwrap();
+    symlink(&other, &target).unwrap();
+    atomic_private(&root, OsStr::new("media"), b"payload").unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+    assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(atomic_private(&root, OsStr::new("../escape"), b"x").is_err());
+    assert!(atomic_private(&root, OsStr::new("."), b"x").is_err());
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+    std::fs::remove_file(target).unwrap();
+    std::fs::remove_file(other).unwrap();
     std::fs::remove_dir(root).unwrap();
 }

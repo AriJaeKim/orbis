@@ -20,7 +20,7 @@ const MS_PER_SEC: i64 = 1000;
 pub const CANARY_TOOL_NAME: &str = "fw_canary";
 /// Upper bound on canary response bytes the grader will parse.
 pub const MAX_CANARY_RESPONSE_BYTES: usize = 1024;
-const NONCE_HEX_LEN: usize = 12;
+pub(super) const NONCE_HEX_LEN: usize = 12;
 const OPERAND_MODULUS: u32 = 1000;
 
 /// One micro-canary request handed to a [`CanaryRunner`].
@@ -169,6 +169,12 @@ pub struct CanaryLedger {
     pub tokens_spent: u64,
     pub passes: u32,
     pub failures: u32,
+    /// Deterministic probe nonce, scoped to this model and task kind.
+    #[serde(default)]
+    pub canary_id: Option<String>,
+    /// UTC epoch milliseconds of the recorded probe, never inferred from another task's budget.
+    #[serde(default)]
+    pub last_checked_at: Option<i64>,
     pub last_result: Option<CanaryResult>,
     pub last_fail_code: Option<String>,
 }

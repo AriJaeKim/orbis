@@ -1,0 +1,63 @@
+/* Wave 9E: cost guidance list, desktop drawer inside the page overlay,
+   collapsed-card reflow and compact Services/Skills rows. */
+
+.tok-split-guide {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  opacity: .88;
+}
+.tok-split-guide li + li { margin-top: 2px; }
+
+/* Services (plugins) and Skills rows: no grid-card stretch, tight list. */
+#fleet-plugins.is-active,
+#fleet-skills.is-active { gap: 4px; }
+#fleet-plugins > .list-row,
+#fleet-skills > .list-row {
+  min-height: 0;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  contain-intrinsic-size: auto 52px;
+}
+
+@media (min-width: 1024px) {
+  /* Sidebar mounted inside the open page overlay acts as a drawer. */
+  #orchPageOverlay > #fwChatsSidebar {
+    position: fixed !important;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(320px, 86vw);
+    max-width: 86vw;
+    max-height: 100dvh;
+    display: flex !important;
+    opacity: 1;
+    pointer-events: auto;
+    z-index: 900;
+    transform: translateX(-105%);
+    transition: transform 110ms ease-out;
+    box-shadow: 0 0 24px rgba(0, 0, 0, .35);
+    overflow-y: auto;
+  }
+  #orchPageOverlay .fw-chats-sb-close { display: inline-flex; }
+  #orchPageOverlay > #fwChatsSidebar.is-open { transform: translateX(0); }
+  #orchPageOverlay > #fwChatsBackdrop:not([hidden]) {
+    position: fixed;
+    inset: 0;
+    display: block;
+    z-index: 890;
+    background: rgba(0, 0, 0, .4);
+  }
+  #orchPageOverlay > #fwLeftDrawerEdgeHandle:not([hidden]) { display: inline-flex !important; }
+
+  /* A collapsed card drops its custom height so the grid can close the gap. */
+  html[data-mode] body .fw-size-grid > [data-size-card][data-fw-custom-h="1"][data-fw-collapsed] {
+    align-self: start !important;
+    min-height: 0 !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #orchPageOverlay > #fwChatsSidebar { transition: none; }
+}

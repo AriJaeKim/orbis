@@ -1,4 +1,4 @@
-# Orbis v0.3.2 architecture
+# Orbis v0.8.2 architecture
 
 Orbis turns provider usage readings into pace estimates and alerts. It keeps readings and configuration on the operator's machine and supports headless and desktop workflows. Burn mode is an explicit per-provider setting.
 
@@ -12,7 +12,7 @@ flowchart LR
     C["fleet-watch CLI"] -->|Reads snapshots| S
     A["Desktop Tauri app"] -->|Optional live view over loopback| D
     A -->|Offline snapshot| C
-    S --> X["fw-mcp read-only tools"]
+    S --> X["fw-mcp tools by profile and permission"]
     X --> E["Local MCP clients"]
     D --> B["Optional Phone PWA bridge"]
     B -->|Operator-enabled Tailscale access| F["Phone browser"]
@@ -25,7 +25,8 @@ flowchart LR
 ```
 
 - [`fw-core`](../rust/crates/fw-core/) provides shared data contracts, pacing logic, local storage and signing primitives. [`fw-daemon`](../rust/crates/fw-daemon/) runs the background watcher and publishes local snapshots. [`fw-meters`](../rust/crates/fw-meters/) provides provider meter adapters.
-- [`fw-cli`](../rust/crates/fw-cli/) provides headless status, pace, watch and diagnostic commands. [`fw-hooks`](../rust/crates/fw-hooks/) implements native hooks and status lines. [`fw-mcp`](../rust/crates/fw-mcp/) serves read-only usage, pacing and related tools over local stdio.
+- [`fw-cli`](../rust/crates/fw-cli/) provides headless status, pace, watch and diagnostic commands. [`fw-hooks`](../rust/crates/fw-hooks/) implements native hooks and status lines.
+- [`fw-mcp`](../rust/crates/fw-mcp/) serves tools over local stdio. The default `implementation` profile includes the full catalog, subject to caller permissions. Use `--tool-profile research` for [read-only setup](SETUP.md#read-only-mcp-without-a-watcher).
 - [Desktop](../desktop/) pairs a React and TypeScript UI with a Tauri Rust host. Its dashboard reads the local daemon or uses the bundled native CLI to inspect saved state. The separate live view uses the daemon's authenticated loopback API when available and falls back to a saved snapshot.
 
 ## Security and privacy

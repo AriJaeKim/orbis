@@ -149,8 +149,7 @@
     "/v1/file-policy/check": 1
   },
   "desktop/src/instantSend.test.ts": {
-    "/v1/prompt": 1,
-    "/v1/threads": 3
+    "/v1/prompt": 1
   },
   "desktop/src/pacingPersistence.ts": {
     "/v1/providers/pacing-mode": 1,
@@ -203,51 +202,20 @@
     "/v1/toggles": 1,
     "/v1/token-economics": 1
   },
-  "mobile/src/App.tsx": {
-    "/api/connection": 1,
-    "/api/daemonClient": 1
-  },
   "mobile/src/api/daemonClient.ts": {
     "/v1/backlog/": 1,
     "/v1/backlog?limit=": 1,
     "/v1/delegation/balance": 1,
     "/v1/grants": 2,
-    "/v1/prompt": 1,
     "/v1/schedules/": 1,
     "/v1/schedules?compact=1": 1,
     "/v1/threads/": 1,
     "/v1/threads?archived=false&limit=": 1
   },
-  "mobile/src/screens/ConsoleScreen.tsx": {
-    "/api/contracts": 1,
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/FleetScreen.tsx": {
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/MonitorScreen.tsx": {
-    "/api/daemonClient": 1,
-    "/api/formatters": 1
-  },
-  "mobile/src/screens/SettingsScreen.tsx": {
-    "/api/connection": 1,
-    "/api/contracts": 1,
-    "/api/daemonClient": 1
-  },
-  "mobile/src/screens/consoleDrafts.ts": {
-    "/api/contracts": 1,
-    "/api/daemonClient": 1
-  },
-  "mobile/src/storage/connectionStore.ts": {
-    "/api/connection": 1
-  },
   "web/assets/backlog_panel.js": {
     "/v1/backlog": 1
   },
   "web/assets/model_catalog_panel.js": {
-    "/api/local-llm/status": 1,
     "/v1/colab/pacing": 1,
     "/v1/colab/probe": 1,
     "/v1/colab/settings": 1,
@@ -303,29 +271,22 @@
     "/v1/auth/status": 1
   },
   "web/index.html": {
-    "/api/hooks/toggle": 2,
-    "/api/local-llm/": 1,
-    "/api/thread-output?id=": 3,
-    "/api/thread?id=": 2,
-    "/api/uploads/": 2,
     "/api/v1": 1,
-    "/v1/adhoc": 5,
+    "/v1/adhoc": 3,
     "/v1/adhoc/": 4,
-    "/v1/attachments": 1,
     "/v1/auth/": 1,
     "/v1/auto/classify": 1,
     "/v1/auto/policy": 2,
     "/v1/auto/policy...": 1,
     "/v1/backlog": 1,
     "/v1/backlog), each concrete and bounded: ": 1,
-    "/v1/clarify": 1,
     "/v1/coach/lessons": 1,
     "/v1/coach/lessons/propose": 1,
     "/v1/coach/lessons/verify": 1,
     "/v1/coach/tick": 1,
     "/v1/colab/clear-lock": 2,
     "/v1/colab/pacing": 1,
-    "/v1/colab/settings": 2,
+    "/v1/colab/settings": 1,
     "/v1/colab/settings; is fw-daemon running?": 1,
     "/v1/colab/start": 2,
     "/v1/colab/status": 4,
@@ -337,7 +298,6 @@
     "/v1/delegates/": 1,
     "/v1/delegates?": 2,
     "/v1/delegates?limit=": 2,
-    "/v1/delegates?limit=500": 2,
     "/v1/delegation/balance": 2,
     "/v1/delegation/balance/policy": 1,
     "/v1/export/configs-md": 1,
@@ -356,7 +316,7 @@
     "/v1/integrations/t3": 1,
     "/v1/license": 1,
     "/v1/license/import": 1,
-    "/v1/live": 11,
+    "/v1/live": 9,
     "/v1/live ": 1,
     "/v1/live (": 1,
     "/v1/live activity \u2014 unknown values stay unknown, never coerced to 0.": 1,
@@ -371,9 +331,8 @@
     "/v1/live.</div>": 1,
     "/v1/live: ": 1,
     "/v1/live?refresh=1": 3,
-    "/v1/live?refresh=1&t=": 1,
     "/v1/live\u2026</div>": 2,
-    "/v1/loops/catalog": 3,
+    "/v1/loops/catalog": 2,
     "/v1/loops/catalog unavailable (HTTP ": 1,
     "/v1/loops/catalog.": 1,
     "/v1/loops/catalog</code> and <code class=": 1,
@@ -425,34 +384,28 @@
     "/v1/regression/summary": 1,
     "/v1/schedules": 10,
     "/v1/schedules with local fallback if offline.": 1,
-    "/v1/schedules/": 13,
+    "/v1/schedules/": 11,
     "/v1/schedules/<id>/run": 1,
     "/v1/schedules: ": 1,
     "/v1/schedules\u2026": 1,
-    "/v1/secrets/": 2,
-    "/v1/secrets/pending": 1,
     "/v1/status": 3,
     "/v1/tailscale/status": 2,
     "/v1/threads": 1,
     "/v1/threads/": 4,
     "/v1/threads/import-handoff": 1,
     "/v1/threads?": 2,
-    "/v1/threads?limit=": 1,
     "/v1/threads?limit=100&archived=false": 1,
     "/v1/threads?limit=20": 1,
     "/v1/threads?limit=40": 2,
-    "/v1/toggles": 29,
+    "/v1/toggles": 26,
     "/v1/toggles ": 1,
     "/v1/toggles for ": 1,
     "/v1/toggles: ": 3,
-    "/v1/token-economics": 2,
+    "/v1/token-economics": 1,
     "/v1/token-economics summary.": 1,
-    "/v1/transcribe": 1,
     "/v1/updater/check": 1,
-    "/v1/updater/check not active yet \u00b7 Live telemetry synced (": 1,
     "/v1/updater/check\u2026": 1,
     "/v1/updater/remove": 1,
-    "/v1/updater/remove not yet active on this daemon (HTTP ": 1,
     "/v1/updater/remove\u2026": 1,
     "/v1/updater/restore": 1,
     "/v1/updater/restore\u2026": 1,

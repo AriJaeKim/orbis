@@ -312,6 +312,11 @@ ledger's own fallback when Python has no tz database. They are the same zone tha
   its duration stays in **`advertised_min`** (a list, one entry per advertised window, `null` when the duration
   is unparseable). A window that is advertised but has no figure is unknown, not absent: only a meter whose
   `advertised_min` and windows show no 5-hour window at all is a weekly-only plan.
+- For fresh Codex readings with `five_hour_applicable: false` and no conflicting 5-hour data,
+  the CLI shows `n/a` and the saved usage view reports `not_applicable`. The weekly percentage
+  and reset remain available. A pool that explicitly requires the 5-hour meter still holds.
+  The `pace` command requires all fixed windows for the reported plan, even when the producer
+  marks the scope complete. Missing, duplicate or unsupported windows leave pace unknown.
 - Claude freshness depends on activity. With no Claude response for 30 minutes, the Claude meter goes stale even
   though usage has not changed on this machine. That is the intended, conservative behavior.
 
@@ -361,6 +366,10 @@ with at most one call in flight per source:
   previous good result). A failing or hung source is only marked stale; the daemon keeps running. Consumers
   should read `ok`, `stale`, `as_of` and `checked_at`, each window's `pct`, `resets_at`, `resets_at_epoch` and
   `reset_passed`, plus the file's `updated_at` and `interval_s`, and ignore any other keys.
+- The Rust daemon keeps a good Codex or Gemini reading through one timed-out or failed poll, within the same age
+  limit, and names the failure in `last_error`. A second failure in a row, or a refusal such as an unverified
+  account, shows the error at once. A failed `agy` run adds `diagnostics`: `stage` (`help` or `usage`),
+  `elapsed_ms`, `binary_mtime_epoch` and a redacted `stderr_tail`.
 - `stale` is written by a running daemon, so `stale: false` alone does not make a meter current: a daemon that
   stopped leaves its last `stale: false` behind. Treat a meter as current only under the saved view's rule
   ([SAVED_USAGE_VIEW.md](SAVED_USAGE_VIEW.md)): `ok: true`, `stale` exactly `false` (missing is not current), a
@@ -620,6 +629,8 @@ With the loopback HTTP API enabled, authenticated requests to
 `GET /v1/telemetry/resources` return up to one hour of daemon process CPU and
 resident-memory samples, oldest first. Sampling runs every five seconds on a
 background worker. The response can have an empty `samples` array at startup.
+Append `?view=latest` for only `schema_version`, the newest retained `sample`
+and its `age_ms`. Both sample and age are null until a reading is available.
 
 `GET /v1/token-economics` uses existing charges from the configured token
 summary. To estimate costs for buckets with token counts but no charge, set
@@ -629,3 +640,55 @@ rate document. This uses the existing `token_economics.enabled` and
 skill directory. The daemon reads rates from disk. Missing rates leave
 affected costs unknown, and the endpoint reports unavailable if it has no
 usable token summary.
+
+### Prompt cache divergence and usage anchors
+
+After a prompt completes, `GET /v1/prompt/trace?id=<prompt_id>` can include two
+more objects. The daemon keeps SHA-256 digests of the last completed prompt for
+up to 64 threads. The digests stay in memory. They are never logged or returned,
+and no prompt text is kept.
+
+`cache_divergence` compares the prompt with the previous one in its thread.
+
+| Field | Meaning |
+| --- | --- |
+| `divergence_reason` | `no_baseline`, `prefix_preserved`, `content_changed`, `truncated` or `route_changed` |
+| `first_diverged_kind` | `system`, `tools`, `context`, `history_prefix` or `message_index` (the new message) |
+| `first_diverged_index` | Zero-based position of the first changed piece |
+| `preserved_prefix_pieces` | Unchanged leading pieces, or `null` without a baseline |
+| `total_pieces` | Pieces in this prompt |
+
+The daemon sees only the prompt it assembles. A provider CLI adds its own system
+prompt and tool schemas, so `tools` is not reported for these prompts. The
+daemon adds text such as the workspace note or retrieved context to each new
+question, but history stores the original question. The next turn therefore
+normally reports a `history_prefix` change at the previous question.
+
+The comparison covers message pieces, not the final bytes on the wire. For a
+provider CLI, the history pieces are the turns that fit its history budget, cut
+to the length that is sent. The daemon joins them into one prompt under a
+`Conversation history` header. The first follow-up turn adds that header, so
+the CLI's text can change from its first byte even where
+`preserved_prefix_pieces` is above zero.
+
+Both objects are omitted when they would not describe what was sent. This
+covers turns handed to a worker, retries and fallbacks to another provider,
+prompts with attachments, and turns where a restore could rewrite protected
+history (pinned messages, handoffs or frozen context). A worker turn leaves the
+thread's previous comparison point in place. The other cases clear it.
+
+`usage_anchor` compares the token estimate with the provider's prompt count.
+`estimate_basis` says how the estimate was made. `local` counts bytes only.
+`previous_anchor` starts from the provider count of an earlier prompt that is an
+unchanged prefix. `adjusted_anchor` starts from that count and swaps in
+estimates for the pieces that changed.
+`anchor_drift_tokens` is the provider count minus the estimate, and
+`anchor_drift_ratio` divides it by the provider count. When `status` is
+`unknown`, provider and drift fields are `null`. `unknown_reason` is
+`usage_unavailable` when the provider sent no complete count. It is
+`multiple_requests` after tool use, because summed usage does not price a single
+prompt.
+
+`GET /v1/token-economics` adds a `usage_anchor` summary of the prompts still in
+the trace buffer. It is omitted until one has been checked. Token totals cover
+anchored prompts only.

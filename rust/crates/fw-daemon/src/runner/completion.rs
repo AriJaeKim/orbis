@@ -28,6 +28,31 @@ fn redacted_wake_summary(summary: Option<&str>) -> Option<String> {
     })
 }
 
+/// Only a leading, standalone report on a successful run is an intentional exit.
+/// For structured CLI output inspect the final response, never tool calls or earlier messages.
+pub(super) fn reported_exit(provider: &str, output: &str) -> Option<DelegateState> {
+    use fw_core::direct_cli_runner::{Provider, parse_reply};
+    let output = output.trim_start();
+    let reply;
+    let text = if output.starts_with('{') {
+        let kind = match provider {
+            "codex" => Provider::Codex,
+            "claude" => Provider::Claude,
+            "agy" => Provider::Agy,
+            _ => return None,
+        };
+        reply = parse_reply(kind, output.as_bytes()).ok()?;
+        reply.text.trim_start()
+    } else {
+        output
+    };
+    match text.split([':', '\r', '\n']).next()?.trim_end() {
+        "BLOCKED" => Some(DelegateState::Blocked),
+        "NO_CHANGE" => Some(DelegateState::NoChange),
+        _ => None,
+    }
+}
+
 /// Render the parent-thread message appended when a delegate reaches a terminal state.
 pub(crate) fn completion_message(event: &CompletionEvent, worktree: Option<&str>) -> String {
     let mut out = format!(
@@ -57,7 +82,7 @@ pub(crate) fn completion_payload(
         "provider": event.provider,
         "model": event.model,
         "state": event.state.to_string(),
-        "succeeded": event.state == DelegateState::Completed,
+        "succeeded": event.state.succeeded(),
         "summary": redacted_wake_summary(event.summary.as_deref()),
         "worktree": worktree,
         "message_id": message_id,

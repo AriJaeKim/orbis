@@ -142,10 +142,10 @@ pub fn run_bounded(
 ) -> Result<ProbeOutput, ProbeError> {
     use std::{
         io::Read,
-        process::{Command, Stdio},
+        process::Stdio,
         time::Instant,
     };
-    let mut child = Command::new(program)
+    let mut child = fw_core::child_env::command(program, fw_core::child_env::Child::Tool)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

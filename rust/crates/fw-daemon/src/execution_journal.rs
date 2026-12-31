@@ -17,13 +17,16 @@ use std::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+pub(crate) mod worker;
 
 const JOURNAL: &str = "execution-journal.json";
 const LOCK: &str = "execution-journal.lock";
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const POLL: Duration = Duration::from_millis(10);
+pub(crate) use fw_core::daemon_fs::STORE_LOCK_POLL as POLL;
+/// One reply to one T3 request. T3 can keep a request open for days, so these rows are pinned.
+pub(crate) const T3_REPLY_SCOPE: &str = "t3-runtime-respond-v1";
 const TTL_MS: i64 = Duration::from_secs(REQUEST_ID_DEDUP_TTL_SECS).as_millis() as i64;
 
 pub(crate) fn digest(value: &impl Serialize) -> io::Result<String> {
@@ -89,6 +92,15 @@ pub(crate) struct Receipt {
     #[serde(default)]
     delegate: bool,
     orphaned_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<fw_contract::work::DelegateRouting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<(String, u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Box<worker::Assignment>>,
+    /// Age never expires this row. Only [`Ticket::unpin`] ends the guarantee.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 impl Receipt {
@@ -97,6 +109,22 @@ impl Receipt {
         digest_ok(&self.key)
             && digest_ok(&self.fingerprint)
             && self.loop_key.as_deref().is_none_or(digest_ok)
+            && self.worker.as_ref().is_none_or(|worker| {
+                !self.delegate && self.peer.is_none()
+                    && crate::model_registry::valid_id(&worker.model)
+                    && worker.worker_id.as_deref().is_none_or(worker::valid_worker_id)
+                    && worker.outcome.as_ref().is_none_or(|outcome| {
+                        worker.worker_id.is_some() && outcome.valid()
+                            && self.status == Some(outcome.http_status)
+                    })
+                    && match (&worker.outcome, self.phase) {
+                        (None, Phase::Confirmed) => false,
+                        (Some(_), Phase::Confirmed) => true,
+                        (Some(outcome), Phase::OutcomeUnknown) => outcome.http_status == 502,
+                        (outcome, _) => outcome.is_none(),
+                    }
+                    && (!worker.projected || worker.outcome.is_some())
+            })
             && crate::threads::validate_id(&self.root).is_ok()
             && self.owner.pid != 0
             && !self.owner.epoch.is_empty()
@@ -125,7 +153,9 @@ impl Receipt {
                 Phase::OutcomeUnknown => {
                     self.submitted_ms.is_some()
                         && self.finished_ms.is_some()
-                        && self.status.is_none()
+                        && (self.status.is_none()
+                            || (self.status == Some(502)
+                                && self.worker.as_ref().is_some_and(|w| w.outcome.is_some())))
                 }
             }
     }
@@ -170,9 +200,18 @@ fn mutate<T>(
     {
         return Err(storage::invalid("invalid execution receipt"));
     }
+    // Version 1 used to record these reports as confirmed. Recover the
+    // unresolved state before a prepare can prune them by age.
+    let mut normalized = false;
+    for row in rows.iter_mut() {
+        if row.phase == Phase::Confirmed && row.status == Some(502) && row.worker.is_some() {
+            row.phase = Phase::OutcomeUnknown;
+            normalized = true;
+        }
+    }
     let now = Utc::now().timestamp_millis();
     let (result, changed) = f(rows, now)?;
-    if changed {
+    if changed || normalized {
         let bytes = serde_json::to_vec(&journal)?;
         if bytes.len() > MAX_BYTES {
             return Err(storage::invalid("execution journal full"));
@@ -195,6 +234,11 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
         let mut changed = false;
         rows.retain_mut(|r| {
             if r.finished_ms.is_some() {
+                return true;
+            }
+            // T3 runs outside this daemon. Only its host can attest whether a
+            // prepared transport was used or whether the worker has finished.
+            if r.worker.is_some() {
                 return true;
             }
             if r.owner.gone() {
@@ -221,13 +265,14 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
             true
         });
         Ok(((), changed))
-    })
+    })?;
+    worker::project(dir)
 }
 
 #[derive(Debug)]
 pub(crate) enum Admission {
     New(Ticket),
-    Replay(Receipt),
+    Replay(Box<Receipt>),
     Conflict,
     Busy,
 }
@@ -239,7 +284,60 @@ pub(crate) struct Ticket {
     epoch: String,
 }
 
+// Inline outcomes have no secondary index or reconciliation writer. Spill them
+// by digest under the journal lock. Publish first so a crash can only leave
+// two identical copies, never an unprotected retry.
+fn overflow_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("execution-unknown-{key}.json"))
+}
+
+fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
+    let bytes = match storage::read(&overflow_path(dir, key), MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let receipt: Receipt = serde_json::from_slice(&bytes)?;
+    if receipt.key != key || !receipt.valid() || !inline_unknown(&receipt) {
+        return Err(storage::invalid("invalid archived execution receipt"));
+    }
+    Ok(Some(receipt))
+}
+
+fn inline_unknown(r: &Receipt) -> bool {
+    r.phase == Phase::OutcomeUnknown && !r.delegate && r.peer.is_none() && r.worker.is_none()
+}
+
+// Lookup never creates a new claim. An explicit recovery attempt can read a
+// receipt beyond its normal retention window if it has not been pruned yet.
+fn previous(
+    dir: &Path, rows: &[Receipt], key: &str, fingerprint: &str,
+) -> io::Result<Option<Admission>> {
+    let row = rows.iter().find(|row| row.key == key).cloned()
+        .map_or_else(|| archived(dir, key), |row| Ok(Some(row)))?;
+    Ok(row.map(|row| {
+        if row.fingerprint == fingerprint {
+            Admission::Replay(Box::new(row))
+        } else {
+            Admission::Conflict
+        }
+    }))
+}
+
 impl Ticket {
+    pub(crate) fn prior_receipt(
+        dir: &Path,
+        scope: &str,
+        id: &str,
+        payload: &impl Serialize,
+    ) -> io::Result<Option<Admission>> {
+        let key = digest(&(scope, id))?;
+        let fingerprint = digest(payload)?;
+        mutate(dir, |rows, _| {
+            Ok((previous(dir, rows, &key, &fingerprint)?, false))
+        })
+    }
+
     /// Lock covers both comparison and reservation across daemon instances.
     /// Never evict an active claim or an unexpired idempotency guarantee.
     pub fn begin_submitted(
@@ -257,19 +355,29 @@ impl Ticket {
         let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
+            // T3 uses its request digest as the execution root. Check the
+            // mailbox once, lazily, before expiring any such confirmation.
+            let mut pending = None;
             rows.retain(|r| {
-                r.finished_ms
-                    .is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
+                    || r.pinned
+                    || r.worker.as_ref().is_some_and(|w| !w.projected)
+                    || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                    || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
+                        .as_ref().map_or(true, |keys| keys.contains(&r.key)))
             });
-            if let Some(r) = rows.iter().find(|r| r.key == key) {
-                return Ok((
-                    if r.fingerprint == fingerprint {
-                        Admission::Replay(r.clone())
-                    } else {
-                        Admission::Conflict
-                    },
-                    false,
-                ));
+            if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
+                return Ok((prior, false));
+            }
+            if scope == worker::SCOPE
+                && let Some(row) = rows.iter().find(|r| {
+                    r.phase == Phase::OutcomeUnknown
+                        && r.status == Some(502)
+                        && r.worker.is_some()
+                        && r.fingerprint == fingerprint
+                })
+            {
+                return Ok((Admission::Replay(Box::new(row.clone())), false));
             }
             // A delegate ID is global, even across parent scopes. Check under
             // the same lock as insertion, after allowing exact-key replay.
@@ -277,13 +385,23 @@ impl Ticket {
             if delegate && rows.iter().any(|r| r.delegate && r.root == root) {
                 return Ok((Admission::Conflict, false));
             }
-            if rows.len() >= MAX_TRACKED_REQUEST_IDS
-                || loop_key.is_some()
-                    && rows
-                        .iter()
-                        .any(|r| r.loop_key == loop_key && r.finished_ms.is_none())
+            if loop_key.is_some()
+                && rows
+                    .iter()
+                    .any(|r| r.loop_key == loop_key && r.finished_ms.is_none())
             {
                 return Ok((Admission::Busy, false));
+            }
+            if rows.len() >= MAX_TRACKED_REQUEST_IDS {
+                let Some(index) = rows.iter().position(inline_unknown) else {
+                    return Ok((Admission::Busy, false));
+                };
+                let row = rows.swap_remove(index);
+                storage::atomic(
+                    &overflow_path(dir, &row.key),
+                    &serde_json::to_vec(&row)?,
+                    None,
+                )?;
             }
             let ticket = Ticket {
                 dir: dir.into(),
@@ -304,48 +422,14 @@ impl Ticket {
                 loop_key,
                 delegate,
                 orphaned_ms: None,
+                peer: None,
+                routing: None,
+                worker: None,
+                pinned: scope == T3_REPLY_SCOPE,
             });
             Ok((Admission::New(ticket), true))
         })
     }
-
-    fn update(&self, next: Option<Phase>, status: Option<u16>) -> io::Result<()> {
-        mutate(&self.dir, |rows, now| {
-            let i = rows
-                .iter()
-                .position(|r| {
-                    r.key == self.key && r.owner.epoch == self.epoch && r.finished_ms.is_none()
-                })
-                .ok_or_else(|| storage::invalid("execution claim lost"))?;
-            let Some(next) = next else {
-                rows.remove(i);
-                return Ok(((), true));
-            };
-            let r = &mut rows[i];
-            let time = now.max(r.owner.heartbeat_ms);
-            if r.phase != Phase::Submitted
-                || !matches!(next, Phase::Confirmed | Phase::OutcomeUnknown)
-            {
-                return Err(storage::invalid("invalid execution transition"));
-            }
-            r.finished_ms = Some(time);
-            r.phase = next;
-            r.status = status;
-            r.owner.heartbeat_ms = time;
-            if !r.valid() {
-                return Err(storage::invalid("invalid execution receipt"));
-            }
-            Ok(((), true))
-        })
-    }
-    pub fn confirm(self, status: u16) -> io::Result<()> {
-        self.update(Some(Phase::Confirmed), Some(status))
-    }
-    pub fn unknown(self) -> io::Result<()> {
-        self.update(Some(Phase::OutcomeUnknown), None)
-    }
-    // Only when admission proves no effect was submitted.
-    pub fn release(self) -> io::Result<()> {
-        self.update(None, None)
-    }
 }
+
+include!("execution_journal/tickets.rs");

@@ -378,7 +378,7 @@ pub fn load_config(config_path: Option<&Path>, skill_dir: Option<&Path>) -> RagI
         .unwrap_or_default()
 }
 
-fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
+pub(crate) fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
     let (raw, _) = read_bytes_bounded(path, root, max_bytes);
     parse_strict(&raw?, strict_limits(max_bytes)).ok()
 }
@@ -532,7 +532,18 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
         return None;
     }
 
-    Some(build_hook_envelope(context))
+    let mut envelope = build_hook_envelope(context);
+    let session_id = obj.get("session_id").and_then(Value::as_str);
+    crate::output_spill::spill_hook_envelope_context(
+        &mut envelope,
+        session_id,
+        MODULE_NAME,
+        Some(skill_dir),
+    );
+    let overhead = to_python_json_compact(&build_hook_envelope(String::new())).len() + 1 - 2;
+    let budget = cfg.max_bytes.min(MAX_CONTEXT_BYTES).checked_sub(overhead)?;
+    crate::output_spill::fit_context(&mut envelope, budget)?;
+    Some(envelope)
 }
 
 fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
@@ -722,151 +733,8 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn loopback_request(
-    endpoint: &LocalApiEndpoint,
-    method: &str,
-    route: &str,
-    body: &str,
-    deadline: Instant,
-) -> Option<Value> {
-    if !endpoint.addr.ip().is_loopback() {
-        return None;
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return None;
-    }
-    let mut stream = TcpStream::connect_timeout(&endpoint.addr, remaining).ok()?;
-    let write_budget = deadline.saturating_duration_since(Instant::now());
-    if write_budget.is_zero() {
-        return None;
-    }
-    stream.set_write_timeout(Some(write_budget)).ok()?;
-    write!(
-        stream,
-        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
-        endpoint.addr, endpoint.token
-    )
-    .ok()?;
-    if !body.is_empty() {
-        write!(
-            stream,
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        )
-        .ok()?;
-    }
-    stream.write_all(b"\r\n").ok()?;
-    stream.write_all(body.as_bytes()).ok()?;
-
-    read_http_json_response(&mut stream, deadline)
-}
-
-fn read_http_json_response(stream: &mut TcpStream, deadline: Instant) -> Option<Value> {
-    let mut received = Vec::new();
-    let header_end = loop {
-        if let Some(pos) = received
-            .windows(HTTP_HEADER_TERMINATOR.len())
-            .position(|win| win == HTTP_HEADER_TERMINATOR)
-        {
-            break pos + HTTP_HEADER_TERMINATOR.len();
-        }
-        if received.len() >= MAX_HTTP_HEADERS_BYTES {
-            return None;
-        }
-        if !read_more(stream, deadline, &mut received, HTTP_READ_CHUNK_BYTES)? {
-            return None;
-        }
-    };
-    if header_end > MAX_HTTP_HEADERS_BYTES {
-        return None;
-    }
-
-    let head = std::str::from_utf8(&received[..header_end - HTTP_HEADER_TERMINATOR.len()]).ok()?;
-    let mut lines = head.split("\r\n");
-    let mut status_parts = lines.next()?.splitn(HTTP_STATUS_LINE_PARTS, ' ');
-    if !matches!(status_parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
-        return None;
-    }
-    let status = status_parts
-        .next()
-        .filter(|code| code.len() == HTTP_STATUS_CODE_LEN)
-        .and_then(|code| code.parse::<u16>().ok())
-        .filter(|&code| (HTTP_STATUS_VALID_MIN..=HTTP_STATUS_VALID_MAX).contains(&code))?;
-    if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
-        return None;
-    }
-
-    let mut content_length: Option<usize> = None;
-    for line in lines {
-        let (key, value) = line.split_once(':')?;
-        if key.eq_ignore_ascii_case("transfer-encoding") {
-            return None;
-        }
-        if key.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return None;
-            }
-            let parsed = value
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|&len| len <= MAX_HTTP_RESPONSE_BYTES)?;
-            content_length = Some(parsed);
-        }
-    }
-
-    let body_slice = match content_length {
-        Some(len) => {
-            let end = header_end.checked_add(len)?;
-            if received.len() > end {
-                return None;
-            }
-            while received.len() < end {
-                let remaining = end - received.len();
-                if !read_more(stream, deadline, &mut received, remaining)? {
-                    return None;
-                }
-            }
-            &received[header_end..end]
-        }
-        None => {
-            let max_total = header_end + MAX_HTTP_RESPONSE_BYTES;
-            while received.len() <= max_total {
-                if !read_more(stream, deadline, &mut received, HTTP_READ_CHUNK_BYTES)? {
-                    break;
-                }
-            }
-            if received.len() > max_total {
-                return None;
-            }
-            &received[header_end..]
-        }
-    };
-
-    parse_strict(body_slice, strict_limits(MAX_HTTP_RESPONSE_BYTES)).ok()
-}
-
-fn read_more(
-    stream: &mut TcpStream,
-    deadline: Instant,
-    bytes: &mut Vec<u8>,
-    limit: usize,
-) -> Option<bool> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return None;
-    }
-    stream.set_read_timeout(Some(remaining)).ok()?;
-    let mut chunk = [0u8; HTTP_READ_CHUNK_BYTES];
-    let cap = limit.min(chunk.len());
-    let count = stream.read(&mut chunk[..cap]).ok()?;
-    if count == 0 {
-        return Some(false);
-    }
-    bytes.extend_from_slice(&chunk[..count]);
-    Some(true)
-}
+mod loopback;
+pub(crate) use loopback::loopback_request;
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to `stdout`
 /// only when opted in, prompt is substantive, and bounded RAG snippets were retrieved.
@@ -882,14 +750,13 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    if !raw.iter().any(|b| !b.is_ascii_whitespace()) {
-        return;
-    }
-    let Ok(event) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)) else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
         return;
     };
-    if let Some(envelope) = evaluate_event(&event, &cfg) {
-        let encoded = to_python_json_compact(&envelope);
+    let skill = cfg.skill_dir.as_deref();
+    let evaluate = || evaluate_event(&event, &cfg);
+    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
+        let encoded = to_python_json_compact(&wire.reply(envelope));
         let _ = stdout.write_all(encoded.as_bytes());
         let _ = stdout.write_all(b"\n");
         let _ = stdout.flush();

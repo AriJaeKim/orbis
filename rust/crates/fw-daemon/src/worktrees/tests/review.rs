@@ -171,6 +171,47 @@ fn combined_review_metadata_matches_legacy_coverage_on_text_binary_and_gitlink()
 }
 
 #[test]
+fn numstat_preserves_tabs_and_binary_and_gitlink_coverage() {
+    let oid = "a".repeat(40);
+    let raw = format!(":100644 100644 {oid} {oid} M\0資料\ttext 📝\0");
+    let text = "12\t3\t資料\ttext 📝\0";
+    let parsed = parse_review_metadata(format!("{raw}{text}").as_bytes(), false);
+    assert!(!parsed.incomplete);
+    assert!(!parsed.binary_contents_unreviewed);
+    assert!(!parsed.submodule_contents_unreviewed);
+
+    let mixed = format!(
+        "{raw}:100644 100644 {oid} {oid} M\0a\tb.bin\0:160000 160000 {oid} {oid} M\0sub\tdir\0\
+         {text}-\t-\ta\tb.bin\0\x31\t1\tsub\tdir\0"
+    );
+    let parsed = parse_review_metadata(mixed.as_bytes(), false);
+    assert!(!parsed.incomplete);
+    assert!(parsed.binary_contents_unreviewed);
+    assert!(parsed.submodule_contents_unreviewed);
+}
+
+#[test]
+fn numstat_rename_requires_both_nul_delimited_paths_in_raw_order() {
+    let oid = "a".repeat(64);
+    let raw = format!(":100644 100644 {oid} {oid} R100\0old\tname\0新 📝\0");
+    let parse = |stat: &str| parse_review_metadata(format!("{raw}{stat}").as_bytes(), false);
+    let parsed = parse("-\t-\t\0old\tname\0新 📝\0");
+    assert!(!parsed.incomplete);
+    assert!(parsed.binary_contents_unreviewed);
+    assert!(!parse("0\t0\t\0old\tname\0新 📝\0").incomplete);
+    for stat in [
+        "0\t0\t\0old\tname\0",
+        "0\t0\t\0新 📝\0old\tname\0",
+        "0\t0\t\0old\tname\0other\0",
+        "0\t0\told\tname\0新 📝\0",
+        "-\t0\t\0old\tname\0新 📝\0",
+        "1-\t2\t\0old\tname\0新 📝\0",
+    ] {
+        assert!(parse(stat).incomplete, "accepted {stat:?}");
+    }
+}
+
+#[test]
 fn malformed_or_capped_review_metadata_is_never_complete() {
     let malformed: &[&[u8]] = &[
         b":100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 M\0f\0",

@@ -1,0 +1,352 @@
+/* The mobile drawer replaces Inbox with Settings. The orb supplies Mode and New. */
+#fwSbSettingsBtn { display: none !important; }
+@media (max-width: 1023px) {
+  #fwSbInboxBtn, #fwChatsSbFooter { display: none !important; }
+  #fwSbSettingsBtn {
+    display: inline-flex !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
+    padding: 0 !important;
+  }
+  #fwChatsSidebar { padding-bottom: env(safe-area-inset-bottom, 0px); }
+}
+/* right drawer close (→) stays borderless on the left side */
+html body #closeInboxBtn,
+html body .fw-rdrawer-close-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: var(--u-icon-btn) !important;
+  height: var(--u-icon-btn) !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 999px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--u-ink-2) !important;
+  flex: 0 0 auto !important;
+}
+html body #closeInboxBtn:hover,
+html body .fw-rdrawer-close-btn:hover { background: var(--u-recess) !important; }
+/* collapse chevrons */
+html body .collapse-chev,
+html body .fw-collapse-chev,
+html body .fw-chev-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: var(--u-icon-chev) !important;
+  min-width: var(--u-icon-chev) !important;
+  height: var(--u-icon-chev) !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--u-line) !important;
+  background: var(--u-card) !important;
+  color: var(--u-ink-2) !important;
+  box-shadow: none !important;
+}
+/* edge handles keep their own shape */
+html body #fwLeftDrawerEdgeHandle,
+html body #fwRightDrawerEdgeHandle { border-radius: 0 !important; }
+
+/* ── 7. SEGMENTED CONTROLS: recessed pill track + elevated pill thumb ──── */
+html body .segmented,
+html body .fw-chats-sb-tabs,
+html body .fw-rdrawer-tabs,
+html body .sub-tabs,
+html body .settings-page-tabs,
+html body .fw-chats-sb-filters,
+html body .fw-sb-workers-filters,
+html body .inbox-filters {
+  display: flex !important;
+  align-items: center !important;
+  gap: 2px !important;
+  padding: 3px !important;
+  background: var(--u-recess) !important;
+  border: 1px solid var(--u-line) !important;
+  border-radius: var(--u-r-pill) !important;
+  box-shadow: none !important;
+  box-sizing: border-box !important;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+html body .segmented::-webkit-scrollbar,
+html body .fw-chats-sb-tabs::-webkit-scrollbar,
+html body .fw-rdrawer-tabs::-webkit-scrollbar,
+html body .sub-tabs::-webkit-scrollbar,
+html body .settings-page-tabs::-webkit-scrollbar,
+html body .fw-chats-sb-filters::-webkit-scrollbar,
+html body .fw-sb-workers-filters::-webkit-scrollbar,
+html body .inbox-filters::-webkit-scrollbar { display: none; }
+html body .segmented > .seg-btn,
+html body .fw-chats-sb-tabs > .fw-chats-sb-tab,
+html body .fw-rdrawer-tabs > .fw-rdrawer-tab,
+html body .sub-tabs > .sub-tab,
+html body .settings-page-tabs > .settings-page-tab,
+html body .fw-chats-sb-filters > .fw-chats-chip,
+html body .fw-sb-workers-filters > .fw-chats-chip,
+html body .inbox-filters > .inbox-filter-btn {
+  flex: 1 0 auto;
+  background: transparent !important;
+  background-image: none !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  color: var(--u-ink-2) !important;
+  padding: 5px 12px;
+  white-space: nowrap;
+  min-height: 0;
+}
+html body .segmented > .seg-btn:hover,
+html body .fw-chats-sb-tabs > .fw-chats-sb-tab:hover,
+html body .fw-rdrawer-tabs > .fw-rdrawer-tab:hover,
+html body .sub-tabs > .sub-tab:hover,
+html body .settings-page-tabs > .settings-page-tab:hover,
+html body .fw-chats-sb-filters > .fw-chats-chip:hover,
+html body .fw-sb-workers-filters > .fw-chats-chip:hover,
+html body .inbox-filters > .inbox-filter-btn:hover { color: var(--u-ink) !important; background: transparent !important; }
+html body .segmented > .seg-btn.is-active,
+html body .fw-chats-sb-tabs > .fw-chats-sb-tab.is-active,
+html body .fw-rdrawer-tabs > .fw-rdrawer-tab.is-active,
+html body .sub-tabs > .sub-tab.is-active,
+html body .settings-page-tabs > .settings-page-tab.is-active,
+html body .fw-chats-sb-filters > .fw-chats-chip.is-active,
+html body .fw-sb-workers-filters > .fw-chats-chip.is-active,
+html body .inbox-filters > .inbox-filter-btn.is-active {
+  background: var(--u-thumb) !important;
+  background-image: none !important;
+  border-color: var(--u-line) !important;
+  box-shadow: var(--u-shadow-thumb) !important;
+  color: var(--u-ink) !important;
+  font-weight: 600 !important;
+}
+/* segmented controls inside headers/sheets keep a full-width rhythm */
+html body .fw-chats-sb-tabs,
+html body .fw-chats-sb-filters,
+html body .inbox-filters { margin: 8px 14px !important; }
+html body .fw-sb-workers-filters { margin: 0 !important; }
+html body .fw-chats-sb-filters,
+html body .fw-sb-workers-filters,
+html body .inbox-filters { flex-wrap: nowrap !important; }
+html body .fw-chats-sb-filters > .fw-chats-chip,
+html body .fw-sb-workers-filters > .fw-chats-chip,
+html body .inbox-filters > .inbox-filter-btn { flex: 1 0 auto !important; }
+html body .fw-chats-sb-search { padding: 0 14px !important; margin: 0 !important; box-sizing: border-box; }
+html body .inbox-foot { background: var(--u-surface) !important; border-top: 1px solid var(--u-line) !important; }
+html body .settings-page-tabs { margin: 8px 14px !important; }
+html body .fw-rdrawer-tabs { margin: 0 !important; }
+
+/* ── 8. STATUS PILLS & TAGS  (999px, 2px 9px, 11px/600) ────────────────── */
+html body .tag,
+html body .preview-pill,
+html body .inbox-count-pill,
+html body .theme-card-badge,
+html body .fw-chats-sb-badge,
+html body .fw-badge,
+html body .status-pill,
+html body .fw-status-pill {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 4px;
+  padding: 2px 9px !important;
+  font-family: var(--u-font-ui) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: .02em !important;
+  line-height: 1.5 !important;
+  border-radius: var(--u-r-pill) !important;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+html body .inbox-count-pill,
+html body .fw-chats-sb-badge { font-variant-numeric: tabular-nums; min-width: 20px; }
+/* contrast-safe tag inks in Light (AA on tinted pills) */
+:root[data-theme="light"] .tag { color: var(--u-ink-2); }
+:root[data-theme="light"] .tag.ok,
+:root[data-theme="light"] .tag.is-ok { color: #0b6b3a; }
+:root[data-theme="light"] .tag.amber,
+:root[data-theme="light"] .tag.warn { color: #8a5300; }
+:root[data-theme="light"] .tag.danger,
+:root[data-theme="light"] .tag.bad { color: #b3261e; }
+
+/* ── 9. TOGGLE SWITCHES: one pill track, smooth knob, theme accent ─────── */
+html body .hw-toggle {
+  position: relative;
+  width: 42px !important;
+  height: 24px !important;
+  min-width: 42px;
+  border-radius: 999px !important;
+  background: var(--u-toggle-off) !important;
+  background-image: none !important;
+  border: 1px solid var(--u-line-strong) !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  flex: 0 0 auto;
+  transition: background-color .18s ease, border-color .18s ease !important;
+}
+html body .hw-toggle::before { display: none !important; }
+html body .hw-toggle::after {
+  content: "" !important;
+  position: absolute !important;
+  top: 2px !important;
+  left: 2px !important;
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 50% !important;
+  background: var(--u-toggle-knob) !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .32) !important;
+  transform: translateX(0);
+  transition: transform .18s cubic-bezier(.4, 0, .2, 1) !important;
+}
+html body .hw-toggle[aria-checked="true"],
+html body .hw-toggle.is-amber[aria-checked="true"] {
+  background: var(--u-accent) !important;
+  background-image: none !important;
+  border-color: var(--u-accent) !important;
+  box-shadow: none !important;
+}
+html body .hw-toggle[aria-checked="true"]::after {
+  transform: translateX(18px) !important;
+  background: var(--u-toggle-knob) !important;
+}
+html body .orb-power-toggle.is-on,
+html body .pc-sec-toggle.is-on {
+  background: var(--u-accent) !important;
+  background-image: none !important;
+  border-color: var(--u-accent) !important;
+  color: var(--u-accent-ink) !important;
+  box-shadow: none !important;
+}
+
+/* ── 10. METERS / PROVIDER BARS (pill tracks, AA fills) ────────────────── */
+html body .meter-track { background: var(--u-recess) !important; border-radius: 999px !important; height: 7px; }
+html body .meter-fill { border-radius: 999px !important; }
+html body .meter-nums,
+html body .meter-meta .mono { font-family: var(--u-font-num) !important; font-variant-numeric: tabular-nums; }
+:root[data-theme="light"] .meter-fill.ok { background: #1e8e53; }
+:root[data-theme="light"] .meter-fill.amber { background: #c77700; }
+:root[data-theme="light"] .meter-fill.danger { background: #c5342b; }
+
+/* ── 11. TYPOGRAPHY ────────────────────────────────────────────────────── */
+html body { font-family: var(--u-font-ui); }
+html body .mono,
+html body code,
+html body kbd,
+html body pre,
+html body time,
+html body .sha,
+html body .ts,
+html body .timestamp,
+html body .metric,
+html body .fw-rag-file-meta,
+html body .inbox-head-sub .mono,
+html body [class*="-mono"],
+html body [class*="timestamp"] {
+  font-family: var(--u-font-num);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 12. SHARED FOOTER 50/50 (left drawer) ─────────────────────────────── */
+html body #fwChatsSbFooter .mini-btn,
+html body #fwChatsSbFooter button {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  justify-content: center !important;
+  text-align: center !important;
+}
+
+/* ── 13. OUTLIER SWEEP (legacy bespoke radii → scale) ──────────────────── */
+html body div.orch-compose-card,
+html body div.inbox-empty,
+html body div.orch-t3-card,
+html body div.fw-updater-panel,
+html body div.mode-compare-card,
+html body div.fwx-prov-card,
+html body div.core-connect-card,
+html body div.overview-prov-empty,
+html body div.dfh-col,
+html body div.orb-stage-shell,
+html body div.fw-json-bar,
+html body div.fw-loop-card,
+html body #orbStageShell,
+html body #settingsModeCompareCard,
+html body #fwFleetJsonInspectorBar,
+html body #fwUpdaterMetaPanel { border-radius: var(--u-r-card) !important; }
+html body div.orbit-ring-order-row,
+html body div.core-status-msg,
+html body div.pro-hook-involves,
+html body #fwControlTip,
+html body select.tool-select,
+html body #fwEngineRagEngineSelect,
+html body code.core-cmd-code { border-radius: var(--u-r-row) !important; }
+html body .mode-compare-card > .mode-compare-row,
+html body .mode-compare-card .mode-compare-row { border-radius: 0 !important; }
+html body .mode-compare-card { overflow: hidden; }
+
+/* high-specificity stragglers (legacy id-scoped rules) */
+html body .dfh-col:not(#_u),
+html body .orb-stage-shell:not(#_u),
+html body #orbStageShell:not(#_u),
+html body .orch-compose-card:not(#_u),
+html body #orchPage .orch-compose-card:not(#_u),
+html body #orchPage.is-docked-main .orch-compose-card:not(#_u),
+html body #orchPageDialog .orch-compose-card:not(#_u) { border-radius: var(--u-r-card) !important; }
+html body code:not(#_u) { border-radius: 6px; }
+
+/* ── 14. Legacy #tab-scoped sub-tab rails → unified recessed track ─────── */
+html body #tab-fleet .sub-tabs,
+html body #tab-monitor .sub-tabs {
+  gap: 2px !important;
+  padding: 3px !important;
+  background: var(--u-recess) !important;
+  border: 1px solid var(--u-line) !important;
+  border-radius: var(--u-r-pill) !important;
+  width: fit-content;
+  max-width: 100%;
+}
+html body #tab-fleet .sub-tabs > .sub-tab,
+html body #tab-monitor .sub-tabs > .sub-tab {
+  background: transparent !important;
+  background-image: none !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  color: var(--u-ink-2) !important;
+  padding: 6px 14px !important;
+  font-weight: 500 !important;
+}
+html body #tab-fleet .sub-tabs > .sub-tab.is-active,
+html body #tab-monitor .sub-tabs > .sub-tab.is-active {
+  background: var(--u-thumb) !important;
+  border-color: var(--u-line) !important;
+  box-shadow: var(--u-shadow-thumb) !important;
+  color: var(--u-ink) !important;
+  font-weight: 600 !important;
+}
+html body #fwW4Sched,
+html body .fw4-sched-card { border-radius: var(--u-r-card) !important; }
+/* chat filter row scrolls inside its track; fade hints at overflow */
+html body .fw-chats-sb-filters {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+}
+/* Hidden & dismissed Guide buttons always win over display:inline-flex */
+html body [hidden],
+html body #headerGuideWrap.is-dismissed,
+html body #fwMobGuideWrap.is-dismissed,
+html body #fwSbGuideBtn[hidden],
+html body.fw-hide-help-tips #openGlossaryBtn {
+  display: none !important;
+}
+/* Mobile 3-line threads hamburger hidden on desktop (desktop uses rail toggle) */
+@media (min-width: 1024px) {
+  html body #orchPage.is-docked-main #orchDockedThreadsBtn,
+  html body #orchDockedThreadsBtn,
+  html body #orchPage .orch-dock-threads-btn,
+  html body .orch-dock-threads-btn,
+  html body .fw-chats-sb-toggle,
+  html body #chatsToggleSidebarBtn {
+    display: none !important;
+  }
+}

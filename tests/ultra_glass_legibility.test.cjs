@@ -3,7 +3,9 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 
-const html = readFileSync(join(__dirname, "../web/index.html"), "utf8");
+const html = ["a", "b"]
+  .map(s => readFileSync(join(__dirname, `../web/assets/styles/theme-surface-parity-20261211-${s}.css`), "utf8"))
+  .join("");
 const ultra = ':root[data-fw-surface="ultra_clear"]';
 const layer = html.split("@layer ultra-overlays {")[1]?.split("@layer appearance-dialogs {")[0];
 

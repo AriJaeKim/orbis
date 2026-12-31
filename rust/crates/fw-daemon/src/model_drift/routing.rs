@@ -24,6 +24,38 @@ pub const CANARY_FAIL_FACTOR: f64 = 0.5;
 /// in one ranking, which bounds the traffic sent to a recovering model.
 pub const MAX_RECOVERY_PROBES_PER_RANKING: usize = 1;
 
+const REPEATED_502S: usize = 2;
+const PROBE_COOLDOWN_MS: i64 = 60_000;
+const DEMOTION_WINDOW_MS: i64 = 15 * PROBE_COOLDOWN_MS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatewayHealth {
+    Normal,
+    Demoted,
+    ProbeDue,
+}
+
+/// Only consecutive verified gateway errors affect the whole provider. A successful
+/// recovery clears the streak immediately. Old failures age out without a probe.
+pub(crate) fn gateway_health(events: &mut [(i64, u16)], now: i64) -> GatewayHealth {
+    events.sort_by_key(|(at, _)| *at);
+    let mut recent = events
+        .iter()
+        .rev()
+        .filter(|(at, _)| *at <= now && now.saturating_sub(*at) < DEMOTION_WINDOW_MS)
+        .take_while(|(_, status)| *status == 502);
+    let Some(&(last, _)) = recent.next() else {
+        return GatewayHealth::Normal;
+    };
+    if recent.count() + 1 < REPEATED_502S {
+        GatewayHealth::Normal
+    } else if now - last >= PROBE_COOLDOWN_MS {
+        GatewayHealth::ProbeDue
+    } else {
+        GatewayHealth::Demoted
+    }
+}
+
 /// Live drift view of one candidate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveSnapshot {
@@ -146,4 +178,21 @@ pub fn rank_eligible_candidates(
         }
     }
     ranked.into_iter().map(|(c, _)| c).collect()
+}
+
+#[test]
+fn repeated_gateway_failures_demote_then_permit_a_recovery_probe() {
+    let mut events = [(1, 502), (2, 502)];
+    assert_eq!(gateway_health(&mut events[..1], 2), GatewayHealth::Normal);
+    assert_eq!(gateway_health(&mut events, 2), GatewayHealth::Demoted);
+    assert_eq!(
+        gateway_health(&mut events, 2 + PROBE_COOLDOWN_MS),
+        GatewayHealth::ProbeDue
+    );
+    assert_eq!(
+        gateway_health(&mut events, 2 + DEMOTION_WINDOW_MS),
+        GatewayHealth::Normal
+    );
+    let mut recovered = [(1, 502), (2, 502), (3, 200)];
+    assert_eq!(gateway_health(&mut recovered, 3), GatewayHealth::Normal);
 }

@@ -29,7 +29,7 @@ impl ScheduleStore {
     ) -> Result<SchedulePreview, ScheduleError> {
         let cadence = {
             let map = self.snapshot(false)?;
-            map.get(id)
+            map.records.get(id)
                 .map(|record| record.cadence.clone())
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?
         };
@@ -53,7 +53,7 @@ impl ScheduleStore {
     ) -> Result<SavedSchedulePreview, ScheduleError> {
         let record = {
             let map = self.snapshot(false)?;
-            map.get(schedule_id)
+            map.records.get(schedule_id)
                 .cloned()
                 .ok_or_else(|| ScheduleError::NotFound(schedule_id.to_owned()))?
         };
@@ -64,15 +64,16 @@ impl ScheduleStore {
             .map(|utc_ms| format_preview_occurrence(utc_ms, &TimeZone::UTC))
             .collect::<Result<Vec<_>, _>>()?;
         let (cadence, schedule_label) = normalize_preview_cadence(&record.cadence);
+        let remaining_iterations = record
+            .max_iterations
+            .map(|max| max.saturating_sub(record.counted_runs()));
         Ok(SavedSchedulePreview {
             schedule_id: record.id,
             status: record.status,
             cadence,
             schedule_timezone: SCHEDULE_TIMEZONE_UTC_LABEL.to_owned(),
             schedule_label,
-            remaining_iterations: record
-                .max_iterations
-                .map(|max| max.saturating_sub(record.run_count)),
+            remaining_iterations,
             halt_reason,
             occurrences,
         })
@@ -94,7 +95,7 @@ fn project_saved_fires(
     let Some(mut scheduled_for_ms) = record.next_run_at_ms else {
         return (fires, None);
     };
-    let mut run_count = record.run_count;
+    let mut run_count = record.counted_runs();
     while fires.len() < count {
         run_count = run_count.saturating_add(1);
         if record.max_iterations.is_some_and(|max| run_count >= max) {
@@ -216,7 +217,7 @@ fn parse_fixed_offset(raw: &str) -> Option<(Offset, String)> {
             return None;
         }
         (h, m)
-    } else if digits.len() == 4 {
+    } else if digits.len() == 4 && digits.is_ascii() {
         digits.split_at(2)
     } else if (digits.len() == 1 || digits.len() == 2) && raw.len() > rest.len() {
         (digits, "00")
@@ -257,7 +258,7 @@ pub(super) fn parse_preview_timezone(raw: &str) -> Result<(TimeZone, String), Sc
     {
         return Ok((tz, trimmed));
     }
-    Err(ScheduleError::InvalidInput(format!(
+    Err(ScheduleError::invalid_input(format!(
         "unknown time_zone: {trimmed}"
     )))
 }
@@ -415,7 +416,7 @@ pub fn preview_schedule_local_times(
     count: usize,
 ) -> Result<SchedulePreview, ScheduleError> {
     if count == 0 || count > MAX_PREVIEW_COUNT {
-        return Err(ScheduleError::InvalidInput(format!(
+        return Err(ScheduleError::invalid_input(format!(
             "preview count must be 1..={MAX_PREVIEW_COUNT}"
         )));
     }

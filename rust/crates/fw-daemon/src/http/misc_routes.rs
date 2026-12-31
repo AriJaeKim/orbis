@@ -2,6 +2,13 @@
 
 use super::*;
 
+mod deliveries;
+pub(super) use deliveries::{DeliveryRoute, respond_deliveries};
+mod messages;
+pub(super) use messages::{
+    MAX_MESSAGE_ACK_BODY_BYTES, MAX_MESSAGE_HTTP_BODY_BYTES, respond_messages,
+};
+
 pub(super) struct WakeInboxQuery {
     pub(super) thread_id: Option<String>,
     pub(super) since: u64,
@@ -16,7 +23,11 @@ pub(super) fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'
         limit: crate::wake_inbox::DEFAULT_POLL_LIMIT,
     };
     let mut seen = [false; 3];
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         let slot = match key {
@@ -47,20 +58,33 @@ pub(super) fn wake_inbox_query(query: Option<&str>) -> Result<WakeInboxQuery, &'
 }
 
 pub(super) struct CiLogsQuery {
+    diagnostic: Option<bool>,
     pub(super) run_id: Option<u64>,
     pub(super) max_bytes: Option<usize>,
 }
 
-/// `?run_id=&max_bytes=` for `GET /v1/prs/{id}/ci-logs`.
+/// `?run_id=&max_bytes=&view=` for `GET /v1/prs/{id}/ci-logs`.
 pub(super) fn ci_logs_query(query: Option<&str>) -> Result<CiLogsQuery, &'static str> {
     let mut out = CiLogsQuery {
+        diagnostic: None,
         run_id: None,
         max_bytes: None,
     };
-    for pair in query.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (key, raw) = pair.split_once('=').ok_or("invalid_query")?;
         let value = decode_query_component(raw)?;
         match key {
+            "view" => {
+                out.diagnostic = Some(match (out.diagnostic, value.as_str()) {
+                    (None, "diagnostic") => true,
+                    (None, "full") => false,
+                    _ => return Err("invalid_view"),
+                });
+            }
             "run_id" => {
                 let run: u64 = value.parse().map_err(|_| "invalid_run_id")?;
                 if run == 0 || out.run_id.replace(run).is_some() {
@@ -83,13 +107,56 @@ pub(super) fn pr_watch_error(err: crate::pr_watch::PrWatchError) -> Response {
     error(err.status, err.code)
 }
 
-/// `/v1/prs` routes. Every route answers 503 `pr_watch_unavailable` when the watcher is off.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrWatchSettings {
+    enabled: bool,
+}
+
+fn save_pr_watch_settings(head: &Head<'_>, svc: &SessionService) -> Result<Response, Response> {
+    let Some(path) = &svc.pr_watch_config else {
+        return Err(error(503, "pr_watch_settings_unavailable"));
+    };
+    if head.query.is_some() {
+        return Err(error(400, "unknown_query_parameter"));
+    }
+    let PrWatchSettings { enabled } =
+        parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES)?;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let _guard = fw_core::storage::lock_sidecar(
+        std::path::Path::new(&lock_path),
+        Duration::from_millis(500),
+        Duration::from_millis(25),
+    )
+    .map_err(|_| error(503, "config_unavailable"))?;
+    let mut config =
+        read_existing_json_object(path).map_err(|_| error(503, "config_unavailable"))?;
+    let section = config.entry("pr_watch").or_insert_with(|| json!({}));
+    if !section.is_object() {
+        return Err(error(503, "config_unavailable"));
+    }
+    if enabled {
+        svc.prepare_pr_watcher()
+            .map_err(|_| error(503, "pr_watch_unavailable"))?;
+    }
+    section["enabled"] = json!(enabled);
+    write_json_object(path, &config).map_err(|_| error(500, "config_write_failed"))?;
+    svc.pr_watch_enabled
+        .store(enabled, std::sync::atomic::Ordering::Release);
+    Ok(json_response(200, &json!({"enabled":enabled})))
+}
+
+/// Watch operations require opt-in. Settings remain accessible while polling is off.
 pub(super) fn respond_pr_watch(
     res: Resource<'_>,
     head: &Head<'_>,
     svc: &SessionService,
     now: DateTime<Utc>,
 ) -> Response {
+    if matches!((res, head.method), (Resource::PrWatchSettings, "PUT")) {
+        return save_pr_watch_settings(head, svc).unwrap_or_else(|response| response);
+    }
     let Some(watcher) = svc.pr_watcher() else {
         return error(503, "pr_watch_unavailable");
     };
@@ -116,6 +183,22 @@ pub(super) fn respond_pr_watch(
             }
             watcher.unwatch(id).map(|body| (200, body))
         }
+        (Resource::PrLinkCreate, "POST") => {
+            let input: LinkPrBody =
+                match parse_json_body_with_limit(head.body, MAX_PR_WATCH_BODY_BYTES) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+            watcher
+                .link(&input.url, &input.thread_id, now)
+                .map(|body| (if body["created"] == true { 201 } else { 200 }, body))
+        }
+        (Resource::PrUnlink(id), "DELETE") => {
+            if validate_id(id).is_err() {
+                return error(400, "invalid_id");
+            }
+            watcher.unlink(id).map(|body| (200, body))
+        }
         (Resource::PrCiLogs(id), "GET" | "HEAD") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
@@ -126,7 +209,11 @@ pub(super) fn respond_pr_watch(
             };
             watcher
                 .ci_logs(id, query.run_id, query.max_bytes)
-                .map(|body| (200, body))
+                .map(|body| (200, if query.diagnostic == Some(true) {
+                    crate::pr_watch::diagnostic_view(body)
+                } else {
+                    body
+                }))
         }
         (Resource::PrCiRerun(id), "POST") => {
             if validate_id(id).is_err() {
@@ -154,31 +241,6 @@ pub(super) fn respond_pr_watch(
         }
         Err(err) => pr_watch_error(err),
     }
-}
-
-pub(crate) fn decode_query_component(raw: &str) -> Result<String, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("invalid_query");
-            }
-            let hi = (bytes[i + 1] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            let lo = (bytes[i + 2] as char)
-                .to_digit(16)
-                .ok_or("invalid_query")?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "invalid_query")
 }
 
 pub(super) fn feature_request_list_query(

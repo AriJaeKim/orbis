@@ -1,7 +1,10 @@
 //! Authenticated local RAG search and source policy editing.
 #![forbid(unsafe_code)]
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use fw_core::json::{Limits, parse_strict};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -9,9 +12,9 @@ use serde_json::json;
 
 use crate::{
     dynamic_rag::{RagPolicyError, RagPolicyStore, extract_query_terms, validate_rag_project_id},
-    http::{Head, Response, error, json_response},
     live_routes::{LiveServices, default_home_dir, scrub_rag_probe_field},
 };
+use fw_http_proto::{Head, Response, error, json_response};
 
 const MAX_QUERY_CHARS: usize = 512;
 const DEFAULT_HIT_LIMIT: usize = 8;
@@ -74,7 +77,7 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
         let (name, value) = pair
             .split_once('=')
             .ok_or_else(|| error(400, "invalid_query"))?;
-        let value = crate::http::decode_query_component(&value.replace('+', " "))
+        let value = fw_http_proto::decode_query_component(&value.replace('+', " "))
             .map_err(|code| error(400, code))?;
         match name {
             "q" | "query" if query.is_none() => query = Some(value),
@@ -92,183 +95,324 @@ fn query_input(head: &Head<'_>) -> Result<QueryRequest, Response> {
     })
 }
 
-pub(crate) fn respond_query(
-    head: &Head<'_>,
+fn query_bge_semantic_hits(
     choices: Option<&crate::modular_choices::ModularChoicesStore>,
-    services: Option<&LiveServices>,
-    policy_dir: Option<&Path>,
-) -> Response {
-    let started = Instant::now();
-    let input: QueryRequest = match query_input(head) {
-        Ok(input) => input,
-        Err(response) => return response,
+    cfg: Option<&crate::modular_choices::RagEngineConfig>,
+    rag_root: Option<&Path>,
+    symbols_db: Option<&Path>,
+    query: &str,
+    project_id: Option<&str>,
+    limit: usize,
+) -> Vec<crate::live_routes::RawRagProbeHit> {
+    use crate::dynamic_rag::{RagVectorProvider, VectorSearch};
+    let Some(state_dir) = choices.map(|s| s.state_dir()) else {
+        return Vec::new();
     };
-    let query = input.query.trim();
-    if query.is_empty() || input.query.chars().count() > MAX_QUERY_CHARS {
-        return error(400, "invalid_query");
-    }
-    if !(1..=MAX_HIT_LIMIT).contains(&input.limit) {
-        return error(400, "invalid_limit");
-    }
-    let project_id = input.project_id.as_deref();
-    if project_id.is_some_and(|id| !validate_rag_project_id(id)) {
-        return error(400, "invalid_project_id");
-    }
-    use crate::rag_backend_select::{RagBackendSelection, RagQueryBackend, load_rag_backend};
-    let backend = match choices.filter(|store| store.rag_engine_path().exists()) {
-        None => RagQueryBackend::Sqlite,
-        Some(store) => match load_rag_backend(store) {
-            RagBackendSelection::Selected { backend, .. } => backend,
-            RagBackendSelection::Disabled { .. } => return error(503, "rag_disabled"),
-            RagBackendSelection::Unsupported { .. } => return error(503, "rag_backend_unsupported"),
-            RagBackendSelection::SettingsUnavailable => return error(503, "rag_settings_unavailable"),
-        },
+    let configured_dir = cfg.and_then(|c| c.bge_model_dir.as_deref());
+    let Some(provider) = bge_provider(state_dir, configured_dir, rag_root, symbols_db) else {
+        return Vec::new();
     };
-    let terms = extract_query_terms(query);
-    let search = Instant::now();
-    let Some(index) = services.and_then(|live| live.rag.as_deref()) else {
-        return error(503, "rag_query_unavailable");
+    let hits = match provider.search(query, project_id, false, limit) {
+        VectorSearch::Hits(h) | VectorSearch::Verified { hits: h, .. } => h,
+        VectorSearch::Fallback(_) => return Vec::new(),
     };
-    let lexical = || index.search_local(&terms, project_id, input.limit);
-    let tree = || {
-        crate::rag_sqlite::documents::tree_search(
-            index.symbol_rebuild_path()?,
-            query,
-            &terms,
-            project_id,
-            input.limit,
-        )
-    };
-    let raw = match backend {
-        RagQueryBackend::Sqlite => lexical(),
-        RagQueryBackend::TreeIndex => tree(),
-        RagQueryBackend::Hybrid => match (tree(), lexical()) {
-            (Some(mut sections), Some(hits)) => {
-                for hit in hits {
-                    if !sections.iter().any(|s| {
-                        s.kind == "tree_index" && s.source == hit.source && s.path == hit.path
-                    }) {
-                        sections.push(hit);
-                    }
-                }
-                Some(sections)
-            }
-            (sections, hits) => sections.or(hits),
-        },
-    };
-    let Some(raw) = raw else {
-        return error(503, "rag_query_unavailable");
-    };
-
-    let lexical_ms = search.elapsed().as_millis() as u64;
-    let db = index.sync_path();
-    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
-        return error(503, "rag_query_unavailable");
-    };
-    let home = default_home_dir();
-    let home = home.as_ref().map(|path| path.to_string_lossy());
-    let clean = |field: &str| {
-        scrub_rag_probe_field(field.trim(), home.as_deref())
-            .chars()
-            .take(MAX_HIT_FIELD_CHARS)
-            .collect::<String>()
-    };
-    let hits: Vec<_> = raw
-        .into_iter()
-        .filter(|hit| policy.allows(&hit.source, &hit.path))
-        .take(input.limit)
-        .map(|hit| {
-            json!({
-                "source": clean(&hit.source),
-                "path": clean(&hit.path),
-                "symbol": clean(&hit.symbol),
-                "kind": clean(&hit.kind),
-                "score": hit.score.filter(|score| score.is_finite()),
-                "snippet": clean(&hit.snippet),
-            })
+    hits.into_iter()
+        .map(|h| crate::live_routes::RawRagProbeHit {
+            path: h.path_or_id,
+            symbol: String::new(),
+            snippet: h.snippet,
+            source: h.source,
+            kind: h.kind,
+            lines: 1,
+            score: Some(h.score),
+            tokens_est: 1,
+            file_tokens_est: None,
         })
-        .collect();
-    let elapsed = started.elapsed().as_millis() as u64;
-    let timings = crate::dynamic_rag::RagStageTimings { lexical_ms: Some(lexical_ms), ..Default::default() };
-    crate::rag_telemetry::record_query(query, !hits.is_empty(), &timings, elapsed);
-    let mut result = json!({
-        "ok": true,
-        "query": clean(query),
-        "engine": backend,
-        "hit_count": hits.len(),
-        "hits": hits,
-    });
-    if head.method == "POST" {
-        result["total_ms"] = json!(elapsed);
-        return json_response(200, &result);
-    }
-    // Keep volatile timing out of the GET representation. Recheck policy and
-    // redact every hit before computing or comparing the wire validator.
-    crate::http::tagged_json(
-        head,
-        serde_json::to_vec(&result).expect("JSON value"),
-        "private, no-cache",
-    )
+        .collect()
 }
 
-pub(crate) fn respond_source_update(
-    head: &Head<'_>,
-    store: Option<&RagPolicyStore>,
-    now_ms: i64,
-) -> Response {
-    let update: SourceUpdate = match request(head, MAX_SOURCE_BODY_BYTES) {
-        Ok(update) => update,
-        Err(response) => return response,
+/// Only the standard installation shares the separate home index. An explicit
+/// state directory or staging profile must never discover it through HOME.
+pub(crate) fn profile_rag_index(
+    state_dir: &Path,
+    skill_dir: &Path,
+    home_fw_dir: &Path,
+) -> (Option<PathBuf>, PathBuf) {
+    use crate::runtime::paths::detect_local_rag_index;
+    use fw_core::skill_dir::{DAEMON_STATE_SUBDIR, SKILL_SUBDIR};
+
+    let index = if state_dir != skill_dir.join(DAEMON_STATE_SUBDIR) {
+        detect_local_rag_index(None, state_dir, state_dir)
+    } else {
+        detect_local_rag_index(None, state_dir, skill_dir).or_else(|| {
+            let canonical = SKILL_SUBDIR
+                .iter()
+                .fold(home_fw_dir.parent()?.join(".claude"), |p, part| {
+                    p.join(part)
+                });
+            if skill_dir != canonical {
+                return None;
+            }
+            detect_local_rag_index(Some(home_fw_dir), state_dir, skill_dir)
+        })
     };
-    let Some(store) = store else {
-        return error(503, "rag_policy_unavailable");
+    // Pin a single root even before the first collection is created.
+    let root = resolve_vectors_fw_dir(state_dir, index.as_deref())
+        .unwrap_or(state_dir)
+        .to_owned();
+    (index, root)
+}
+
+/// Use a profile-local collection first, then the selected index's sibling collection.
+fn resolve_vectors_fw_dir<'a>(
+    state_dir: &'a Path,
+    symbols_db: Option<&'a Path>,
+) -> Option<&'a Path> {
+    let vectors = crate::rag_vector_provider::VECTORS_SUBDIR;
+    let local = state_dir.join(vectors);
+    crate::storage::verify_dir_no_reparse(&local).ok()?;
+    if local.is_dir() {
+        return Some(state_dir);
+    }
+    let index = symbols_db?.parent()?;
+    if !index.ends_with("index") {
+        return None;
+    }
+    let root = index.parent()?;
+    // Auto-sync may need to create this collection before the first search.
+    let sibling = root.join(vectors);
+    crate::storage::verify_dir_no_reparse(&sibling).ok()?;
+    Some(root)
+}
+
+fn bge_provider(
+    state_dir: &Path,
+    configured_dir: Option<&str>,
+    rag_root: Option<&Path>,
+    symbols_db: Option<&Path>,
+) -> Option<crate::rag_vector_provider::CompactCollectionVectorProvider> {
+    use crate::rag_bge_embedder::{LocalBgeEmbedder, resolve_bge_model_dir};
+    use crate::rag_vector_provider::{CompactCollectionVectorProvider, VECTORS_SUBDIR};
+    let root = rag_root.or_else(|| resolve_vectors_fw_dir(state_dir, symbols_db))?;
+    crate::storage::verify_dir_no_reparse(&root.join(VECTORS_SUBDIR)).ok()?;
+    if !root.join(VECTORS_SUBDIR).is_dir() {
+        return None;
+    }
+    let model_dir = resolve_bge_model_dir(state_dir, configured_dir);
+    let embedder = LocalBgeEmbedder::cached(&model_dir).as_ready_arc()?;
+    CompactCollectionVectorProvider::for_fw_dir(root, embedder, symbols_db)
+}
+
+fn external_query(query: &str) -> String {
+    let home = default_home_dir();
+    fw_core::secrets::redact_rule(&scrub_rag_probe_field(
+        query,
+        home.as_deref().and_then(Path::to_str),
+    ))
+}
+
+fn fuse_stage_rrf(
+    lexical: Vec<crate::dynamic_rag::RagHitItem>,
+    secondary: Vec<crate::dynamic_rag::RagHitItem>,
+    limit: usize,
+) -> Vec<crate::dynamic_rag::RagHitItem> {
+    let to_raw = |h: crate::dynamic_rag::RagHitItem| crate::live_routes::RawRagProbeHit {
+        path: h.path_or_id,
+        symbol: String::new(),
+        snippet: h.snippet,
+        source: h.source,
+        kind: h.kind,
+        lines: 1,
+        score: Some(h.score),
+        tokens_est: 1,
+        file_tokens_est: None,
     };
-    match store.replace_sources(update.pc_roots, update.excluded_paths, now_ms) {
-        Ok(policy) => json_response(200, &json!({ "ok": true, "policy": policy })),
-        Err(RagPolicyError::InvalidInput(code)) => error(400, code),
-        Err(RagPolicyError::StoreUnavailable) => error(503, "rag_policy_unavailable"),
+    let lex_raw: Vec<_> = lexical.into_iter().map(to_raw).collect();
+    let sec_raw: Vec<_> = secondary.into_iter().map(to_raw).collect();
+    crate::rag_bge_embedder::fuse_hybrid_rrf(lex_raw, sec_raw, limit)
+        .into_iter()
+        .map(|h| crate::dynamic_rag::RagHitItem {
+            source: h.source,
+            path_or_id: h.path,
+            kind: h.kind,
+            score: h.score.unwrap_or(0.0),
+            snippet: h.snippet,
+        })
+        .collect()
+}
+
+/// Apply active `ExternalHttp`, `BinaryCompact1Bit`, or `HybridBgeSmall` retrieval in `DynamicRagStage`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_retrieve_engine(
+    cfg: &crate::modular_choices::RagEngineConfig,
+    state_dir: &Path,
+    rag_root: Option<&Path>,
+    symbols_db: Option<&Path>,
+    query: &str,
+    project: Option<&str>,
+    max_hits: usize,
+    metadata_only: bool,
+    existing: crate::dynamic_rag::RagRetrievalOutcome,
+) -> crate::dynamic_rag::RagRetrievalOutcome {
+    use crate::{
+        dynamic_rag::{RagHitItem, RagRetrievalOutcome, RagVectorProvider, VectorSearch},
+        modular_choices::RagEngineType,
+    };
+    let to_hit = |h: crate::live_routes::RawRagProbeHit, ext: bool| RagHitItem {
+        source: if ext && !h.source.starts_with("external:") {
+            format!("external:{}", h.source)
+        } else {
+            h.source
+        },
+        path_or_id: h.path,
+        kind: h.kind,
+        score: h.score.unwrap_or(1.0),
+        snippet: if metadata_only {
+            String::new()
+        } else {
+            h.snippet
+        },
+    };
+    match cfg.engine {
+        RagEngineType::ExternalHttp => {
+            let safe_query = external_query(query);
+            let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
+                state_dir,
+                cfg.bge_model_dir.as_deref(),
+            );
+            let query_vec = crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir)
+                .as_ready_arc()
+                .and_then(|emb| {
+                    emb.embed(&safe_query, std::time::Duration::from_millis(500))
+                        .ok()
+                        .map(|e| e.vector)
+                });
+            match crate::rag_external_http::query_external_rag(
+                cfg,
+                &safe_query,
+                project,
+                max_hits,
+                query_vec.as_deref(),
+            ) {
+                Ok(hits) => {
+                    RagRetrievalOutcome::Hits(hits.into_iter().map(|h| to_hit(h, true)).collect())
+                }
+                Err(crate::rag_external_http::ExternalRagError::Timeout) => {
+                    RagRetrievalOutcome::Timeout
+                }
+                Err(_) => RagRetrievalOutcome::Unavailable,
+            }
+        }
+        RagEngineType::BinaryCompact1Bit => {
+            let bstore = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(state_dir);
+            let Ok(bhits) = bstore.search_text(query, project, max_hits) else {
+                return existing;
+            };
+            if bhits.is_empty() {
+                return existing;
+            }
+            let mapped: Vec<RagHitItem> = bhits.into_iter().map(|h| to_hit(h, false)).collect();
+            match existing {
+                RagRetrievalOutcome::Hits(lex) => {
+                    RagRetrievalOutcome::Hits(fuse_stage_rrf(lex, mapped, max_hits))
+                }
+                _ => RagRetrievalOutcome::Hits(mapped),
+            }
+        }
+        RagEngineType::HybridBgeSmall => {
+            let Some(provider) = bge_provider(
+                state_dir,
+                cfg.bge_model_dir.as_deref(),
+                rag_root,
+                symbols_db,
+            ) else {
+                return existing;
+            };
+            let vhits = match provider.search(query, project, metadata_only, max_hits) {
+                VectorSearch::Hits(h) | VectorSearch::Verified { hits: h, .. } => h,
+                VectorSearch::Fallback(_) => return existing,
+            };
+            if vhits.is_empty() {
+                return existing;
+            }
+            match existing {
+                RagRetrievalOutcome::Hits(lex) => {
+                    RagRetrievalOutcome::Hits(fuse_stage_rrf(lex, vhits, max_hits))
+                }
+                _ => RagRetrievalOutcome::Hits(vhits),
+            }
+        }
+        _ => existing,
     }
 }
 
-/// POST /v1/rag/document lists headings first. A section ordinal selects one direct span.
-pub(crate) fn respond_document(
-    head: &Head<'_>,
-    services: Option<&LiveServices>,
-    policy_dir: Option<&Path>,
-) -> Response {
-    use crate::rag_sqlite::documents;
-    let input: documents::Request = match request(head, MAX_QUERY_BODY_BYTES) {
-        Ok(input) => input,
-        Err(response) => return response,
-    };
-    if !validate_rag_project_id(&input.project_id)
-        || input.path.contains(['\\', '\0', ':'])
-        || input
-            .path
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-        || input
-            .section
-            .is_some_and(|s| s >= crate::rag_indexer::documents::MAX_SECTIONS)
-        || input.offset > crate::rag_indexer::MAX_FILE
-    {
-        return error(400, "invalid_request");
+include!("rag_admin/query.rs");
+
+#[cfg(test)]
+mod stage_boundary_tests {
+    use super::*;
+
+    fn populated_home(home: &Path) -> std::path::PathBuf {
+        let root = home.join(".fleet-watch");
+        std::fs::create_dir_all(root.join("index/vectors")).unwrap();
+        std::fs::write(root.join("index/symbols.sqlite3"), b"home index").unwrap();
+        std::fs::write(root.join("index/vectors/collections.json"), b"{}").unwrap();
+        root
     }
-    let Some(db) = services
-        .and_then(|s| s.rag.as_deref())
-        .and_then(|b| b.symbol_rebuild_path())
-    else {
-        return error(503, "rag_query_unavailable");
-    };
-    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, Some(db)) else {
-        return error(503, "rag_query_unavailable");
-    };
-    if !policy.allows(&input.project_id, &input.path) {
-        return error(404, "document_not_found");
+
+    #[test]
+    fn isolated_profile_never_discovers_populated_home_index() {
+        let home = crate::storage::tests::TempDir::new("rag-isolated-store");
+        let prod = populated_home(home.path());
+        let skill = home.path().join("dev");
+        let state = skill.join("daemon");
+        std::fs::create_dir_all(&state).unwrap();
+        let (db, root) = profile_rag_index(&state, &skill, &prod);
+        assert_eq!(root, state);
+        assert_eq!(db, None);
+        assert_eq!(resolve_vectors_fw_dir(&state, db.as_deref()), None);
+        assert!(bge_provider(&state, None, None, db.as_deref()).is_none());
+        std::fs::create_dir_all(state.join("index/vectors")).unwrap();
+        assert_eq!(resolve_vectors_fw_dir(&state, None), Some(state.as_path()));
+        let staging = prod.join("daemon/staging");
+        assert_eq!(profile_rag_index(&staging, &prod, &prod), (None, staging));
     }
-    match documents::read(db, &input) {
-        Ok(Some(result)) => json_response(200, &result),
-        Ok(None) => error(404, "document_not_found"),
-        Err(_) => error(503, "rag_query_unavailable"),
+
+    #[test]
+    fn standard_split_profile_uses_vectors_beside_selected_symbols() {
+        let home = crate::storage::tests::TempDir::new("rag-split-store");
+        let root = populated_home(home.path());
+        let skill = home.path().join(".claude/skills/usage-ledger");
+        let state = skill.join("daemon");
+        std::fs::create_dir_all(&state).unwrap();
+        let (db, selected) = profile_rag_index(&state, &skill, &root);
+        assert_eq!(selected, root);
+        let db = db.unwrap();
+        assert_eq!(db, root.join("index/symbols.sqlite3"));
+        assert_eq!(
+            resolve_vectors_fw_dir(&state, Some(&db)),
+            Some(root.as_path())
+        );
+        assert_eq!(
+            resolve_vectors_fw_dir(&state, Some(&root.join("symbols.sqlite3"))),
+            None
+        );
+        std::fs::create_dir_all(state.join("index/vectors")).unwrap();
+        assert_eq!(
+            resolve_vectors_fw_dir(&state, Some(&db)),
+            Some(state.as_path())
+        );
+    }
+
+    #[test]
+    fn external_stage_scrubs_home_paths_and_credentials() {
+        let query =
+            external_query(r"find /home/example-user/project and C:\Users\example-user\notes");
+        assert!(query.contains("find"));
+        assert!(!query.contains("example-user"));
+        let token = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let query = external_query(&format!("debug token {token}"));
+        assert!(!query.contains(token));
+        assert!(query.contains("<redacted>"));
     }
 }
