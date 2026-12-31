@@ -103,7 +103,8 @@ impl Profile {
             ));
         };
         validate_regular_file_path(&python).map_err(|_| unavailable())?;
-        let mut command = Command::new(python);
+        let mut command =
+            fw_core::child_env::command(python, fw_core::child_env::Child::ModelRuntime);
         command
             .args([
                 "-I",
