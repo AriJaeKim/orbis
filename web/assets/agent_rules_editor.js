@@ -101,7 +101,7 @@
     const text = $("fwAgentRulesContent"), diffBox = $("fwAgentRulesDiff"), table = $("fwAgentRulesHarness");
     const save = $("fwAgentRulesSave"), reload = $("fwAgentRulesLoad"), revert = $("fwAgentRulesRevert");
     const status = $("fwAgentRulesStatus"), badge = $("fwAgentRulesBadge"), meta = $("fwAgentRulesMeta");
-    let loaded = null, busy = false;
+    let loaded = null, busy = false, needsAuthReload = false;
 
     function setStatus(msg, tone) {
       status.textContent = msg || "";
@@ -172,6 +172,7 @@
     function apply(data) {
       text.value = data.content;
       loaded = { content: data.content, normalized: text.value, sha256: data.sha256 };
+      needsAuthReload = false;
       meta.textContent = data.path + " · " + data.bytes + " bytes · SHA-256 " + data.sha256;
       renderHarness(data.harnesses);
       renderDiff();
@@ -190,10 +191,17 @@
       if (res.ok && valid(res.data)) { apply(res.data); setStatus("", ""); }
       else {
         markUnavailable();
-        const code = res.data && res.data.error && res.data.error.code;
-        setStatus(code === "file_policy_blocked" ? "File policy blocks access to the shared rules or a harness file."
-          : code === "agent_rules_missing" ? "SHARED_AGENT_RULES.md does not exist."
-          : "Could not load the rules (" + (code || "HTTP " + res.status) + ").", "is-err");
+        if (res.status === 401) {
+          needsAuthReload = !dirty();
+          setStatus(dirty()
+            ? "Sign in required (HTTP 401). Unsaved edits are kept."
+            : "Sign in required (HTTP 401).", "is-err");
+        } else {
+          const code = res.data && res.data.error && res.data.error.code;
+          setStatus(code === "file_policy_blocked" ? "File policy blocks access to the shared rules or a harness file."
+            : code === "agent_rules_missing" ? "SHARED_AGENT_RULES.md does not exist."
+            : "Could not load the rules (" + (code || "HTTP " + res.status) + ").", "is-err");
+        }
       }
       sync();
     }
@@ -209,18 +217,31 @@
       } else {
         markUnavailable();
         const code = res.data && res.data.error && res.data.error.code;
-        setStatus(code === "agent_rules_changed" ? "The file changed on disk since you loaded it. Copy your edits, then Reload."
+        setStatus(res.status === 401
+          ? (dirty()
+            ? "Session expired (HTTP 401). Unsaved edits are kept — sign in and save again."
+            : "Session expired (HTTP 401). Sign in and try again.")
+          : code === "agent_rules_changed" ? "The file changed on disk since you loaded it. Copy your edits, then Reload."
           : code === "agent_rules_too_large" || res.status === 413 ? "Rules exceed the 256 KiB limit."
           : code === "agent_rules_empty" ? "Rules cannot be empty."
           : "Save unconfirmed (" + (code || "HTTP " + res.status) + "). Reload to verify.", "is-err");
       }
       sync();
     }
+    function onAuthRecovered() {
+      if (busy) return;
+      if (dirty()) {
+        setStatus("Signed in. Unsaved edits are kept — click Save & sync to retry.", "is-warn");
+      } else if (needsAuthReload && !loaded && panel.open) {
+        void load();
+      }
+    }
     text.addEventListener("input", () => { renderDiff(); sync(); setStatus(dirty() ? "Unsaved edits" : ""); });
     $("fwAgentRulesForm").addEventListener("submit", submit);
     reload.addEventListener("click", load);
     revert.addEventListener("click", () => { if (loaded) { text.value = loaded.content; renderDiff(); sync(); setStatus(""); } });
     panel.addEventListener("toggle", () => { if (panel.open && !loaded) load(); });
+    root.addEventListener?.("fw:pairing-connected", onAuthRecovered);
     if (panel.open) load();
     sync();
   }

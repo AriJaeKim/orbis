@@ -76,6 +76,7 @@ export function useDelegateSettings(live: boolean) {
   const [loadError, setLoadError] = useState<string>();
   const [saveError, setSaveError] = useState<string>();
   const pending = useRef(Promise.resolve());
+  const confirmed = useRef<DelegateSetting | null>(null);
   // eslint-disable-next-line no-restricted-syntax -- sync the live daemon snapshot until a newer local edit wins.
   useEffect(() => {
     if (!live) return;
@@ -85,7 +86,9 @@ export function useDelegateSettings(live: boolean) {
       if (!active || initial !== pending.current) return;
       const data = await toggles();
       if (!active || initial !== pending.current) return;
-      setSetting(readDelegation(data.auto_delegation));
+      const next = readDelegation(data.auto_delegation);
+      confirmed.current = next;
+      setSetting(next);
       setLoadError(undefined);
     }).catch(() => {
       if (active && initial === pending.current) setLoadError("Could not load delegation settings.");
@@ -98,11 +101,15 @@ export function useDelegateSettings(live: boolean) {
     const job = pending.current.then(async () => {
       const saved = await saveDelegation(change);
       if (pending.current !== job) return;
+      confirmed.current = saved;
       setSetting(saved);
       setLoadError(undefined);
       setSaveError(undefined);
     }).catch(() => {
-      if (pending.current === job) setSaveError("Could not save delegation settings to the daemon.");
+      if (pending.current === job) {
+        if (confirmed.current) setSetting(confirmed.current);
+        setSaveError("Could not save delegation settings to the daemon.");
+      }
     });
     pending.current = job;
   }

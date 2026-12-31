@@ -256,3 +256,57 @@ test("Always Delegate omits inferred Web effort and preserves explicit pins", ()
   threadEffort = { effort: "Auto", saved: true };
   assert.deepEqual(send(), { effort: "Auto" }, "a saved thread level beats the route's own");
 });
+
+test("failed delegation save reverts Settings and Composer to last confirmed daemon mode", async () => {
+  const saved = { enabled: true, mode: "smart", agent_count: "4", max_streams: "8", always_delegate: false };
+  let failPatch = false;
+  const badge = { textContent: "", classList: { toggle() {} } };
+  const ls = new Map();
+  const state = { delegation: {} };
+  const routing = {};
+  const ctx = vm.createContext({
+    $: id => (id === "settingsDelegationSyncTag" ? badge : null),
+    window: { __fwPromptRouting: routing },
+    localStorage: { setItem: (k, v) => ls.set(k, v), getItem: k => ls.get(k) },
+    state,
+    DELEGATION_MODES: { off: { label: "Off", short: "Off" }, smart: { label: "Smart", short: "Smart" }, full: { label: "Full", short: "Full" } },
+    renderDelegation() {}, renderOverviewStatus() {}, savePass3State() {}, renderUnderTheHoodCard() {}, showToast() {},
+    async fetch(_url, init) {
+      if (init.method === "PATCH") {
+        if (failPatch) return Response.json({ error: "unavailable" }, { status: 503 });
+        Object.assign(saved, JSON.parse(init.body).auto_delegation);
+      }
+      return Response.json({ ok: true, toggles: { auto_delegation: saved } });
+    },
+  });
+  vm.runInContext([
+    part("function normalizeAgentCount(", "const ENCRYPTION_META"),
+    part("function normalizeStreams(", "function savePass3State("),
+    part("let _delSyncQueue =", "function setDelegationMode("),
+    part("function setDelegationMode(", "function setDelegationEnabled("),
+  ].join("\n"), ctx);
+
+  // Without prior confirmation, failure stays "Local only" without reverting.
+  failPatch = true;
+  ctx.setDelegationMode("full", true);
+  await vm.runInContext("_delSyncQueue", ctx);
+  assert.equal(badge.textContent, "Local only");
+  assert.equal(state.delegation.mode, "full");
+
+  // After daemon confirms "smart", a subsequent failed save reverts state, localStorage, and prompt routing.
+  failPatch = false;
+  await ctx.hydrateDelegationFromDaemon();
+  assert.equal(state.delegation.mode, "smart");
+  assert.equal(ls.get("fw_orch_delegate_mode_v1"), "smart");
+  assert.equal(routing.delegateMode, "smart");
+
+  failPatch = true;
+  ctx.setDelegationMode("off", true);
+  assert.equal(state.delegation.mode, "off");
+  await vm.runInContext("_delSyncQueue", ctx);
+  assert.equal(badge.textContent, "Reverted");
+  assert.equal(state.delegation.mode, "smart");
+  assert.equal(state.delegation.enabled, true);
+  assert.equal(ls.get("fw_orch_delegate_mode_v1"), "smart");
+  assert.equal(routing.delegateMode, "smart");
+});

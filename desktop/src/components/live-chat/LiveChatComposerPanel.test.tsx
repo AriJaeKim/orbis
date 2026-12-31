@@ -11,6 +11,7 @@ import {
   LiveChatComposerView,
   liveChatReducer,
   MAX_ATTACHMENT_BYTES,
+  MODELS_BY_FAMILY,
   sanitizeAttachmentFilename,
   shouldSendOnKeyDown,
   validateAttachment,
@@ -23,6 +24,15 @@ function renderView(state: LiveChatState): string {
     <LiveChatComposerView state={state} dispatch={() => undefined} />,
   );
 }
+
+it("aligns selectable Pro model IDs with canonical CLI/dispatch families", () => {
+  const ids = (family: keyof typeof MODELS_BY_FAMILY) => MODELS_BY_FAMILY[family].map((m) => m.value);
+  expect(ids("claude")).toEqual(["auto", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]);
+  expect(ids("codex")).toEqual(["auto", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]);
+  expect(ids("codex_api")).toEqual(ids("codex"));
+  expect(ids("gemini")).toEqual(["auto", "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-4-carbon"]);
+  expect(ids("antigravity")).toEqual(ids("gemini"));
+});
 
 it("offers Carbon with only low, medium and high, clamping stale xhigh", () => {
   let state = createInitialLiveChatState("carbon");

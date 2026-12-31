@@ -176,3 +176,30 @@ it("keeps live composer overrides scoped to their thread", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ model: "gpt-6-luna", effort: "high" })));
 });
+
+it("reverts Auto-Delegate mode to last confirmed daemon state when save fails", async () => {
+  let failSave = false;
+  const saved = { enabled: true, mode: "smart", max_streams: "4", always_delegate: false };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    expect(String(url)).toMatch(/\/v1\/toggles$/);
+    if (init?.method === "PATCH") {
+      if (failSave) return Response.json({ schema_version: 1, ok: false, error: "unavailable" }, { status: 503 });
+      Object.assign(saved, JSON.parse(String(init.body)).auto_delegation);
+    }
+    return Response.json({ schema_version: 1, ok: true, toggles: { auto_delegation: saved } });
+  });
+  function Probe() {
+    const del = useDelegateSettings(true);
+    return <div>
+      <span data-testid="mode">{del.mode}</span>
+      <span data-testid="err">{del.syncError ?? ""}</span>
+      <button type="button" onClick={() => del.pick({ mode: "off" })}>Turn off</button>
+    </div>;
+  }
+  render(<Probe />);
+  await waitFor(() => expect(screen.getByTestId("mode").textContent).toBe("smart"));
+  failSave = true;
+  fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
+  await waitFor(() => expect(screen.getByTestId("err").textContent).toContain("Could not save"));
+  expect(screen.getByTestId("mode").textContent).toBe("smart");
+});

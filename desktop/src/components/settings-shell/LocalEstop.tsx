@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { isLiveTauri } from "../../api";
 import { V1_ROUTES } from "../../generated/v1-client";
 
-type Stop = { active: boolean; corrupt?: boolean; activated_at?: string; activated_by?: string };
+type Stop = { active: boolean; corrupt?: boolean; reason?: string | null; activated_at?: string; activated_by?: string };
 
 // Never fall back to a browser origin. The native bridge only targets this computer.
 function localRequest(method: "GET" | "POST" | "DELETE", expected?: Stop) {
@@ -18,6 +18,73 @@ async function readStop() {
   const status = await localRequest("GET");
   if (typeof status?.active !== "boolean" || (status.corrupt && !status.active)) throw Error();
   return status;
+}
+
+/**
+ * Persistent host-specific ESTOP banner for the desktop shell outside Settings.
+ * Renders nothing when inactive; shows a fail-closed alert when paused or corrupt.
+ */
+export function LocalEstopBanner({
+  connected,
+  onOpenSettings,
+}: {
+  connected: boolean;
+  onOpenSettings?: () => void;
+}) {
+  const online = connected && isLiveTauri();
+  const [status, setStatus] = useState<Stop | null>(null);
+  const seq = useRef(0);
+
+  // eslint-disable-next-line no-restricted-syntax -- poll this host's ESTOP state outside Settings on connect and focus.
+  useEffect(() => {
+    if (!online) {
+      setStatus(null);
+      return;
+    }
+    let active = true;
+    const poll = () => {
+      const id = ++seq.current;
+      void readStop().then((next) => {
+        if (active && id === seq.current) setStatus(next);
+      }).catch(() => {
+        // Leave last known paused state visible if a refresh fails.
+      });
+    };
+    poll();
+    const onFocus = () => poll();
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) poll();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [online]);
+
+  if (!online || !status || (!status.active && !status.corrupt)) return null;
+  const reason = typeof status.reason === "string" && status.reason.trim() ? ` Reason: ${status.reason.trim()}.` : "";
+  const message = status.corrupt
+    ? "Emergency stop record unreadable on this computer — new work is paused fail-closed. Other computers are unaffected."
+    : `Emergency stop active on this computer — new daemon work is paused.${reason} Other computers are unaffected.`;
+  return (
+    <div
+      className="banner error fw-estop-banner"
+      role="alert"
+      aria-live="assertive"
+      data-testid="local-estop-banner"
+      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}
+    >
+      <span>{message}</span>
+      {onOpenSettings && (
+        <button type="button" className="btn" onClick={onOpenSettings}>
+          Review in Settings
+        </button>
+      )}
+    </div>
+  );
 }
 
 // The workbench shell stays mounted even while its directory is hidden.

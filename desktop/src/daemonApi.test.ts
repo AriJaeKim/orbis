@@ -25,6 +25,8 @@ import {
   type DaemonLiveView,
   type ParsedSseEvent,
 } from "./daemonApi";
+import { type DaemonStreamMessage } from "./daemonEvents";
+import { startDaemonEventChannelStream } from "./daemonEventChannel";
 
 const { invokeMock, isTauriMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -535,4 +537,74 @@ it("forwards native event batches and closes the matching stream without late de
   expect(invokeMock).toHaveBeenLastCalledWith("daemon_close_events", { streamId: args.streamId });
   args.onEvent.onmessage({ type: "eof", last_event_id: "ep-3" });
   expect(receive).toHaveBeenCalledTimes(1);
+});
+
+it("resumes channel stream strictly at the last applied event ID and resets on recovery controls", async () => {
+  vi.useFakeTimers();
+  try {
+    const requested: Array<string | null | undefined> = [];
+    const handlers: Array<(msg: DaemonStreamMessage) => void> = [];
+    const stopFns = [vi.fn(async () => {}), vi.fn(async () => {}), vi.fn(async () => {})];
+    const subscribe = vi.fn(async (onMessage: (msg: DaemonStreamMessage) => void, opts?: { lastEventId?: string | null }) => {
+      requested.push(opts?.lastEventId);
+      handlers.push(onMessage);
+      return stopFns[handlers.length - 1];
+    });
+    const applied: string[] = [];
+    const onError = vi.fn();
+    let throwOnId: string | null = "ep1-2";
+
+    const handle = startDaemonEventChannelStream({
+      lastEventId: "ep1-0",
+      subscribe,
+      onEvent: (parsed) => {
+        if (parsed.id === throwOnId) throw new Error("apply failed");
+        if (parsed.id) applied.push(parsed.id);
+      },
+      onError,
+    });
+
+    await Promise.resolve();
+    expect(requested).toEqual(["ep1-0"]);
+
+    // Batch advertises last_event_id ep1-3, frame 1 applies, frame 2 throws:
+    // cursor must stay at ep1-1 (last applied), NOT ep1-2 or ep1-3.
+    handlers[0]({
+      type: "batch",
+      last_event_id: "ep1-3",
+      eof: false,
+      frames: [
+        { id: "ep1-1", event: null, data: JSON.stringify({ type: "heartbeat", timestamp: "t1" }) },
+        { id: "ep1-2", event: null, data: JSON.stringify({ type: "heartbeat", timestamp: "t2" }) },
+        { id: "ep1-3", event: null, data: JSON.stringify({ type: "heartbeat", timestamp: "t3" }) },
+      ],
+    });
+    expect(applied).toEqual(["ep1-1"]);
+    expect(handle.lastEventId()).toBe("ep1-1");
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // Reconnect resumes from ep1-1 (NOT ep1-3); EOF carrying ep1-99 must NOT advance cursor either.
+    throwOnId = null;
+    await vi.runOnlyPendingTimersAsync();
+    expect(requested).toEqual(["ep1-0", "ep1-1"]);
+    handlers[1]({ type: "eof", last_event_id: "ep1-99" });
+    expect(handle.lastEventId()).toBe("ep1-1");
+
+    // Reconnect sees a stream_reset + resnapshot_required pair and switches to its recovery cursor.
+    await vi.runOnlyPendingTimersAsync();
+    expect(requested).toEqual(["ep1-0", "ep1-1", "ep1-1"]);
+    handlers[2]({
+      type: "batch",
+      last_event_id: "ep1-1",
+      eof: true,
+      frames: [
+        { id: null, event: "stream_reset", data: JSON.stringify({ reason: "epoch_changed" }) },
+        { id: null, event: "resnapshot_required", data: JSON.stringify({ reason: "epoch_changed", current_cursor: "ep2-5" }) },
+      ],
+    });
+    expect(handle.lastEventId()).toBe("ep2-5");
+    handle.stop();
+  } finally {
+    vi.useRealTimers();
+  }
 });

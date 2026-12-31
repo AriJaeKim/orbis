@@ -290,5 +290,21 @@ describe("Pre-OSS UI Polish Wave — Cached Snapshot & Calm Reconnecting Status 
     expect(unknownAgeHtml).toContain("Cached snapshot · Catching up…");
     expect(unknownAgeHtml).toContain("snapshot age unknown");
     expect(unknownAgeHtml).not.toContain("0s");
+
+    // Saved snapshot without a receipt timestamp is still distinguished from a live poll.
+    expect(
+      describeCatchingUpStatus({
+        snapshot: LIVE_SNAP,
+        source: { kind: "snapshot", reason: "Daemon returned a saved snapshot." },
+        connection: null,
+        busy: false,
+        cachedAtMs: null,
+        nowMs: NOW_MS,
+      }),
+    ).toMatchObject({
+      visible: true,
+      variant: "cached",
+      label: "Saved snapshot",
+    });
   });
 });
