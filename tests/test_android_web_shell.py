@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import hashlib
 import json
 import re
@@ -74,6 +75,23 @@ class WebShellBuildTests(unittest.TestCase):
                 self.assertEqual(web_shell.bundle_parts(Path(name).suffix, data), [], name)
         # The page's own links to bundles, lazy scripts included, carry the packed hash.
         page = files["index.html"].decode("utf-8")
+        self.assertIn('<style id="fwBootStyle">', page)
+        self.assertNotIn('href="/assets/bundles/boot.css"', page)
+        # The boot entry imports the route table. The manifest and the two
+        # state reads are separate from these three immutable shell resources.
+        markup = re.sub(r"<template data-fw-runtime>.*?</template>", "", page, flags=re.S)
+        self.assertNotRegex(markup, r'<link [^>]*rel="(?:stylesheet|preload|modulepreload)"')
+        self.assertNotRegex(page, r"(?i)\son[a-z]+\s*=")
+        scripts = sorted(re.findall(r"<script([^>]*)>(.*?)</script>", markup, re.S), key=lambda pair: " src=" in pair[0])
+        self.assertEqual(len(scripts), 3)
+        self.assertEqual([tag.strip() for tag, _ in scripts[:2]], ['type="application/ld+json"', 'type="importmap"'])
+        key = base64.b64encode(hashlib.sha256(scripts[1][1].replace("\r\n", "\n").encode()).digest()).decode()
+        policy = (WEB_UI_RS / "boot.rs").read_text(encoding="utf-8")
+        self.assertIn(f"script-src 'self' 'sha256-{key}';", policy)
+        self.assertRegex(scripts[2][0], r'^ defer src="/assets/bundles/boot-appearance\.js\?v=[0-9a-f]{16}"$')
+        self.assertFalse(scripts[2][1])
+        boot = ("index.html", "assets/bundles/boot-appearance.js", "assets/generated/v1-routes.js")
+        self.assertLessEqual(sum(len(files[name]) for name in boot), 420 * 1024)
         lazy = re.findall(r'<link [^>]*rel="lazy-script" href="(/assets/[^"?]+)\?v=([0-9a-f]+)"', page)
         self.assertEqual(len(lazy), page.count('rel="lazy-script" href='))
         self.assertGreater(len(lazy), 0)

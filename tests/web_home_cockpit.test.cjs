@@ -10,13 +10,12 @@ const ROOT = path.join(__dirname, "..");
 const readLf = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 const HTML = readLf("web/index.html");
-const PART_16 = readLf("web/assets/bundles/dashboard/16-render-companion-widget.js");
-const PART_17 = readLf("web/assets/bundles/dashboard/17-render-overview-status.js");
+const dashboard = require("./support/web_page.cjs").bundle("dashboard.js").replace(/\r\n/g, "\n");
+const PART_16 = dashboard.slice(dashboard.indexOf("  function revealWorkTarget"), dashboard.indexOf("  function renderOverviewStatus("));
+const PART_17 = dashboard.slice(dashboard.indexOf("  const HOME_ACTIVE_DELEGATE_STATES"), dashboard.indexOf("  function renderPipeline("));
 const OVERVIEW_CSS = readLf("web/assets/bundles/overview-extras.css");
 
 const HC_CSS_MARKER = "/* ── High-Signal Home Operational Cockpit";
-const HC_JS_16_MARKER = "  /* ── Home Quick Access Registry";
-const HC_JS_17_MARKER = "  /* ── High-Signal Home Operational Cockpit";
 
 function createFakeEl(tag, id = "") {
   const listeners = new Map();
@@ -138,8 +137,8 @@ function loadCockpit(options = {}) {
   if (options.withOpenSettings !== false) ctx.fwOpenSettings = (page) => calls.openSettings.push(page || "default");
   if (options.withOnboarding !== false) ctx.fwOnboardingCards = { openSetup: () => { calls.openSetup += 1; } };
 
-  const slice16 = PART_16.slice(PART_16.indexOf(HC_JS_16_MARKER));
-  const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+  const slice16 = PART_16.slice(PART_16.indexOf("  function navigateHomeTarget"));
+  const slice17 = PART_17;
   assert.ok(slice16.includes("HOME_QUICK_ACCESS"), "missing quick access registry in 16-render-companion-widget.js");
   assert.ok(slice17.includes("fwHomeCockpitModel"), "missing cockpit model in 17-render-overview-status.js");
   const reveal = PART_16.slice(PART_16.indexOf("  function revealWorkTarget"), PART_16.indexOf("  function wireDestinations"));
@@ -291,7 +290,7 @@ describe("Web High-Signal Home Operational Cockpit", () => {
   });
 
   it("uses XSS-safe DOM rendering without innerHTML", () => {
-    const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+    const slice17 = PART_17;
     assert.doesNotMatch(slice17, /\binnerHTML\b|\bouterHTML\b|document\.write/);
     const { api, ctx, elements } = loadCockpit();
     const payload = '<img src=x onerror="alert(1)">';
@@ -442,8 +441,8 @@ describe("Web High-Signal Home Operational Cockpit", () => {
   });
 
   it("contains zero raw /v1/ or /api/ route literals in the Home Cockpit code", () => {
-    const slice16 = PART_16.slice(PART_16.indexOf(HC_JS_16_MARKER));
-    const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+    const slice16 = PART_16.slice(PART_16.indexOf("  function navigateHomeTarget"));
+    const slice17 = PART_17;
     assert.doesNotMatch(slice16, /["'`]\/(?:v1|api)\//, "raw route literal found in 16-render-companion-widget.js cockpit slice");
     assert.doesNotMatch(slice17, /["'`]\/(?:v1|api)\//, "raw route literal found in 17-render-overview-status.js cockpit slice");
   });
@@ -476,7 +475,7 @@ describe("Web High-Signal Home Operational Cockpit", () => {
     });
     ctx.window = ctx;
     ctx.addEventListener = () => {};
-    const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
+    const slice17 = PART_17;
     assert.doesNotThrow(() => vm.runInContext(slice17, ctx, { filename: "17-render-overview-status-standalone.js" }));
     assert.deepEqual(Array.from(ctx.window.fwHomeCockpit.HOME_QUICK_ACCESS), []);
     assert.equal(ctx.window.fwHomeCockpit.navigate("backlog"), false);

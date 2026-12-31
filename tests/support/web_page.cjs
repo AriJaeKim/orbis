@@ -32,12 +32,15 @@ function dashboardPage(read = readWeb) {
   // Tests run page code with web/index.html as the file name, so imports must be relative to it.
   const inlineScript = name => bundle(name, read).replaceAll('import("/assets/', 'import("./assets/');
   const id = attrs => attrs.match(/ id="[^"]+"/)?.[0] ?? "";
+  // Model the activated dashboard. Its boot script uses the same cockpit parts
+  // in a separate scope, so keep that deferred entry external in this view.
   return read("index.html")
+    .replace(/<template data-fw-runtime>([\s\S]*?)<\/template>/g, "$1")
     .replace(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/styles\/[^"]+)"[^>]*>/g,
       (link, path) => stylesheetImports(path, read).map(dep => dep.startsWith("assets/bundles/")
         ? '<style>' + bundle(dep.slice("assets/bundles/".length), read) + '</style>' : "").join("") + link)
     .replace(/<script\b([^>]*) src="\/assets\/bundles\/([^"]+)"><\/script>/g,
-      (_, attrs, name) => `<script${id(attrs)}>${inlineScript(name)}</script>`)
+      (tag, attrs, name) => attrs.includes("defer") ? tag : `<script${id(attrs)}>${inlineScript(name)}</script>`)
     .replace(/<link\b([^>]*) href="\/assets\/bundles\/([^"]+)">/g, (_, attrs, name) => name.endsWith(".css")
       ? `<style${id(attrs)}>${bundle(name, read)}</style>`
       : `<script${id(attrs)}>${inlineScript(name)}</script>`);

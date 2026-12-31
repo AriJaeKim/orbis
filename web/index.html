@@ -1,13 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-mode="default" data-visual="calm" data-design-theme="glass">
+<html data-fw-boot="now" lang="en" data-theme="dark" data-mode="default" data-visual="calm" data-design-theme="glass">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#07080A">
 <link rel="manifest" href="/app/manifest.webmanifest">
 <title>Orbis</title>
-<link rel="preload" as="script" href="assets/pace_goal.js">
-<link rel="preload" as="script" href="assets/chat_execution.js">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -20,8 +18,8 @@
 }
 </script>
 <link rel="icon" type="image/png" href="data:image/png;base64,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">
+<template data-fw-runtime>
 <link rel="stylesheet" href="/assets/bundles/demo-mode.css">
-<link rel="modulepreload" href="/assets/generated/v1-routes.js">
 <script src="/assets/boot_requests.js"></script>
 <script id="fwNetwork" src="/assets/bundles/network.js"></script>
 <script src="/assets/connect_guide.js" defer></script>
@@ -29,28 +27,38 @@
 <script id="fwVisibleTimers" src="/assets/bundles/visible-timers.js"></script>
 <link id="fwPressHoldStyle" rel="stylesheet" href="/assets/bundles/press-hold.css">
 <script id="fwPressHold" src="/assets/bundles/press-hold.js"></script>
-<script src="/assets/bundles/boot-appearance.js"></script>
+</template>
+<script defer src="/assets/bundles/boot-appearance.js"></script>
 <script type="importmap">
 {"imports":{"three":"/vendor/three/three.module.min.js","three/addons/controls/OrbitControls.js":"/vendor/three/OrbitControls.js"}}
 </script>
+<template data-fw-runtime>
 <link rel="stylesheet" href="/assets/bundles/dashboard.css">
 <script id="fwScaleBoot" src="/assets/bundles/scale-boot.js"></script>
+</template>
 <link id="fwTourStyle" rel="lazy-style" href="/assets/bundles/tour.css">
+<template data-fw-runtime>
 <link id="fwChatMainDesignSystemCssB" rel="stylesheet" href="assets/styles/chat-main-design-system-b.css">
+</template>
 <link id="fwOrbisTraceOrbitCss" rel="lazy-style" href="assets/styles/orbis-trace-orbit-a.css">
 <link id="fwOrbisTraceOrbitCssB" rel="lazy-style" href="assets/styles/orbis-trace-orbit-b.css">
+<template data-fw-runtime>
 <link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
 <link rel="stylesheet" href="assets/styles/minimalist-tokens.css">
 <link id="fwMaterial3ExpressiveCss" rel="stylesheet" href="assets/styles/material3-expressive.css">
 <link id="fwPerfP4Css" rel="stylesheet" href="/assets/bundles/perf-p4.css">
 <script src="/assets/state_classes.js"></script>
+</template>
+<link id="fwBootStyle" rel="stylesheet" href="/assets/bundles/boot.css">
 </head>
 <body>
   <div class="fw-bg-backdrop" id="fwBgBackdrop" aria-hidden="true">
     <div class="fw-bg-layer" id="fwBgLayer"></div>
     <div class="fw-bg-dim" id="fwBgDim"></div>
   </div>
+<template data-fw-runtime>
   <script id="providerHelpScript" src="/assets/bundles/provider-help.js"></script>
+</template>
   <div class="fw-live-bg-layer" id="fwLiveBgLayer" data-live-preset="off" data-live-motion="playing" aria-hidden="true"></div>
 
   <!-- 1. WINRAR-STYLE HONOR RIBBON -->
@@ -222,7 +230,9 @@
         </aside>
 
         <div class="fw-chats-main">
+<template data-fw-runtime>
           <script id="chatContextScript" src="/assets/bundles/chat-context.js"></script>
+</template>
           <div class="fw-chats-header">
             <div class="fw-chats-header-left">
               <button class="mini-btn fw-chats-sb-toggle" id="chatsToggleSidebarBtn" type="button" aria-label="Open threads sidebar"><svg width="14" height="14"
@@ -897,8 +907,10 @@
       </form>
     </details>
     <pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></template>
+<template data-fw-runtime>
         <script defer src="/assets/peer_nodes.js"></script>
         <script defer src="/assets/project_pools.js"></script>
+</template>
         <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
           <div class="panel-head">
             <div class="panel-title">
@@ -4162,7 +4174,9 @@
                 <button class="keycap-btn is-accent" type="submit">Add Provider</button>
               </div>
             </form>
+<template data-fw-runtime>
             <script src="/assets/bundles/add-provider-mode.js"></script>
+</template>
 
             <div class="customize-prov-list" id="settingsOverviewProvidersList"></div>
               </div>
@@ -5245,6 +5259,7 @@
   </section>
 </dialog>
 
+<template data-fw-runtime>
 <script src="/assets/bundles/overview-panels.js"></script>
 <script id="paceGoalScript" src="assets/pace_goal.js"></script>
 <script id="fwPacingModesScript" src="assets/generated/pacing-modes.js"></script>
@@ -5292,35 +5307,52 @@
 <script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>
 <script id="fwMcpServersScript" src="/assets/mcp_servers_panel.js"></script>
 <script src="/assets/bundles/dashboard.js"></script>
+</template>
 <!-- ═══ FW UX5: Providers Quick Connect / Advanced, Engine Apply bar, Token histogram, Overview packing ═══ -->
+<template data-fw-runtime>
 <script id="fwW4ControlsSuite" src="/assets/bundles/w4-controls-suite.js"></script>
 <script id="fwTokenEconChartsScript" src="/assets/bundles/token-econ-charts.js"></script>
 <script id="fwUxW2Script" src="/assets/bundles/ux-w2.js"></script>
 <script id="fwUx5Script" src="/assets/bundles/ux5.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script src="/assets/fleet_graph.js"></script>
 <script id="fwUxW3Script" src="/assets/fleet_visualizer.js"></script>
 <script id="fwUxW4Script" src="/assets/bundles/ux-w4.js"></script>
 <script id="fwRagVisualScript" src="/assets/bundles/rag-visual.js"></script>
 <script id="fwW5Script" src="/assets/bundles/w5.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwNotifyBubblePrefs" src="assets/notify_bubble_prefs.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script src="/assets/project_memory_panel.js"></script>
 <script src="/assets/project_orchestrator.js"></script>
 <script id="fwProjectsOverhaulScript" src="/assets/bundles/projects-overhaul.js"></script>
+</template>
 
 
+<template data-fw-runtime>
 <script id="fwUxPolishWaveScript" src="/assets/bundles/ux-polish-wave.js"></script>
+</template>
 
 
+<template data-fw-runtime>
 <script id="fwSubThreadStatus" src="/assets/bundles/sub-thread-status.js"></script>
 <script id="fwThreadInspectorScript" src="/assets/bundles/thread-inspector.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwImportExportScript" src="/assets/bundles/import-export.js"></script>
+</template>
 <link id="fwTourScript" rel="lazy-script" href="/assets/bundles/tour.js">
+<template data-fw-runtime>
 <script id="fwScaleControls" src="/assets/bundles/scale-controls.js"></script>
 <script src="/assets/bundles/control-tip.js"></script>
+</template>
 
 <dialog id="fwModelSheet" aria-label="Choose model and effort">
   <div class="fw-ms-panel">
@@ -5356,6 +5388,7 @@
   </div>
 </dialog>
 
+<template data-fw-runtime>
 <script src="/assets/model_sheet_catalog.js"></script>
 <script src="/assets/model_sheet_gestures.js"></script>
 <script id="fwModelSheetScript" src="/assets/model_sheet.js"></script>
@@ -5367,40 +5400,59 @@
 <script id="fwProjectCreateScript" src="/assets/project_create.js"></script>
 <script id="fwDefaultOverviewSpecScript" src="assets/default_overview.js"></script>
 <script id="fwOrbisUxFixesScript" src="assets/orbis_ux_fixes.js"></script>
+</template>
 
 
 
+<template data-fw-runtime>
 <script id="fwSafeAttachMenuScript" src="assets/safe_attach_menu.js"></script>
 <script id="fwModeTailoredComposerScript" src="/assets/bundles/mode-tailored-composer.js"></script>
 <script id="fwT3MarkdownRendererScript" src="/assets/bundles/t3-markdown-renderer.js"></script>
 <script id="fwSteerQueueScript" src="/assets/bundles/steer-queue.js"></script>
 <script id="mainConsoleRouteScript" src="/assets/bundles/main-console-route.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="sideChatScript" src="/assets/bundles/side-chat.js"></script>
+</template>
 
 <!-- ═══ Fleet Mesh Sharing (Per-Machine Toggles + Shared Peer Local LLMs) ═══ -->
+<template data-fw-runtime>
 <script id="fwFleetMeshScript" src="/assets/bundles/fleet-mesh.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script src="/assets/bundles/console-polish.js"></script>
+</template>
 
 
+<template data-fw-runtime>
 <script src="/assets/bundles/composer-extras.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script src="assets/collapsible_bottom_nav.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwWebviewQuickWinsScript" src="assets/webview_quick_wins.js"></script>
 <script src="assets/slash_score.js"></script>
 <script src="assets/command_palette.js"></script>
+</template>
 
 
+<template data-fw-runtime>
 <script id="fwOrchThinkingPipelineScript" src="assets/orch_thinking_pipeline.js"></script>
+</template>
 
 <!-- ══════════════════════════════════════════════════
      WAVE D & E: App/Connection Settings + Live JSON Inspector
      ══════════════════════════════════════════════════ -->
 
+<template data-fw-runtime>
 <script id="fwServerOrigins" src="/assets/bundles/server-origins.js"></script>
 <script id="fwWaveDEControlsScript" src="/assets/bundles/wave-de-controls.js"></script>
+</template>
 
 <!-- ═══════════════════════════════════════════════════════════════════════════
      ORBIS LOGO + WAVE A/B/C LIVE UI + BACKING FILE INFO TRANSPARENCY
@@ -5480,7 +5532,9 @@
   </form>
 </dialog>
 
+<template data-fw-runtime>
 <script id="fwWaveABCLogoScript" src="/assets/bundles/wave-abc-logo.js"></script>
+</template>
 
 
 <dialog id="fwCustomConfigDialog" aria-labelledby="fwCfgDlgTitle">
@@ -5518,25 +5572,36 @@
   </form>
 </dialog>
 
+<template data-fw-runtime>
 <script id="fwCustomConfigScript" src="/assets/bundles/custom-config.js"></script>
+</template>
 
 
 
 
+<template data-fw-runtime>
 <script id="fwAutoModePr4UiScript" src="/assets/bundles/auto-mode-pr4-ui.js"></script>
 <script id="fwUiPolishPass2Script" src="/assets/bundles/ui-polish-pass2.js"></script>
+</template>
 <link id="fwOrbisTraceOrbitScript" rel="lazy-script" href="/assets/bundles/orbis-trace-orbit.js">
+<template data-fw-runtime>
 <script id="fwPass3OrbitTimelineScript" src="/assets/bundles/pass3-orbit-timeline.js"></script>
 <script id="fwPass4PhonePolishScript" src="/assets/bundles/pass4-phone-polish.js"></script>
 <script id="fwFinalBootRevealScript" src="/assets/bundles/final-boot-reveal.js"></script>
+</template>
 
 
+<template data-fw-runtime>
 <script id="fwToolsMicAttach20261210Script" src="assets/tools_mic_attach.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwMessageBubbles" src="/assets/bundles/message-bubbles.js"></script>
 <script id="pqTlsSettings" src="/assets/bundles/pq-tls-settings.js"></script>
 <script id="fwPhoneSettings20261210" src="/assets/bundles/phone-settings.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwDesktopDrawersResizerScript" src="/assets/bundles/desktop-drawers-resizer.js"></script>
 <script id="fwPolishBatch10Items20261210Script" src="/assets/bundles/polish-batch.js"></script>
 <script id="fwHeaderAndGesturesPolish20261210Script" src="assets/header_and_gestures_polish.js"></script>
@@ -5550,6 +5615,7 @@
 <script id="fwT3VisualsAndSecretsScript" src="assets/t3_visuals_and_secrets.js"></script>
 <script id="orchReplyDisclosure" src="/assets/bundles/orch-reply-disclosure.js"></script>
 <script id="userCoreEditor" src="/assets/bundles/user-core-editor.js"></script>
+</template>
 <dialog id="environmentEditor" aria-labelledby="environmentTitle">
   <form>
     <div class="actions"><h2 id="environmentTitle">Environment profiles</h2><button type="button" id="envClose">Close</button></div>
@@ -5567,10 +5633,15 @@
     <output aria-live="polite"></output>
   </form>
 </dialog>
+<template data-fw-runtime>
 <script id="environmentProfiles" src="/assets/bundles/environment-profiles.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwSettingsSearchScript" src="/assets/bundles/settings-search.js"></script>
+</template>
 
+<template data-fw-runtime>
 <script id="fwParallelLanesScript" src="/assets/bundles/parallel-lanes.js"></script>
 <script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/delivery_panel.js"></script>
@@ -5588,5 +5659,6 @@
 <script defer src="assets/t3_text_threads.js"></script>
 <script defer src="assets/ui_theme_sync.js"></script>
 <script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
+</template>
 </body>
 </html>
