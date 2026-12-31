@@ -5,14 +5,28 @@ use std::collections::HashSet;
 
 /// Settled schedule receipts kept so a recent failure can still be diagnosed.
 pub(super) const MAX_SETTLED_SCHEDULE_UNKNOWNS: usize = 64;
-const OVERFLOW_PREFIX: &str = "execution-unknown-";
-const OVERFLOW_SUFFIX: &str = ".json";
+pub(super) const OVERFLOW_PREFIX: &str = "execution-unknown-";
+pub(super) const OVERFLOW_SUFFIX: &str = ".json";
 
 // Inline outcomes have no secondary index or reconciliation writer. Spill them
 // by digest under the journal lock. Publish first so a crash can only leave
 // two identical copies, never an unprotected retry.
 pub(super) fn overflow_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{OVERFLOW_PREFIX}{key}{OVERFLOW_SUFFIX}"))
+}
+
+// Admission and rollback import must agree on which confirmations can expire.
+pub(super) fn retain_claim(dir: &Path, now: i64) -> impl FnMut(&Receipt) -> bool + '_ {
+    let mut pending = None;
+    move |r| {
+        r.phase != Phase::Confirmed
+            || r.pinned
+            || r.worker.as_ref().is_some_and(|w| !w.projected || r.status == Some(502))
+            || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+            || (r.delegate && r.peer.is_none() && local_delegate_active(dir, &r.root))
+            || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
+                .as_ref().map_or(true, |keys| keys.contains(&r.key)))
+    }
 }
 
 /// A root from [`schedule_root`]. Other `sched-` names belong to other callers.
@@ -36,7 +50,7 @@ pub(super) fn make_room(dir: &Path, rows: &mut Vec<Receipt>) -> io::Result<bool>
     if settled > MAX_SETTLED_SCHEDULE_UNKNOWNS
         || oldest_unknown(rows).is_some_and(|index| schedule_unknown(&rows[index]))
     {
-        prune(dir, rows);
+        prune(dir, rows)?;
     }
     if rows.len() < MAX_TRACKED_REQUEST_IDS {
         return Ok(true);
@@ -58,44 +72,22 @@ fn oldest_unknown(rows: &[Receipt]) -> Option<usize> {
 }
 
 /// Drop the oldest receipts beyond the diagnostic window, inline and archived.
-/// An unreadable archive is kept, and a failed deletion only leaves a file.
-fn prune(dir: &Path, rows: &mut Vec<Receipt>) {
+fn prune(dir: &Path, rows: &mut Vec<Receipt>) -> io::Result<()> {
     let Some(live) = crate::schedules::refirable_occurrence_roots(dir) else {
-        return;
+        return Ok(());
     };
     let droppable = |row: &Receipt| schedule_unknown(row) && !live.contains(&row.root);
     let mut found: Vec<(Option<i64>, String)> = rows
         .iter()
-        .cloned()
-        .chain(archived_receipts(dir))
-        .filter(droppable)
-        .map(|row| (row.finished_ms, row.key))
+        .filter(|row| droppable(row))
+        .map(|row| (row.finished_ms, row.key.clone()))
         .collect();
+    found.extend(archive::settled(dir, droppable)?);
     found.sort_unstable();
     found.dedup();
     found.truncate(found.len().saturating_sub(MAX_SETTLED_SCHEDULE_UNKNOWNS));
     let drop: HashSet<String> = found.into_iter().map(|(_, key)| key).collect();
-    for key in &drop {
-        if let Err(err) = std::fs::remove_file(overflow_path(dir, key))
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("warning: old schedule receipt was not removed: {err}");
-        }
-    }
+    archive::remove(dir, &drop)?;
     rows.retain(|row| !drop.contains(&row.key));
-}
-
-fn archived_receipts(dir: &Path) -> impl Iterator<Item = Receipt> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(move |entry| {
-            let name = entry.file_name();
-            let key = name
-                .to_str()?
-                .strip_prefix(OVERFLOW_PREFIX)?
-                .strip_suffix(OVERFLOW_SUFFIX)?;
-            archived(dir, key).ok().flatten()
-        })
+    Ok(())
 }

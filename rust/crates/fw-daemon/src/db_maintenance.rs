@@ -45,6 +45,13 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         "rag_binary_compact" => Some(crate::rag_binary_compact::maintain_store(state_dir)),
         "collab_blackboard" => Some(crate::collab_blackboard::maintain_store(state_dir)),
         "trace_history" => Some(crate::trace_history::maintain_store(state_dir)),
+        "completion_outbox_db" | "execution_receipts" | "token_rates"
+        | "usage_scan_cache" | "ledger_scan_cache" => {
+            let spec = crate::store_registry::active_stores().find(|spec| spec.id == id)?;
+            Some(maintain_with_opener(
+                state_dir, spec.rel_path, crate::token_economics::state_store::open,
+            ))
+        }
         "analytics" => {
             let outcome = crate::analytics_sqlite::maintain_store(state_dir);
             if matches!(outcome, StoreOutcome::Maintained(_))

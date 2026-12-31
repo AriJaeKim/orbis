@@ -28,9 +28,15 @@ const OPTIMIZE_ON_OPEN: i64 = 0x10002;
 // plus analytics. SQLite negative cache_size is a target in KiB, not an RSS cap.
 const READERS: usize = 4;
 const CACHE_KIB: i64 = 1024;
-const READER_KIB: i64 = 512;
-const _: () =
-    assert!(2 * (CACHE_KIB + READERS as i64 * READER_KIB) + 5 * 2 * CACHE_KIB <= 16 * 1024);
+const READER_KIB: i64 = 192;
+// Inbox, active + archived receipts, rates and both ledger filenames.
+// Budget an owner connection and a maintenance connection for each.
+pub(crate) const SNAPSHOT_KIB: i64 = 256;
+const SNAPSHOT_STORES: i64 = 5;
+const _: () = assert!(
+    2 * (CACHE_KIB + READERS as i64 * READER_KIB)
+        + 5 * 2 * CACHE_KIB + SNAPSHOT_STORES * 2 * SNAPSHOT_KIB <= 16 * 1024
+);
 
 /// What a power loss may cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn six_store_wal_budget_includes_readers_and_analytics() {
+    fn wal_budget_includes_readers_analytics_and_snapshots() {
         let dir = TempDir::new("orbis-sqlite-cache");
         let mut total = 0;
         let mut open = Vec::new();
@@ -318,6 +324,16 @@ mod tests {
             .with_ro(|c| Ok(number(c, "cache_size")))
             .unwrap()
             .unwrap();
+        for index in 0..SNAPSHOT_STORES {
+            let path = dir.path().join(format!("snapshot-{index}.sqlite3"));
+            for _ in 0..2 {
+                let conn = crate::token_economics::state_store::open(
+                    &path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                ).unwrap();
+                total -= number(&conn, "cache_size");
+                open.push(conn);
+            }
+        }
         assert!(total <= 16 * 1024, "{total} KiB");
     }
 

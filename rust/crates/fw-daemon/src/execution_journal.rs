@@ -16,12 +16,17 @@ use std::{
     time::Duration,
 };
 
+mod archive;
 mod prune;
+#[cfg(test)]
+pub(crate) mod state_store_tests;
 #[cfg(test)]
 pub(crate) mod prune_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod worker;
+use crate::token_economics::state_store;
+use archive::{archived, write_archived};
 use prune::overflow_path;
 
 const JOURNAL: &str = "execution-journal.json";
@@ -171,6 +176,158 @@ struct Journal {
     entries: Vec<Receipt>,
 }
 
+fn journal_exists(dir: &Path) -> io::Result<bool> {
+    Ok(storage::regular_exists_no_follow(&dir.join(JOURNAL))?
+        || storage::regular_exists_no_follow(&dir.join(archive::DB))?)
+}
+
+fn decode_journal(bytes: &[u8]) -> io::Result<Journal> {
+    let value = fw_core::json::parse_strict(
+        bytes,
+        fw_core::json::Limits {
+            max_bytes: MAX_BYTES,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| storage::invalid("invalid execution journal"))?;
+    let journal: Journal = serde_json::from_value(value)?;
+    let mut keys = std::collections::HashSet::new();
+    if journal.version != VERSION
+        || journal.entries.len() > MAX_TRACKED_REQUEST_IDS
+        || journal.entries.iter().any(|r| !r.valid() || !keys.insert(&r.key))
+    {
+        return Err(storage::invalid("invalid execution receipt"));
+    }
+    Ok(journal)
+}
+
+fn expired_worker(row: &Receipt, at: i64) -> bool {
+    !row.pinned && row.phase == Phase::Confirmed && row.worker.is_some()
+        && row.status != Some(502)
+        && row.finished_ms.is_some_and(|t| at.saturating_sub(t) >= TTL_MS)
+}
+
+// A rollback writer may have finished and spilled this submission at a
+// different time than our deterministic crash recovery would choose.
+fn spilled_submission(dir: &Path, prior: &Receipt) -> io::Result<bool> {
+    if prior.phase != Phase::Submitted || prior.delegate || prior.peer.is_some() || prior.worker.is_some() {
+        return Ok(false);
+    }
+    let Some(bytes) = state_store::legacy(&overflow_path(dir, &prior.key), MAX_BYTES)? else {
+        return Ok(false);
+    };
+    Ok(serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|row| {
+        row.valid() && inline_unknown(&row) && row.key == prior.key
+            && row.fingerprint == prior.fingerprint && row.root == prior.root
+            && row.prepared_ms == prior.prepared_ms && row.submitted_ms == prior.submitted_ms
+            && row.owner.epoch == prior.owner.epoch
+    }))
+}
+
+fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<state_store::Successor> {
+    use state_store::Successor;
+    let now = Utc::now().timestamp_millis();
+    let mut retain = prune::retain_claim(dir, now);
+    let rows: std::collections::HashMap<_, _> =
+        new.entries.iter().map(|row| (&row.key, row)).collect();
+    let mut recovered = Vec::new();
+    for prior in &old.entries {
+        let Some(row) = rows.get(&prior.key) else {
+            if !retain(prior) {
+                continue;
+            }
+            if prior.pinned || prior.phase == Phase::OutcomeUnknown {
+                // The snapshot already holds the archive DB write lock. Check
+                // the v0.9 spill directly instead of nesting archived().
+                if prior.pinned || !archive::matching_spill(dir, prior)? {
+                    recovered.push(prior.clone());
+                }
+                continue;
+            }
+            // The rollback writer can project a completed worker and then
+            // prune it. A 502 still represents an unresolved launch.
+            if expired_worker(prior, now) || spilled_submission(dir, prior)? {
+                continue;
+            }
+            if prior.finished_ms.is_some() {
+                return Ok(Successor::Reject);
+            }
+            // A v0.9 release leaves no proof that dispatch never happened.
+            // Preserve the claim across restarts and subsequent downgrades.
+            let mut claim = prior.clone();
+            claim.phase = Phase::OutcomeUnknown;
+            let submitted = *claim.submitted_ms.get_or_insert(claim.prepared_ms);
+            // Keep a retry identical if a spill was published before a crash.
+            claim.finished_ms = Some(claim.owner.heartbeat_ms.max(submitted));
+            recovered.push(claim);
+            continue;
+        };
+        // A pruned key can name an entirely new execution.
+        let settled_by_legacy = !prior.pinned
+            && (prior.phase == Phase::Submitted
+                || (prior.phase == Phase::OutcomeUnknown
+                    && (prior.peer.is_some() || prior.worker.is_some())))
+            && row.prepared_ms.saturating_sub(prior.prepared_ms) >= TTL_MS;
+        if row.prepared_ms > prior.prepared_ms
+            && (!retain(prior) || settled_by_legacy || expired_worker(prior, row.prepared_ms))
+        {
+            continue;
+        }
+        if row.fingerprint != prior.fingerprint
+            || row.root != prior.root
+            || row.prepared_ms != prior.prepared_ms
+            || row.owner.epoch != prior.owner.epoch
+            || row.owner.heartbeat_ms < prior.owner.heartbeat_ms
+            || prior.submitted_ms.is_some_and(|t| row.submitted_ms != Some(t))
+            || prior.finished_ms.is_some_and(|t| {
+                if prior.phase == Phase::OutcomeUnknown
+                    && (row.phase == Phase::Confirmed
+                        || (row.phase == Phase::OutcomeUnknown && prior.status.is_none()
+                            && row.status == Some(502)))
+                {
+                    return row.finished_ms < Some(t)
+                        || !(prior.peer.is_some() && prior.peer == row.peer
+                            || worker::reported(prior, row));
+                }
+                row.finished_ms != Some(t) || row.phase != prior.phase || row.status != prior.status
+            })
+        {
+            return Ok(Successor::Reject);
+        }
+    }
+    if recovered.is_empty() {
+        return Ok(Successor::Accept);
+    }
+    let mut entries = new.entries.clone();
+    entries.extend(recovered);
+    if entries.len() > MAX_TRACKED_REQUEST_IDS {
+        entries.retain(retain);
+    }
+    // The snapshot owns the SQLite writer. Publish v0.9 spills first, just
+    // like a rollback writer. archived() imports them on the next lookup.
+    let mut journal = Journal { version: VERSION, entries };
+    loop {
+        if journal.entries.len() <= MAX_TRACKED_REQUEST_IDS {
+            let bytes = serde_json::to_vec(&journal)?;
+            if bytes.len() <= MAX_BYTES {
+                return Ok(Successor::Repair(bytes));
+            }
+        }
+        let Some(index) = journal.entries.iter().rposition(|r| !r.pinned && inline_unknown(r)) else {
+            return Ok(Successor::Reject);
+        };
+        let claim = journal.entries.swap_remove(index);
+        let path = overflow_path(dir, &claim.key);
+        if storage::regular_exists_no_follow(&path)? {
+            if !archive::matching_spill(dir, &claim)? {
+                return Ok(Successor::Reject);
+            }
+        } else {
+            storage::atomic_private(&path, &serde_json::to_vec(&claim)?)?;
+        }
+    }
+}
+
 fn mutate<T>(
     dir: &Path,
     f: impl FnOnce(&mut Vec<Receipt>, i64) -> io::Result<(T, bool)>,
@@ -178,32 +335,23 @@ fn mutate<T>(
     storage::ensure_dir_no_reparse(dir)?;
     let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
     let path = dir.join(JOURNAL);
-    let mut journal: Journal = match storage::read(&path, MAX_BYTES) {
-        Ok(bytes) => {
-            let value = fw_core::json::parse_strict(
-                &bytes,
-                fw_core::json::Limits {
-                    max_bytes: MAX_BYTES,
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| storage::invalid("invalid execution journal"))?;
-            serde_json::from_value(value)?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
-            version: VERSION,
-            entries: vec![],
-        },
-        Err(e) => return Err(e),
-    };
-    let rows = &mut journal.entries;
-    let mut keys = std::collections::HashSet::new();
-    if journal.version != VERSION
-        || rows.len() > MAX_TRACKED_REQUEST_IDS
-        || rows.iter().any(|r| !r.valid() || !keys.insert(&r.key))
-    {
-        return Err(storage::invalid("invalid execution receipt"));
+    let database = dir.join(archive::DB);
+    // Import legacy spills before the active snapshot can stamp the shared schema.
+    if !storage::regular_exists_no_follow(&database)? {
+        archive::migrate(dir)?;
     }
+    let mut journal = state_store::snapshot(
+        &database,
+        &path,
+        MAX_BYTES,
+        decode_journal,
+        |old, new| journal_successor(dir, old, new),
+    )?
+    .unwrap_or(Journal {
+        version: VERSION,
+        entries: vec![],
+    });
+    let rows = &mut journal.entries;
     // Version 1 used to record these reports as confirmed. Recover the
     // unresolved state before a prepare can prune them by age.
     let mut normalized = false;
@@ -220,7 +368,7 @@ fn mutate<T>(
         if bytes.len() > MAX_BYTES {
             return Err(storage::invalid("execution journal full"));
         }
-        storage::atomic(&path, &bytes, None)?;
+        state_store::publish(&database, &path, &bytes)?;
     }
     Ok(result)
 }
@@ -231,7 +379,11 @@ const LOOP_ORPHAN_GRACE_MS: i64 =
     crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
 
 pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
-    if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+    if dir.is_dir() {
+        let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
+        archive::migrate(dir)?;
+    }
+    if !journal_exists(dir)? {
         return Ok(());
     }
     mutate(dir, |rows, now| {
@@ -286,24 +438,6 @@ pub(crate) struct Ticket {
     dir: PathBuf,
     key: String,
     epoch: String,
-}
-
-fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
-    let bytes = match storage::read(&overflow_path(dir, key), MAX_BYTES) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
-    if receipt.key != key || !receipt.valid() || !inline_unknown(&receipt) {
-        return Err(storage::invalid("invalid archived execution receipt"));
-    }
-    Ok(Some(receipt))
-}
-
-/// The registered writer of `execution-unknown-*.json`.
-fn write_archived(dir: &Path, row: &Receipt) -> io::Result<()> {
-    storage::atomic(&overflow_path(dir, &row.key), &serde_json::to_vec(row)?, None)
 }
 
 fn inline_unknown(r: &Receipt) -> bool {
@@ -379,18 +513,7 @@ impl Ticket {
         let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
-            // T3 uses its request digest as the execution root. Check the
-            // mailbox once, lazily, before expiring any such confirmation.
-            let mut pending = None;
-            rows.retain(|r| {
-                r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
-                    || r.pinned
-                    || r.worker.as_ref().is_some_and(|w| !w.projected)
-                    || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
-                    || (r.delegate && r.peer.is_none() && local_delegate_active(dir, &r.root))
-                    || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
-                        .as_ref().map_or(true, |keys| keys.contains(&r.key)))
-            });
+            rows.retain(prune::retain_claim(dir, now));
             if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
                 return Ok((prior, false));
             }

@@ -358,6 +358,7 @@ impl TokenEconomicsCache {
     /// Attach cost-per-merged-PR and Colab CU attribution from the daemon state
     /// directory. The first directory wins.
     pub(crate) fn set_pr_dir(&self, dir: &Path, snapshot: crate::ports::merged::CachedMergedPrs) {
+        ledger_scan_cache::install(dir);
         if self
             .pr_dir
             .set(AttributionSource {

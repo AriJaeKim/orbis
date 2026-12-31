@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod cost_ledger;
+mod ledger_scan_cache;
+mod rates;
+pub(crate) mod state_store;
 
 use crate::storage;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
