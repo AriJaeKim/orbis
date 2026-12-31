@@ -11,7 +11,7 @@ const WALL_MS: i64 = 1_780_000_000_000;
 pub(in super::super) struct Node {
     pub(in super::super) b: Arc<WorkloadBalancer>,
     id: String,
-    clock: Arc<FakeBootClock>,
+    pub(in super::super) clock: Arc<FakeBootClock>,
 }
 
 impl Node {
@@ -424,7 +424,7 @@ fn a_legacy_unwitnessed_exclusion_cannot_be_renewed_alone() {
     let state = f.commit(&f.read().unwrap(), legacy.clone()).unwrap();
     assert!(!a.poll() && !a.b.can_dispatch());
     legacy.epoch += 1;
-    assert!(f.replicate(&a.b.lease_links().unwrap(), &state, legacy, || {}).is_none());
+    assert!(f.replicate(&a.b.lease_links().unwrap(), &state, legacy, VoteKind::Refresh, || {}).is_none());
     assert_eq!(f.read().unwrap(), state);
     link(&a, &b, true);
     assert!(a.poll() && a.b.can_dispatch() && !b.b.can_dispatch());
@@ -464,6 +464,15 @@ fn restarting_the_drained_owner_does_not_reclaim_the_lease() {
     *boot.fence.remote.lock().unwrap() = Some(Arc::downgrade(&b.b));
     assert!(tests::poll(&boot).is_none());
     assert!(!boot.can_dispatch() && b.b.can_dispatch());
+}
+
+#[test]
+fn expired_isolated_successor_needs_a_new_vote() {
+    let (a, b) = offline_after_drain();
+    advance(&a, &b, TTL_SECS * MS_PER_SEC);
+    assert!(!b.poll() && !b.run("expired"));
+    link(&a, &b, true);
+    assert!(b.poll() && b.run("after-rejoin"));
 }
 
 #[test]

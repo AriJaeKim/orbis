@@ -89,6 +89,10 @@ fn linked_renewal_needs_a_pinned_signature_and_ends_with_revocation() {
     };
     let denied = (401, "peer_renewal_denied".to_owned());
     assert_eq!(mesh.send(&post("/v1/auth/login", &mesh.peer, RENEWAL)), denied, "unsigned");
+    let mut incompatible = mesh.envelope("POST", "/v1/auth/login", RENEWAL, RECEIVER_ID, epoch_secs());
+    incompatible.signature[0] ^= 1;
+    assert_eq!(mesh.send(&post("/v1/auth/login", &mesh.headers(&incompatible), RENEWAL)),
+        (503, "peer_renewal_unavailable".into()));
     let spaced = br#"{"scope": "peer_renew"}"#;
     assert_eq!(mesh.send(&renew(&mesh, spaced)), denied, "signature of another body");
     let extra = br#"{"scope":"peer_renew","username":"owner"}"#;

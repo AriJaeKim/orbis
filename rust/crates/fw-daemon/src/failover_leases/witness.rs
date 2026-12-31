@@ -101,6 +101,7 @@ impl Fence {
     /// cannot confirm is no vote. The caller has started its own window already.
     pub(super) fn vote(
         &self, state: &State, mut next: Lease, before_write: impl FnOnce(),
+        check_claim: impl FnOnce() -> Option<()>,
     ) -> Option<Lease> {
         let store = self.witness.as_ref().filter(|w| Some(w.id()) == next.witness.as_deref())?;
         let old = state.local.lease.as_ref()?;
@@ -120,6 +121,7 @@ impl Fence {
         if let Some(record) = &record
             && let Some(held) = lease(record, &next)
         {
+            self.note_vote(&held);
             current = held.epoch >= old.epoch;
             // Another owner may be live. It writes at least once per window, so
             // a tag that stays the same for a full wait means it stopped.
@@ -130,6 +132,10 @@ impl Fence {
                 && &held.owner_node != me
                 && !self.witness_expired(&record.tag, read_ms)?
             {
+                let mut last = self.last_witness.lock().ok()?;
+                if last.as_ref().is_none_or(|prior| prior.epoch < held.epoch) {
+                    *last = Some(held);
+                }
                 return None;
             }
             newest = newest.max(held.epoch);
@@ -156,6 +162,15 @@ impl Fence {
             if !self.witness_expired(&record.tag, read_ms)? {
                 return None;
             }
+            // Only a full wait on the new placeholder permits recovery. Use
+            // the last known history as a floor, never as a vote or a timer.
+            if let Some(held) = self.last_witness.lock().ok()?.as_ref() {
+                if held.members != next.members || held.witness != next.witness || held.backlog.is_some() {
+                    return None;
+                }
+                newest = newest.max(held.epoch);
+                next.absorb(held)?;
+            }
         }
         // An excluded node lacks the newest reservations unless the record has them.
         if old.excluded.as_ref() == Some(me) && !current {
@@ -167,6 +182,10 @@ impl Fence {
         next.retake_claims(old);
         let body = serde_json::to_vec(&next).ok().filter(|b| b.len() <= MAX_BYTES)?;
         let expected = record.as_ref().map(|r| r.tag.as_str());
+        check_claim()?;
+        if self.superseded(&next) {
+            return None;
+        }
         before_write();
         store.swap(&group, expected, &body).map_err(failed).ok()?.then_some(next)
     }

@@ -297,7 +297,8 @@ impl WorkloadBalancer {
     pub(crate) fn claims_publishable(
         &self, items: &BTreeMap<String, ClaimRecord>, new_claim: bool,
     ) -> bool {
-        let Some(mut lease) = self.fence.read().and_then(|state| state.local.lease) else {
+        let Some(mut lease) = self.lease_links().and_then(|group| self.admission(&group))
+            .flatten().and_then(|state| state.local.lease) else {
             return false;
         };
         let Some(log) = lease.backlog.as_mut() else { return false };
@@ -339,6 +340,6 @@ impl WorkloadBalancer {
             return Err(Refused);
         }
         let mut failure = Refused;
-        f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)
+        f.replicate(&group, &state, next, VoteKind::Claim, || failure = Unknown).ok_or(failure)
     }
 }

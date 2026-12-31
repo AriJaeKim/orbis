@@ -68,7 +68,7 @@ impl State {
             epoch = old.epoch.checked_add(1)?;
             claims.clone_from(&old.claims);
             backlog.clone_from(&old.backlog);
-            if &old.owner_node != me
+            if (&old.owner_node != me || now >= old.expires_at_secs)
                 && let Some(log) = &mut backlog
             {
                 log.term = epoch;
@@ -137,6 +137,10 @@ impl Fence {
                 return None;
             }
             if let Some(next) = &view.lease {
+                if next.members != s.ids() {
+                    return None;
+                }
+                self.note_vote(next);
                 if let Some(prior) = &s.local.lease
                     && (next == prior || prior.covers(next, &view.node_id))
                 {
@@ -205,8 +209,25 @@ impl Fence {
     }
 
     pub(super) fn replicate(
-        &self, group: &Group, state: &State, next: Lease, mut before_write: impl FnMut(),
+        &self, group: &Group, state: &State, next: Lease, kind: VoteKind, mut before_write: impl FnMut(),
     ) -> Option<()> {
+        // A refresh can win a new vote after expiry. A claim must finish in
+        // the window that admitted it, including time spent waiting on RPCs.
+        let check_claim = || {
+            if kind == VoteKind::Claim && !self.holds(&state.local.node_id, state.local.lease.as_ref()?) {
+                return None;
+            }
+            Some(())
+        };
+        check_claim()?;
+        // A named handoff permits uninterrupted renewal, not a unilateral
+        // restart by a former owner after a sleep or partition.
+        if next.excluded.is_some() && next.witness.is_none()
+            && state.has_handoff(next.excluded.as_deref())
+            && state.local.lease.as_ref().is_some_and(|old| !old.draining && !self.holds(&state.local.node_id, old))
+        {
+            return None;
+        }
         // Before the first request, so a slow vote shortens this node's window.
         let started_ms = self.boot_ms()?;
         // Before a previously excluded node can vote again, durably give up
@@ -224,20 +245,25 @@ impl Fence {
         let needs_vote = next.witness.is_some()
             || (next.members.len() == 2 && !state.has_handoff(next.excluded.as_deref()));
         let next = if next.excluded.is_some() && needs_vote {
-            self.vote(state, next, &mut before_write)?
+            self.vote(state, next, &mut before_write, check_claim)?
         } else {
             next
         };
+        if self.superseded(&next) {
+            return None;
+        }
         for (name, peer) in group {
             let id = state.peers.get(name)?;
             if next.excluded.as_ref() == Some(id) {
                 continue;
             }
+            check_claim()?;
             let ack = self.send(peer, Some(&next), &mut before_write)??;
             if &ack.node_id != id || ack.lease.as_ref() != Some(&next) {
                 return None;
             }
         }
+        check_claim()?;
         if !rejoining {
             before_write();
             self.commit(state, next.clone())?;
@@ -245,6 +271,7 @@ impl Fence {
         if self.stopping.load(Ordering::Acquire) || self.read()?.local.lease.as_ref() != Some(&next) {
             return None;
         }
+        check_claim()?;
         *self.ready.lock().ok()? = Some(Authority { epoch: next.epoch, started_ms });
         self.record_claim_history(&next);
         self.holds(&state.local.node_id, &next).then_some(())
@@ -268,6 +295,10 @@ impl WorkloadBalancer {
         {
             return None;
         }
+        if next.members != s.ids() || !next.valid() {
+            return None;
+        }
+        f.note_vote(&next);
         let state = f.commit(&s, next)?;
         Some(state.local)
     }
@@ -281,11 +312,18 @@ impl WorkloadBalancer {
         if let Some(step) = f.clock_steps.lock().ok()?.observe(f.clock.reading()) {
             eprintln!("fw-daemon: clock_step_detected delta_ms={step}; failover leases are unaffected");
         }
-        f.state()?;
+        let initial = f.state()?;
         let mut views = BTreeMap::new();
         let mut missing = None;
         for (name, peer) in &group {
             if let Some(view) = f.send(peer, None, || {})? {
+                // Observe before another member's timeout can abort this poll.
+                if initial.peers.get(name) == Some(&view.node_id)
+                    && let Some(lease) = &view.lease
+                    && lease.members == initial.ids()
+                {
+                    f.note_vote(lease);
+                }
                 views.insert(name.clone(), view);
             } else if missing.replace(name).is_some() {
                 return None;
@@ -317,7 +355,7 @@ impl WorkloadBalancer {
         if self.lease_links()? != group {
             return None;
         }
-        f.replicate(&group, &state, next, || {})
+        f.replicate(&group, &state, next, VoteKind::Refresh, || {})
     }
 
     pub(crate) fn poll_lease(self: &Arc<Self>) {

@@ -239,6 +239,20 @@ itself. A stored snapshot that is `null` accepts any source. A `config-sync.json
 
 ## Signed peer requests
 
+### Upgrade and rollback across signature versions
+
+Pause shared dispatch and upgrade or roll back all linked computers together.
+Until both ends use the same signature format, remote ESTOP can fail verification.
+Use the local emergency stop on each computer and verify that each has paused.
+Do not rely on a remote stop during the transition.
+
+An expired session needs a signed renewal. An updated receiver rejects an invalid
+signature as temporarily unavailable and leaves the sender enrolled. An older
+receiver can return a permanent denial instead, causing the sender to erase its
+saved session. Restoring matching binaries alone will not restore a lost session.
+Keep trust and lease stores intact, pair affected links again, and verify renewal
+and remote ESTOP in a controlled test before resuming shared dispatch.
+
 Use Peer security on the web dashboard or desktop to manage keys and choose a verification mode.
 For direct API calls, use the local owner bearer. Peer sessions cannot manage keys.
 

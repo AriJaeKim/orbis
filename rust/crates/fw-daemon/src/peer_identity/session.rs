@@ -156,7 +156,7 @@ pub(crate) fn verify(
     ReplayCache::new(root.into(), skew_secs)
         .check_timestamp_fresh(envelope.timestamp_secs, now_secs)?;
     let public = PeerTrustStore::resolve_verification_key(root, peer, key, now_secs)?;
-    envelope.verify(request, local, &public)?;
+    super::domain::verify(envelope, request, local, &public)?;
     PeerTrustStore::with_active_key(root, peer, key, now_secs, |current| {
         if *current != public {
             return Err(InvalidSession);

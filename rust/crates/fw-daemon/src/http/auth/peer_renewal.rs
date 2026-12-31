@@ -81,10 +81,12 @@ fn signer(head: &Head<'_>, head_bytes: &[u8], root: &Path, now: u64) -> Result<V
         .map_err(|cause| Refusal {
             code: peer_verify::code(&cause),
             reason: cause.to_string(),
-            // Clock skew, a full replay cache or a disk error says nothing about trust.
+            // A signature version mismatch cannot prove revocation. Refuse access
+            // but preserve enrollment, just as for clock skew or storage faults.
             temporary: matches!(
                 cause,
-                PeerVerifyError::Replay(_)
+                PeerVerifyError::Envelope(fw_core::peer_envelope::PeerEnvelopeError::BadSignature)
+                    | PeerVerifyError::Replay(_)
                     | PeerVerifyError::Trust(TrustStoreError::Io(_) | TrustStoreError::CorruptTrustStore(_))
             ),
         })

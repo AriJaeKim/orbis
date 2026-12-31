@@ -375,8 +375,7 @@ impl WorkloadBalancer {
                 tailnet_dispatch::logout(&store, &endpoint);
                 return Err(error(503, "peer_store_unavailable"));
             }
-            cache.observations.remove(&name);
-            cache.reports.remove(&name);
+            cache.forget_route(&name);
             cache.link_refresh.last = None;
             cache.links = next;
             old
@@ -394,8 +393,7 @@ impl WorkloadBalancer {
             let link = next.remove(name).ok_or_else(|| error(404, "unknown_peer"))?;
             cache.persist(&next).map_err(|_| error(503, "peer_store_unavailable"))?;
             cache.links = next;
-            cache.observations.remove(name);
-            cache.reports.remove(name);
+            cache.forget_route(name);
             link
         };
         Ok(endpoint.session.is_some()

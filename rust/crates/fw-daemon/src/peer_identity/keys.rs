@@ -225,14 +225,17 @@ impl HostSigningKey {
         nonce: [u8; NONCE_BYTES], signed_key_id: &str,
     ) -> Result<PeerEnvelope, PeerEnvelopeError> {
         let signing_key = SigningKey::from_bytes(&self.seed.0);
-        PeerEnvelope::sign(
-            request,
-            &self.peer_id,
-            receiver_peer_id,
-            signed_key_id,
-            timestamp_secs,
-            nonce,
-            &signing_key,
+        // Local v1 config archives have their own audience and fw-core verifier.
+        // This is a write-only exception here. No peer RPC accepts that encoding.
+        if (request.method, request.path, receiver_peer_id) == (
+            "ARCHIVE", "/v1/import/service/config-archive-v1", "orbis.config-archive.v1",
+        ) {
+            return PeerEnvelope::sign(
+                request, &self.peer_id, receiver_peer_id, signed_key_id, timestamp_secs, nonce, &signing_key,
+            );
+        }
+        super::domain::sign(
+            request, &self.peer_id, receiver_peer_id, signed_key_id, timestamp_secs, nonce, &signing_key,
         )
     }
 }
