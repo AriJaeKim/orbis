@@ -1,0 +1,18 @@
+
+  #tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
+/* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
+.fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
+.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+@media (pointer: coarse), (max-width: 768px) {
+  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  #settingsSheet, .bottom-nav, .app-header, .composer-target-menu, .fw-attach-popover, #orchToolsMenu, #composerToolsMenu,
+  #fwModelSheet { -webkit-backdrop-filter: blur(6px) !important; backdrop-filter: blur(6px) !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

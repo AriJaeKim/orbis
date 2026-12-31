@@ -1,0 +1,2 @@
+
+  html[data-fw-demo-mode="true"] body > :not(#ossDemoBanner) { display:none !important; }

@@ -1,0 +1,61 @@
+
+.reply-toggle {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--line, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+  white-space: nowrap;
+  width: fit-content;
+}
+.reply-toggle:hover:enabled { border-color: currentColor; }
+.reply-toggle:disabled { cursor: default; opacity: 0.65; }
+.reply-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.reply-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.reply-preview > span { overflow: hidden; text-overflow: ellipsis; }
+.reply-preview > small { flex: none; opacity: 0.8; }
+@media (max-width: 640px) {
+  .reply-toggle { min-height: 2.25rem; }
+  #orchPage .orch-top { flex-wrap: wrap !important; }
+}
+
+#orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
+#orchStream .orch-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+#orchStream .orch-entry-head > strong,
+#orchStream .orch-entry-head > .orch-entry-meta {
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
+}
+#orchStream .orch-entry-head > .reply-toggle {
+  flex-shrink: 0;
+  margin: 0;
+}
+#orchStream :is(.orch-outputs-header, .orch-feed-output) > .reply-toggle { margin: 0; flex: none; }
+#fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
+:root[data-theme="light"] .orch-outputs-header,
+:root[data-theme="light"] #fwOrchOutputs { --muted: var(--ink-2); }
+:root[data-theme="light"] #fwOrchOutputs .reply-preview { color: var(--ink-2); }
+#orchStream .orch-feed-output { display: flex; flex-wrap: wrap; align-items: start; min-width: 0; }
+#orchStream .orch-feed-output > .reply-preview { flex-basis: 100%; }
+#orchStream .reply-preview[hidden], #orchStream .fw-md[hidden],
+#orchToggleAll[hidden] { display: none !important; }

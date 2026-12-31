@@ -1,0 +1,16 @@
+
+  /* Font Size scales page content and the settings/inbox sheets; Menu Size scales the top bar and mobile tab bar
+     (tabs, buttons, padding and tap targets together). CSS zoom keeps px-based layouts proportional. */
+  :root { --fw-font-scale: 1; --fw-menu-scale: 1; }
+  .app-main, .settings-sheet, .inbox-drawer { zoom: var(--fw-font-scale, 1); }
+  .app-header .header-inner, .bottom-nav { zoom: var(--fw-menu-scale, 1); }
+  @media (max-width: 859px) {
+    /* Keep the last card clear of the (scaled) fixed tab bar. */
+    .app-main { padding-bottom: calc(84px * var(--fw-menu-scale, 1) / var(--fw-font-scale, 1)); }
+  }
+  .fw-scale-seg.segmented.is-full { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+  .fw-scale-seg .seg-btn { min-height: 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; }
+  .fw-scale-slider { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+  .fw-scale-slider input[type="range"] { width: 100%; min-height: 40px; margin: 0; accent-color: var(--accent); }
+  .fw-scale-foot { display: flex; justify-content: flex-end; margin-top: 6px; }
+  .fw-scale-foot .mini-btn { min-height: 40px; }

@@ -1,0 +1,26 @@
+
+  /* Default + Vibe Coders: Auto only. Engineer / Complex / Pro: per-task choice + Auto-Generate. */
+  html[data-mode="default"] .fw-route-manual,
+  html[data-mode="vibe"] .fw-route-manual,
+  html[data-mode="default"] .fw-route-manual-only,
+  html[data-mode="vibe"] .fw-route-manual-only { display: none !important; }
+  html[data-mode="engineer"] .fw-route-simple,
+  html[data-mode="complex"] .fw-route-simple,
+  html[data-mode="pro"] .fw-route-simple { display: none !important; }
+  .fw-route-auto-line { font-size: 12px; opacity: 0.85; padding: 6px 2px; overflow-wrap: anywhere; }
+  .fw-route-gen-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0 8px; }
+  .fw-route-note { font-size: 12px; opacity: 0.75; min-width: 0; overflow-wrap: anywhere; }
+  .fw-route-btn {
+    min-height: 40px; min-width: 40px; padding: 0 14px; border-radius: 10px; cursor: pointer;
+    border: 1px solid var(--line, rgba(255, 255, 255, 0.16)); background: transparent; color: inherit; font: inherit;
+  }
+  .fw-route-btn.is-on, .fw-route-gen-row .fw-route-btn { border-color: var(--accent, #38BDF8); color: var(--accent, #38BDF8); }
+  .fw-route-btn:focus-visible { outline: 2px solid var(--accent, #38BDF8); outline-offset: 2px; }
+  .fw-route-seg { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+  .fw-route-table { display: grid; gap: 8px; margin-top: 6px; }
+  .fw-route-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
+  .fw-route-task { font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+  .fw-route-select { min-height: 40px; min-width: 0; max-width: 100%; }
+  @media (min-width: 720px) {
+    .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
+  }

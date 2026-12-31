@@ -12,6 +12,7 @@ Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --lo
 A missing override is an error. Without an override or a build the suite skips locally but fails under ``CI``.
 """
 
+from html.parser import HTMLParser
 import http.client
 import http.server
 import json
@@ -100,6 +101,31 @@ def inline_classic_scripts(html):
             continue
         out.append(source)
     return out
+
+
+class _ExternalClassicScriptParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.srcs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "script":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        script_type = attr_map.get("type", "").lower()
+        if script_type and script_type not in ("text/javascript", "application/javascript"):
+            return  # JSON-LD, import maps, module scripts and other non-classic payloads
+        src = attr_map.get("src", "")
+        if not src or src.startswith(("http://", "https://", "//")):
+            return
+        self.srcs.append(src if src.startswith("/") else "/" + src.lstrip("./"))
+
+
+def external_classic_script_srcs(html):
+    parser = _ExternalClassicScriptParser()
+    parser.feed(html)
+    parser.close()
+    return parser.srcs
 
 
 class DaemonLookupTest(unittest.TestCase):
@@ -291,6 +317,11 @@ class LiveDaemonTest(unittest.TestCase):
         for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
             self.assertIn('<script id="%s"' % script_id, html)
         scripts = inline_classic_scripts(html)
+        for src in external_classic_script_srcs(html):
+            s_status, s_headers, s_raw = self._raw("GET", src)
+            self.assertEqual(s_status, 200, f"failed to fetch classic script {src}")
+            self.assertIn("javascript", s_headers.get("content-type", "").lower(), src)
+            scripts.append(s_raw.decode("utf-8"))
         self.assertGreater(len(scripts), 20)
         errors = node_syntax_errors(scripts)
         if errors is None:

@@ -926,12 +926,8 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
 
         node = shutil.which("node")
         if node:
-            m = re.search(
-                r'<script id="fwMessageBubbles">\s*(.*?)\s*</script>',
-                html,
-                re.S,
-            )
-            self.assertIsNotNone(m)
+            bundle = "assets/bundles/message-bubbles.js"
+            self.assertIn(f'<script id="fwMessageBubbles" src="/{bundle}"></script>', html)
             js_probe = (
                 "const posted = [];\n"
                 "const mk = () => ({ hidden: false, disabled: false, textContent: '', "
@@ -943,7 +939,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
                 "global.window = { addEventListener() {}, FleetWatchAndroid: { "
                 "getMessageBubblesEnabled: () => true, canUseMessageBubbles: () => true, "
                 "notifyMessageBubble: (j) => { posted.push(JSON.parse(j)); return true; } } };\n"
-                + m.group(1)
+                + (ROOT / "web" / bundle).read_text(encoding="utf-8")
                 + "\nconst now = Date.now() + 5000;\n"
                 "window.__fwMessageBubblePoll([{ id: 'ah1', status: 'running', reply: '', "
                 "prompt_preview: 'Demo' }], true);\n"

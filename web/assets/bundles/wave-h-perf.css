@@ -1,0 +1,77 @@
+
+/* ============================================================================
+   WAVE H — EXTREME LIVE WEB UI PERFORMANCE (ZERO CAPABILITY LOSS)
+   CSS containment, off-screen content-visibility, and GPU-composited drawers.
+   ============================================================================ */
+.tab-panel:not(.is-active),
+.fleet-subpanel:not(.is-active) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
+}
+.tab-panel.is-active,
+.fleet-subpanel.is-active {
+  content-visibility: visible;
+}
+
+/* Heavy off-screen cards & rows in Fleet, Monitor, and Project */
+#tab-fleet .list-row,
+#tab-fleet .machine-swipe-card,
+#tab-monitor .list-row,
+#tab-monitor .machine-swipe-card,
+#tab-monitor .quota-card,
+#tab-quotas .quota-card,
+#tab-quotas .tok-rank-row,
+#simpleQuotasMount .quota-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+}
+
+/* Heavy container layout/style isolation (never clips dropdowns/modals) */
+#fleetStoresList,
+#fleet-schedules,
+#fleet-plugins,
+#fleet-skills,
+#fleet-machines,
+#simpleFleetMachines,
+#tokenEconomicsBody,
+#ragChunksList,
+#fwWaveAProvidersCard,
+#fwWaveBRagEngineCard {
+  contain: layout style;
+}
+
+/* Long #orchStream message cards — isolate layout & style recalculation per bubble */
+#orchStream > .orch-entry,
+#orchStream > .orch-msg,
+#orchStream > .fw-gem-activity-card,
+.fw-chats-stream > .fw-chats-msg {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+#orchStream > .orch-entry[data-streaming="true"],
+#orchStream > .orch-entry[data-streaming="1"],
+#orchStream > .fw-working-bubble {
+  contain: layout style;
+  content-visibility: visible;
+}
+
+/* GPU-composited drawer & sheet transitions (transform/opacity only) */
+.orch-t3-drawer,
+.fw-chats-sidebar,
+.settings-sheet,
+.fw-ms-panel {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+.fw-chats-backdrop {
+  transition: opacity 160ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .orch-t3-drawer,
+  .fw-chats-sidebar,
+  .settings-sheet,
+  .fw-ms-panel,
+  .fw-chats-backdrop {
+    transition: none;
+  }
+}
