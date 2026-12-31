@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { backoffDelayMs } from "./connectionRuntime";
 import { finite, isObj, text } from "./daemonValues";
 
@@ -76,6 +76,35 @@ export interface PollDaemonEventsOptions {
   lastEventId?: string | null;
   maxEvents?: number;
   timeoutMs?: number;
+}
+
+export type DaemonStreamMessage =
+  | ({ type: "batch" } & SsePollResult)
+  | { type: "eof"; last_event_id: string | null }
+  | { type: "error"; error: unknown };
+
+/** Subscribe to native batches directly. The returned function closes only this subscription. */
+export async function subscribeDaemonEvents(
+  onMessage: (message: DaemonStreamMessage) => void,
+  options: Omit<PollDaemonEventsOptions, "streamId"> = {},
+): Promise<() => Promise<void>> {
+  const streamId = crypto.randomUUID();
+  const onEvent = new Channel<DaemonStreamMessage>();
+  let active = true;
+  onEvent.onmessage = (message) => {
+    if (active) onMessage(message);
+  };
+  await invoke<void>("daemon_stream_events", {
+    streamId,
+    onEvent,
+    lastEventId: options.lastEventId ?? null,
+    maxEvents: options.maxEvents ?? null,
+    timeoutMs: options.timeoutMs ?? null,
+  });
+  return async () => {
+    active = false;
+    await invoke("daemon_close_events", { streamId });
+  };
 }
 
 export function pollDaemonEvents(options: PollDaemonEventsOptions = {}): Promise<SsePollResult> {

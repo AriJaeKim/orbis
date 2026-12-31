@@ -12,7 +12,7 @@ use crate::{is_dir_non_reparse, is_regular_non_reparse};
 
 pub const PANIC_FILE: &str = "desktop-last-panic.txt";
 /// Used when the data folder does not exist yet; the installer's own folder.
-const FALLBACK_HOME_DIR: &str = ".fleet-watch";
+const FALLBACK_HOME_DIR: &str = crate::runner::LEGACY_HOME_SUBDIR;
 /// Longest panic message kept, in characters.
 const MAX_MESSAGE_CHARS: usize = 2_000;
 /// Runs of token characters this long are treated as secrets (the daemon's shortest bearer token).

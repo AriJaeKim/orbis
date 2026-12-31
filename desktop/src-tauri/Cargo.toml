@@ -21,6 +21,14 @@ tauri = { version = "=2.13.0", features = ["tray-icon"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 
+[profile.dev]
+# Emit line tables for dev backtraces without full PDB/DWARF debug overhead.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from third-party dependencies to cut MSVC PDB/link overhead.
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
