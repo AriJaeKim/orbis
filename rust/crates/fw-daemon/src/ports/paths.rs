@@ -3,8 +3,15 @@ use crate::storage::{
 };
 use std::{
     fs, io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
+
+pub(crate) fn default_home_dir() -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home))
+}
+
 pub(crate) fn has_parent_dir_component(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::ParentDir))

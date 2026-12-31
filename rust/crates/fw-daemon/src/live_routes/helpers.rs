@@ -33,11 +33,7 @@ pub(super) fn has_parent_dir(path: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
-pub(crate) fn default_home_dir() -> Option<PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home))
-}
+pub(crate) use crate::ports::paths::default_home_dir;
 
 pub(super) fn default_fw_dir() -> Option<PathBuf> {
     Some(default_home_dir()?.join(".fleet-watch"))

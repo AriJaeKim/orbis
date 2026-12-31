@@ -115,7 +115,7 @@ pub(super) fn save_policy(db: &Connection, policy: &TraceRetentionPolicy) -> rus
 
 fn scrub_text(raw: &str) -> String {
     let secrets_clean = redact_multiline(raw);
-    let home = crate::live_routes::default_home_dir();
+    let home = crate::ports::paths::default_home_dir();
     let home = home.as_ref().map(|p| p.to_string_lossy());
     fw_core::redact::scrub_home_paths_cow(&secrets_clean, home.as_deref()).into_owned()
 }
