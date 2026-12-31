@@ -33,6 +33,7 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -101,10 +102,10 @@ public final class MainActivity extends Activity {
     private static final int PIP_ASPECT_WIDTH = 2;
     private static final int PIP_ASPECT_HEIGHT = 3;
     private static final String APP_VERSION = BuildConfig.VERSION_NAME;
-    private static final int CANVAS_BG_COLOR = 0xFF0B0F17;
-    private static final int ACCENT = 0xFF38BDF8;
-    private static final int CARD_BG_COLOR = 0xFF151D2B;
-    private static final int CARD_BORDER_COLOR = 0xFF26354B;
+    private static final int CANVAS_BG_COLOR = 0xFF080A0E;
+    private static final int ACCENT = 0xFF7DC9FC;
+    private static final int CARD_BG_COLOR = 0xFF12151A;
+    private static final int CARD_BORDER_COLOR = 0xFF1E2228;
     private static final int CARD_DETAIL_COLOR = 0xFFB7C5D9;
     private static final int OVERLAY_PADDING_DP = 20;
     private static final int CARD_SIDE_PADDING_DP = 24;
@@ -116,7 +117,7 @@ public final class MainActivity extends Activity {
     private static final int DETAIL_BOTTOM_PADDING_DP = 24;
     private static final int ACTION_RADIUS_DP = 24;
     private static final int ACTION_MIN_HEIGHT_DP = 48;
-    private static final int SETTINGS_MIN_HEIGHT_DP = 52;
+    private static final int BANNER_HEIGHT_DP = 36;
     private static final int TITLE_TEXT_SP = 22;
     private static final int BODY_TEXT_SP = 15;
     private static final int ACTION_TEXT_SP = 16;
@@ -218,36 +219,36 @@ public final class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         failoverBanner = new LinearLayout(this);
-        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
-        failoverBanner.setGravity(Gravity.CENTER_VERTICAL);
+        failoverBanner.setOrientation(LinearLayout.VERTICAL);
+        failoverBanner.setBackgroundColor(CARD_BORDER_COLOR);
+        LinearLayout strip = new LinearLayout(this);
+        strip.setBackgroundColor(CARD_BG_COLOR);
+        failoverBanner.addView(strip, LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(BANNER_HEIGHT_DP) - dp(CARD_BORDER_DP));
         failoverLabel = cardText("", BODY_TEXT_SP, ACCENT);
-        failoverLabel.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
-        failoverLabel.setGravity(Gravity.CENTER);
+        failoverLabel.setSingleLine();
+        failoverLabel.setEllipsize(TextUtils.TruncateAt.END);
         failoverLabel.setOnClickListener(v -> probeServers(true, false));
-        failoverBanner.addView(failoverLabel, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        android.widget.Button dismiss = new android.widget.Button(this);
-        dismiss.setText("× Dismiss");
+        strip.addView(failoverLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1));
+        TextView dismiss = cardText("×", TITLE_TEXT_SP, CARD_DETAIL_COLOR);
         dismiss.setContentDescription("Dismiss and stay on this server");
-        dismiss.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
         dismiss.setOnClickListener(v -> {
             connectionState.cancelProbe();
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_PRIMARY).apply();
             showFailoverBanner();
         });
-        failoverBanner.addView(dismiss);
-        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
+        strip.addView(dismiss, dp(ACTION_MIN_HEIGHT_DP), LinearLayout.LayoutParams.MATCH_PARENT);
+        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT, dp(BANNER_HEIGHT_DP));
         content.addView(webView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         root.addView(content);
-        showFailoverBanner();
-
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
         root.addView(errorOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+        showFailoverBanner();
 
         progress = new View(this);
         progress.setBackgroundColor(ACCENT);
@@ -581,39 +582,40 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettingsDialog() {
-        java.util.List<String> items = new java.util.ArrayList<>();
-        java.util.List<Runnable> actions = new java.util.ArrayList<>();
-        items.add("Server URL");
-        actions.add(this::showUrlDialog);
-        items.add("Reload Page");
-        actions.add(this::reloadPage);
-        items.add("Update APK");
-        actions.add(this::triggerApkUpdate);
+        SettingsSheet sheet = new SettingsSheet(this, "Settings", null);
+        sheet.heading("Connection");
+        sheet.action("Server URL", this::showUrlDialog);
+        sheet.action("Reload", this::reloadPage);
+        sheet.divider();
+        boolean canFloat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || isPipSupported();
+        sheet.action("Floating & PiP  ›", canFloat ? this::showFloatingDialog : null);
+        sheet.divider();
+        sheet.heading("App Update · v" + APP_VERSION);
+        sheet.action("Update APK", this::triggerApkUpdate);
+        showDialogTracked(sheet.dialog());
+    }
+
+    private void showFloatingDialog() {
+        SettingsSheet sheet = new SettingsSheet(this, "Floating & PiP", this::showSettingsDialog);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            items.add("Float as Bubble");
-            actions.add(this::floatAsBubble);
-            items.add("Android Bubbles: " + PageBubbles.bubblePreferenceLabel(this));
-            actions.add(this::openOrRequestBubbleSettings);
-            items.add("Message bubbles");
-            actions.add(() -> configureBubbles(true));
-            items.add("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"));
-            actions.add(() -> {
+            sheet.action("Float as Bubble", this::floatAsBubble);
+            sheet.action("Android Bubbles: " + PageBubbles.bubblePreferenceLabel(this),
+                    this::openOrRequestBubbleSettings);
+            sheet.action("Message bubbles", () -> configureBubbles(true));
+            sheet.action("Auto-float on leave: " + (isAutoBubbleOnLeaveEnabled() ? "On" : "Off"), () -> {
                 boolean next = !isAutoBubbleOnLeaveEnabled();
                 setAutoBubbleOnLeaveEnabled(next);
                 Toast.makeText(this,
                         next ? "Auto-float bubble on leave enabled" : "Auto-float bubble on leave disabled",
                         Toast.LENGTH_SHORT).show();
             });
-            items.add("Page bubbles");
-            actions.add(() -> configureBubbles(false));
-            items.add("Test message bubble");
-            actions.add(this::testMessageBubble);
+            sheet.action("Page bubbles", () -> configureBubbles(false));
+            sheet.action("Test message bubble", this::testMessageBubble);
         }
         if (isPipSupported()) {
-            items.add("Enter Picture-in-Picture");
-            actions.add(this::enterPipMode);
-            items.add("Picture-in-Picture: " + (isPipEnabled() ? "On" : "Off"));
-            actions.add(() -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) sheet.divider();
+            sheet.action("Enter PiP", this::enterPipMode);
+            sheet.action("PiP: " + (isPipEnabled() ? "On" : "Off"), () -> {
                 boolean next = !isPipEnabled();
                 setPipEnabled(next);
                 Toast.makeText(this,
@@ -621,15 +623,7 @@ public final class MainActivity extends Activity {
                         Toast.LENGTH_SHORT).show();
             });
         }
-        showDialogTracked(new AlertDialog.Builder(this)
-                .setTitle("Orbis v" + APP_VERSION + " — Settings")
-                .setItems(items.toArray(new String[0]), (dialog, which) -> {
-                    if (which >= 0 && which < actions.size()) {
-                        actions.get(which).run();
-                    }
-                })
-                .setNegativeButton(R.string.action_cancel, null)
-                .create());
+        showDialogTracked(sheet.dialog());
     }
 
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
@@ -1265,18 +1259,21 @@ public final class MainActivity extends Activity {
         errorAction.setBackground(rounded(ACCENT, ACTION_RADIUS_DP));
         errorAction.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
         card.addView(errorAction);
-        switchBack = cardText("", ACTION_TEXT_SP, ACCENT);
-        switchBack.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
-        card.addView(switchBack);
-        TextView change = cardText("Change Server URL", ACTION_TEXT_SP, ACCENT);
-        change.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
-        change.setOnClickListener(v -> showUrlDialog());
-        card.addView(change);
-        TextView settings = cardText("Settings", BODY_TEXT_SP, ACCENT);
-        settings.setMinHeight(dp(SETTINGS_MIN_HEIGHT_DP));
-        settings.setOnClickListener(v -> showSettingsDialog());
-        card.addView(settings);
+        LinearLayout links = new LinearLayout(this);
+        links.setOrientation(LinearLayout.HORIZONTAL);
+        addErrorLink(links, "Server", v -> showUrlDialog());
+        addErrorLink(links, "Settings", v -> showSettingsDialog());
+        switchBack = addErrorLink(links, "Switch Back", v -> probeServers(true, false));
+        card.addView(links);
         return overlay;
+    }
+
+    private TextView addErrorLink(LinearLayout row, String label, View.OnClickListener click) {
+        TextView link = cardText(label, BODY_TEXT_SP, ACCENT);
+        link.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        link.setOnClickListener(click);
+        row.addView(link, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        return link;
     }
 
     private void showVpnError(String server) {
@@ -1324,7 +1321,6 @@ public final class MainActivity extends Activity {
             String address = failed == null ? url : failed.buildUpon().clearQuery().fragment(null).build().toString();
             errorDetail.setText(address + "\n" + summary + "\n" + errorDetail.getText());
         }
-        updateSwitchBack();
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
@@ -1405,10 +1401,15 @@ public final class MainActivity extends Activity {
 
     private void showFailoverBanner() {
         String primary = primaryServer();
-        failoverBanner.setVisibility(primary.isEmpty() ? View.GONE : View.VISIBLE);
+        int visibility = primary.isEmpty() ? View.GONE : View.VISIBLE;
+        failoverBanner.setVisibility(visibility);
+        switchBack.setVisibility(visibility);
         if (primary.isEmpty()) return;
-        failoverLabel.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
-                + "   Switch back to " + Uri.parse(primary).getAuthority());
+        String active = Uri.parse(savedUrl(this)).getAuthority();
+        String target = Uri.parse(primary).getAuthority();
+        failoverLabel.setText("Switch back · " + active + " → " + target);
+        failoverLabel.setContentDescription("Using " + active + ". Switch back to " + target);
+        switchBack.setContentDescription("Switch back to " + target);
     }
 
     private boolean transportAllowed(String url) {
@@ -1480,7 +1481,6 @@ public final class MainActivity extends Activity {
         if (errorOverlay.getVisibility() == View.VISIBLE) {
             errorTitle.setText("Reconnecting\u2026");
             errorDetail.setText(saved);
-            updateSwitchBack();
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
@@ -1507,13 +1507,6 @@ public final class MainActivity extends Activity {
     private ServerHistory serverHistory() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         return new ServerHistory(savedUrl(this), prefs.getString(KEY_PREVIOUS, ""), prefs.getString(KEY_RECENT, ""));
-    }
-
-    private void updateSwitchBack() {
-        String previous = serverHistory().previous();
-        switchBack.setVisibility(previous.isEmpty() ? View.GONE : View.VISIBLE);
-        switchBack.setText("Switch Back to Previous Server\n" + previous);
-        switchBack.setOnClickListener(v -> saveServer(previous));
     }
 
     private void saveServer(String candidate) {
@@ -1744,7 +1737,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private int dp(int value) {
+    int dp(int value) {
         float density = getResources().getDisplayMetrics().density;
         return Math.round(value * density);
     }
