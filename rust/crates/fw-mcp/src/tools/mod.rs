@@ -17,6 +17,7 @@ mod local_endpoint;
 pub mod mcp_manager_tools;
 pub mod message_tools;
 mod orchestrator_tools;
+pub(crate) use orchestrator_tools::MAX_SUMMARY_BYTES;
 pub mod pace_status;
 pub mod permission_gate;
 pub mod pr_tools;

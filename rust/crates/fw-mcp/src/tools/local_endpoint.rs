@@ -171,6 +171,9 @@ mod tests {
                         Err(e) => panic!("{e}"),
                     }
                 };
+                // Windows can inherit nonblocking mode from the listener.
+                // Read headers with the timeout even when accept beats the first write.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

@@ -1221,7 +1221,7 @@ fn deferred_stdio_discovers_only_enabled_tools_and_notifies_on_unlock() {
     let search_result = |frame: &Value| -> Value {
         serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    assert_eq!(frames[2]["error"]["code"], ERR_INVALID_PARAMS);
+    assert_eq!(frames[2]["result"]["isError"], false, "direct calls do not require discovery");
     assert_eq!(search_result(&frames[3])["tools"], json!([]));
     assert_eq!(search_result(&frames[4])["tools"][0]["name"], "usage_status");
     assert_eq!(frames[5]["method"], "notifications/tools/list_changed");
