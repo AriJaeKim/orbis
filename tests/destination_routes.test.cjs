@@ -140,7 +140,7 @@ test("explicit Work routes reveal only the requested panel before focus and scro
   w.eval(min.slice(min.indexOf("  function saveMinimizedState"), min.indexOf("  function markOrbitGuideSeen")));
   Object.assign(w, { minimizedMap: { unrelated: true }, saveCustomization() {}, renderCustomizeModal() {} });
   w.state.overviewBlocks = { unrelated: false };
-  for (const id of ["workOpenPrsList", "workCoreQueueList"]) {
+  for (const id of ["workOpenPrsList", "workCoreQueueList", "backlogPanel"]) {
     const list = $(id), box = list.closest("[data-overview-block]");
     const { overviewBlock: key, minId } = box.dataset;
     const details = w.document.createElement("details");
@@ -153,13 +153,14 @@ test("explicit Work routes reveal only the requested panel before focus and scro
       assert.ok(!box.matches(".overview-block-hidden,.panel-minimized,.is-minimized"));
       scrolls++;
     };
-    for (const direct of [false, true]) {
+    for (const direct of (id === "backlogPanel" ? [false] : [false, true])) {
       details.open = false;
       box.classList.add("overview-block-hidden", "panel-minimized");
       w.state.overviewBlocks[key] = false;
       w.minimizedMap[minId] = true;
       w.applyMinimizedState();
-      if (direct) w.switchTab(key);
+      if (id === "backlogPanel") assert.equal(w.navigateHomeTarget("backlog"), true);
+      else if (direct) w.switchTab(key);
       else w.document.querySelector('[aria-controls="' + id + '"]').click();
       assert.equal(w.state.tab, "quotas");
       assert.equal(w.state.overviewBlocks[key], true);
@@ -167,7 +168,7 @@ test("explicit Work routes reveal only the requested panel before focus and scro
       assert.deepEqual(w.minimizedMap, { unrelated: true });
       assert.equal(w.state.overviewBlocks.unrelated, false);
     }
-    assert.equal(scrolls, 2);
+    assert.equal(scrolls, id === "backlogPanel" ? 1 : 2);
   }
 });
 test("Hide help tips leaves the About guide available", t => {

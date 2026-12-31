@@ -473,7 +473,7 @@
       if (!panel) return false;
       const isDefaultMode = state.mode === "default" || document.documentElement?.getAttribute?.("data-mode") === "default";
       if (isDefaultMode) panel.classList?.add?.("is-hc-revealed");
-      panel.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      revealWorkTarget("backlogPanel");
       return true;
     }
     if (targetId === "schedules") {
