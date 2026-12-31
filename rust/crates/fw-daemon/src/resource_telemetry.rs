@@ -3,10 +3,12 @@
 
 use crate::analytics_sqlite::{AnalyticsEmitter, AnalyticsEvent, HostSampleFact, try_emit_global};
 use fw_http_proto::SCHEMA_VERSION;
-use fw_meters::resource_monitor::{HISTORY_RETENTION_MS, History, ProcessSampler, Snapshot};
+use fw_meters::resource_monitor::{
+    HISTORY_RETENTION_MS, History, ProcessSample, ProcessSampler, Snapshot,
+};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, RwLock, mpsc},
+    sync::{Arc, Mutex, PoisonError, RwLock, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -20,12 +22,112 @@ pub(crate) fn empty_history() -> Value {
     json!({ "schema_version": SCHEMA_VERSION, "samples": [] })
 }
 
-pub(crate) fn latest(history: &Value, now_ms: u64) -> Value {
-    let sample = history["samples"].as_array().and_then(|samples| samples.last());
-    let age_ms = sample
-        .and_then(|sample| sample["sampled_at_ms"].as_u64())
-        .map(|timestamp| now_ms.saturating_sub(timestamp));
-    json!({"schema_version": SCHEMA_VERSION, "sample": sample, "age_ms": age_ms})
+#[derive(Clone, Copy)]
+struct Reading {
+    sampled_at_ms: u64,
+    process: ProcessSample,
+}
+
+impl Reading {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            sampled_at_ms: snapshot.sampled_at_ms,
+            process: snapshot.processes[0],
+        }
+    }
+
+    fn into_json(self) -> Value {
+        json!({
+            "sampled_at_ms": self.sampled_at_ms,
+            "pid": self.process.identity.pid,
+            "start_time_ms": self.process.identity.start_time_ms,
+            "cpu_percent": self.process.cpu_percent,
+            "resident_bytes": self.process.resident_bytes,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ProcessHistory {
+    ring: History,
+    now_ms: u64,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Publication {
+    history: Mutex<ProcessHistory>,
+    latest: RwLock<Option<Reading>>,
+    // Only full readers take this lock. Keep one result and reclaim it on
+    // the next miss so the sampler never even drops a tree of JSON rows.
+    encoded: Mutex<Option<(u64, Arc<Value>)>>,
+    #[cfg(test)]
+    materializations: std::sync::atomic::AtomicUsize,
+}
+
+impl Publication {
+    fn tick(&self, now_ms: u64, sample: Option<ProcessSample>) {
+        let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(process) = sample {
+            history.ring.record(Snapshot {
+                sampled_at_ms: now_ms,
+                processes: Box::new([process]),
+            });
+        } else {
+            history.ring.expire(now_ms);
+        }
+        history.now_ms = now_ms;
+        history.generation += 1;
+        *self.latest.write().unwrap_or_else(PoisonError::into_inner) =
+            history.ring.latest_at(now_ms).map(Reading::from_snapshot);
+    }
+
+    fn snapshot_with(&self, encode: impl Fn(Vec<Reading>) -> Value) -> Arc<Value> {
+        let mut cache = self.encoded.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let (generation, rows) = {
+                let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((generation, value)) = &*cache
+                    && *generation == history.generation
+                {
+                    return Arc::clone(value);
+                }
+                let rows: Vec<_> = history
+                    .ring
+                    .window(history.now_ms, HISTORY_RETENTION_MS)
+                    .map(Reading::from_snapshot)
+                    .collect();
+                (history.generation, rows)
+            };
+            #[cfg(test)]
+            self.materializations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let value = Arc::new(encode(rows));
+            // A tick can advance the window while JSON is being built.
+            let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+            if generation == history.generation {
+                let previous = cache.replace((generation, Arc::clone(&value)));
+                drop(history);
+                drop(previous);
+                return value;
+            }
+        }
+    }
+}
+
+pub(crate) fn latest(telemetry: Option<&ResourceTelemetry>, now_ms: u64) -> Value {
+    let sample = telemetry.and_then(|t| {
+        *t.published
+            .latest
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    });
+    let age_ms = sample.map(|row| now_ms.saturating_sub(row.sampled_at_ms));
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "sample": sample.map(Reading::into_json),
+        "age_ms": age_ms,
+    })
 }
 
 mod pressure;
@@ -43,7 +145,7 @@ struct HostLoad {
 }
 
 pub(crate) struct ResourceTelemetry {
-    published: Arc<RwLock<Arc<Value>>>,
+    published: Arc<Publication>,
     pub(crate) pressure: Pressure,
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -59,7 +161,7 @@ impl ResourceTelemetry {
         node_label: String,
         weight_bp: i64,
     ) -> Self {
-        let published = Arc::new(RwLock::new(Arc::new(empty_history())));
+        let published = Arc::new(Publication::default());
         let (stop, receiver) = mpsc::channel();
         let output = Arc::clone(&published);
         let pressure = Pressure::default();
@@ -68,7 +170,6 @@ impl ResourceTelemetry {
             .name("fw-resource-telemetry".into())
             .spawn(move || {
                 let mut sampler = None;
-                let mut history = History::default();
                 while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     let ram_pct = crate::host::sample_memory().map(|sample| sample.used_percent);
                     let ram_sampled_at = ram_pct.map(|_| std::time::Instant::now());
@@ -95,31 +196,10 @@ impl ResourceTelemetry {
                         cpu_pct,
                         now_i64,
                     );
-                    if let Some(sample) = sample {
-                        history.record(Snapshot {
-                            sampled_at_ms: now,
-                            processes: Box::new([sample]),
-                        });
-                    } else {
+                    if sample.is_none() {
                         sampler = None;
                     }
-                    let samples: Vec<_> = history
-                        .window(now, HISTORY_RETENTION_MS)
-                        .map(|snapshot| {
-                            let process = &snapshot.processes[0];
-                            json!({
-                                "sampled_at_ms": snapshot.sampled_at_ms,
-                                "pid": process.identity.pid,
-                                "start_time_ms": process.identity.start_time_ms,
-                                "cpu_percent": process.cpu_percent,
-                                "resident_bytes": process.resident_bytes,
-                            })
-                        })
-                        .collect();
-                    *output
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Arc::new(json!({ "schema_version": SCHEMA_VERSION, "samples": samples }));
+                    output.tick(now, sample);
                     if !matches!(
                         receiver.recv_timeout(SAMPLE_INTERVAL),
                         Err(mpsc::RecvTimeoutError::Timeout)
@@ -141,7 +221,7 @@ impl ResourceTelemetry {
     pub(crate) fn with_host_sample_for_test(ram_pct: f64, cpu_pct: impl Into<Option<f64>>) -> Self {
         let (stop, _) = mpsc::channel();
         let telemetry = Self {
-            published: Arc::new(RwLock::new(Arc::new(empty_history()))),
+            published: Arc::default(),
             pressure: Pressure::default(),
             stop,
             worker: None,
@@ -209,13 +289,14 @@ impl ResourceTelemetry {
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Value> {
-        Arc::clone(
-            &self
-                .published
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.published.snapshot_with(encode_history)
     }
+}
+
+fn encode_history(rows: Vec<Reading>) -> Value {
+    let mut value = empty_history();
+    value["samples"] = Value::Array(rows.into_iter().map(Reading::into_json).collect());
+    value
 }
 
 impl Drop for ResourceTelemetry {
@@ -234,15 +315,173 @@ mod tests {
         AnalyticsStore, AnalyticsWorker, GroupBy, ScorecardQuery, day_range_to_utc_ms,
     };
     use crate::storage::tests::TempDir;
+    use fw_meters::resource_monitor::ProcessIdentity;
+    use std::sync::{Barrier, atomic::Ordering};
+
+    const STEP_MS: u64 = 5_000;
+
+    fn sample(bytes: u64) -> ProcessSample {
+        ProcessSample {
+            identity: ProcessIdentity {
+                pid: 9,
+                start_time_ms: 1_000,
+            },
+            cpu_percent: 12.5,
+            resident_bytes: bytes,
+        }
+    }
+
+    fn expected_row(tick: u64) -> Value {
+        json!({
+            "sampled_at_ms": tick * STEP_MS,
+            "pid": 9,
+            "start_time_ms": 1_000,
+            "cpu_percent": 12.5,
+            "resident_bytes": tick,
+        })
+    }
+
+    fn encodes(telemetry: &ResourceTelemetry) -> usize {
+        telemetry.published.materializations.load(Ordering::Relaxed)
+    }
 
     #[test]
-    fn latest_reports_age_without_history() {
-        assert_eq!(latest(&empty_history(), 20),
-            json!({"schema_version": SCHEMA_VERSION, "sample": null, "age_ms": null}));
-        let history = json!({"samples": [{"sampled_at_ms": 5}, {"sampled_at_ms": 12, "pid": 9}]});
-        assert_eq!(latest(&history, 20),
-            json!({"schema_version": SCHEMA_VERSION, "sample": history["samples"][1], "age_ms": 8}));
-        assert_eq!(latest(&history, 10)["age_ms"], 0);
+    fn idle_and_latest_only_hours_never_encode_history() {
+        assert_eq!(SAMPLE_INTERVAL, Duration::from_millis(STEP_MS));
+        for read_latest in [false, true] {
+            let telemetry = ResourceTelemetry::with_host_sample_for_test(42.0, None);
+            for tick in 1..=720 {
+                let now = tick * STEP_MS;
+                telemetry.published.tick(now, Some(sample(tick)));
+                if read_latest {
+                    assert_eq!(
+                        latest(Some(&telemetry), now + 17),
+                        json!({
+                            "schema_version": SCHEMA_VERSION,
+                            "sample": expected_row(tick),
+                            "age_ms": 17,
+                        })
+                    );
+                }
+            }
+            telemetry.published.tick(721 * STEP_MS, None);
+            assert_eq!(encodes(&telemetry), 0);
+            let history = telemetry.published.history.lock().unwrap();
+            assert_eq!(history.generation, 721);
+            assert_eq!(
+                history
+                    .ring
+                    .window(history.now_ms, HISTORY_RETENTION_MS)
+                    .count(),
+                720
+            );
+            // Latest must be independent of both history and the encoder.
+            let _cache = telemetry.published.encoded.lock().unwrap();
+            assert_eq!(latest(Some(&telemetry), history.now_ms)["age_ms"], STEP_MS);
+        }
+    }
+
+    fn concurrent_history(telemetry: &ResourceTelemetry) -> Arc<Value> {
+        let barrier = Barrier::new(16);
+        thread::scope(|scope| {
+            let readers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        telemetry.snapshot()
+                    })
+                })
+                .collect();
+            let mut values = readers.into_iter().map(|reader| reader.join().unwrap());
+            let first = values.next().unwrap();
+            for other in values {
+                assert!(Arc::ptr_eq(&first, &other));
+            }
+            first
+        })
+    }
+
+    #[test]
+    fn full_readers_share_one_ordered_result_per_requested_generation() {
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(42.0, None);
+        for tick in 1..=720 {
+            telemetry.published.tick(tick * STEP_MS, Some(sample(tick)));
+        }
+        let first = concurrent_history(&telemetry);
+        assert_eq!(
+            *first,
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "samples": (1..=720).map(expected_row).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(encodes(&telemetry), 1);
+        telemetry.published.tick(721 * STEP_MS, Some(sample(721)));
+        let boundary = concurrent_history(&telemetry);
+        assert_eq!(boundary["samples"].as_array().unwrap().len(), 721);
+        assert_eq!(boundary["samples"][0], expected_row(1));
+        assert_eq!(boundary["samples"][720], expected_row(721));
+        assert_eq!(encodes(&telemetry), 2);
+        telemetry.published.tick(722 * STEP_MS, None);
+        let next = concurrent_history(&telemetry);
+        assert_eq!(
+            *next,
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "samples": (2..=721).map(expected_row).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(encodes(&telemetry), 3);
+        assert_eq!(first["samples"][0], expected_row(1));
+    }
+
+    #[test]
+    fn tick_during_encoding_cannot_publish_stale_history() {
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(42.0, None);
+        let publication = &telemetry.published;
+        publication.tick(STEP_MS, Some(sample(1)));
+        let value = publication.snapshot_with(|rows| {
+            if !rows.is_empty() {
+                publication.tick(STEP_MS + HISTORY_RETENTION_MS + 1, None);
+            }
+            encode_history(rows)
+        });
+        assert_eq!(*value, empty_history());
+        assert!(Arc::ptr_eq(&value, &telemetry.snapshot()));
+        assert_eq!(encodes(&telemetry), 2);
+    }
+
+    #[test]
+    fn latest_matches_failed_ticks_clock_rollback_and_inclusive_expiry() {
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(42.0, None);
+        let missing = json!({"schema_version": SCHEMA_VERSION, "sample": null, "age_ms": null});
+        assert_eq!(latest(None, 20), missing);
+        telemetry.published.tick(20, None);
+        assert_eq!(latest(Some(&telemetry), 20), missing);
+        assert_eq!(*telemetry.snapshot(), empty_history());
+        telemetry.published.tick(STEP_MS, Some(sample(1)));
+        telemetry.published.tick(2 * STEP_MS, Some(sample(2)));
+        assert_eq!(latest(Some(&telemetry), 1)["age_ms"], 0);
+        telemetry.published.tick(STEP_MS + 1, None);
+        assert_eq!(
+            latest(Some(&telemetry), STEP_MS + 1)["sample"],
+            expected_row(1)
+        );
+        assert_eq!(telemetry.snapshot()["samples"], json!([expected_row(1)]));
+        let end = 2 * STEP_MS + HISTORY_RETENTION_MS;
+        telemetry.published.tick(end, None);
+        assert_eq!(
+            latest(Some(&telemetry), end),
+            json!({
+                "schema_version": SCHEMA_VERSION,
+                "sample": expected_row(2),
+                "age_ms": HISTORY_RETENTION_MS,
+            })
+        );
+        assert_eq!(telemetry.snapshot()["samples"], json!([expected_row(2)]));
+        telemetry.published.tick(end + 1, None);
+        assert_eq!(latest(Some(&telemetry), end + 1), missing);
+        assert_eq!(*telemetry.snapshot(), empty_history());
     }
 
     #[test]
@@ -315,7 +554,7 @@ mod tests {
     fn host_load_expires_cpu_independently_of_ram() {
         let (stop, _) = mpsc::channel();
         let telemetry = ResourceTelemetry {
-            published: Arc::new(RwLock::new(Arc::new(empty_history()))),
+            published: Arc::default(),
             pressure: Pressure::default(),
             stop,
             worker: None,
@@ -327,8 +566,27 @@ mod tests {
             cpu_sampled_at: Some(t0),
             cpu_pct: Some(41.0),
         });
-        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(14)), (Some(52.0), Some(41.0)));
-        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(15)), (Some(52.0), None));
-        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(25)), (None, None));
+        assert_eq!(
+            telemetry.host_load_at(t0 + Duration::from_secs(14)),
+            (Some(52.0), Some(41.0))
+        );
+        assert_eq!(
+            telemetry.host_load_at(t0 + Duration::from_secs(15)),
+            (Some(52.0), None)
+        );
+        assert_eq!(
+            telemetry.host_load_at(t0 + Duration::from_secs(25)),
+            (None, None)
+        );
+        telemetry.pressure.publish(HostLoad {
+            ram_sampled_at: Some(t0),
+            ram_pct: Some(52.0),
+            cpu_sampled_at: Some(t0 + Duration::from_secs(10)),
+            cpu_pct: Some(41.0),
+        });
+        assert_eq!(
+            telemetry.host_load_at(t0 + MAX_HOST_SAMPLE_AGE),
+            (None, Some(41.0))
+        );
     }
 }

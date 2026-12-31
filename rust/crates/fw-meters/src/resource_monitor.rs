@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::time::Instant;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, MINIMUM_CPU_UPDATE_INTERVAL};
+use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const MS_PER_SECOND: u64 = 1_000;
 pub const HISTORY_RETENTION_MS: u64 = 60 * 60 * MS_PER_SECOND;
@@ -139,16 +139,34 @@ impl History {
         }
         self.retained_bytes += snapshot.bytes();
         self.snapshots.push_back(snapshot);
+        self.expire(now);
+        while self.snapshots.len() > count || self.retained_bytes > bytes {
+            self.retained_bytes -= self.snapshots.pop_front().unwrap().bytes();
+        }
+    }
+
+    /// Advance the inclusive retention window even when collection failed.
+    pub fn expire(&mut self, now: u64) {
         let oldest = now.saturating_sub(HISTORY_RETENTION_MS);
         while self
             .snapshots
             .front()
             .is_some_and(|s| s.sampled_at_ms < oldest)
-            || self.snapshots.len() > count
-            || self.retained_bytes > bytes
         {
             self.retained_bytes -= self.snapshots.pop_front().unwrap().bytes();
         }
+    }
+
+    /// After a missed sample the clock may have stepped behind the newest row.
+    pub fn latest_at(&self, now: u64) -> Option<&Snapshot> {
+        let latest = self.snapshots.back()?;
+        let sample = if latest.sampled_at_ms <= now {
+            latest
+        } else {
+            let end = self.snapshots.partition_point(|s| s.sampled_at_ms <= now);
+            self.snapshots.get(end.checked_sub(1)?)?
+        };
+        (now - sample.sampled_at_ms <= HISTORY_RETENTION_MS).then_some(sample)
     }
 
     /// Inclusive window ending at now, oldest first.
@@ -214,6 +232,23 @@ mod tests {
         assert_eq!(times(&history, now - 1, u64::MAX), [2]);
         history.record(snapshot(3, 0));
         assert_eq!(times(&history, now, u64::MAX), [2, 3]);
+    }
+
+    #[test]
+    fn missed_samples_expire_rows_and_respect_clock_rollback() {
+        let mut history = History::default();
+        for t in [5, 10, 10, 15] {
+            history.record(snapshot(t, 1));
+        }
+        let latest = |h: &History, now| h.latest_at(now).map(|s| s.sampled_at_ms);
+        assert_eq!(latest(&history, 4), None);
+        assert_eq!(latest(&history, 12), Some(10));
+        history.expire(HISTORY_RETENTION_MS + 15);
+        assert_eq!(latest(&history, HISTORY_RETENTION_MS + 15), Some(15));
+        assert_eq!(history.retained_bytes, snapshot(15, 1).bytes());
+        history.expire(HISTORY_RETENTION_MS + 16);
+        assert_eq!(latest(&history, HISTORY_RETENTION_MS + 16), None);
+        assert_eq!(history.retained_bytes, 0);
     }
 
     #[test]
