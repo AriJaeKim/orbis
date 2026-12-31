@@ -303,6 +303,7 @@ public class MainActivity extends Activity {
             return;
         }
         openingDashboard = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) updatePictureInPictureParams();
         startActivity(target);
     }
 
@@ -422,7 +423,7 @@ public class MainActivity extends Activity {
         PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
                 .setAspectRatio(new Rational(PIP_ASPECT_WIDTH, PIP_ASPECT_HEIGHT));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(isPipEnabled());
+            builder.setAutoEnterEnabled(!openingDashboard && isPipEnabled());
             builder.setSeamlessResizeEnabled(false);
         }
         return builder.build();
@@ -1022,7 +1023,7 @@ public class MainActivity extends Activity {
             healthBlocked = false;
             errorOverlay.setVisibility(View.GONE);
         }
-        if (healthBlocked) return;
+        if (healthBlocked || connectionState.probeInFlight()) return;
         if (!saved.isEmpty() && transportAllowed(saved)) load(saved);
         else if (!saved.isEmpty()) showVpnError(saved);
         else launcher.offline();
@@ -1044,6 +1045,7 @@ public class MainActivity extends Activity {
                 if (code == HttpURLConnection.HTTP_OK) {
                     errorOverlay.setVisibility(View.GONE);
                     keepHomeVisible = false;
+                    connectionState.onOnline();
                     launcher.online();
                 } else {
                     healthBlocked = code == ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE

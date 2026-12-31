@@ -33,6 +33,7 @@ public final class ConnectionStateDeciderTest {
         recoveryOnUnchangedWifi();
         healthyEndpointCannotLoopFailedPage();
         alternateFailoverAndSwitchBack();
+        nativeFailbackAcrossTicks();
         vpnRoutesAndNetworkTransitions();
         vpnLossDuringRecoveryRestoresRetry();
         vpnBlockedRequestRestoresRetry();
@@ -47,7 +48,7 @@ public final class ConnectionStateDeciderTest {
         liveAndNonTransportFailuresDoNotReload();
         unsafeHealthDoesNotRecover();
         pausedAndManualRetriesInvalidateWork();
-        System.out.println("PASS: 30 tests, " + assertions + " assertions");
+        System.out.println("PASS: 31 tests, " + assertions + " assertions");
     }
 
     private static ConnectionStateDecider foreground() {
@@ -106,6 +107,26 @@ public final class ConnectionStateDeciderTest {
         equal(true, state.onPageFinished(live, SERVER, SERVER, SERVER, SERVER, true).clearOverlay);
         fail(state, ConnectionStateDecider.ERROR_CONNECT);
         equal(ProbeAction.RETRY_CURRENT, check(state, 200));
+    }
+
+    private static void nativeFailbackAcrossTicks() {
+        ConnectionStateDecider state = foreground();
+        fail(state, ConnectionStateDecider.ERROR_CONNECT);
+        Probe away = tick(state, PEER);
+        away.check(url -> url.equals(PEER) ? 200 : 503);
+        equal(ProbeAction.SWITCH, away.finish(SERVER, url -> true));
+        equal(PEER, away.selected());
+        equal(false, state.canFailOverTo(SERVER));
+        state.onNavigationStarted(PEER, PEER);
+        state.onOnline();
+        equal(true, state.canFailOverTo(SERVER));
+        Probe back = state.beginProbe(new ServerHistory(PEER, SERVER, ""), null, false);
+        equal(true, state.probeInFlight());
+        back.check(url -> url.equals(SERVER) ? 200 : 503);
+        equal(true, state.probeInFlight());
+        equal(ProbeAction.SWITCH, back.finish(PEER, url -> true));
+        equal(SERVER, back.selected());
+        equal(false, state.probeInFlight());
     }
 
     private static void alternateFailoverAndSwitchBack() {

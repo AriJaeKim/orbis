@@ -104,6 +104,16 @@ final class ConnectionStateDecider {
         if (!resumed) cancelProbe();
     }
 
+    boolean probeInFlight() {
+        return activeProbe != null;
+    }
+
+    // Native launcher health success or a completed dashboard navigation.
+    void onOnline() {
+        failedOrigins.clear();
+        retriedServer = null;
+    }
+
     void cancelProbe() {
         activeProbe = null;
     }
@@ -323,10 +333,7 @@ final class ConnectionStateDecider {
             // The VPN can disappear after the document arrives without a WebView error.
             return new PageFinish(false, false, false, onVpnLost(navigationId, server));
         }
-        if (currentPage) {
-            failedOrigins.clear();
-            retriedServer = null;
-        }
+        if (currentPage) onOnline();
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
                 transportAllowed && BubblePage.isDocument(server, url), currentPage, null);
     }

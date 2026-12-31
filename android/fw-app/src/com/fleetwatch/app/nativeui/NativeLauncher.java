@@ -88,7 +88,9 @@ public final class NativeLauncher implements NativeShellView.Actions {
         } else {
             dialog.setItems(packages, (d, which) -> {
                 boolean sent = OrbisPushRegistration.register(owner, packages[which]);
-                notifyUser(sent ? "Registration requested" : "Could not register with this distributor.");
+                notifyUser(sent
+                        ? "Local UnifiedPush registration requested. Daemon sync is coming later."
+                        : "Could not register with this distributor.");
             });
         }
         show.accept(dialog.create());
