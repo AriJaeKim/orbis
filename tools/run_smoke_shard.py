@@ -75,6 +75,7 @@ PURE = (
     "test_phone_dashboard_ui.py",
     "test_phone_meter_wire.py",
     "test_phone_sample_contract.py",
+    "test_platform_services_and_ci.py",
     "test_predict_wave_conflicts.py",
     "test_private_names.py",
     "test_rag_docs_replay.py",

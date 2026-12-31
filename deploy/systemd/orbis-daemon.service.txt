@@ -1,0 +1,22 @@
+[Unit]
+Description=Orbis daemon
+
+[Service]
+Type=exec
+Environment=FW_SKILL_DIR=%h/.fleet-watch
+EnvironmentFile=-%h/.fleet-watch/orbis.env
+ExecStart=%h/.local/bin/fw-daemon --run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=process
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=%h/.fleet-watch
+MemoryMax=256M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=default.target
