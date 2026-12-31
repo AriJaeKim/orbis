@@ -50,6 +50,9 @@ pub struct RagContentsReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages: Option<BTreeMap<String, u64>>,
     pub backend: Option<String>,
+    /// True when serving last-known valid SQLite stats after a transient probe failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stats_stale: bool,
 }
 
 impl RagContentsReport {
@@ -70,6 +73,7 @@ impl RagContentsReport {
             files_truncated: false,
             languages: None,
             backend: None,
+            stats_stale: false,
         }
     }
 }
@@ -262,6 +266,21 @@ struct RagStatsCacheState {
     cached_at: Option<Instant>,
     in_flight: bool,
     stats: Option<RagSqliteStats>,
+    stats_stale: bool,
+}
+
+struct RagProbeInFlightGuard {
+    state: Arc<Mutex<RagStatsCacheState>>,
+}
+
+impl Drop for RagProbeInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight = false;
+    }
 }
 
 /// Local RAG backend with file-metadata inspection plus a 60s-cached, non-blocking,

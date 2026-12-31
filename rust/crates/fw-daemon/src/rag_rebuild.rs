@@ -342,7 +342,7 @@ fn write_index<T>(
             .map_err(|_| "index_setup_failed")?;
         // Withdrawn projects must not stay readable in free pages. Low-memory tiers keep FILE.
         let temp_store = crate::rag_sqlite::memory_profile::active_profile().temp_store;
-        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+        db.execute_batch("PRAGMA secure_delete=ON;")
             .and_then(|()| db.pragma_update(None, "temp_store", temp_store.pragma_value()))
             .map_err(|_| "index_setup_failed")?;
     }

@@ -42,6 +42,9 @@ impl ModelCatalogProbe for LocalProbe {
 
     fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
         if let Some(url) = self.runtimes.get(provider) {
+            if !self.probe_runtimes {
+                return None;
+            }
             return local_catalog(url);
         }
         let cache_id = match provider {
@@ -265,5 +268,17 @@ pub(crate) fn respond(
     };
     probe.t3_quota = t3_quota.clone();
     probe.runtimes = runtime_urls(registry);
-    discover_with_drift(&probe, refresh, body, models, drift, events, now)
+    let key = CatalogCacheKey::from_probe(&probe);
+    let cold_probe = probe.without_runtime_probes();
+    ModelCatalogCache::global().respond_with_probes(
+        key,
+        &cold_probe,
+        probe,
+        refresh,
+        body,
+        models,
+        drift,
+        events,
+        now,
+    )
 }

@@ -74,6 +74,7 @@ impl RagBackend for StubRag {
             files_truncated: false,
             languages: Some(BTreeMap::from([("rust".to_owned(), 12)])),
             backend: Some("fts5".to_owned()),
+            stats_stale: false,
         }
     }
 

@@ -167,6 +167,121 @@ fn rag_contents_merges_sibling_docs_when_symbols_empty() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn local_rag_backend_preserves_last_known_stats_on_transient_failure_and_recovers_after_panic() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PhaseProber {
+        phase: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RagSqliteProbeRunner for PhaseProber {
+        fn probe_sqlite(&self, _db_path: &Path) -> Option<RagSqliteStats> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.phase.load(Ordering::SeqCst) {
+                0 => Some(RagSqliteStats {
+                    files_indexed: Some(17),
+                    chunks: Some(120),
+                    vectors: Some(64),
+                    sources: vec![json!({"name": "orbis", "files": 17, "chunks": 120})],
+                    files: vec![],
+                    files_truncated: false,
+                    languages: BTreeMap::from([("rust".to_owned(), 17)]),
+                }),
+                1 => None,
+                2 => panic!("simulated sqlite probe panic"),
+                _ => Some(RagSqliteStats {
+                    files_indexed: Some(25),
+                    chunks: Some(200),
+                    vectors: Some(90),
+                    sources: vec![json!({"name": "orbis", "files": 25, "chunks": 200})],
+                    files: vec![],
+                    files_truncated: false,
+                    languages: BTreeMap::from([("rust".to_owned(), 25)]),
+                }),
+            }
+        }
+    }
+
+    let dir = crate::storage::tests::temp_root("fw-live-rag-stale-panic");
+    let db = dir.join("symbols.sqlite3");
+    std::fs::write(&db, b"stub-db").unwrap();
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend = LocalRagBackend::with_prober_and_ttl(
+        &db,
+        Some(Arc::new(PhaseProber {
+            phase: Arc::clone(&phase),
+            calls: Arc::clone(&calls),
+        })),
+        Duration::from_secs(60),
+    );
+
+    // Phase 0: initial valid probe populates fresh stats.
+    let _ = backend.contents(false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let r = backend.contents(false);
+        if r.total_files == Some(17) && !r.stats_stale {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let fresh = backend.contents(false);
+    assert_eq!(fresh.total_files, Some(17));
+    assert_eq!(fresh.total_chunks, Some(120));
+    assert!(!fresh.stats_stale);
+
+    // Phase 1: transient None failure must preserve last-known valid stats with stats_stale=true.
+    phase.store(1, Ordering::SeqCst);
+    let _ = backend.contents(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let r = backend.contents(false);
+        if r.stats_stale {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let degraded = backend.contents(false);
+    assert_eq!(degraded.total_files, Some(17));
+    assert_eq!(degraded.total_chunks, Some(120));
+    assert!(degraded.stats_stale);
+
+    // Phase 2: panicking prober must reset in_flight via RAII drop guard.
+    phase.store(2, Ordering::SeqCst);
+    let before_panic_calls = calls.load(Ordering::SeqCst);
+    let _ = backend.contents(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if calls.load(Ordering::SeqCst) > before_panic_calls && !backend.probe_in_flight() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!backend.probe_in_flight());
+
+    // Phase 3: subsequent refresh succeeds and clears stats_stale.
+    phase.store(3, Ordering::SeqCst);
+    let _ = backend.contents(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let r = backend.contents(false);
+        if r.total_files == Some(25) && !r.stats_stale {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = backend.contents(false);
+    assert_eq!(recovered.total_files, Some(25));
+    assert_eq!(recovered.total_chunks, Some(200));
+    assert!(!recovered.stats_stale);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 #[test]
 fn coach_activity_requires_recent_success_and_configuration() {
@@ -544,6 +659,7 @@ fn live_route_projects_rag_vector_collections_from_sqlite_files() {
                 files_truncated: false,
                 languages: None,
                 backend: Some("stub".into()),
+                stats_stale: false,
             }
         }
         fn probe(&self, terms: &[String]) -> RagProbeReport {

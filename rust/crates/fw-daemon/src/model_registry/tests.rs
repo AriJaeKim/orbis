@@ -607,3 +607,38 @@ fn sundown_fields_are_served_but_never_saved() {
     registry.ingest_discovered_models("claudeAgent",[("claude-haiku-5-5",Capabilities::default())],now()).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("sundowned"));
 }
+
+#[test]
+fn read_cache_avoids_reparsing_unchanged_file_and_detects_external_writes() {
+    let r = store().registry;
+    assert_eq!(seed_astra(&r), 1);
+    let path = r.dir.join(FILE);
+    invalidate_cached_doc(&path);
+
+    let before_first = disk_parses_for(&path);
+    let s1 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s1["total_models"], 1);
+    let after_first = disk_parses_for(&path);
+    assert_eq!(after_first, before_first + 1);
+
+    // Repeated summary/list calls across fresh ModelRegistry instances must hit the cache.
+    let s2 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s2, s1);
+    assert_eq!(ModelRegistry::new(&r.dir).list().unwrap().len(), 1);
+    assert_eq!(disk_parses_for(&path), after_first);
+
+    // An external writer modifying model_registry.json invalidates the cache via mtime/size.
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut second_model = doc["models"][0].clone();
+    second_model["model_id"] = json!("gpt-6.2-astra");
+    doc["models"].as_array_mut().unwrap().push(second_model);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let s3 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s3["total_models"], 2);
+    assert_eq!(disk_parses_for(&path), after_first + 1);
+
+    // External deletion is also immediately reflected.
+    std::fs::remove_file(&path).unwrap();
+    assert!(ModelRegistry::new(&r.dir).list().unwrap().is_empty());
+}

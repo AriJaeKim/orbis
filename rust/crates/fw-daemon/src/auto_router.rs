@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -91,12 +91,44 @@ impl LoopbackHealthProbe for TcpLoopbackHealthProbe {
     }
 }
 
-/// TTL-cached wrapper around a [`LoopbackHealthProbe`].
+#[derive(Default)]
+struct ProbeCacheEntry {
+    result: Option<(bool, Instant)>,
+    in_flight: bool,
+    flight_id: u64,
+}
+
+struct ProbeFlightGuard<'a> {
+    cache: &'a Mutex<HashMap<String, ProbeCacheEntry>>,
+    cv: &'a Condvar,
+    key: String,
+    finished: bool,
+}
+
+impl Drop for ProbeFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&self.key) {
+                entry.in_flight = false;
+                entry.flight_id = entry.flight_id.wrapping_add(1);
+            }
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// TTL-cached wrapper around a [`LoopbackHealthProbe`] with single-flight
+/// cache-miss deduplication and post-probe completion timestamps.
 pub struct CachedLoopbackHealthProbe {
     inner: Arc<dyn LoopbackHealthProbe>,
     timeout: Duration,
     ttl: Duration,
-    cache: Mutex<HashMap<String, (bool, Instant)>>,
+    cache: Mutex<HashMap<String, ProbeCacheEntry>>,
+    cv: Condvar,
 }
 
 impl std::fmt::Debug for CachedLoopbackHealthProbe {
@@ -116,6 +148,7 @@ impl CachedLoopbackHealthProbe {
             timeout,
             ttl,
             cache: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
         }
     }
 
@@ -129,24 +162,59 @@ impl CachedLoopbackHealthProbe {
     }
 
     /// Check endpoint health using `now` for TTL cache evaluation.
+    ///
+    /// Concurrent misses for the same `base_url` coalesce into a single in-flight
+    /// probe, and cached entries record the post-probe completion timestamp.
     pub fn is_healthy_at(&self, base_url: &str, now: Instant) -> bool {
-        {
-            let guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(&(healthy, checked_at)) = guard.get(base_url)
-                && now.saturating_duration_since(checked_at) < self.ttl
-            {
-                return healthy;
-            }
-        }
-        let healthy = self.inner.is_healthy(base_url, self.timeout);
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(base_url.to_owned(), (healthy, now));
+        let mut waited_flight: Option<u64> = None;
+        loop {
+            if let Some(entry) = guard.get(base_url) {
+                if let Some((healthy, checked_at)) = entry.result {
+                    if waited_flight.is_some_and(|seen| entry.flight_id != seen) {
+                        return healthy;
+                    }
+                    if now.saturating_duration_since(checked_at) < self.ttl {
+                        return healthy;
+                    }
+                }
+                if entry.in_flight {
+                    waited_flight = Some(entry.flight_id);
+                    guard = self
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+            }
+            let entry = guard.entry(base_url.to_owned()).or_default();
+            entry.in_flight = true;
+            break;
+        }
+        drop(guard);
+
+        let mut flight_guard = ProbeFlightGuard {
+            cache: &self.cache,
+            cv: &self.cv,
+            key: base_url.to_owned(),
+            finished: false,
+        };
+        let healthy = self.inner.is_healthy(base_url, self.timeout);
+        let completed_at = Instant::now().max(now);
+
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(base_url.to_owned()).or_default();
+        entry.result = Some((healthy, completed_at));
+        entry.in_flight = false;
+        entry.flight_id = entry.flight_id.wrapping_add(1);
+        flight_guard.finished = true;
+        self.cv.notify_all();
         healthy
     }
 

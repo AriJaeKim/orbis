@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Optional env var pointing to a local directory containing `model.onnx` and `tokenizer.json`.
@@ -128,11 +128,77 @@ pub fn inspect_bge_availability(
     }
 }
 
+/// TTL in seconds for caching an unavailable BGE-Small embedder so missing
+/// model artifacts are not re-probed on every query while recovering automatically.
+pub const EMBEDDER_NEGATIVE_CACHE_TTL_SECS: u64 = 30;
+const MAX_CACHED_BGE_EMBEDDERS: usize = 4;
+
+enum CachedEmbedderEntry {
+    Ready(Arc<LocalBgeEmbedder>),
+    Unavailable {
+        embedder: Arc<LocalBgeEmbedder>,
+        cached_at: Instant,
+    },
+}
+
+#[derive(Default)]
+struct BgeEmbedderCache {
+    entries: Mutex<HashMap<PathBuf, CachedEmbedderEntry>>,
+}
+
+impl BgeEmbedderCache {
+    fn get_or_load_at(
+        &self,
+        model_dir: &Path,
+        now: Instant,
+        negative_ttl: Duration,
+        loader: impl FnOnce(&Path) -> LocalBgeEmbedder,
+    ) -> Arc<LocalBgeEmbedder> {
+        let key = model_dir.to_path_buf();
+        if let Ok(guard) = self.entries.lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            match entry {
+                CachedEmbedderEntry::Ready(hit) => return Arc::clone(hit),
+                CachedEmbedderEntry::Unavailable {
+                    embedder,
+                    cached_at,
+                } if now.saturating_duration_since(*cached_at) < negative_ttl => {
+                    return Arc::clone(embedder);
+                }
+                CachedEmbedderEntry::Unavailable { .. } => {}
+            }
+        }
+        let loaded = Arc::new(loader(model_dir));
+        if let Ok(mut guard) = self.entries.lock() {
+            if guard.len() >= MAX_CACHED_BGE_EMBEDDERS && !guard.contains_key(&key) {
+                guard.retain(|_, entry| match entry {
+                    CachedEmbedderEntry::Ready(_) => true,
+                    CachedEmbedderEntry::Unavailable { cached_at, .. } => {
+                        now.saturating_duration_since(*cached_at) < negative_ttl
+                    }
+                });
+                if guard.len() >= MAX_CACHED_BGE_EMBEDDERS {
+                    guard.clear();
+                }
+            }
+            let entry = if loaded.is_ready() {
+                CachedEmbedderEntry::Ready(Arc::clone(&loaded))
+            } else {
+                CachedEmbedderEntry::Unavailable {
+                    embedder: Arc::clone(&loaded),
+                    cached_at: now,
+                }
+            };
+            guard.insert(key, entry);
+        }
+        loaded
+    }
+}
+
 /// Process-wide cache of loaded BGE-Small embedders keyed by configured model directory
 /// so queries never reload the ONNX session and tokenizer per request.
-static BGE_EMBEDDER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<LocalBgeEmbedder>>>> =
-    OnceLock::new();
-const MAX_CACHED_BGE_EMBEDDERS: usize = 4;
+static BGE_EMBEDDER_CACHE: OnceLock<BgeEmbedderCache> = OnceLock::new();
 
 /// Local BGE-Small query embedder implementing [`QueryEmbedder`].
 pub struct LocalBgeEmbedder {
@@ -169,28 +235,19 @@ impl LocalBgeEmbedder {
         }
     }
 
-    /// Return a cached `Arc<LocalBgeEmbedder>` for `model_dir` (only caching ready instances
-    /// so adding model files later is picked up automatically).
+    /// Return a cached `Arc<LocalBgeEmbedder>` for `model_dir`. Ready instances stay
+    /// cached; unavailable instances are negatively cached for
+    /// [`EMBEDDER_NEGATIVE_CACHE_TTL_SECS`] so adding model files later recovers automatically.
     #[must_use]
     pub fn cached(model_dir: &Path) -> Arc<Self> {
         // Never canonicalize untrusted paths before the runtime verifies the drive and ancestors.
-        let key = model_dir.to_path_buf();
-        let cache = BGE_EMBEDDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some(hit) = guard.get(&key)
-        {
-            return Arc::clone(hit);
-        }
-        let loaded = Arc::new(Self::load(model_dir));
-        if loaded.is_ready()
-            && let Ok(mut guard) = cache.lock()
-        {
-            if guard.len() >= MAX_CACHED_BGE_EMBEDDERS && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(key, Arc::clone(&loaded));
-        }
-        loaded
+        let cache = BGE_EMBEDDER_CACHE.get_or_init(BgeEmbedderCache::default);
+        cache.get_or_load_at(
+            model_dir,
+            Instant::now(),
+            Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS),
+            Self::load,
+        )
     }
 
     /// True if either local ONNX inference or a loopback embeddings server is ready.
@@ -420,5 +477,55 @@ mod tests {
         // `src/shared.rs` appears in both lists so its RRF score beats single-list #1 hits.
         assert_eq!(fused[0].path, "src/shared.rs");
         assert_eq!(fused[0].snippet, "shared richer semantic snippet");
+    }
+
+    #[test]
+    fn negative_embedder_cache_expires_and_recovers_when_ready() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let cache = BgeEmbedderCache::default();
+        let dir = TempDir::new("fw-bge-neg-cache");
+        let ttl = Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS);
+        let loads = AtomicUsize::new(0);
+        let ready_now = AtomicBool::new(false);
+
+        let make_embedder = |_path: &Path| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            let fallback = ready_now
+                .load(Ordering::SeqCst)
+                .then(|| LoopbackHttpQueryEmbedder::new("http://127.0.0.1:8096", DEFAULT_EMBED_MODEL).unwrap());
+            LocalBgeEmbedder {
+                model_id: DEFAULT_EMBED_MODEL.to_owned(),
+                #[cfg(feature = "onnx-decision")]
+                model: None,
+                fallback,
+            }
+        };
+
+        let t0 = Instant::now();
+        let first = cache.get_or_load_at(dir.path(), t0, ttl, &make_embedder);
+        assert!(!first.is_ready());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Within negative TTL, repeated lookup hits the negative cache with zero reloads.
+        let cached_neg = cache.get_or_load_at(
+            dir.path(),
+            t0 + Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS - 1),
+            ttl,
+            &make_embedder,
+        );
+        assert!(!cached_neg.is_ready());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // After negative TTL elapses and model/fallback becomes ready, cache recovers automatically.
+        ready_now.store(true, Ordering::SeqCst);
+        let recovered = cache.get_or_load_at(dir.path(), t0 + ttl, ttl, &make_embedder);
+        assert!(recovered.is_ready());
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        // Once ready, subsequent calls stay cached past TTL without reloading.
+        let still_ready = cache.get_or_load_at(dir.path(), t0 + ttl * 3, ttl, &make_embedder);
+        assert!(still_ready.is_ready());
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
 }

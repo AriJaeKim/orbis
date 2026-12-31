@@ -22,6 +22,14 @@ impl LocalRagBackend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn probe_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+    }
+
     fn validated_path(&self) -> Option<&Path> {
         if self.index_path.as_os_str().is_empty() || has_parent_dir(&self.index_path) {
             return None;
@@ -33,7 +41,11 @@ impl LocalRagBackend {
         }
     }
 
-    fn cached_or_spawn_probe(&self, path: &Path, force_refresh: bool) -> Option<RagSqliteStats> {
+    fn cached_or_spawn_probe(
+        &self,
+        path: &Path,
+        force_refresh: bool,
+    ) -> (Option<RagSqliteStats>, bool) {
         let mut guard = self
             .state
             .lock()
@@ -46,9 +58,14 @@ impl LocalRagBackend {
             guard.in_flight = true;
             let state = Arc::clone(&self.state);
             let owned_path = path.to_path_buf();
-            if thread::Builder::new()
+            let in_flight_guard = RagProbeInFlightGuard {
+                state: Arc::clone(&state),
+            };
+            drop(guard);
+            let _ = thread::Builder::new()
                 .name("fw-rag-probe".into())
                 .spawn(move || {
+                    let _guard = in_flight_guard;
                     let primary = prober.probe_sqlite(&owned_path);
                     let secondary = sibling_docs_path(&owned_path)
                         .ok()
@@ -62,16 +79,27 @@ impl LocalRagBackend {
                     let mut guard = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.in_flight = false;
                     guard.cached_at = Some(Instant::now());
-                    guard.stats = probed;
-                })
-                .is_err()
-            {
-                guard.in_flight = false;
-            }
+                    match probed {
+                        Some(fresh) => {
+                            guard.stats = Some(fresh);
+                            guard.stats_stale = false;
+                        }
+                        None => {
+                            // Preserve last-known valid stats on transient probe failure.
+                            if guard.stats.is_some() {
+                                guard.stats_stale = true;
+                            }
+                        }
+                    }
+                });
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return (guard.stats.clone(), guard.stats_stale);
         }
-        guard.stats.clone()
+        (guard.stats.clone(), guard.stats_stale)
     }
     fn search_paths(&self, include_docs: bool) -> Option<(&Path, Option<PathBuf>)> {
         let path = self.validated_path()?;
@@ -286,7 +314,7 @@ impl RagBackend for LocalRagBackend {
             }
         }
         let updated_at = latest_mtime.and_then(system_time_to_rfc3339);
-        let stats = self.cached_or_spawn_probe(path, force_refresh);
+        let (stats, stats_stale) = self.cached_or_spawn_probe(path, force_refresh);
         let (
             total_files,
             total_chunks,
@@ -335,6 +363,7 @@ impl RagBackend for LocalRagBackend {
             files_truncated,
             languages,
             backend,
+            stats_stale,
         }
     }
 
