@@ -346,6 +346,10 @@ pub struct Document {
     pub text: String,
 }
 
+/// Rows that still need work. Shared, so every view counts the same queue.
+pub(crate) const ACTIVE_ROWS_FILTER: &str = "terminal_receipt_json IS NULL
+    AND LOWER(COALESCE(status, 'todo')) NOT IN ('proposed', 'done', 'dropped', 'cancelled', 'completed')";
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveBacklogRow {
     pub id: String,
@@ -360,11 +364,10 @@ impl Ledger {
         busy_timeout_ms: u64,
     ) -> Result<Vec<ActiveBacklogRow>> {
         let conn = Self::open_readonly(dir, busy_timeout_ms)?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, title, repo, worktree FROM backlog_items
-             WHERE terminal_receipt_json IS NULL
-               AND LOWER(COALESCE(status, 'todo')) NOT IN ('proposed', 'done', 'dropped', 'cancelled', 'completed')",
-        )?;
+             WHERE {ACTIVE_ROWS_FILTER}",
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveBacklogRow {
                 id: row.get(0)?,

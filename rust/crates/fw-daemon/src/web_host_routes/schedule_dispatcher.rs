@@ -12,13 +12,14 @@ pub(super) enum SchedulePromptExecutor {
 }
 
 impl SchedulePromptExecutor {
-    pub(super) fn execute(
+    pub(super) fn execute_with_handoff(
         &self,
         request: &ResolvedPromptRequest,
+        handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
         match self {
-            Self::Custom(executor) => executor.execute(request),
-            Self::Harness(executor) => executor.execute(request),
+            Self::Custom(executor) => executor.execute_with_handoff(request, None, None, handoff),
+            Self::Harness(executor) => executor.execute_with_handoff(request, None, None, handoff),
         }
     }
 

@@ -16,9 +16,13 @@ use std::{
     time::Duration,
 };
 
+mod prune;
+#[cfg(test)]
+pub(crate) mod prune_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod worker;
+use prune::overflow_path;
 
 const JOURNAL: &str = "execution-journal.json";
 const LOCK: &str = "execution-journal.lock";
@@ -284,13 +288,6 @@ pub(crate) struct Ticket {
     epoch: String,
 }
 
-// Inline outcomes have no secondary index or reconciliation writer. Spill them
-// by digest under the journal lock. Publish first so a crash can only leave
-// two identical copies, never an unprotected retry.
-fn overflow_path(dir: &Path, key: &str) -> PathBuf {
-    dir.join(format!("execution-unknown-{key}.json"))
-}
-
 fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
     let bytes = match storage::read(&overflow_path(dir, key), MAX_BYTES) {
         Ok(bytes) => bytes,
@@ -415,16 +412,8 @@ impl Ticket {
             {
                 return Ok((Admission::Busy, false));
             }
-            if rows.len() >= MAX_TRACKED_REQUEST_IDS {
-                let Some(index) = rows.iter().position(inline_unknown) else {
-                    return Ok((Admission::Busy, false));
-                };
-                let row = rows.swap_remove(index);
-                storage::atomic(
-                    &overflow_path(dir, &row.key),
-                    &serde_json::to_vec(&row)?,
-                    None,
-                )?;
+            if rows.len() >= MAX_TRACKED_REQUEST_IDS && !prune::make_room(dir, rows)? {
+                return Ok((Admission::Busy, false));
             }
             let ticket = Ticket {
                 dir: dir.into(),

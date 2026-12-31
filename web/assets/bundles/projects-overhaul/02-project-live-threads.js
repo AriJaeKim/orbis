@@ -56,8 +56,7 @@
     const seenTitles = new Set(manual.map((q) => String(q.title || "").trim().toLowerCase()).filter(Boolean));
     const result = [...manual];
     const backlogItems = Array.isArray(liveQueueData?.backlog?.queue_items)
-      ? liveQueueData.backlog.queue_items
-      : (Array.isArray(liveQueueData?.backlog?.todo_items) ? liveQueueData.backlog.todo_items : []);
+      ? liveQueueData.backlog.queue_items : [];
     for (const row of backlogItems) {
       if (!row) continue;
       const st = String(row.status || "todo").toLowerCase();
@@ -252,7 +251,14 @@
   };
   if (connected) {
     window.addEventListener("DOMContentLoaded", syncProjects, { once: true });
-    window.addEventListener("focus", syncProjects);
+    const PROJECT_FOCUS_SYNC_MIN_MS = 5000;
+    let focusSyncedAt = -Infinity;
+    window.addEventListener("focus", () => {
+      const now = Date.now();
+      if (now - focusSyncedAt < PROJECT_FOCUS_SYNC_MIN_MS) return;
+      focusSyncedAt = now;
+      syncProjects();
+    });
     window.addEventListener("online", syncProjects);
   }
 

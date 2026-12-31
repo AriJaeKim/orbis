@@ -78,9 +78,16 @@ fn live_and_api_live_project_fw_schedules_from_attached_schedule_store() {
         .with_schedules(access);
     service.request_run(&created.id, 1_700_000_000_001).unwrap();
 
-    {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let ui_read = bearer()
+        .mint_scoped(&[fw_contract::capabilities::TokenScope::UiRead], 60, now)
+        .unwrap();
+    for header in [
+        schedule_auth(),
+        format!("Authorization: Bearer {}\r\n", *ui_read),
+    ] {
         let path = "/v1/live";
-        let (st, live_body) = schedule_socket_exchange(&server, &get(path, &schedule_auth()));
+        let (st, live_body) = schedule_socket_exchange(&server, &get(path, &header));
         assert_eq!(st, 200, "path={path} body={live_body}");
         assert_eq!(live_body["fw_schedules"]["available"], true);
         assert_eq!(live_body["fw_schedules"]["counts"]["total"], 1);
@@ -89,7 +96,12 @@ fn live_and_api_live_project_fw_schedules_from_attached_schedule_store() {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["name"], "nightly-check");
         assert_eq!(items[0]["last_run_status"], "queued");
-        assert_eq!(items[0]["prompt"], "check fleet health");
+        // Any `ui:read` token can poll this route, so prompts stay on the detail route.
+        for private in ["prompt", "monitor"] {
+            assert!(items[0].get(private).is_none(), "{private}");
+        }
+        assert_eq!(items[0]["run_history"].as_array().unwrap().len(), 1);
+        assert!(!live_body.to_string().contains("check fleet health"));
     }
 
     // Unattached schedules server still returns structured unavailable fw_schedules.

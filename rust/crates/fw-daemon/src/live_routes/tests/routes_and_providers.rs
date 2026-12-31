@@ -52,7 +52,7 @@ fn live_gzip_revalidates_only_after_authentication() {
     assert_eq!(first.status, 200);
     assert_eq!(first.header("Content-Encoding"), Some("gzip"));
     let tag = first.header("ETag").unwrap();
-    assert_eq!(tag, crate::http::etag(&first.body));
+    assert!(tag.starts_with("W/\""), "{tag}");
     let condition = format!("If-None-Match: {tag}\r\n");
     assert_eq!(poll(&condition).status, 401);
     let hit = poll(&format!("{gzip}{condition}"));
@@ -62,10 +62,13 @@ fn live_gzip_revalidates_only_after_authentication() {
     assert_eq!(hit.header("Cache-Control"), Some("no-store"));
     assert_eq!(hit.header("Vary"), Some("Accept-Encoding"));
     assert_eq!(hit.header("Content-Encoding"), None);
-    let plain = poll(&format!("{}{condition}Accept-Encoding: gzip;q=0\r\n", auth_hdr()));
+    // The weak tag names the content, so it also covers the identity coding.
+    let identity = format!("{}Accept-Encoding: gzip;q=0\r\n", auth_hdr());
+    assert_eq!(poll(&format!("{identity}{condition}")).status, 304);
+    let plain = poll(&identity);
     assert_eq!(plain.status, 200);
     assert_eq!(plain.header("Content-Encoding"), None);
-    assert_ne!(plain.header("ETag"), Some(tag));
+    assert_eq!(plain.header("ETag"), Some(tag));
     let mut decoded = Vec::new();
     std::io::Read::read_to_end(
         &mut flate2::read::GzDecoder::new(first.body.as_slice()), &mut decoded,

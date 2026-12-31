@@ -18,6 +18,7 @@ impl PromptExecutorScheduleDispatcher {
         mut request: ResolvedPromptRequest,
         mut context: ComputeContext,
         is_orchestrator: bool,
+        handoff: &crate::schedules::Handoff,
     ) -> Result<String, String> {
         if context.stall_count >= REPLAN_STALL_COUNT {
             return Err("replan_required".into());
@@ -253,12 +254,21 @@ impl PromptExecutorScheduleDispatcher {
                         status: &status,
                         providers: &providers,
                     },
+                    handoff,
                 );
             }
             let result = if let Some((_, exec, _)) = local {
-                exec.execute_via_loopback_with_policy(&request, Some(&policy), None)
+                exec.execute_loopback_with_handoff(
+                    &request,
+                    Some(&policy),
+                    None,
+                    None,
+                    &thread_prompt_interrupted,
+                    &mut || handoff.mark(),
+                )
             } else {
-                self.executor.execute(&request)
+                self.executor
+                    .execute_with_handoff(&request, &mut || handoff.mark())
             };
             match result {
                 Ok(out) if !out.reply.trim().is_empty() => {

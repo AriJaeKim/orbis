@@ -53,6 +53,7 @@ pub(super) struct Attempt {
     no_change: Cell<bool>,
     refused: Cell<bool>,
     fenced: Cell<bool>,
+    not_submitted: Cell<bool>,
     seen: RefCell<Option<Seen>>,
 }
 
@@ -76,6 +77,15 @@ impl Attempt {
         self.launched.set(true);
         let observed = dispatch();
         self.tool_calls.set(observed.tool_calls_attempted);
+        if let Err(reason) = &observed.result
+            && observed.submission == Submission::NotSubmitted
+        {
+            self.not_submitted.set(true);
+            eprintln!(
+                "[schedules] run refused before submission: {}",
+                sanitize_outcome(&crate::harness_api::redact_text(reason))
+            );
+        }
         observed.result
     }
 
@@ -107,6 +117,11 @@ impl Attempt {
     /// Preparation stopped this run, so no turn was submitted.
     pub(super) fn withheld(&self) -> bool {
         self.no_change.get() || self.refused.get()
+    }
+
+    /// The dispatcher proved that no provider took the prompt of this failed run.
+    pub(super) fn not_submitted(&self) -> bool {
+        !self.launched.get() || self.not_submitted.get()
     }
 
     /// The monitor ran and let this run through.

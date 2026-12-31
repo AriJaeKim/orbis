@@ -198,3 +198,118 @@ fn schedule_retry_uses_http_receipt_fields_not_diagnostic_substrings() {
     ).to_string();
     assert!(!is_transient_cli_failure(&wrapped(quoted)));
 }
+
+/// A dispatcher that claims its occurrences and always fails with `submission`.
+struct Failing(Submission);
+
+impl ScheduleDispatcher for Failing {
+    fn durable_claim(&self) -> bool {
+        true
+    }
+    fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+        self.dispatch_observed(run).result
+    }
+    fn dispatch_observed(&self, _: &DueScheduleRun) -> ObservedDispatch {
+        ObservedDispatch {
+            result: Err("quota_exhausted".into()),
+            tool_calls_attempted: None,
+            submission: self.0,
+        }
+    }
+}
+
+/// Run one occurrence that fails, and return its service and run.
+fn failed_run(dir: &std::path::Path, submission: Submission) -> (ScheduleService, DueScheduleRun) {
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let id = store
+        .create(interval_req("demo", 60), OUTCOME_TEST_START_MS)
+        .unwrap()
+        .id;
+    let (_, run) = store.run_now(&id, OUTCOME_TEST_START_MS).unwrap();
+    let service = ScheduleService::new(store, Box::new(Failing(submission)));
+    let report = service.dispatch_runs(
+        vec![run.clone()],
+        OUTCOME_TEST_START_MS,
+        std::time::Instant::now(),
+        ScheduleTickReport::default(),
+    );
+    assert_eq!((report.failed, report.store_error), (1, None));
+    (service, run)
+}
+
+#[test]
+fn a_refused_run_leaves_no_receipt_but_records_its_reason() {
+    use crate::execution_journal::{prune_tests::inline_roots, schedule_root};
+    for (submission, kept) in [
+        (Submission::NotSubmitted, false),
+        (Submission::Unknown, true),
+    ] {
+        let dir = crate::storage::tests::temp_root("disposition");
+        let (service, run) = failed_run(&dir, submission);
+        let roots = inline_roots(&dir);
+        assert_eq!(
+            roots.contains(&schedule_root(&run.occurrence_id)),
+            kept,
+            "{submission:?}"
+        );
+        let row = service.store().get(&run.schedule_id).unwrap().unwrap();
+        let entry = row.run_history.last().unwrap();
+        assert_eq!(entry.status, OccurrenceStatus::Failed);
+        let summary = entry.summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("quota_exhausted"), "{summary}");
+        assert!(
+            service.store().reserve_execution(&run).unwrap().is_none(),
+            "a settled occurrence must not run again: {submission:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pruned_receipt_never_lets_its_occurrence_run_again() {
+    use crate::execution_journal::{
+        prune_tests::{fill, inline_roots},
+        schedule_root,
+    };
+    let dir = crate::storage::tests::temp_root("prune-replay");
+    let (service, done) = failed_run(&dir, Submission::Unknown);
+    // A second occurrence is reserved but has no recorded outcome yet.
+    let id = service
+        .store()
+        .create(interval_req("pending", 60), OUTCOME_TEST_START_MS)
+        .unwrap()
+        .id;
+    let (_, pending) = service.store().run_now(&id, OUTCOME_TEST_START_MS).unwrap();
+    service
+        .store()
+        .reserve_execution(&pending)
+        .unwrap()
+        .unwrap()
+        .unknown()
+        .unwrap();
+    fill(&dir, |i| schedule_root(&format!("filled-{i}")));
+
+    let id = service
+        .store()
+        .create(interval_req("next", 60), OUTCOME_TEST_START_MS)
+        .unwrap()
+        .id;
+    let (_, next) = service.store().run_now(&id, OUTCOME_TEST_START_MS).unwrap();
+    let ticket = service.store().reserve_execution(&next).unwrap().unwrap();
+    let roots = inline_roots(&dir);
+    assert!(
+        !roots.contains(&schedule_root(&done.occurrence_id)),
+        "the settled receipt is gone"
+    );
+    assert!(
+        roots.contains(&schedule_root(&pending.occurrence_id)),
+        "a run that can fire is kept"
+    );
+    for run in [&done, &pending] {
+        assert!(
+            service.store().reserve_execution(run).unwrap().is_none(),
+            "{}",
+            run.name
+        );
+    }
+    ticket.release().unwrap();
+}

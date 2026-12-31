@@ -60,6 +60,9 @@ const PEER_FIELDS: &[&str] = &[
     "peers",
 ];
 
+/// Longest raw `fields` value accepted by a projected read.
+const MAX_FIELDS_QUERY_BYTES: usize = 512;
+
 #[derive(Default)]
 struct Projection {
     summary: bool,
@@ -87,7 +90,7 @@ impl Projection {
                     }
                 }
                 Some(("fields", raw)) => {
-                    if raw.len() > 512 || !projection.fields.is_empty() {
+                    if raw.len() > MAX_FIELDS_QUERY_BYTES || !projection.fields.is_empty() {
                         return Err(error(400, "invalid_fields"));
                     }
                     let decoded = fw_http_proto::decode_query_component(raw)

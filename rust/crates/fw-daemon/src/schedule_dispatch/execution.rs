@@ -99,6 +99,7 @@ impl ScheduleRoutes {
         Ok(assigned)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch(
         &self,
         run: &DueScheduleRun,
@@ -107,6 +108,7 @@ impl ScheduleRoutes {
         is_orchestrator: bool,
         attempts: ComputeAttempts,
         snap: &Snapshot<'_>,
+        handoff: &Handoff,
     ) -> Result<String, String> {
         let computed = requested_auto && run.compute.is_some() && req.provider != "auto";
         let thread = self.target_thread(run)?;
@@ -201,6 +203,7 @@ impl ScheduleRoutes {
                     self.eval.as_ref(),
                     Utc::now(),
                 );
+                note_handoff(&response, handoff);
                 let ml_fallback = should_fallback_ml_auto(
                     computed,
                     run.use_schedule_provider,
@@ -223,6 +226,7 @@ impl ScheduleRoutes {
                         self.eval.as_ref(),
                         Utc::now(),
                     );
+                    note_handoff(&response, handoff);
                 }
                 if response.status != 200 {
                     if response.status == 409
@@ -275,6 +279,7 @@ impl ScheduleRoutes {
                             inherited_auto: (auto || requested_auto) && provider != "auto",
                             ..Default::default()
                         },
+                        handoff,
                     )
                 };
                 let effort = delegate_schedule_effort(
@@ -334,6 +339,7 @@ impl ScheduleRoutes {
         body: Value,
         snap: &Snapshot<'_>,
         balance: BalanceContext<'_>,
+        handoff: &Handoff,
     ) -> Result<CompletionEvent, String> {
         // Register before placement because a runner may complete synchronously.
         let (tx, rx) = mpsc::channel();
@@ -351,6 +357,9 @@ impl ScheduleRoutes {
             balance,
             Utc::now(),
         );
+        if placement.is_ok() {
+            handoff.mark();
+        }
         let result = match placement {
             // A peer-reported failure is post-launch, even if its summary resembles a local quota error.
             Ok((_, Some(event))) if !event.state.has_reply() => Err("peer worker failed".into()),
@@ -372,7 +381,10 @@ impl ScheduleRoutes {
             // Generic runner errors may follow a launch and must never be replayed.
             Err(response) => match rx.try_recv() {
                 Ok(event) if event.summary.as_deref() == Some("cli_not_found") => Ok(event),
-                _ => Err(failure(response)),
+                _ => {
+                    note_handoff(&response, handoff);
+                    Err(failure(response))
+                }
             },
         };
         self.completions
@@ -382,6 +394,43 @@ impl ScheduleRoutes {
             .remove(id);
         result
     }
+}
+
+/// Any answer that does not prove a refusal may have followed a launch.
+fn note_handoff(response: &Response, handoff: &Handoff) {
+    if !refused_before_launch(response.status, &response.body) {
+        handoff.mark();
+    }
+}
+
+/// Exact refusals that the prompt and delegate routes send before any launch.
+/// A CLI exit or an earlier attempt means that a provider was already started.
+fn refused_before_launch(status: u16, body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &body["error"];
+    let refused = matches!(
+        (status, error["code"].as_str().unwrap_or_default()),
+        (
+            400 | 409,
+            "ml_provider_excluded" | "claude_ml_context_excluded"
+        ) | (403, "project_provider_not_assigned")
+            | (409, "thread_prompt_already_running")
+            | (
+                503,
+                "quota_exhausted"
+                    | "hard_cap"
+                    | "provider_pacing_denied"
+                    | "no_eligible_provider"
+                    | "no_tool_capable_provider"
+                    | "project_provider_unavailable"
+                    | "delegate_provider_unavailable"
+            )
+    );
+    refused
+        && body.get("attempts").is_none()
+        && crate::web_host_routes::CliExit::from_error(error).is_none()
 }
 
 fn pinned_console_model<'a>(
@@ -480,4 +529,42 @@ fn allow_pinned_console_quota_fallback(
     blind_review: bool,
 ) -> bool {
     !computed && !requested_auto && use_schedule_provider && !blind_review
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_exact_refusal_proves_that_nothing_was_launched() {
+        let refused =
+            |status, body: Value| refused_before_launch(status, body.to_string().as_bytes());
+        let coded = |code: &str| json!({"error": {"code": code}});
+        for (status, code) in [
+            (400, "claude_ml_context_excluded"),
+            (409, "ml_provider_excluded"),
+            (403, "project_provider_not_assigned"),
+            (409, "thread_prompt_already_running"),
+            (503, "quota_exhausted"),
+            (503, "hard_cap"),
+            (503, "no_eligible_provider"),
+            (503, "delegate_provider_unavailable"),
+        ] {
+            assert!(refused(status, coded(code)), "{status} {code}");
+            assert!(
+                !refused(502, coded(code)),
+                "{code} from a backend is ambiguous"
+            );
+            let mut tried = coded(code);
+            tried["attempts"] = json!([{"provider": "codex"}]);
+            assert!(
+                !refused(status, tried),
+                "{code} after an attempt is ambiguous"
+            );
+        }
+        assert!(!refused(502, coded("prompt_backend_error")));
+        assert!(!refused(504, coded("prompt_timeout")));
+        assert!(!refused(503, coded("something_new")));
+        assert!(!refused_before_launch(503, b"not json"));
+    }
 }

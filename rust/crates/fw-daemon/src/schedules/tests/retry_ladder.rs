@@ -421,7 +421,11 @@ impl ScheduleDispatcher for MarkerHolder {
         } else {
             "provider refused the run"
         };
-        ObservedDispatch { result: Err(reason.into()), tool_calls_attempted: Some(0) }
+        ObservedDispatch {
+            result: Err(reason.into()),
+            tool_calls_attempted: Some(0),
+            submission: Submission::Unknown,
+        }
     }
 }
 

@@ -108,13 +108,59 @@ fn full_view_revalidates_and_keeps_one_encoding_per_coding() {
         let again = send(&live, &status, "/v1/live", header);
         assert!(again.body == first.body);
         let tag = first.header("ETag").unwrap();
-        assert_ne!(Some(tag), plain.header("ETag"), "a strong tag names one representation");
+        assert!(tag.starts_with("W/\""), "every coding shares one weak tag");
+        assert_eq!(Some(tag), plain.header("ETag"));
         let same = send(&live, &status, "/v1/live", &format!("{header}If-None-Match: {tag}\r\n"));
         assert_eq!((same.status, same.body.len()), (304, 0));
         assert_eq!(same.header("ETag"), Some(tag));
         assert_eq!(same.header("Content-Encoding"), None);
     }
     assert_eq!(live.snapshot_cache_stats().1, 1, "one build served every request");
+}
+
+/// Every probe reads a little differently, as a quiet host does.
+#[derive(Default)]
+struct DriftingHost(AtomicUsize);
+
+impl HardwareProbeBackend for DriftingHost {
+    fn probe_hardware(&self) -> HardwareReport {
+        let step = self.0.fetch_add(1, SeqCst);
+        let mut report = HardwareReport {
+            cpu_pct: Some(12.0 + step as f64),
+            uptime_s: Some(1_200 + step as u64),
+            ..Default::default()
+        };
+        report.ram.used_gb = Some(24.0 + step as f64 / 10.0);
+        report
+    }
+}
+
+#[test]
+fn an_unchanged_fleet_answers_the_full_view_with_304_after_a_rebuild() {
+    let live = stub().with_hardware_prober(Arc::new(DriftingHost::default()));
+    let status = json!({"ok": true});
+    let first = send(&live, &status, "/v1/live", "");
+    let tag = first.header("ETag").unwrap().to_owned();
+    let conditional = format!("Accept-Encoding: gzip\r\nIf-None-Match: {tag}\r\n");
+    live.invalidate_live_cache();
+    let rebuilt = parse(&send(&live, &status, "/v1/live", ""));
+    let original = parse(&first);
+    for volatile in ["generated_at", "hardware"] {
+        assert_ne!(
+            rebuilt[volatile], original[volatile],
+            "{volatile} must differ here"
+        );
+    }
+    let same = send(&live, &status, "/v1/live", &conditional);
+    assert_eq!((same.status, same.body.len()), (304, 0));
+    assert_eq!(
+        live.snapshot_cache_stats().1,
+        2,
+        "the snapshot really was rebuilt"
+    );
+    let changed = send(&live, &json!({"ok": false}), "/v1/live", &conditional);
+    assert_eq!(changed.status, 200);
+    assert_ne!(changed.header("ETag"), Some(tag.as_str()));
 }
 
 #[test]

@@ -332,10 +332,10 @@ fn read_active_backlog_rows(dir: &Path) -> Result<Vec<ActiveBacklogRow>, &'stati
 fn snapshot_thread_metadata(
     store_mutex: Option<&Mutex<ThreadStore>>,
 ) -> Option<Vec<ThreadMetadata>> {
-    let store = store_mutex?.lock().ok()?;
-    let threads = store.list_metadata().ok()?;
-    drop(store);
-    Some(threads)
+    // The guard ends with this statement. Clones share the listing cache and the
+    // store's file lock, so the scan below blocks no other user of the mutex.
+    let store = store_mutex?.lock().ok()?.clone();
+    store.list_summaries(None, None).ok()
 }
 
 pub(crate) fn compute(

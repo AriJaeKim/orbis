@@ -190,3 +190,83 @@ fn workspace_allowed_rejects_traversal_unc_redirect_and_untrimmed_paths() {
         &format!("{allowed_str}\0")
     ));
 }
+
+/// One request against a registry whose only row needs no backfill.
+fn registry_call(root: &Path, method: &str, res: Resource<'_>, payload: &str) -> Response {
+    let docs = DesignDocStore::new(root);
+    let svc = SessionService::new(
+        ThreadStore::open(root).unwrap(),
+        std::sync::Arc::new(StubAgentRunner::default()),
+    );
+    let raw = format!(
+        "{method} /v1/projects HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let head = parse_head(raw.as_bytes()).unwrap();
+    respond(
+        res,
+        &head,
+        Some(&docs),
+        Some(&svc),
+        None,
+        Some(root),
+        Utc::now(),
+        None,
+    )
+}
+
+fn seed_registry(root: &Path) {
+    let rows = json!([{
+        "id": "cuw", "name": "Claude Usage Watch", "workspace": "cuw", "priority": 2,
+        "revision": 1, "orchestrator_thread_id": "proj_cuw",
+        "docs": [], "timeline": [], "queue": [], "rules": [], "threads": [], "prompts": []
+    }]);
+    std::fs::write(root.join("projects.json"), rows.to_string()).unwrap();
+}
+
+#[test]
+fn reads_complete_while_a_mutation_holds_the_write_lock() {
+    const LIMIT: Duration = Duration::from_secs(20);
+    let temp = crate::storage::tests::TempDir::new("projects-read-lock");
+    let root = temp.path();
+    seed_registry(root);
+    let held = lock_write();
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            for res in [Resource::Projects, Resource::Project("cuw")] {
+                let _ = tx.send(registry_call(root, "GET", res, "").status);
+            }
+        });
+        let seen = [rx.recv_timeout(LIMIT), rx.recv_timeout(LIMIT)];
+        // Release first, so a blocked reader fails the assertion and not the join.
+        drop(held);
+        assert_eq!(seen, [Ok(200), Ok(200)]);
+    });
+}
+
+#[test]
+fn a_writer_that_panicked_does_not_block_later_mutations() {
+    let temp = crate::storage::tests::TempDir::new("projects-poisoned-lock");
+    let root = temp.path();
+    seed_registry(root);
+    let panicked = std::thread::spawn(|| {
+        let _guard = lock_write();
+        panic!("a writer stopped halfway");
+    });
+    assert!(panicked.join().is_err());
+    let patched = registry_call(root, "PATCH", Resource::Project("cuw"), r#"{"priority":7}"#);
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+    assert!(!WRITE.is_poisoned());
+    let read = registry_call(root, "GET", Resource::Projects, "");
+    assert_eq!(read.status, 200);
+    assert_eq!(
+        read_projects(&root.join("projects.json")).unwrap()[0]["priority"],
+        7
+    );
+}

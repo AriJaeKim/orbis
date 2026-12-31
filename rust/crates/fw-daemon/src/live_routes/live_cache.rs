@@ -6,6 +6,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Two views, three codings and a few TLS groups. More than this is not worth keeping.
 const MAX_VARIANTS: usize = 8;
+/// Readings that differ on every build and say nothing about fleet state.
+const VOLATILE_READINGS: [&str; 2] = ["latency_ms", "as_of_utc"];
+/// Running durations count in whole steps, so a retained snapshot is at most one step behind.
+const DURATION_READINGS: [&str; 3] = ["age_s", "elapsed_s", "uptime_s"];
+const DURATION_STEP_SECS: f64 = 60.0;
+/// Load gauges count in coarse steps. Their exact figures jitter on every probe.
+const LOAD_STEP_PCT: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
@@ -59,6 +66,8 @@ struct Variant {
 #[derive(Debug)]
 pub(super) struct LiveBody {
     pub(super) full: Vec<u8>,
+    /// Names the full view's content. Clients combine it with their `tls_group`.
+    content_tag: String,
     summary: Vec<u8>,
     summary_tag: String,
     variants: Mutex<Vec<(Key, Arc<Variant>)>>,
@@ -70,7 +79,10 @@ impl LiveBody {
         // A 304 says the retained summary is still current, so the build time is not part of it.
         let content = serde_json::to_vec(&summary).expect("serializable JSON response");
         summary["generated_at"] = payload.get("generated_at").cloned().unwrap_or(Value::Null);
+        let stable =
+            serde_json::to_vec(&stable_content(&payload)).expect("serializable JSON response");
         Self {
+            content_tag: etag(&stable),
             full: serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response"),
             summary: serde_json::to_vec(&summary).expect("serializable JSON response"),
             summary_tag: format!("W/{}", etag(&content)),
@@ -118,13 +130,21 @@ impl LiveBody {
         };
         let tag = match view {
             View::Summary => self.summary_tag.clone(),
-            View::Full => etag(&bytes),
+            View::Full => self.full_tag(group),
         };
         let variant = Arc::new(Variant { bytes, coding, tag });
         if variants.len() < MAX_VARIANTS {
             variants.push((key, Arc::clone(&variant)));
         }
         variant
+    }
+
+    /// Weak, because snapshots that differ only in volatile readings share it.
+    fn full_tag(&self, group: &str) -> String {
+        format!(
+            "W/{}",
+            etag(format!("{}{group}", self.content_tag).as_bytes())
+        )
     }
 
     pub(super) fn respond(&self, head: &Head<'_>, view: View) -> Response {
@@ -135,11 +155,15 @@ impl LiveBody {
         let coding = (head.method != "HEAD")
             .then(|| negotiate(head.accept_encoding.as_deref(), len))
             .flatten();
-        // Weak tags cover every coding. Skip the encoder for an unchanged summary.
-        if view == View::Summary
-            && head.if_none_match.is_some_and(|h| none_match(h, &self.summary_tag))
-        {
-            return tagged_bytes(head, &[], None, &self.summary_tag, "no-store");
+        // Weak tags cover every coding. Skip the encoder for unchanged content.
+        if let Some(known) = head.if_none_match {
+            let tag = match view {
+                View::Full => self.full_tag(group),
+                View::Summary => self.summary_tag.clone(),
+            };
+            if none_match(known, &tag) {
+                return tagged_bytes(head, &[], None, &tag, "no-store");
+            }
         }
         let variant = self.variant((view, group, coding));
         let coding = variant.coding.map(Coding::name);
@@ -149,6 +173,57 @@ impl LiveBody {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The full payload without what changes on every build of an unchanged fleet.
+fn stable_content(payload: &Map<String, Value>) -> Value {
+    let mut content = payload.clone();
+    content.remove("generated_at");
+    content.remove("refresh");
+    if let Some(hardware) = content.get_mut("hardware") {
+        for name in ["used_gb", "avail_gb", "commit_used_gb"] {
+            if let Some(ram) = hardware.get_mut("ram").and_then(Value::as_object_mut) {
+                ram.remove(name);
+            }
+        }
+        for gauge in [
+            "/cpu_pct",
+            "/cpu/used_pct",
+            "/ram/used_pct",
+            "/ram/commit_pct",
+        ] {
+            if let Some(value) = hardware.pointer_mut(gauge) {
+                coarsen(value, LOAD_STEP_PCT);
+            }
+        }
+    }
+    let mut content = Value::Object(content);
+    drop_volatile(&mut content);
+    content
+}
+
+fn drop_volatile(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|name, _| !VOLATILE_READINGS.contains(&name.as_str()));
+            for (name, value) in map {
+                if DURATION_READINGS.contains(&name.as_str()) {
+                    coarsen(value, DURATION_STEP_SECS);
+                } else {
+                    drop_volatile(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_volatile),
+        _ => {}
+    }
+}
+
+/// Unknown stays unknown.
+fn coarsen(value: &mut Value, step: f64) {
+    if let Some(reading) = value.as_f64() {
+        *value = json!((reading / step).floor());
+    }
 }
 
 /// What a phone needs to draw its overview. Lists become counts, and values that differ on every

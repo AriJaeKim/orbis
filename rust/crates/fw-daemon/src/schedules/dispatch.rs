@@ -18,6 +18,7 @@ pub trait ScheduleDispatcher: Send + Sync {
         ObservedDispatch {
             result: self.dispatch(run),
             tool_calls_attempted: None,
+            submission: Submission::Unknown,
         }
     }
 
@@ -53,12 +54,42 @@ impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
     }
 }
 
+/// What a failed dispatch proves about its prompt. It only qualifies an `Err`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Submission {
+    /// Every candidate was refused before a provider could take the prompt.
+    NotSubmitted,
+    /// A provider may have taken the prompt, so it must never be sent again.
+    #[default]
+    Unknown,
+}
+
+/// Follows one run through every route it tries. Once a provider may have taken
+/// the prompt, no later refusal can take that back.
+#[derive(Debug, Default)]
+pub(crate) struct Handoff(std::cell::Cell<bool>);
+
+impl Handoff {
+    pub(crate) fn mark(&self) {
+        self.0.set(true);
+    }
+
+    pub(crate) fn submission(&self) -> Submission {
+        if self.0.get() {
+            Submission::Unknown
+        } else {
+            Submission::NotSubmitted
+        }
+    }
+}
+
 /// Result of one dispatch with its tool-call evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservedDispatch {
     pub result: Result<String, String>,
     /// `None` is unknown, never zero.
     pub tool_calls_attempted: Option<u64>,
+    pub submission: Submission,
 }
 
 /// Built-in dispatcher: the run is already recorded in the store (`run_count`,

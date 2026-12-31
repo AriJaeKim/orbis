@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{StubHardwareProber, StubServiceProber, TOKEN, auth_hdr, http_get};
+use super::super::markdown_backlog::{MAX_BACKLOG_FILE_BYTES, read_backlog_summary};
 use crate::http::{BearerToken, Snapshot, route_with_live_services};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -495,7 +496,7 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     let empty = read_backlog_summary(Some(&skill_dir));
     assert_eq!(empty.count, 0);
     assert!(empty.staged_branches.is_empty());
-    assert!(empty.todo_items.is_empty());
+    assert!(empty.queue_items.is_empty());
 
     // Valid work-queue.md -> parses To-Do section, skips Done/Dropped, tracks tags.
     std::fs::write(
@@ -534,13 +535,12 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     let bl = json!(read_backlog_summary(Some(&skill_dir)));
     assert_eq!(bl["staged_branches"], json!([]));
     assert_eq!(bl["count"], 2);
-    assert_eq!(bl["todo_items"].as_array().unwrap().len(), 2);
-    assert_eq!(bl["queue_items"], bl["todo_items"]);
-    assert_eq!(bl["todo_items"][0]["title"], "Native Live Parity");
-    assert_eq!(bl["todo_items"][0]["status"], "In Progress");
-    assert_eq!(bl["todo_items"][0]["tag"], "Fleet Watch");
-    assert_eq!(bl["todo_items"][1]["title"], "Plain queued item");
-    assert_eq!(bl["todo_items"][1]["status"], "Needs Review");
+    assert_eq!(bl["queue_items"].as_array().unwrap().len(), 2);
+    assert_eq!(bl["queue_items"][0]["title"], "Native Live Parity");
+    assert_eq!(bl["queue_items"][0]["status"], "In Progress");
+    assert_eq!(bl["queue_items"][0]["tag"], "Fleet Watch");
+    assert_eq!(bl["queue_items"][1]["title"], "Plain queued item");
+    assert_eq!(bl["queue_items"][1]["status"], "Needs Review");
 
     let mut ledger = crate::backlog::Ledger::open(&daemon_dir).unwrap();
     // Direct ledger writes bypass the daemon. Request a fresh snapshot each time.
@@ -575,7 +575,7 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     std::fs::write(skill_dir.join("work-queue.md"), oversized).unwrap();
     let over_res = read_backlog_summary(Some(&skill_dir));
     assert_eq!(over_res.count, 0);
-    assert!(over_res.todo_items.is_empty());
+    assert!(over_res.queue_items.is_empty());
 
     // Redirected/symlinked directory fails closed.
     let outside = crate::storage::tests::temp_root("fw-live-backlog-outside");
@@ -584,7 +584,7 @@ fn backlog_projection_reads_markdown_fail_closed_and_bounds_size() {
     if crate::storage::tests::create_dir_redirect(&link_dir, &outside).is_ok() {
         let redir = read_backlog_summary(Some(&link_dir));
         assert_eq!(redir.count, 0);
-        assert!(redir.todo_items.is_empty());
+        assert!(redir.queue_items.is_empty());
         crate::storage::tests::remove_dir_redirect(&link_dir);
     }
 

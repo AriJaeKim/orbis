@@ -114,6 +114,8 @@ pub(super) struct ListingCache {
     entries: HashMap<String, Entry>,
     #[cfg(test)]
     hits: usize,
+    #[cfg(test)]
+    bodies_read: usize,
 }
 
 impl std::fmt::Debug for ListingCache {
@@ -158,6 +160,10 @@ impl ListingCache {
         path: &Path,
         stamp: Option<RowStamp>,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
+        #[cfg(test)]
+        {
+            self.bodies_read += 1;
+        }
         // Hash the exact bytes we validate, including preference and ceiling changes from peer stores.
         let raw = ThreadStore::thread_bytes(id, path)?;
         let prefs = store.preference_bytes(id)?;
@@ -256,6 +262,12 @@ fn matches_list(
 }
 
 impl ThreadStore {
+    /// Listed record bodies read so far. The main console is read outside the cache.
+    #[cfg(test)]
+    pub(crate) fn listed_bodies_read(&self) -> usize {
+        self.listing.lock().unwrap().bodies_read
+    }
+
     fn metadata_row(
         &self,
         (row, committed): (ThreadRecord, Option<usize>),

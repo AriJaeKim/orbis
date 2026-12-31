@@ -15,6 +15,8 @@ mod helpers;
 mod live_cache;
 mod live_handler;
 mod live_payload;
+#[cfg(test)]
+mod markdown_backlog;
 mod probes;
 mod provider_rag_handlers;
 mod prs;
@@ -37,8 +39,7 @@ pub const RAG_CONTENTS_PATH: &str = "/v1/rag/contents";
 pub const RAG_PROBE_PATH: &str = "/v1/rag/probe";
 
 pub use backlog_schedules::{
-    BacklogBranchItem, BacklogReport, BacklogTodoItem, MAX_BACKLOG_FILE_BYTES, MAX_BACKLOG_ITEMS,
-    MAX_T3_SCHEDULES_FILE_BYTES, ScheduledTaskSummary, read_backlog_summary, read_scheduled_tasks,
+    MAX_BACKLOG_ITEMS, MAX_T3_SCHEDULES_FILE_BYTES, ScheduledTaskSummary, read_scheduled_tasks,
 };
 pub(crate) use coach_stores::run_coach_tick;
 pub use colab::{ColabProfileSummary, MAX_COLAB_PROFILE_FILE_BYTES, scan_colab_profiles};

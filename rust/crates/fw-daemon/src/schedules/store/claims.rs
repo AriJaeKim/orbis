@@ -387,6 +387,32 @@ pub(crate) fn live_schedule_claims(
     claims
 }
 
+/// Roots of occurrences that this host could still dispatch. `None` means that
+/// the stores cannot prove it, so the caller must keep every schedule receipt.
+pub(crate) fn refirable_occurrence_roots(state_dir: &Path) -> Option<BTreeSet<String>> {
+    static LOG: std::sync::LazyLock<crate::logging::LogThrottle> =
+        std::sync::LazyLock::new(Default::default);
+    // Read the claims first. A run that settles between the reads is still in them,
+    // and a run that starts there is already pending in the records.
+    let claims = live_schedule_claims(state_dir, &LOG);
+    let snapshot = ScheduleStore::read_records(&state_dir.join(SCHEDULES_FILE_NAME)).ok()?;
+    // Another fleet host can hand the same slot back to this one after a failover.
+    if claims.protect_all_schedule_delegates || snapshot.max_fence_epoch > 0 {
+        return None;
+    }
+    let mut roots = claims.delegate_roots;
+    roots.extend(snapshot.orphan_retries.into_keys());
+    roots.extend(
+        snapshot
+            .records
+            .values()
+            .flat_map(|record| &record.run_history)
+            .filter(|entry| entry.status == OccurrenceStatus::Pending)
+            .map(|entry| crate::execution_journal::schedule_root(&entry.occurrence_id)),
+    );
+    Some(roots)
+}
+
 /// Return the first diagnostic from an incomplete scan. Continue visiting usable
 /// siblings, but never treat a partial scan as proof a delegate is unclaimed.
 fn visit_markers(
