@@ -92,7 +92,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Worktrees => {
             matches!(method, "GET" | "HEAD" | "POST")
         }
-        Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::Blackboard | Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::ThreadProfile(_) => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::ThreadBookmark(_) => matches!(method, "GET" | "HEAD" | "POST"),
@@ -133,7 +133,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::BlackboardAck | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),

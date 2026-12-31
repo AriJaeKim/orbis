@@ -1,6 +1,10 @@
 pub(super) fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
     let marker = format!("[truncated: payload exceeded {max_bytes} bytes]");
     match event {
+        LiveEvent::BlackboardPosted { topic, id } => LiveEvent::BlackboardPosted {
+            topic: truncate_utf8(&topic, TRUNCATED_FIELD_MAX_BYTES),
+            id,
+        },
         LiveEvent::ThreadMessageDelta {
             thread_id,
             message_id,

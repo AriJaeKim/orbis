@@ -4,6 +4,8 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
+    /// Invalidation only. Readers fetch posts in cursor order from the blackboard.
+    BlackboardPosted { topic: String, id: i64 },
     /// Incremental assistant or thread message delta.
     ThreadMessageDelta {
         thread_id: String,
@@ -70,6 +72,7 @@ pub enum LiveEvent {
 /// Stable entity key tracked by the bounded SSE delta resume ring.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeltaKey {
+    Blackboard(String),
     /// Streaming thread message delta (`thread:<thread_id>`).
     Thread(String),
     /// Delegated child task lifecycle transition (`delegate:<task_id>`).
@@ -86,6 +89,7 @@ impl DeltaKey {
     /// Canonical string representation (`thread:<id>`, `delegate:<id>`, `reading:local`, `harness:<id>`, `model_catalog:<id>`).
     pub fn as_key_string(&self) -> String {
         match self {
+            Self::Blackboard(topic) => format!("blackboard:{topic}"),
             Self::Thread(id) => format!("thread:{id}"),
             Self::Delegate(id) => format!("delegate:{id}"),
             Self::LocalReading => "reading:local".to_owned(),
@@ -99,6 +103,7 @@ impl LiveEvent {
     /// Entity key for the bounded SSE delta resume map, or `None` for stateless heartbeats.
     pub fn delta_key(&self) -> Option<DeltaKey> {
         match self {
+            Self::BlackboardPosted { topic, .. } => Some(DeltaKey::Blackboard(topic.clone())),
             Self::ThreadMessageDelta { thread_id, .. } => Some(DeltaKey::Thread(thread_id.clone())),
             Self::DelegateStateChanged { task_id, .. } => Some(DeltaKey::Delegate(task_id.clone())),
             Self::LocalReadingUpdated { .. } => Some(DeltaKey::LocalReading),
@@ -115,6 +120,7 @@ impl LiveEvent {
 
     pub(super) fn domain(&self) -> &'static str {
         match self {
+            Self::BlackboardPosted { .. } => "blackboard",
             Self::ThreadMessageDelta { .. } => "thread",
             Self::DelegateStateChanged { .. } => "delegate",
             Self::LocalReadingUpdated { .. } => "reading",
@@ -128,6 +134,7 @@ impl LiveEvent {
     /// Deterministic SSE `event:` name for this variant.
     pub fn event_name(&self) -> &'static str {
         match self {
+            Self::BlackboardPosted { .. } => "blackboard_posted",
             Self::ThreadMessageDelta { .. } => "thread_message_delta",
             Self::DelegateStateChanged { .. } => "delegate_state_changed",
             Self::LocalReadingUpdated { .. } => "local_reading_updated",
@@ -217,6 +224,10 @@ impl LiveEvent {
                     .filter(|s| !s.is_empty())
                     .collect(),
                 detected_at: truncate_utf8(&sanitize_sse_field(&detected_at), TRUNCATED_SHORT_FIELD_MAX_BYTES),
+            },
+            Self::BlackboardPosted { topic, id } => Self::BlackboardPosted {
+                topic: truncate_utf8(&sanitize_sse_field(&topic), TRUNCATED_FIELD_MAX_BYTES),
+                id,
             },
             other => other,
         }

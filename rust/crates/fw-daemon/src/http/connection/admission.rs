@@ -78,7 +78,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::ThreadArchive(_) | Resource::ThreadInterrupt(_) | Resource::ContextPolicy
         | Resource::Delegate(_) | Resource::DelegateCancel(_) | Resource::DelegateLogs(_)
         | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_) | Resource::Reviews
-        | Resource::Review(_) | Resource::Backlog | Resource::BacklogClose | Resource::BacklogLease | Resource::BacklogSummary
+        | Resource::Review(_) | Resource::Blackboard | Resource::BlackboardAck | Resource::Backlog | Resource::BacklogClose | Resource::BacklogLease | Resource::BacklogSummary
         | Resource::FeatureRequests | Resource::FeatureRequest(_) | Resource::ModelRegistry
         | Resource::RegistryItem | Resource::ModelCatalog | Resource::DispatchEvaluate
         | Resource::SchedulePreview | Resource::Schedules | Resource::Schedule(_)

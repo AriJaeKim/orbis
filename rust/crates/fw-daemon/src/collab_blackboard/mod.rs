@@ -228,7 +228,7 @@ impl BlackboardStore {
         entry: &NewEntry<'_>,
         now_ms: i64,
     ) -> Result<BlackboardEntry, BlackboardError> {
-        self.append_inner(entry, now_ms, None)
+        self.append_inner(entry, now_ms, None).map(|(entry, _)| entry)
     }
 
     /// A key names one retained post globally. Retries return its original scrubbed
@@ -239,6 +239,17 @@ impl BlackboardStore {
         now_ms: i64,
         idempotency_key: &str,
     ) -> Result<BlackboardEntry, BlackboardError> {
+        self.append_idempotent_with_outcome(entry, now_ms, idempotency_key)
+            .map(|(entry, _)| entry)
+    }
+
+    /// The insertion flag is decided under the same writer lock as the retry lookup.
+    pub(crate) fn append_idempotent_with_outcome(
+        &self,
+        entry: &NewEntry<'_>,
+        now_ms: i64,
+        idempotency_key: &str,
+    ) -> Result<(BlackboardEntry, bool), BlackboardError> {
         let key = validate_label(idempotency_key, 256, BlackboardError::InvalidIdempotencyKey)?;
         self.append_inner(entry, now_ms, Some(Sha256::digest(key).into()))
     }
@@ -248,7 +259,7 @@ impl BlackboardStore {
         entry: &NewEntry<'_>,
         now_ms: i64,
         key: Option<[u8; 32]>,
-    ) -> Result<BlackboardEntry, BlackboardError> {
+    ) -> Result<(BlackboardEntry, bool), BlackboardError> {
         let topic = validate_label(entry.topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
         let author =
             validate_label(entry.author, MAX_AUTHOR_BYTES, BlackboardError::InvalidAuthor)?;
@@ -279,7 +290,7 @@ impl BlackboardStore {
                 {
                     return Ok(Err(BlackboardError::IdempotencyConflict));
                 }
-                return Ok(Ok(original));
+                return Ok(Ok((original, false)));
             }
             let hashes =
                 recent_author_hashes(conn, &topic, &author, now_ms, config.loop_window_entries)?;
@@ -315,7 +326,7 @@ impl BlackboardStore {
             enforce_topic_cap_tx(conn, &topic, config.max_entries_per_topic)?;
             enforce_global_cap_tx(conn, config.max_entries)?;
 
-            Ok(Ok(BlackboardEntry {
+            let inserted = BlackboardEntry {
                 id,
                 topic: topic.into_owned(),
                 author: author.into_owned(),
@@ -324,7 +335,8 @@ impl BlackboardStore {
                 simhash64: candidate,
                 created_ms: now_ms,
                 ttl_ms,
-            }))
+            };
+            Ok(Ok((inserted, true)))
         })?
     }
 

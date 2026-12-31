@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 318 paths / 405 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**74 API families / 320 paths / 408 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -72,6 +72,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/(root) | `/v1/approvals` | GET |
 | /v1/(root) | `/v1/attachments` | POST |
 | /v1/(root) | `/v1/backlog` | GET, POST |
+| /v1/(root) | `/v1/blackboard` | GET, POST |
 | /v1/(root) | `/v1/capabilities` | GET |
 | /v1/(root) | `/v1/clarify` | POST |
 | /v1/(root) | `/v1/connectors` | GET, PUT |
@@ -146,6 +147,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/backlog | `/v1/backlog/{id}/heartbeat` | POST |
 | /v1/backlog | `/v1/backlog/{id}/promote` | POST |
 | /v1/backlog | `/v1/backlog/{id}/release` | POST |
+| /v1/blackboard | `/v1/blackboard/ack` | POST |
 | /v1/coach | `/v1/coach/lessons` | GET |
 | /v1/coach | `/v1/coach/lessons/propose` | POST |
 | /v1/coach | `/v1/coach/lessons/verify` | POST |
@@ -421,6 +423,7 @@ stay in the metadata replica and never change local policy.
 | Module under fw-mcp/src/tools | Tools (some configuration-dependent) |
 | --- | --- |
 | backlog_tools.rs | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release` |
+| blackboard_tools.rs | `blackboard_ack`, `blackboard_post`, `blackboard_read` |
 | collab_tools.rs | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` |
 | delegate_tools.rs | `delegate_task`, `project_rules`, `task_cancel`, `task_list`, `task_status` |
 | device_tools.rs | `device_action`, `device_list`, `device_screenshot` |

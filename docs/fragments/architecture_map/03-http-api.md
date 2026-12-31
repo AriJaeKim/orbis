@@ -14,7 +14,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 318 paths / 405 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**74 API families / 320 paths / 408 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/(root) | `/v1/approvals` | GET |
 | /v1/(root) | `/v1/attachments` | POST |
 | /v1/(root) | `/v1/backlog` | GET, POST |
+| /v1/(root) | `/v1/blackboard` | GET, POST |
 | /v1/(root) | `/v1/capabilities` | GET |
 | /v1/(root) | `/v1/clarify` | POST |
 | /v1/(root) | `/v1/connectors` | GET, PUT |
@@ -97,6 +98,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/backlog | `/v1/backlog/{id}/heartbeat` | POST |
 | /v1/backlog | `/v1/backlog/{id}/promote` | POST |
 | /v1/backlog | `/v1/backlog/{id}/release` | POST |
+| /v1/blackboard | `/v1/blackboard/ack` | POST |
 | /v1/coach | `/v1/coach/lessons` | GET |
 | /v1/coach | `/v1/coach/lessons/propose` | POST |
 | /v1/coach | `/v1/coach/lessons/verify` | POST |

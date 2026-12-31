@@ -94,7 +94,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HygieneRun => "POST",
         Resource::HygieneConfig => "PATCH",
         Resource::WorktreePrune => "POST",
-        Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
+        Resource::Blackboard | Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
         Resource::ThreadProfile(_) => "GET, HEAD, PATCH",
         Resource::ThreadBookmark(_) => "GET, HEAD, POST",
@@ -132,7 +132,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::BlackboardAck | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants | Resource::AgentRules => {
             "GET, HEAD, PUT"
@@ -256,6 +256,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Bookmarks => crate::backlog_bookmarks::MAX_BODY_BYTES,
         Resource::UiTheme => crate::ui_theme::MAX_BODY_BYTES,
         Resource::TracePolicy => trace_history_routes::MAX_POLICY_BODY_BYTES,
+        Resource::Blackboard => blackboard_routes::MAX_POST_BYTES,
+        Resource::BlackboardAck => blackboard_routes::MAX_ACK_BYTES,
         Resource::Peers => MAX_BODY_BYTES,
         Resource::PeerIdentityHost | Resource::PeerIdentityPin | Resource::PeerIdentityRotate | Resource::PeerIdentityRevoke => 4096,
         Resource::DelegationBalancePolicy => crate::workload_balancer::MAX_POLICY_BYTES,

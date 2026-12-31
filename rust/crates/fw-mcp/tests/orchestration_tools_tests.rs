@@ -685,6 +685,8 @@ fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
     worker.join().unwrap();
 }
 
+include!("../src/tools/blackboard_tools_tests.rs");
+
 #[test]
 fn backlog_leases_reach_the_daemon_and_a_refusal_names_the_holder() {
     let lease = "0123456789abcdef0123456789abcdef";
