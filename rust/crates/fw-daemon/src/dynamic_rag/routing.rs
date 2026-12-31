@@ -5,10 +5,7 @@ use super::{
     TRIVIAL_PROMPT_MAX_CHARS, TRIVIAL_PROMPT_MAX_WORDS,
     intent::{QueryIntent, classify_query_intent},
 };
-use crate::{
-    auto_policy::{CATEGORY_GENERAL_CHAT, CATEGORY_WRITING_COMMS},
-    thread_rag::extract_substantive_terms,
-};
+use crate::thread_rag::extract_substantive_terms;
 use serde::{Deserialize, Serialize};
 
 const TRIVIAL_GREETINGS: &[&str] = &[
@@ -145,26 +142,18 @@ const META_CONVERSATION_PHRASES: &[&str] = &[
     "plain text",
 ];
 
-const CONCEPTUAL_KEYWORDS: &[&str] = &[
-    "how does",
-    "explain",
-    "architecture",
-    "compare",
-    "investigate",
-    "research",
-    "overview",
-    "concept",
-    "why does",
-    "where is",
-    "across the repo",
-    "summarize",
-    "tradeoff",
-    "tradeoffs",
-    "brainstorm",
+const LOOKUP_CUES: &[&str] = &[
+    "rag", "retrieve", "lookup", "look up", "search", "grep", "locate", "find",
+    "repo", "repository", "codebase", "source code", "architecture", "debug",
+    "traceback", "error", "exception", "stacktrace", "exit code", "crash",
+    "timeout", "timed out", "panicked", "segmentation fault", "http status",
+    "pull request", "pr", "issue", "backlog", "modules", "orbit visualizer",
+    "git", "commit", "code", "implementation", "dependency", "dependencies", "tests",
+    "workspace", "this project", "our project", "docs", "file", "files", "logs",
 ];
 
 const CROSS_REPO_SEARCH_CUES: &[&str] = &[
-    "across",
+    "across the repo",
     "other files",
     "callers",
     "references",
@@ -333,49 +322,27 @@ impl DynamicRagRouter {
         let max_hits = device_tier.default_max_hits();
         let custom_source_ids = self.resolve_custom_sources(mode_defaults, project_override);
 
-        // Self-contained, trivial, and meta-conversation prompts skip retrieval even when
-        // a project is attached, unless explicit code/doc/repo/domain or topical recall cues exist.
+        // A selected project, category or engine is not evidence of a lookup request.
         let trimmed = input.prompt.trim();
         let prompt_lower = trimmed.to_ascii_lowercase();
-        let substantive_terms = extract_substantive_terms(trimmed);
-        let has_substantive_topic = !substantive_terms.is_empty();
-        let has_recall_cue = contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES);
-        let has_recall_with_topic = has_recall_cue && has_substantive_topic;
-        let orbis = contains_any_phrase(&prompt_lower, &["orbis", "fleet watch", "fleet-watch"]);
-        let has_code_or_doc_cue = orbis || !input.touched_paths.is_empty()
-            || contains_any_phrase(&prompt_lower, CODE_KEYWORDS)
-            || contains_any_phrase(&prompt_lower, DOC_THREAD_KEYWORDS)
-            || contains_any_phrase(&prompt_lower, CROSS_REPO_SEARCH_CUES)
-            || has_domain_identifier_cue(trimmed);
-        let is_chat_or_writing_category = matches!(
-            input.category,
-            None | Some(CATEGORY_GENERAL_CHAT | CATEGORY_WRITING_COMMS)
-        );
-        let no_domain_cue =
-            is_chat_or_writing_category && !has_code_or_doc_cue && !has_recall_with_topic;
-        let casual_chat = matches!(input.category, None | Some(CATEGORY_GENERAL_CHAT))
-            && input.project.is_none()
-            && !has_code_or_doc_cue
-            && !has_recall_with_topic
-            && !contains_any_phrase(&prompt_lower, CONCEPTUAL_KEYWORDS);
-        let skip_reason = if no_domain_cue && is_trivial_greeting(&prompt_lower) {
-            Some("trivial_prompt")
-        } else if input.has_inline_file_context && !(orbis && has_recall_cue) && should_skip_for_inline_file(&prompt_lower) {
+        let lookup = contains_any_phrase(&prompt_lower, LOOKUP_CUES)
+            || has_domain_identifier_cue(trimmed)
+            || (contains_any_phrase(&prompt_lower, RECALL_SEARCH_CUES)
+                && !extract_substantive_terms(trimmed).is_empty());
+        let skip_reason = if input.has_inline_file_context && !lookup
+            && should_skip_for_inline_file(&prompt_lower)
+        {
             Some("exact_file_provided")
-        } else if no_domain_cue && is_meta_conversation_prompt(&prompt_lower) {
-            Some("meta_conversation_prompt")
-        } else if no_domain_cue && !has_substantive_topic {
-            if is_trivial_prompt(&prompt_lower) {
-                Some("trivial_prompt")
-            } else {
-                Some("meta_conversation_prompt")
-            }
-        } else if casual_chat && is_trivial_prompt(&prompt_lower) {
-            Some("trivial_prompt")
-        } else if casual_chat {
-            Some("casual_chat_no_repo_cue")
-        } else {
+        } else if lookup || !input.touched_paths.is_empty() || has_domain_phrase(&prompt_lower) {
             None
+        } else if is_trivial_greeting(&prompt_lower) {
+            Some("trivial_prompt")
+        } else if is_meta_conversation_prompt(&prompt_lower) {
+            Some("meta_conversation_prompt")
+        } else if is_trivial_prompt(&prompt_lower) {
+            Some("trivial_prompt")
+        } else {
+            Some("casual_chat_no_repo_cue")
         };
         if let Some(reason) = skip_reason {
             return RagRouteDecision {
@@ -548,26 +515,67 @@ fn should_skip_for_inline_file(prompt_lower: &str) -> bool {
     word_count <= INLINE_CONTEXT_SKIP_MAX_WORDS
 }
 
-/// True when `text` names code, documents, earlier threads or this workspace.
+fn has_domain_phrase(lower: &str) -> bool {
+    contains_any_phrase(lower, &["orbis", "fleet watch", "fleet-watch"])
+        || contains_any_phrase(lower, CODE_KEYWORDS)
+        || contains_any_phrase(lower, DOC_THREAD_KEYWORDS)
+        || contains_any_phrase(lower, CROSS_REPO_SEARCH_CUES)
+}
+
+/// The outer health/link fast path is conservative about workspace references.
 pub(crate) fn has_workspace_cue(text: &str) -> bool {
-    const WORKSPACE: &[&str] = &[
-        "orbis", "fleet watch", "fleet-watch", "repo", "repository", "project", "our", "we", "my",
-    ];
     let lower = text.to_ascii_lowercase();
-    [WORKSPACE, CODE_KEYWORDS, DOC_THREAD_KEYWORDS, CROSS_REPO_SEARCH_CUES, RECALL_SEARCH_CUES]
-        .iter().any(|cues| contains_any_phrase(&lower, cues))
+    has_domain_phrase(&lower)
+        || contains_any_phrase(&lower, &["project", "our", "we", "my"])
+        || contains_any_phrase(&lower, LOOKUP_CUES)
+        || contains_any_phrase(&lower, RECALL_SEARCH_CUES)
         || has_domain_identifier_cue(text)
 }
 
 fn has_domain_identifier_cue(text: &str) -> bool {
-    text.contains('_')
-        || text.contains('/')
-        || text.contains("::")
-        || text.contains('#')
-        || CODE_FILE_EXTENSIONS
+    let mut words = text.split_whitespace().peekable();
+    while let Some(raw) = words.next() {
+        let token = raw.trim_matches(['"', '\'', '(', ')', '[', ']', ',', ';', '?', '!', '.', ':']);
+        if token.contains("://") {
+            if is_repo_link(token) {
+                return true;
+            }
+            continue;
+        }
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let file = lower.split(':').next().unwrap_or_default();
+        let numbered = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        let reference = ["#", "pr-", "pr", "bl-", "bl", "issue-", "e", "ts", "http"]
             .iter()
-            .chain(DOC_FILE_EXTENSIONS.iter())
-            .any(|ext| text.to_ascii_lowercase().contains(ext))
+            .any(|prefix| lower.strip_prefix(prefix).is_some_and(numbered));
+        if reference
+            || (lower == "http" && words.peek().is_some_and(|s| s.len() == 3 && numbered(s)))
+            || token.contains("::")
+            || token.trim_matches('_').contains('_')
+            || raw.contains("()")
+            || token.split_once('.').is_some_and(|(lhs, rhs)| {
+                !lhs.is_empty() && rhs.chars().next().is_some_and(char::is_lowercase)
+                    && !matches!(rhs, "com" | "org" | "net" | "io")
+            })
+            || (token.starts_with('`') && token.ends_with('`') && token.len() > 2)
+            || super::intent::has_camel_or_pascal_token(token)
+            || (token.contains(['/', '\\']) && token.chars().any(char::is_alphabetic))
+            || CODE_FILE_EXTENSIONS.iter().chain(DOC_FILE_EXTENSIONS).chain(&[
+                ".json", ".yaml", ".yml", ".xml", ".lock", ".ini", ".env", ".log",
+            ]).any(|ext| file.ends_with(ext))
+            || matches!(token, "ENOENT" | "EACCES" | "ECONNRESET" | "ECONNREFUSED" | "ETIMEDOUT")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_repo_link(token: &str) -> bool {
+    ["/pull/", "/issues/", "/blob/"].iter().any(|part| token.contains(part))
 }
 
 fn strip_edge_punctuation(text: &str) -> String {

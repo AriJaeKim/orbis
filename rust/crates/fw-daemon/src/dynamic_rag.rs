@@ -47,7 +47,7 @@ pub use retrieval::{
     CompactQuery, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
     RagVectorProvider, VectorFallbackReason, VectorMode, VectorSearch,
 };
-pub(crate) use routing::has_workspace_cue;
+pub(crate) use routing::{has_workspace_cue, is_repo_link};
 pub use routing::{DynamicRagRouter, RagRouteDecision, RagRouteInput};
 pub use stage::{DynamicRagStage, RagStageResult, RagStageStatus, RagTraceRecord};
 pub use store::RagPolicyStore;
@@ -70,6 +70,8 @@ pub const MAX_RAG_POLICY_FILE_BYTES: usize = 256 * 1024;
 
 /// Hard upper bound on retrieved RAG bytes attached to the user-turn tail (6 KiB).
 pub const MAX_RAG_INJECT_BYTES: usize = 6_144;
+/// Complete first-turn pointer block, including delimiters, nonce and indentation.
+pub const TURN_ONE_MAX_INJECT_BYTES: usize = 1_536;
 /// Minimum configurable byte budget for RAG injection.
 pub const MIN_RAG_INJECT_BYTES: usize = 256;
 /// Hard upper bound on pre-execution RAG stage wall-clock timeout (1500 ms).

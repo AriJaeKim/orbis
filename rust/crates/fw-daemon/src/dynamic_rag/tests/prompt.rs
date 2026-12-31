@@ -105,6 +105,9 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
                 .starts_with("Fix the clippy warning in route_with_options_and_services")
         );
         assert!(calls[0].prompt.contains(RAG_TAIL_MARKER_BEGIN));
+        assert!(calls[0].prompt.contains("src/http.rs"));
+        assert!(!calls[0].prompt.contains("pub fn"));
+        assert!(resp_json["rag"]["injected_bytes"].as_u64().unwrap() <= 1_536);
     }
 
     // Verify PromptTraceStore + GET /v1/prompt/trace exposes {rag_engine, rag_hits, rag_latency_ms, rag_status}.
@@ -211,6 +214,9 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
                 .starts_with("Refactor the clippy lint in http.rs")
         );
         assert!(calls[2].prompt.contains(RAG_TAIL_MARKER_BEGIN));
+        assert!(calls[2].prompt.contains("src/http.rs"));
+        assert!(!calls[2].prompt.contains("pub fn"));
+        assert!(adhoc_rag.injected_bytes <= TURN_ONE_MAX_INJECT_BYTES);
         assert!(!calls[2].prompt.contains("Keep scope"));
         assert_eq!(calls[2].history[0].role, ChatRole::System);
         assert!(calls[2].history[0].content.contains("Keep scope"));
@@ -283,7 +289,8 @@ fn frozen_context_default_makes_no_calls_and_explicit_hits_only_change_tail() {
         } else {
             let (question, tail) = turn.prompt.split_once(RAG_TAIL_MARKER_BEGIN).unwrap();
             assert_eq!(question.trim(), body["prompt"].as_str().unwrap());
-            assert!(tail.contains(*chunk) && tail.ends_with(RAG_TAIL_MARKER_END));
+            assert!(tail.contains("src/router.rs") && tail.ends_with(RAG_TAIL_MARKER_END));
+            assert!(!tail.contains(*chunk));
         }
     }
 }

@@ -172,7 +172,8 @@ impl DynamicRagStage {
         }
     }
 
-    /// Execute the toggleable, KV-cache-safe pre-execution RAG stage.
+    /// Direct deep retrieval, with snippets where device policy permits.
+    /// Prompt dispatch must use `execute_turn_until` with its conversation history.
     ///
     /// Never mutates system prompts or prepends to `user_prompt`. Retrieved context is
     /// redacted, capped at `<= 6144` bytes, bounded by `<= 1500` ms, appended strictly
@@ -189,6 +190,29 @@ impl DynamicRagStage {
         &self,
         input: &RagRouteInput<'_>,
         user_prompt: &str,
+        interrupted: &dyn Fn() -> bool,
+    ) -> RagStageResult {
+        self.run(input, user_prompt, false, interrupted)
+    }
+
+    /// Auto-inject pointers until the conversation has a prior non-system turn.
+    #[must_use]
+    pub(crate) fn execute_turn_until(
+        &self,
+        input: &RagRouteInput<'_>,
+        user_prompt: &str,
+        history: &[crate::native_harness::ChatMessage],
+        interrupted: &dyn Fn() -> bool,
+    ) -> RagStageResult {
+        let first_turn = history.iter().all(|m| m.role == crate::native_harness::ChatRole::System);
+        self.run(input, user_prompt, first_turn, interrupted)
+    }
+
+    fn run(
+        &self,
+        input: &RagRouteInput<'_>,
+        user_prompt: &str,
+        first_turn: bool,
         interrupted: &dyn Fn() -> bool,
     ) -> RagStageResult {
         let started = Instant::now();
@@ -302,6 +326,11 @@ impl DynamicRagStage {
                 && (!decision.metadata_only || cfg.engine != RagEngineType::ExternalHttp)
                 && !router.project_override(input).is_some_and(|o| o.forced_engine.is_some())
         });
+        // Bound the presentation independently of which sources the device may use.
+        if first_turn {
+            decision.metadata_only = true;
+            decision.max_inject_bytes = decision.max_inject_bytes.min(super::TURN_ONE_MAX_INJECT_BYTES);
+        }
         let standalone = active_engine_cfg.as_ref().is_some_and(|cfg| {
             matches!(cfg.engine, RagEngineType::ExternalHttp | RagEngineType::BinaryCompact1Bit)
         });
@@ -464,90 +493,43 @@ impl DynamicRagStage {
         stage_timings.retrieval.project_scope = retrieval_receipt.project_scope;
         retrieval_receipt = std::mem::take(&mut stage_timings.retrieval);
 
-        match outcome {
-            RagRetrievalOutcome::Unavailable => RagStageResult {
-                prompt: user_prompt.to_owned(),
-                trace: RagTraceRecord {
-                    retrieval_receipt,
-                    rag_reason: decision.reason.clone(),
-                    rag_engine: decision.engine.as_str().to_owned(),
-                    rag_hits: 0,
-                    stage_timings,
-                    rag_latency_ms: elapsed_ms(started),
-                    rag_status: RagStageStatus::Unavailable.as_str().to_owned(),
-                    rag_sources: Vec::new(),
-                    injected_bytes: 0,
-                },
-                decision,
+        let (hits, miss_status) = match outcome {
+            RagRetrievalOutcome::Unavailable => (Vec::new(), RagStageStatus::Unavailable),
+            RagRetrievalOutcome::Timeout => (Vec::new(), RagStageStatus::Timeout),
+            RagRetrievalOutcome::Hits(hits) => (hits, RagStageStatus::Empty),
+        };
+        let (formatted_body, injected, sources) = format_hits_for_tail(
+            decision.engine,
+            &hits,
+            decision.max_hits,
+            decision.metadata_only,
+            decision.max_inject_bytes,
+        );
+        let (attached_prompt, injected_bytes) = attach_rag_context_to_user_tail(
+            user_prompt,
+            &formatted_body,
+            decision.max_inject_bytes,
+        );
+        retrieval_receipt.injected_count = injected;
+        let status = if injected_bytes > 0 {
+            RagStageStatus::Ok
+        } else {
+            miss_status
+        };
+        RagStageResult {
+            prompt: attached_prompt,
+            trace: RagTraceRecord {
+                retrieval_receipt,
+                rag_reason: decision.reason.clone(),
+                rag_engine: decision.engine.as_str().to_owned(),
+                rag_hits: hits.len().min(decision.max_hits),
+                stage_timings,
+                rag_latency_ms: elapsed_ms(started),
+                rag_status: status.as_str().to_owned(),
+                rag_sources: sources,
+                injected_bytes,
             },
-            RagRetrievalOutcome::Timeout => RagStageResult {
-                prompt: user_prompt.to_owned(),
-                trace: RagTraceRecord {
-                    retrieval_receipt,
-                    rag_reason: decision.reason.clone(),
-                    rag_engine: decision.engine.as_str().to_owned(),
-                    rag_hits: 0,
-                    stage_timings,
-                    rag_latency_ms: elapsed_ms(started),
-                    rag_status: RagStageStatus::Timeout.as_str().to_owned(),
-                    rag_sources: Vec::new(),
-                    injected_bytes: 0,
-                },
-                decision,
-            },
-            RagRetrievalOutcome::Hits(hits) => {
-                if hits.is_empty() {
-                    return RagStageResult {
-                        prompt: user_prompt.to_owned(),
-                        trace: RagTraceRecord {
-                            retrieval_receipt,
-                            rag_reason: decision.reason.clone(),
-                            rag_engine: decision.engine.as_str().to_owned(),
-                            rag_hits: 0,
-                            stage_timings,
-                            rag_latency_ms: elapsed_ms(started),
-                            rag_status: RagStageStatus::Empty.as_str().to_owned(),
-                            rag_sources: Vec::new(),
-                            injected_bytes: 0,
-                        },
-                        decision,
-                    };
-                }
-
-                let (formatted_body, injected, sources) = format_hits_for_tail(
-                    decision.engine,
-                    &hits,
-                    decision.max_hits,
-                    decision.metadata_only,
-                    decision.max_inject_bytes,
-                );
-                let (attached_prompt, injected_bytes) = attach_rag_context_to_user_tail(
-                    user_prompt,
-                    &formatted_body,
-                    decision.max_inject_bytes,
-                );
-                retrieval_receipt.injected_count = injected;
-                let status = if injected_bytes > 0 {
-                    RagStageStatus::Ok
-                } else {
-                    RagStageStatus::Empty
-                };
-                RagStageResult {
-                    prompt: attached_prompt,
-                    trace: RagTraceRecord {
-                        retrieval_receipt,
-                        rag_reason: decision.reason.clone(),
-                        rag_engine: decision.engine.as_str().to_owned(),
-                        rag_hits: hits.len().min(decision.max_hits),
-                        stage_timings,
-                        rag_latency_ms: elapsed_ms(started),
-                        rag_status: status.as_str().to_owned(),
-                        rag_sources: sources,
-                        injected_bytes,
-                    },
-                    decision,
-                }
-            }
+            decision,
         }
     }
 }

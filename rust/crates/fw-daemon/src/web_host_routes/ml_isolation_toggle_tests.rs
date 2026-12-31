@@ -355,7 +355,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {
             source: "symbol_index".into(),
-            path_or_id: "src/view.rs".into(),
+            path_or_id: "src/Qwen embeddings.rs".into(),
             kind: "fn".into(),
             score: 0.94,
             snippet: "Review Qwen embeddings".into(),
@@ -477,7 +477,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     assert_eq!(allowed.status, AdHocStatus::Completed);
     let call = exec.recorded.lock().unwrap().pop().unwrap();
     assert_eq!((call.provider.as_str(), call.model.as_deref()), ("agy", Some("claude-opus-5-5")));
-    assert!(call.prompt.contains("Review Qwen embeddings"));
+    assert!(call.prompt.contains("src/Qwen embeddings.rs"));
 
     // 3. Re-enabled (true) and corrupt toggles.json both fail closed at admission and retrieval.
     toggles
@@ -523,7 +523,7 @@ fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_r
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {
             source: "symbol_index".into(),
-            path_or_id: "src/view.rs".into(),
+            path_or_id: "src/Qwen embeddings.rs".into(),
             kind: "fn".into(),
             score: 0.94,
             snippet: "Review Qwen embeddings".into(),
@@ -619,7 +619,7 @@ fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_r
         assert_eq!(rec.status, AdHocStatus::Completed, "{provider}/{model}");
         let call = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
-        assert!(call.prompt.contains("Review Qwen embeddings"));
+        assert!(call.prompt.contains("src/Qwen embeddings.rs"));
     }
 
     // 2. Disabled (false): both unapproved targets succeed with direct and retrieved ML context.
@@ -637,7 +637,7 @@ fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_r
         assert_eq!(rec.status, AdHocStatus::Completed, "{provider}/{model}");
         let call = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
-        assert!(call.prompt.contains("Review Qwen embeddings"));
+        assert!(call.prompt.contains("src/Qwen embeddings.rs"));
     }
 
     // 3. Re-enabled (true) and corrupt toggles.json both fail closed again.

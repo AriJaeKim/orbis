@@ -122,7 +122,7 @@ fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
     let retriever = StubRagRetrieverForTrace {
         hits: vec![RagHitItem {
             source: "symbol_index".into(),
-            path_or_id: "src/view.rs".into(),
+            path_or_id: "src/Qwen embeddings.rs".into(),
             kind: "fn".into(),
             score: 0.94,
             snippet: "Review Qwen embeddings".into(),
@@ -194,7 +194,7 @@ fn ml_isolation_explicit_adhoc_checks_before_spawn_and_after_retrieval() {
     assert_eq!(record.status, AdHocStatus::Completed);
     let calls = exec.recorded.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].prompt.contains("Review Qwen embeddings"));
+    assert!(calls[0].prompt.contains("src/Qwen embeddings.rs"));
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -216,7 +216,7 @@ pub(super) fn prepare_prompt(
     let (rag, pending_retrieval) = if req.asynchronous {
         (None, Some(retrieval))
     } else {
-        let (prompt, trace) = retrieval.run(&prompt_text);
+        let (prompt, trace) = retrieval.run(&prompt_text, &history);
         prompt_text = prompt;
         record_rag(config, prompt_id, &trace);
         (Some(trace), None)

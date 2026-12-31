@@ -31,7 +31,11 @@ impl RagRetriever for SlowRetriever {
         }
         RagRetrievalOutcome::Hits(vec![RagHitItem {
             source: "symbol_index".into(),
-            path_or_id: "src/web_host_routes.rs".into(),
+            path_or_id: if self.snippet == PLAIN_SNIPPET {
+                "src/web_host_routes.rs".into()
+            } else {
+                "src/Qwen embeddings.rs".into()
+            },
             kind: "fn".into(),
             score: 0.9,
             snippet: self.snippet.into(),
@@ -119,7 +123,7 @@ fn async_turn_is_accepted_before_retrieval_and_records_its_timing() {
     assert_eq!(fixture.retriever.calls.load(Ordering::Relaxed), 1);
     let prompts = fixture.executor.0.lock().unwrap();
     assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].starts_with(PROMPT) && prompts[0].contains(PLAIN_SNIPPET), "{}", prompts[0]);
+    assert!(prompts[0].starts_with(PROMPT) && prompts[0].contains("src/web_host_routes.rs") && !prompts[0].contains(PLAIN_SNIPPET), "{}", prompts[0]);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["rag_trace"]["status"], "ok");
 
@@ -136,7 +140,8 @@ fn synchronous_turn_still_retrieves_before_dispatch() {
     let fixture = fixture("rag-inline", false, PLAIN_SNIPPET, || ());
     let response = send(&fixture, false);
     assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
-    assert!(fixture.executor.0.lock().unwrap()[0].contains(PLAIN_SNIPPET));
+    let prompts = fixture.executor.0.lock().unwrap();
+    assert!(prompts[0].contains("src/web_host_routes.rs") && !prompts[0].contains(PLAIN_SNIPPET));
     assert!(turn(&fixture)["rag_ms"].as_u64().unwrap() >= RETRIEVAL_TIME_MS);
 }
 
@@ -248,6 +253,7 @@ fn accepted_claude_turn_runs_without_retrieved_ml_text() {
     assert!(!prompts[0].contains("Qwen"), "{}", prompts[0]);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!((&body["rag_trace"]["status"], &body["rag_trace"]["injected_bytes"]), (&json!("skipped"), &json!(0)));
+    assert_eq!(body["rag_trace"]["reason"], "dropped_ml_isolation");
     assert!(!body.to_string().contains("Qwen"), "{body}");
 }
 
