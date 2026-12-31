@@ -547,11 +547,11 @@ test("Demo mode guard closes/reconnects SSE stream and blocks live sync when fwD
   assert.match(paceSrc, /async function evidence\(\) \{\s*if \(isDemo\(\)\) return;/);
 });
 
-test("P3: single-quote escaping (&#39;) is present in console-polish, projects-overhaul, and web/index.html", () => {
+test("P3: single-quote escaping (&#39;) is present in console-polish, projects-overhaul, and the Markdown renderer", () => {
   const cases = [
     ["web/assets/bundles/console-polish/01-recent-work.js", "  function esc(s) {", "\n  function setDrawerOpen("],
     ["web/assets/bundles/projects-overhaul/02-project-live-threads.js", "  function esc(str) {", "\n  function byId("],
-    ["web/index.html", "  function escHtml(s) {", "\n  // The string renderer"]
+    ["web/assets/bundles/t3-markdown-renderer.js", "  function escHtml(s) {", "\n  // The string renderer"]
   ];
   for (const [file, start, end] of cases) {
     const fnSrc = between(read(file), start, end);

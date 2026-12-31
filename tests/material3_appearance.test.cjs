@@ -10,7 +10,7 @@ const syncMod = require("../web/assets/ui_theme_sync.js");
 const read = (path) => readFileSync(join(__dirname, "..", path), "utf8").replace(/\r\n/g, "\n");
 const webCss = read("web/assets/styles/material3-expressive.css");
 const desktopCss = read("desktop/src/components/glass-theme/materialTokens.css");
-const html = read("web/index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 const picker = read("web/assets/bundles/dashboard/46-target-btn.js");
 
 const ROOT = ':root[data-design-theme="material"]';

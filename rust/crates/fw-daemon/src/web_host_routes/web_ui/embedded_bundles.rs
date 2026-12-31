@@ -277,58 +277,166 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/live-wallpaper/02-render-stage.js"),
     ).as_bytes()),
     ("bundles/unified-settings.css", CSS, include_str!("../../../../../../web/assets/bundles/unified-settings.css").as_bytes()),
-    ("bundles/demo-mode.css", CSS, include_bytes!("../../../../../../web/assets/bundles/demo-mode.css")),
-    ("bundles/network.js", JS, include_bytes!("../../../../../../web/assets/bundles/network.js")),
-    ("bundles/visible-timers.js", JS, include_bytes!("../../../../../../web/assets/bundles/visible-timers.js")),
-    ("bundles/press-hold.css", CSS, include_bytes!("../../../../../../web/assets/bundles/press-hold.css")),
-    ("bundles/press-hold.js", JS, include_bytes!("../../../../../../web/assets/bundles/press-hold.js")),
-    ("bundles/boot-appearance.js", JS, include_bytes!("../../../../../../web/assets/bundles/boot-appearance.js")),
-    ("bundles/scale-boot.js", JS, include_bytes!("../../../../../../web/assets/bundles/scale-boot.js")),
-    ("bundles/scale.css", CSS, include_bytes!("../../../../../../web/assets/bundles/scale.css")),
-    ("bundles/project-lead.css", CSS, include_bytes!("../../../../../../web/assets/bundles/project-lead.css")),
-    ("bundles/ai-routing.css", CSS, include_bytes!("../../../../../../web/assets/bundles/ai-routing.css")),
-    ("bundles/import-export.css", CSS, include_bytes!("../../../../../../web/assets/bundles/import-export.css")),
-    ("bundles/control-tip.css", CSS, include_bytes!("../../../../../../web/assets/bundles/control-tip.css")),
-    ("bundles/project-create.css", CSS, include_bytes!("../../../../../../web/assets/bundles/project-create.css")),
-    ("bundles/default-overview.css", CSS, include_bytes!("../../../../../../web/assets/bundles/default-overview.css")),
-    ("bundles/orbis-ux-fixes.css", CSS, include_bytes!("../../../../../../web/assets/bundles/orbis-ux-fixes.css")),
-    ("bundles/safe-attach-menu.css", CSS, include_bytes!("../../../../../../web/assets/bundles/safe-attach-menu.css")),
-    ("bundles/side-chat.css", CSS, include_bytes!("../../../../../../web/assets/bundles/side-chat.css")),
-    ("bundles/wave-h-perf.css", CSS, include_bytes!("../../../../../../web/assets/bundles/wave-h-perf.css")),
-    ("bundles/mobile-composer.css", CSS, include_bytes!("../../../../../../web/assets/bundles/mobile-composer.css")),
-    ("bundles/message-bubbles.css", CSS, include_bytes!("../../../../../../web/assets/bundles/message-bubbles.css")),
-    ("bundles/desktop-drawers.css", CSS, include_bytes!("../../../../../../web/assets/bundles/desktop-drawers.css")),
-    ("bundles/studio.css", CSS, include_bytes!("../../../../../../web/assets/bundles/studio.css")),
-    ("bundles/reply-disclosure.css", CSS, include_bytes!("../../../../../../web/assets/bundles/reply-disclosure.css")),
-    ("bundles/environment-profiles.css", CSS, include_bytes!("../../../../../../web/assets/bundles/environment-profiles.css")),
-    ("bundles/simple-default-vibe.css", CSS, include_bytes!("../../../../../../web/assets/bundles/simple-default-vibe.css")),
-    ("bundles/perf-p4.css", CSS, include_bytes!("../../../../../../web/assets/bundles/perf-p4.css")),
-    ("bundles/provider-help.js", JS, include_bytes!("../../../../../../web/assets/bundles/provider-help.js")),
-    ("bundles/chat-context.js", JS, include_bytes!("../../../../../../web/assets/bundles/chat-context.js")),
-    ("bundles/add-provider-mode.js", JS, include_bytes!("../../../../../../web/assets/bundles/add-provider-mode.js")),
-    ("bundles/sub-thread-status.js", JS, include_bytes!("../../../../../../web/assets/bundles/sub-thread-status.js")),
-    ("bundles/scale-controls.js", JS, include_bytes!("../../../../../../web/assets/bundles/scale-controls.js")),
-    ("bundles/control-tip.js", JS, include_bytes!("../../../../../../web/assets/bundles/control-tip.js")),
-    ("bundles/mode-tailored-composer.js", JS, include_bytes!("../../../../../../web/assets/bundles/mode-tailored-composer.js")),
-    ("bundles/t3-markdown-renderer.js", JS, include_bytes!("../../../../../../web/assets/bundles/t3-markdown-renderer.js")),
-    ("bundles/main-console-route.js", JS, include_bytes!("../../../../../../web/assets/bundles/main-console-route.js")),
-    ("bundles/side-chat.js", JS, include_bytes!("../../../../../../web/assets/bundles/side-chat.js")),
-    ("bundles/server-origins.js", JS, include_bytes!("../../../../../../web/assets/bundles/server-origins.js")),
-    ("bundles/ui-polish-pass2.js", JS, include_bytes!("../../../../../../web/assets/bundles/ui-polish-pass2.js")),
-    ("bundles/pass4-phone-polish.js", JS, include_bytes!("../../../../../../web/assets/bundles/pass4-phone-polish.js")),
-    ("bundles/final-boot-reveal.js", JS, include_bytes!("../../../../../../web/assets/bundles/final-boot-reveal.js")),
-    ("bundles/message-bubbles.js", JS, include_bytes!("../../../../../../web/assets/bundles/message-bubbles.js")),
-    ("bundles/pq-tls-settings.js", JS, include_bytes!("../../../../../../web/assets/bundles/pq-tls-settings.js")),
-    ("bundles/phone-settings.js", JS, include_bytes!("../../../../../../web/assets/bundles/phone-settings.js")),
-    ("bundles/desktop-drawers-resizer.js", JS, include_bytes!("../../../../../../web/assets/bundles/desktop-drawers-resizer.js")),
-    ("bundles/polish-batch.js", JS, include_bytes!("../../../../../../web/assets/bundles/polish-batch.js")),
-    ("bundles/four-item-micropass.js", JS, include_bytes!("../../../../../../web/assets/bundles/four-item-micropass.js")),
-    ("bundles/kpi-compact-observer.js", JS, include_bytes!("../../../../../../web/assets/bundles/kpi-compact-observer.js")),
-    ("bundles/studio-wallpaper-controls.js", JS, include_bytes!("../../../../../../web/assets/bundles/studio-wallpaper-controls.js")),
-    ("bundles/auto-reload-watcher.js", JS, include_bytes!("../../../../../../web/assets/bundles/auto-reload-watcher.js")),
-    ("bundles/orch-reply-disclosure.js", JS, include_bytes!("../../../../../../web/assets/bundles/orch-reply-disclosure.js")),
-    ("bundles/user-core-editor.js", JS, include_bytes!("../../../../../../web/assets/bundles/user-core-editor.js")),
-    ("bundles/environment-profiles.js", JS, include_bytes!("../../../../../../web/assets/bundles/environment-profiles.js")),
-    ("bundles/settings-search.js", JS, include_bytes!("../../../../../../web/assets/bundles/settings-search.js")),
-    ("bundles/parallel-lanes.js", JS, include_bytes!("../../../../../../web/assets/bundles/parallel-lanes.js")),
+    ("bundles/demo-mode.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/demo-mode.css"
+    ).as_bytes()),
+    ("bundles/network.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/network.js"
+    ).as_bytes()),
+    ("bundles/visible-timers.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/visible-timers.js"
+    ).as_bytes()),
+    ("bundles/press-hold.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/press-hold.css"
+    ).as_bytes()),
+    ("bundles/press-hold.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/press-hold.js"
+    ).as_bytes()),
+    ("bundles/boot-appearance.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/boot-appearance.js"
+    ).as_bytes()),
+    ("bundles/scale-boot.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/scale-boot.js"
+    ).as_bytes()),
+    ("bundles/scale.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/scale.css"
+    ).as_bytes()),
+    ("bundles/project-lead.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/project-lead.css"
+    ).as_bytes()),
+    ("bundles/ai-routing.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/ai-routing.css"
+    ).as_bytes()),
+    ("bundles/import-export.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/import-export.css"
+    ).as_bytes()),
+    ("bundles/control-tip.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/control-tip.css"
+    ).as_bytes()),
+    ("bundles/project-create.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/project-create.css"
+    ).as_bytes()),
+    ("bundles/default-overview.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/default-overview.css"
+    ).as_bytes()),
+    ("bundles/orbis-ux-fixes.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/orbis-ux-fixes.css"
+    ).as_bytes()),
+    ("bundles/safe-attach-menu.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/safe-attach-menu.css"
+    ).as_bytes()),
+    ("bundles/side-chat.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/side-chat.css"
+    ).as_bytes()),
+    ("bundles/wave-h-perf.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/wave-h-perf.css"
+    ).as_bytes()),
+    ("bundles/mobile-composer.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/mobile-composer.css"
+    ).as_bytes()),
+    ("bundles/message-bubbles.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/message-bubbles.css"
+    ).as_bytes()),
+    ("bundles/desktop-drawers.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/desktop-drawers.css"
+    ).as_bytes()),
+    ("bundles/studio.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/studio.css"
+    ).as_bytes()),
+    ("bundles/reply-disclosure.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/reply-disclosure.css"
+    ).as_bytes()),
+    ("bundles/environment-profiles.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/environment-profiles.css"
+    ).as_bytes()),
+    ("bundles/simple-default-vibe.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/simple-default-vibe.css"
+    ).as_bytes()),
+    ("bundles/perf-p4.css", CSS, include_str!(
+        "../../../../../../web/assets/bundles/perf-p4.css"
+    ).as_bytes()),
+    ("bundles/provider-help.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/provider-help.js"
+    ).as_bytes()),
+    ("bundles/chat-context.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/chat-context.js"
+    ).as_bytes()),
+    ("bundles/add-provider-mode.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/add-provider-mode.js"
+    ).as_bytes()),
+    ("bundles/sub-thread-status.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/sub-thread-status.js"
+    ).as_bytes()),
+    ("bundles/scale-controls.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/scale-controls.js"
+    ).as_bytes()),
+    ("bundles/control-tip.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/control-tip.js"
+    ).as_bytes()),
+    ("bundles/mode-tailored-composer.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/mode-tailored-composer.js"
+    ).as_bytes()),
+    ("bundles/t3-markdown-renderer.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/t3-markdown-renderer.js"
+    ).as_bytes()),
+    ("bundles/main-console-route.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/main-console-route.js"
+    ).as_bytes()),
+    ("bundles/side-chat.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/side-chat.js"
+    ).as_bytes()),
+    ("bundles/server-origins.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/server-origins.js"
+    ).as_bytes()),
+    ("bundles/ui-polish-pass2.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/ui-polish-pass2.js"
+    ).as_bytes()),
+    ("bundles/pass4-phone-polish.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/pass4-phone-polish.js"
+    ).as_bytes()),
+    ("bundles/final-boot-reveal.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/final-boot-reveal.js"
+    ).as_bytes()),
+    ("bundles/message-bubbles.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/message-bubbles.js"
+    ).as_bytes()),
+    ("bundles/pq-tls-settings.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/pq-tls-settings.js"
+    ).as_bytes()),
+    ("bundles/phone-settings.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/phone-settings.js"
+    ).as_bytes()),
+    ("bundles/desktop-drawers-resizer.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/desktop-drawers-resizer.js"
+    ).as_bytes()),
+    ("bundles/polish-batch.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/polish-batch.js"
+    ).as_bytes()),
+    ("bundles/four-item-micropass.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/four-item-micropass.js"
+    ).as_bytes()),
+    ("bundles/kpi-compact-observer.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/kpi-compact-observer.js"
+    ).as_bytes()),
+    ("bundles/studio-wallpaper-controls.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/studio-wallpaper-controls.js"
+    ).as_bytes()),
+    ("bundles/auto-reload-watcher.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/auto-reload-watcher.js"
+    ).as_bytes()),
+    ("bundles/orch-reply-disclosure.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/orch-reply-disclosure.js"
+    ).as_bytes()),
+    ("bundles/user-core-editor.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/user-core-editor.js"
+    ).as_bytes()),
+    ("bundles/environment-profiles.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/environment-profiles.js"
+    ).as_bytes()),
+    ("bundles/settings-search.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/settings-search.js"
+    ).as_bytes()),
+    ("bundles/parallel-lanes.js", JS, include_str!(
+        "../../../../../../web/assets/bundles/parallel-lanes.js"
+    ).as_bytes()),
 ];
