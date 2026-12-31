@@ -120,7 +120,7 @@ test("W6 a replayed event is applied once", async () => {
   assert.deepEqual(c.batches.map(b => b.map(x => x.task_id)), [["run-1"], ["run-2"]]);
 });
 
-test("W7 every sequenced event moves the cursor and an idle heartbeat does not", async () => {
+test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat does not", async () => {
   const c = client();
   const names = ["thread_message_delta", "local_reading_updated", "heartbeat", "daemon_draining",
     "harness_prompt_started", "harness_prompt_finished"];
@@ -136,8 +136,11 @@ test("W7 every sequenced event moves the cursor and an idle heartbeat does not",
   assert.equal(c.batches.length, 0);
   // The daemon owns the event list, so a new sequenced event must be added here too.
   const sse = fs.readFileSync(path.join(__dirname, "../rust/crates/fw-daemon/src/sse/events.rs"), "utf8");
-  const wire = [...sse.matchAll(/^\s+Self::\w+ \{ \.\. \} => "([a-z]+_[a-z_]+|heartbeat)",$/gm)].map(m => m[1]);
-  assert.deepEqual([...new Set(wire)].sort(), [...names, "delegate_state_changed"].sort());
+  const eventName = sse.match(/^    pub fn event_name\([^{}]*\{([\s\S]*?)^    \}/m);
+  assert.ok(eventName, "expected LiveEvent::event_name in sse/events.rs");
+  const wire = [...eventName[1].matchAll(/=> "([^"]+)",/g)].map(m => m[1]);
+  // Catalog drift is emitted by the daemon but has no delegate client listener.
+  assert.deepEqual(wire.sort(), [...names, "delegate_state_changed", "model_catalog_drift"].sort());
 });
 
 // An idle keepalive as the browser delivers it: no transport, and the last ID it saw.
