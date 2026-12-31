@@ -2,6 +2,16 @@
 
 The native `fw-hook-shim` binary runs Fleet Watch hooks and the Claude Code statusline. See the [hook reference](../../../docs/hooks.md) for the full list of modes and configuration options.
 
+## Hook deadlines
+
+The shim blocks a stalled enforcement or dispatch check after two seconds with
+exit code 2 and a diagnostic on stderr. Surgical read advice times out silently.
+The three prompt advisories run as separate processes, so they split a two-second
+budget even when the host invokes them serially. Usage gets one second, Coach and
+RAG get 500 ms each. Each limit includes configuration, input, lock waits and
+network work. A timed-out advisory exits successfully without waiting for results.
+Host process launch and scheduling overhead are outside these limits.
+
 ## Example arguments
 
 - `--module guard_commands --config PATH`

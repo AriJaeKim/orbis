@@ -198,6 +198,75 @@ fn invalid_config_never_prompts_for_read_advice_or_prompt_submission() {
     assert!(output.contains("invalid_config"));
 }
 
+#[test]
+fn registered_guard_distinguishes_load_parse_and_schema_errors_without_echoing_input() {
+    let dir = TempDir::new("guard-config-errors");
+    let cli = guards::GuardCli {
+        config: dir.path().join("hooks-config.json"),
+        module: guards::COMMANDS.into(),
+    };
+    for (body, reason) in [
+        (None, "not found"),
+        (Some("{private-value"), "JSON"),
+        (Some(r#"{"enabled":"private-value"}"#), "schema"),
+    ] {
+        if let Some(body) = body {
+            fs::write(&cli.config, body).unwrap();
+        }
+        let out = guards::run_with_reader(&cli, br#"{"toolCall":{}}"#.as_slice());
+        let reply: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(reply["decision"], "ask");
+        assert!(reply["reason"].as_str().unwrap().contains(reason));
+        assert!(!out.contains("private-value"));
+    }
+}
+
+#[test]
+fn stalled_shims_stop_without_waiting_for_stdin_eof() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("stalled-hooks");
+    let config = dir.path().join("hooks-config.json");
+    fs::write(&config, json!({"enabled":true,"modules":{
+        "guard_commands":{"enabled":true}, "lesson_prompt_inject":{"enabled":true},
+        "rag_inject":{"enabled":true}
+    }}).to_string()).unwrap();
+    let mut advisory_elapsed = Duration::ZERO;
+    for (module, flag, path, expected) in [
+        ("guard_commands", "--config", config.as_path(), 2),
+        ("usage_hook", "--skill-dir", dir.path(), 0),
+        ("lesson_prompt_inject", "--config", config.as_path(), 0),
+        ("rag_inject", "--config", config.as_path(), 0),
+    ] {
+        let mut child = Command::new(shim_bin())
+            .args(["--module", module, flag]).arg(path)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let held_open = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(6) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{module} hung on stdin");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held_open);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{module}");
+        assert!(output.stdout.is_empty());
+        if expected == 2 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("deadline"));
+        } else {
+            assert!(start.elapsed() >= Duration::from_millis(400), "{module} skipped stdin");
+            advisory_elapsed += start.elapsed();
+        }
+    }
+    // The two second budget plus process launch and scheduler tolerance.
+    assert!(advisory_elapsed < Duration::from_secs(4), "{advisory_elapsed:?}");
+}
+
 fn make_row(
     provider: &str,
     window: &str,
