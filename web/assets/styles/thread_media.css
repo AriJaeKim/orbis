@@ -19,7 +19,7 @@
 }
 .fw-media-thumb img { max-width: min(100%, 28rem); max-height: 17rem; }
 .fw-media-zoom { padding: 1rem; box-shadow: 0 1rem 4rem #0007; }
-.fw-media-zoom::backdrop { background: #080d17b8; backdrop-filter: blur(12px); }
+.fw-media-zoom::backdrop { background: #080d17b8; }
 .fw-media-zoom button { display: block; margin: 0 0 .6rem auto; }
 .fw-media-zoom img { max-width: 86vw; max-height: 78dvh; }
 

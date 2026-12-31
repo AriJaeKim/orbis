@@ -140,7 +140,7 @@
     border-radius: 12px;
     padding: 10px;
     box-shadow: 0 12px 32px rgb(0 0 0 / 48%);
-    z-index: 1005 !important;
+    z-index: 1005;
     display: none;
     flex-direction: column;
     gap: 8px;

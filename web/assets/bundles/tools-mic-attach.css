@@ -1,62 +1,62 @@
 /* ---- (1) Tools popover stacking: lifted above greeting chips, opaque, hit-test safe ---- */
-#promptComposer.fw-t3-pill-composer.has-open-menu { position: relative; z-index: 400 !important; isolation: isolate; }
+#promptComposer.fw-t3-pill-composer.has-open-menu { position: relative; z-index: 400; isolation: isolate; }
 #composerToolsMenu.fw-ov-tools-menu,
 #orchToolsMenu.orch-t3-quick-bar {
-  z-index: 410 !important;
-  gap: 10px !important;
-  padding: 12px !important;
-  border-radius: 18px !important;
-  background: var(--bg-shell, rgb(18, 14, 26)) !important;
-  border: 1px solid var(--line-strong, rgba(255,255,255,0.18)) !important;
-  box-shadow: 0 18px 44px rgba(0,0,0,0.42) !important;
+  z-index: 410;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 18px;
+  background: var(--bg-shell, rgb(18, 14, 26));
+  border: 1px solid var(--line-strong, rgba(255,255,255,0.18));
+  box-shadow: 0 18px 44px rgba(0,0,0,0.42);
 }
 :root[data-theme="light"] #composerToolsMenu.fw-ov-tools-menu,
 :root[data-theme="light"] #orchToolsMenu.orch-t3-quick-bar {
-  background: var(--gem-bg, #ffffff) !important;
-  border-color: rgba(15, 23, 42, 0.14) !important;
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14) !important;
+  background: var(--gem-bg, #ffffff);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
 }
 :root[data-theme="light"] .fw-seg {
-  background: rgba(15, 23, 42, 0.05) !important;
-  border-color: rgba(15, 23, 42, 0.12) !important;
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.12);
 }
-:root[data-theme="light"] .fw-seg button { color: #334155 !important; }
-:root[data-theme="light"] .fw-seg button.is-on { color: #ffffff !important; }
+:root[data-theme="light"] .fw-seg button { color: #334155; }
+:root[data-theme="light"] .fw-seg button.is-on { color: #ffffff; }
 #orchToolsMenu .fw-tools-suggest,
 #composerToolsMenu .fw-tools-suggest {
-  border-radius: 999px !important;
+  border-radius: 999px;
 }
 #orchToolsMenu .fw-ov-pill-group,
 #composerToolsMenu .fw-ov-pill-group {
-  display: grid !important;
+  display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
-  gap: 3px !important;
-  padding: 3px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--line-strong, rgba(255,255,255,0.16)) !important;
-  background: rgba(255,255,255,0.04) !important;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong, rgba(255,255,255,0.16));
+  background: rgba(255,255,255,0.04);
 }
 :root[data-theme="light"] #orchToolsMenu .fw-ov-pill-group,
 :root[data-theme="light"] #composerToolsMenu .fw-ov-pill-group {
-  background: rgba(15, 23, 42, 0.05) !important;
-  border-color: rgba(15, 23, 42, 0.12) !important;
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.12);
 }
 #orchToolsMenu .fw-ov-pill-group > button,
 #composerToolsMenu .fw-ov-pill-group > button {
-  min-height: 32px !important;
-  border: 0 !important;
-  border-radius: 999px !important;
-  background: transparent !important;
-  color: var(--ink-2) !important;
-  font-weight: 600 !important;
+  min-height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font-weight: 600;
 }
 #orchToolsMenu .fw-ov-pill-group > button.is-active,
 #composerToolsMenu .fw-ov-pill-group > button.is-active,
 #orchToolsMenu .fw-ov-pill-group > button[aria-pressed="true"],
 #composerToolsMenu .fw-ov-pill-group > button[aria-pressed="true"] {
-  background: var(--accent, #2563eb) !important;
-  color: #ffffff !important;
+  background: var(--accent, #2563eb);
+  color: #ffffff;
 }
 .fwx-reset-foot { display: none !important; }
 .fw-claude-perm { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
@@ -73,19 +73,19 @@
 @media (max-width: 640px) {
   #orchToolsMenu.orch-t3-quick-bar {
     max-width: calc(100% - 24px);
-    gap: 6px !important;
-    padding: 8px !important;
+    gap: 6px;
+    padding: 8px;
   }
 }
 /* Suggest: cleanly separated action row, not a toggle chip */
 .fw-tools-suggest {
-  width: 100% !important;
-  justify-content: flex-start !important;
-  text-align: left !important;
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
   min-height: 40px;
-  padding: 9px 14px !important;
-  border-radius: 12px !important;
-  font-size: 13px !important;
+  padding: 9px 14px;
+  border-radius: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 .fw-tools-sep { height: 1px; flex: 0 0 1px; background: var(--line, rgba(255,255,255,0.12)); margin: 2px 0; }

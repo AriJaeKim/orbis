@@ -4,8 +4,6 @@
   border-radius: var(--radius-md, 14px);
   border: 1px solid var(--accent-line, rgba(56, 189, 248, 0.35));
   background: linear-gradient(180deg, rgba(15, 23, 42, 0.84), rgba(11, 16, 27, 0.78));
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
 }
 .fw-pin-dock[hidden] {
@@ -68,13 +66,13 @@
   display: none !important;
 }
 .fw-pin-dock-grid > [data-fw-pinned="1"] {
-  margin: 0 !important;
-  min-width: 0 !important;
+  margin: 0;
+  min-width: 0;
   max-height: 420px;
   overflow: auto;
-  grid-column: auto !important;
-  grid-row: auto !important;
-  height: auto !important;
+  grid-column: auto;
+  grid-row: auto;
+  height: auto;
 }
 .fw-pin-btn {
   display: inline-flex;

@@ -1,43 +1,43 @@
 /* Full Chat Tools Popover & Floating Pills -> Gemini Blue Accent (replaces old pink) */
 .orch-tools-pill[aria-expanded="true"],
 .orch-tools-pill.has-active {
-  border-color: var(--gem-accent-line) !important;
-  background: var(--gem-accent-soft) !important;
-  color: var(--gem-accent) !important;
+  border-color: var(--gem-accent-line);
+  background: var(--gem-accent-soft);
+  color: var(--gem-accent);
 }
 .orch-t3-quick-bar .orch-starter-chip.is-on,
 .orch-t3-quick-bar .orch-starter-chip[aria-pressed="true"],
 .orch-t3-quick-bar .orch-starter-chip[aria-checked="true"] {
-  border-color: var(--gem-accent-line) !important;
-  background: var(--gem-accent-soft) !important;
-  color: var(--gem-accent) !important;
+  border-color: var(--gem-accent-line);
+  background: var(--gem-accent-soft);
+  color: var(--gem-accent);
 }
 .orch-floating-pill,
 .fw-chats-floating-pill {
-  border-radius: 999px !important;
-  background: color-mix(in srgb, var(--gem-surface) 92%, transparent) !important;
-  border: 1px solid var(--gem-accent-line) !important;
-  box-shadow: var(--gem-shadow) !important;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gem-surface) 92%, transparent);
+  border: 1px solid var(--gem-accent-line);
+  box-shadow: var(--gem-shadow);
 }
 
 /* Settings tabs, Toasts, Tooltips, Trust pills */
 .settings-tab,
 .settings-nav-btn,
 .trust-pill {
-  border-radius: 999px !important;
+  border-radius: 999px;
 }
 .settings-tab.is-active,
 .settings-nav-btn.is-active {
-  background: var(--gem-accent-soft) !important;
-  color: var(--gem-accent) !important;
+  background: var(--gem-accent-soft);
+  color: var(--gem-accent);
 }
 .toast {
-  border-radius: 999px !important;
-  background: color-mix(in srgb, var(--gem-surface-2) 96%, transparent) !important;
-  border: 1px solid var(--gem-line-strong) !important;
-  color: var(--ink) !important;
-  box-shadow: var(--gem-shadow-lg) !important;
-  padding: 10px 18px !important;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gem-surface-2) 96%, transparent);
+  border: 1px solid var(--gem-line-strong);
+  color: var(--ink);
+  box-shadow: var(--gem-shadow-lg);
+  padding: 10px 18px;
 }
 
 /* Mobile: dissolve heavy sticky top bar — controls live in Chat header, Threads sidebar footer, and floating pill */
@@ -46,78 +46,76 @@
     display: none !important;
   }
   .app-main {
-    padding-top: calc(env(safe-area-inset-top, 0px) + 14px) !important;
+    padding-top: calc(env(safe-area-inset-top, 0px) + 14px);
   }
   #tab-overview .fw-chats-shell,
   #tab-overview .fw-chats-main {
-    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
-    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
-    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px) !important;
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
+    min-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 14px);
   }
   .app-main {
-    padding-bottom: max(12px, env(safe-area-inset-bottom, 12px)) !important;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 12px));
   }
   body.fw-on-chats-tab .app-main {
-    padding-bottom: 0 !important;
+    padding-bottom: 0;
   }
   html body #toast.toast {
-    top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto !important; width: max-content; box-sizing: border-box;
-    background: #182234 !important; color: #fff !important; border-radius: 14px !important; white-space: normal; overflow-wrap: anywhere;
+    top: calc(env(safe-area-inset-top, 0px) + 12px); bottom: auto; width: max-content; box-sizing: border-box;
+    background: #182234; color: #fff; border-radius: 14px; white-space: normal; overflow-wrap: anywhere;
   }
   html body #toast.toast:where(.fw-before-pill):not(#_._) { top: calc(env(safe-area-inset-top, 0px) + 52px); }
-  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto !important; right: 12px !important; transform: none !important; }
+  html body #orchPage #fwScrollBottomBtn.fw-scroll-bottom-btn { left: auto; right: 12px; transform: none; }
   #orchPage.is-docked-main #orchStream > .orch-schedule-run { align-self: stretch; min-width: 0; }
-  #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)) !important; }
+  #tab-constellation #orbInspectorPanel .orb-panel-head { padding-inline-end: calc(68px * var(--fw-menu-scale, 1)); }
   /* Draggable floating Orbit bubble: primary mobile navigation across ALL tabs (replaces bottom banner) */
   #fwNavOrbToggle,
   #fwNavPillClose {
     display: none;
   }
   .bottom-nav {
-    position: fixed !important;
-    top: auto !important;
-    left: auto !important;
+    position: fixed;
+    top: auto;
+    left: auto;
     right: var(--fw-nav-orb-inset, 14px) !important;
-    bottom: calc(var(--fw-composer-h, 156px) + 76px) !important;
+    bottom: calc(var(--fw-composer-h, 156px) + 76px);
     width: var(--fw-nav-orb-size, 50px) !important;
     height: var(--fw-nav-orb-size, 50px) !important;
     min-height: var(--fw-nav-orb-size, 50px) !important;
-    padding: 0 !important;
-    border-radius: 999px !important;
-    border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong)) !important;
-    background: color-mix(in srgb, var(--gem-surface-2) 92%, transparent) !important;
-    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
-    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(160%)) !important;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px color-mix(in srgb, var(--gem-accent, #8ab4f8) 32%, transparent) !important;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--gem-accent, #8ab4f8) 46%, var(--gem-line-strong));
+    background: color-mix(in srgb, var(--gem-surface-2) 92%, transparent);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px color-mix(in srgb, var(--gem-accent, #8ab4f8) 32%, transparent);
     display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    z-index: 48 !important;
-    transform: none !important;
-    opacity: 1 !important;
+    align-items: center;
+    justify-content: center;
+    z-index: 48;
+    transform: none;
+    opacity: 1;
     pointer-events: auto !important;
-    touch-action: none !important;
-    user-select: none !important;
-    -webkit-user-select: none !important;
-    cursor: grab !important;
-    transition: opacity 180ms ease !important;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+    transition: opacity 180ms ease;
   }
   .bottom-nav.has-custom-pos:not(.is-pill-open) {
-    right: auto !important;
-    bottom: auto !important;
-    left: var(--fw-orb-x, 14px) !important;
-    top: var(--fw-orb-y, 55%) !important;
+    right: auto;
+    bottom: auto;
+    left: var(--fw-orb-x, 14px);
+    top: var(--fw-orb-y, 55%);
   }
   .bottom-nav.is-dragging {
-    transition: none !important;
-    transform: scale(1.08) !important;
-    cursor: grabbing !important;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56), 0 0 0 2px var(--gem-accent, #8ab4f8) !important;
+    transition: none;
+    transform: scale(1.08);
+    cursor: grabbing;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56), 0 0 0 2px var(--gem-accent, #8ab4f8);
   }
   body.fw-composer-focused .bottom-nav:not(.is-pill-open) {
     opacity: 0 !important;
     pointer-events: none !important;
-    transform: scale(0.84) !important;
+    transform: scale(0.84);
   }
   .bottom-nav:not(.is-pill-open) :is(.bottom-tab, .bottom-orb-action) {
     display: none !important;
@@ -137,28 +135,28 @@
     padding: 0;
   }
   .bottom-nav.is-pill-open {
-    left: 12px !important;
-    right: 12px !important;
+    left: 12px;
+    right: 12px;
     /* Two 58px rows, 2px gap, 12px padding and 2px border. */
     --pill-limit: max(0px, 100% - 132px - 8px);
-    top: auto !important;
-    bottom: min(var(--pill-limit), var(--fw-composer-h, 156px) + 76px) !important;
-    width: auto !important;
-    height: auto !important;
-    min-height: 58px !important;
-    padding: 6px 8px !important;
-    border-radius: 26px !important;
+    top: auto;
+    bottom: min(var(--pill-limit), var(--fw-composer-h, 156px) + 76px);
+    width: auto;
+    height: auto;
+    min-height: 58px;
+    padding: 6px 8px;
+    border-radius: 26px;
     display: grid !important;
     grid-template-columns: repeat(5, minmax(0, 1fr));
-    align-items: center !important;
-    gap: 2px !important;
-    overflow: visible !important;
-    touch-action: auto !important;
-    cursor: default !important;
+    align-items: center;
+    gap: 2px;
+    overflow: visible;
+    touch-action: auto;
+    cursor: default;
   }
   .bottom-nav.has-custom-pos.is-pill-open {
-    top: min(var(--pill-limit), var(--fw-orb-y)) !important;
-    bottom: auto !important;
+    top: min(var(--pill-limit), var(--fw-orb-y));
+    bottom: auto;
   }
   .bottom-nav.is-pill-open .bottom-tab-orbit {
     grid-area: 1 / 3;
@@ -184,12 +182,12 @@
   .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) {
     display: flex !important;
     min-width: 0;
-    padding: 4px 2px !important;
+    padding: 4px 2px;
   }
   .bottom-nav.is-pill-open .bottom-tab-orbit .orbit-medallion {
-    margin-top: 0 !important;
-    width: 30px !important;
-    height: 30px !important;
+    margin-top: 0;
+    width: 30px;
+    height: 30px;
   }
   .bottom-nav.is-pill-open #fwNavPillClose {
     position: absolute;
@@ -218,7 +216,7 @@
   @media (max-width: 410px) {
     .bottom-nav.is-pill-open {
       grid-template-columns: repeat(5, minmax(0, 1fr));
-      padding-inline: 4px !important;
+      padding-inline: 4px;
     }
     .bottom-nav.is-pill-open :is(.bottom-tab, .bottom-orb-action) svg {
       padding-inline: 8px;
@@ -227,9 +225,9 @@
   @media (max-width: 320px) {
     /* Leave room for the longest labels even at 130% menu scale. */
     .bottom-nav.is-pill-open {
-      left: 4px !important;
-      right: 4px !important;
-      column-gap: 0 !important;
+      left: 4px;
+      right: 4px;
+      column-gap: 0;
     }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -239,7 +237,7 @@
     }
   }
   .fw-chats-sidebar {
-    transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1) !important;
+    transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
     will-change: transform;
   }
   .inbox-drawer {
@@ -262,8 +260,6 @@
     padding: 4px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--gem-surface) 88%, transparent);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
     border: 1px solid var(--gem-line);
     box-shadow: var(--gem-shadow);
   }
@@ -356,9 +352,7 @@
   display: flex !important;
   opacity: 0;
   pointer-events: none;
-  background: rgba(5, 7, 13, 0.56) !important;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(5, 7, 13, 0.56);
   transition: opacity 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .inbox-backdrop.is-open,
@@ -368,15 +362,13 @@
 }
 .inbox-drawer {
   position: relative;
-  width: min(92vw, 430px) !important;
-  max-width: 430px !important;
+  width: min(92vw, 430px);
+  max-width: 430px;
   height: 100%;
-  border-radius: 22px 0 0 22px !important;
-  background: color-mix(in srgb, var(--bg-shell, #11131a) 92%, transparent) !important;
-  backdrop-filter: blur(26px) saturate(150%) !important;
-  -webkit-backdrop-filter: blur(26px) saturate(150%) !important;
-  border-left: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  box-shadow: -18px 0 48px rgba(0, 0, 0, 0.55) !important;
+  border-radius: 22px 0 0 22px;
+  background: color-mix(in srgb, var(--bg-shell, #11131a) 92%, transparent);
+  border-left: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  box-shadow: -18px 0 48px rgba(0, 0, 0, 0.55);
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   transform: translateX(100%);
@@ -387,7 +379,7 @@
   transform: translateX(0);
 }
 .inbox-backdrop.is-dragging .inbox-drawer {
-  transition: none !important;
+  transition: none;
 }
 .fw-rdrawer-handle {
   position: absolute;
@@ -486,16 +478,16 @@
   border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.06));
 }
 .fw-rdrawer-pane .orch-t3-drawer.is-in-right-drawer {
-  position: static !important;
-  inset: auto !important;
-  width: 100% !important;
-  max-width: none !important;
-  height: 100% !important;
-  border: none !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  display: flex !important;
+  position: static;
+  inset: auto;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;

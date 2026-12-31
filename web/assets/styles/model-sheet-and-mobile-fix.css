@@ -10,11 +10,9 @@
   max-width: none;
   max-height: none;
   margin: 0;
-  border: 0 !important;
-  border-radius: 0 !important;
-  background: var(--backdrop, rgba(4, 5, 7, 0.72)) !important;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  border: 0;
+  border-radius: 0;
+  background: var(--backdrop, rgba(4, 5, 7, 0.72));
   display: none;
   align-items: flex-end;
   justify-content: center;
@@ -158,11 +156,11 @@
 }
 /* Global details rules style dashboard cards. Keep the picker a continuous list. */
 #fwModelSheet details {
-  border: 0 !important;
-  border-top: 1px solid var(--line) !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  background: transparent !important;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
 }
 .fw-ms-note { margin: .25rem .75rem 1rem; color: var(--ink-2); font-size: .875rem; }
 .fw-ms-row {
@@ -284,7 +282,7 @@
   gap: 6px;
 }
 #promptConsolePanel .pc-head-actions {
-  position: static !important;
+  position: static;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -304,16 +302,16 @@
 /* 2. Mobile Prompter toolbar wrapping (<= 520px): 2 tidy rows, ZERO clipping */
 @media (max-width: 520px) {
   #promptComposer .composer-toolbar.fw-inline-toolbar {
-    display: flex !important;
-    flex-wrap: wrap !important;
-    align-items: center !important;
-    justify-content: flex-start !important;
-    gap: 6px !important;
-    overflow: visible !important;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    overflow: visible;
   }
   #promptComposer .composer-inline-scroll {
-    display: contents !important;
-    overflow: visible !important;
+    display: contents;
+    overflow: visible;
   }
   #promptComposer #composerAttachBtn { order: 1; flex: 0 0 auto; }
   #promptComposer #composerVoiceBtn { order: 2; flex: 0 0 auto; }

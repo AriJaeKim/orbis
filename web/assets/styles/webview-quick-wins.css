@@ -55,8 +55,8 @@ html, body {
   .fw-mobile-corner-btn,
   #orchDockedThreadsBtn,
   #orchDockedSettingsBtn {
-    min-width: 42px !important;
-    min-height: 42px !important;
+    min-width: 42px;
+    min-height: 42px;
     width: 42px;
     height: 42px;
   }
@@ -68,9 +68,9 @@ html, body {
   }
   body.fw-kb-open #tab-overview .fw-chats-shell,
   body.fw-kb-open #tab-overview .fw-chats-main {
-    min-height: var(--fw-mobile-vh, 100dvh) !important;
-    max-height: var(--fw-mobile-vh, 100dvh) !important;
-    height: var(--fw-mobile-vh, 100dvh) !important;
+    min-height: var(--fw-mobile-vh, 100dvh);
+    max-height: var(--fw-mobile-vh, 100dvh);
+    height: var(--fw-mobile-vh, 100dvh);
   }
 }
 
@@ -85,11 +85,11 @@ html, body {
     min-width: 0;
   }
   #tab-overview .fw-chats-shell.is-sidebar-collapsed {
-    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-columns: minmax(0, 1fr);
   }
   #tab-overview .fw-chats-shell.is-sidebar-collapsed > .fw-chats-main {
-    grid-column: 1 / -1 !important;
-    width: 100% !important;
+    grid-column: 1 / -1;
+    width: 100%;
   }
   #tab-overview .fw-chats-shell.is-sidebar-collapsed .fw-chats-sidebar,
   html body.fw-left-sb-collapsed #fwChatsSidebar {
@@ -151,8 +151,6 @@ html, body {
   inset: 0;
   z-index: 1200;
   background: rgba(0, 0, 0, 0.52);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -174,15 +172,15 @@ html, body {
 .fw-cmd-input {
   width: 100%;
   box-sizing: border-box;
-  border: none !important;
-  border-bottom: 1px solid var(--gem-line) !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  color: var(--ink) !important;
+  border: none;
+  border-bottom: 1px solid var(--gem-line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
   font-size: 15px;
   padding: 16px 20px;
-  outline: none !important;
-  box-shadow: none !important;
+  outline: none;
+  box-shadow: none;
 }
 .fw-cmd-list {
   max-height: 320px;

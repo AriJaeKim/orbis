@@ -77,8 +77,6 @@
   padding: 10px 14px;
   border-bottom: 1px solid var(--oto-border);
   background: color-mix(in srgb, var(--oto-surface) 76%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
 }
 
 .fw-oto-title-group {
@@ -418,8 +416,6 @@
   border-radius: var(--oto-radius-pill);
   border: 1px solid var(--oto-border);
   background: var(--oto-glass-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   color: var(--oto-ink-2);
   font-size: 11px;
   line-height: 1.2;
@@ -440,8 +436,6 @@
   border-radius: var(--oto-radius-pill);
   border: 1px solid var(--oto-border);
   background: var(--oto-glass-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   color: var(--oto-ink-3);
   font-size: 11.5px;
   white-space: nowrap;

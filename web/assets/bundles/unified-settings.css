@@ -101,20 +101,20 @@
   box-sizing: border-box;
   min-height: var(--fw-set-control-h);
   align-items: stretch;
-  background: var(--bg-raised) !important;
-  border: 1px solid var(--line) !important;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
 }
 :root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button,
 :root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button {
-  min-height: 28px !important;
-  color: var(--ink-2) !important;
+  min-height: 28px;
+  color: var(--ink-2);
 }
 :root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button.is-active,
 :root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button.is-active,
 :root:root #orchToolsMenu.orch-t3-quick-bar .fw-ov-pill-group > button[aria-pressed="true"],
 :root:root #composerToolsMenu.fw-ov-tools-menu .fw-ov-pill-group > button[aria-pressed="true"] {
-  background: var(--accent-soft) !important;
-  color: var(--ink) !important;
+  background: var(--accent-soft);
+  color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 

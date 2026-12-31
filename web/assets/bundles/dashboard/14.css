@@ -457,8 +457,6 @@
     background: transparent;
     border: none;
     border-radius: 0;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     pointer-events: none;
     font-size: 9px;
     font-weight: 600;
@@ -490,15 +488,15 @@
   }
 
   #orb-label-layer[data-label-mode="compact"] .orb-node-label.is-moving-2d {
-    border: none !important;
-    box-shadow: none !important;
+    border: none;
+    box-shadow: none;
     font-weight: 700;
     color: var(--orb-text);
   }
 
   #orb-label-layer[data-label-mode="compact"] .orb-node-label.is-idle-2d {
-    opacity: 0.44 !important;
-    border: none !important;
+    opacity: 0.44;
+    border: none;
   }
 
   [data-theme="light"] #orb-label-layer[data-label-mode="compact"] .orb-node-label {

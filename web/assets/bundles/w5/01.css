@@ -168,12 +168,10 @@
     overflow-y: auto;
     border-radius: 14px;
     background: color-mix(in srgb, var(--bg-card) 97%, #000);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
     border: 1px solid rgb(255 255 255 / 14%);
     box-shadow: 0 18px 44px rgb(0 0 0 / 68%);
     padding: 12px;
-    z-index: 1005 !important;
+    z-index: 1005;
   }
   #promptComposer .tool-btn {
     height: 28px;
@@ -243,20 +241,15 @@
 
   /* ── Style A: Calm Frosted Glass (Default — Raycast · Arc · Apple Music) ── */
   :root[data-design-theme="glass"] {
-    --fw-surface-card: color-mix(in srgb, var(--bg-card) 74%, transparent);
-    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 78%, transparent);
-    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 76%, transparent);
-    --fw-glass-blur: blur(18px);
-    --fw-glass-edge: inset 0 1px 0 color-mix(in srgb, var(--ink) 12%, transparent);
-    --fw-glass-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.58);
+    --fw-surface-card: color-mix(in srgb, var(--bg-card) 94%, transparent);
+    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 94%, transparent);
+    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 94%, transparent);
   }
   :root[data-design-theme="glass"][data-theme="light"],
   :root[data-design-theme="glass"][data-theme-id="alabaster"] {
-    --fw-surface-card: color-mix(in srgb, var(--bg-card) 78%, transparent);
-    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 82%, transparent);
-    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 80%, transparent);
-    --fw-glass-edge: inset 0 1px 0 color-mix(in srgb, var(--bg-card) 88%, #ffffff);
-    --fw-glass-shadow: 0 10px 28px -12px color-mix(in srgb, var(--ink) 16%, transparent);
+    --fw-surface-card: color-mix(in srgb, var(--bg-card) 94%, transparent);
+    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 94%, transparent);
+    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 94%, transparent);
   }
 
   :root[data-design-theme="glass"] .panel,
@@ -267,32 +260,26 @@
   :root[data-design-theme="glass"] .modal,
   :root[data-design-theme="glass"] .composer {
     background: var(--fw-surface-card);
-    backdrop-filter: var(--fw-glass-blur);
-    -webkit-backdrop-filter: var(--fw-glass-blur);
     border-radius: 18px;
     border-color: var(--line-strong);
-    box-shadow: var(--fw-glass-edge), var(--fw-glass-shadow);
+    box-shadow: none;
   }
   :root[data-design-theme="glass"] .topbar,
   :root[data-design-theme="glass"] .app-header,
   :root[data-design-theme="glass"] .bottom-nav {
     background: var(--fw-surface-shell);
-    backdrop-filter: var(--fw-glass-blur);
-    -webkit-backdrop-filter: var(--fw-glass-blur);
-    box-shadow: var(--fw-glass-edge);
+    box-shadow: none;
   }
   :root[data-design-theme="glass"] .settings-sheet {
     background: var(--fw-surface-shell);
-    backdrop-filter: var(--fw-touch-filter, blur(22px));
-    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px));
     border-radius: 18px 18px 0 0;
-    box-shadow: var(--fw-glass-edge), 0 -14px 40px -10px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 -14px 40px -10px rgba(0, 0, 0, 0.45);
   }
   :root[data-design-theme="glass"] .setting-group,
   :root[data-design-theme="glass"] .theme-card {
     background: var(--fw-surface-raised);
     border-radius: 14px;
-    box-shadow: var(--fw-glass-edge);
+    box-shadow: none;
   }
   :root[data-design-theme="glass"] .composer-toolbar {
     background: color-mix(in srgb, var(--bg-shell) 64%, transparent);
@@ -312,9 +299,10 @@
   :root[data-design-theme="glass"] .mini-btn:focus-visible,
   :root[data-design-theme="glass"] .seg-btn:focus-visible,
   :root[data-design-theme="glass"] .theme-card:focus-visible {
-    outline: none;
+    outline: 2px solid var(--fw-focus-ring);
+    outline-offset: 2px;
     border-color: var(--accent-line);
-    box-shadow: var(--fw-glass-edge), 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
   }
   :root[data-design-theme="glass"] #promptComposer.composer {
     border-radius: 20px;
@@ -330,8 +318,6 @@
   }
   :root[data-design-theme="glass"] #promptComposer .composer-target-menu {
     background: var(--fw-surface-shell);
-    backdrop-filter: blur(24px);
-    -webkit-backdrop-filter: blur(24px);
     border-radius: 16px;
     border-color: var(--line-strong);
   }
@@ -350,8 +336,6 @@
   :root[data-design-theme="gallery"] .modal,
   :root[data-design-theme="gallery"] .composer {
     background: var(--bg-card);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border: 1px solid var(--line);
     border-radius: 14px;
     box-shadow: none;
@@ -360,15 +344,11 @@
   :root[data-design-theme="gallery"] .app-header,
   :root[data-design-theme="gallery"] .bottom-nav {
     background: var(--bg-shell);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     box-shadow: none;
     border-color: var(--line);
   }
   :root[data-design-theme="gallery"] .settings-sheet {
     background: var(--bg-shell);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border: 1px solid var(--line-strong);
     border-radius: 14px 14px 0 0;
     box-shadow: none;
@@ -435,8 +415,6 @@
   }
   :root[data-design-theme="gallery"] #promptComposer .composer-target-menu {
     background: var(--bg-card);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border-radius: 12px;
     border: 1px solid var(--line-strong);
     box-shadow: none;
@@ -460,8 +438,6 @@
   :root[data-design-theme="instrument"] .setting-group,
   :root[data-design-theme="instrument"] .theme-card {
     background: var(--bg-card);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border-radius: 8px;
     border: 1px solid var(--line-strong);
     box-shadow: var(--inset-top);
@@ -470,15 +446,11 @@
   :root[data-design-theme="instrument"] .app-header,
   :root[data-design-theme="instrument"] .bottom-nav {
     background: var(--bg-shell);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border-color: var(--line-strong);
     box-shadow: var(--inset-top);
   }
   :root[data-design-theme="instrument"] .settings-sheet {
     background: var(--bg-shell);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     border: 1px solid var(--line-strong);
     border-radius: 8px 8px 0 0;
     box-shadow: var(--inset-top), 0 -10px 30px rgba(0, 0, 0, 0.45);

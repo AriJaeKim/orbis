@@ -1,39 +1,39 @@
 /* 1. Reworked Pin Buttons: sleek ghost icon on panels, proper pill on projects */
 .fw-pin-btn[data-fw-pin-id] {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  width: 30px !important;
-  height: 30px !important;
-  min-width: 30px !important;
-  min-height: 30px !important;
-  padding: 0 !important;
-  border-radius: 999px !important;
-  border: 1px solid transparent !important;
-  background: transparent !important;
-  color: var(--ink-3, #94a3b8) !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3, #94a3b8);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
 .fw-pin-btn[data-fw-pin-id]:hover {
-  background: color-mix(in srgb, var(--ink, #fff) 8%, transparent) !important;
-  border-color: var(--line-strong, rgba(148, 163, 184, 0.28)) !important;
-  color: var(--ink, #f8fafc) !important;
+  background: color-mix(in srgb, var(--ink, #fff) 8%, transparent);
+  border-color: var(--line-strong, rgba(148, 163, 184, 0.28));
+  color: var(--ink, #f8fafc);
 }
 .fw-pin-btn[data-fw-pin-id].is-pinned {
-  background: color-mix(in srgb, var(--accent, #ec4899) 18%, transparent) !important;
-  border-color: color-mix(in srgb, var(--accent, #ec4899) 55%, transparent) !important;
-  color: var(--accent, #ec4899) !important;
+  background: color-mix(in srgb, var(--accent, #ec4899) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent, #ec4899) 55%, transparent);
+  color: var(--accent, #ec4899);
   box-shadow: 0 0 10px color-mix(in srgb, var(--accent, #ec4899) 22%, transparent);
 }
 .fw-pin-btn:not([data-fw-pin-id]) {
-  width: auto !important;
-  height: 32px !important;
-  min-width: 0 !important;
-  min-height: 32px !important;
-  padding: 0 12px !important;
-  border-radius: 999px !important;
+  width: auto;
+  height: 32px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
@@ -47,75 +47,75 @@
 #orchPageOverlay .orch-compose,
 #orchPageOverlay .orch-compose-card,
 #promptComposer.fw-t3-pill-composer .fw-ov-pill-bar {
-  box-sizing: border-box !important;
-  max-width: 100% !important;
+  box-sizing: border-box;
+  max-width: 100%;
 }
 #orchPageOverlay .orch-compose {
-  padding: 6px 10px 10px !important;
-  width: 100% !important;
+  padding: 6px 10px 10px;
+  width: 100%;
 }
 #orchPageOverlay .orch-compose-card {
-  width: 100% !important;
-  padding: 10px 10px 8px 10px !important;
-  overflow: visible !important;
+  width: 100%;
+  padding: 10px 10px 8px 10px;
+  overflow: visible;
 }
 #orchPageOverlay .orch-entry,
 #orchPageOverlay .orch-entry p,
 #orchPageOverlay .orch-entry pre,
 #orchPageOverlay .orch-entry .fw-md {
-  font-family: var(--font-sans, system-ui, -apple-system, sans-serif) !important;
-  word-break: break-word !important;
-  overflow-wrap: anywhere !important;
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 640px) {
   #orchPageOverlay .orch-top {
-    flex-wrap: wrap !important;
-    gap: 6px 8px !important;
-    padding: 8px 10px !important;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 10px;
   }
   #orchPageOverlay .orch-top-left {
-    flex: 1 1 180px !important;
-    min-width: 0 !important;
+    flex: 1 1 180px;
+    min-width: 0;
   }
   #orchPageOverlay .orch-top-actions {
-    flex: 1 1 auto !important;
-    justify-content: flex-end !important;
-    max-width: 100% !important;
-    overflow-x: auto !important;
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    max-width: 100%;
+    overflow-x: auto;
     scrollbar-width: none;
-    gap: 5px !important;
+    gap: 5px;
   }
   #orchPageOverlay .orch-top-actions::-webkit-scrollbar { display: none; }
   #orchPageOverlay .orch-top-actions .mini-btn,
   #orchPageOverlay .orch-top-actions button {
-    white-space: nowrap !important;
-    flex-shrink: 0 !important;
-    padding: 4px 9px !important;
-    font-size: 11.5px !important;
-    min-height: 28px !important;
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    min-height: 28px;
   }
   #orchPageOverlay .orch-top-actions .orch-top-icon-btn {
-    width: 30px !important;
-    height: 30px !important;
-    padding: 0 !important;
+    width: 30px;
+    height: 30px;
+    padding: 0;
   }
 }
 
 /* 3. Overview Prompter bottom row matches ideal Full Chat bottom bar on desktop & mobile */
 #promptComposer.fw-t3-pill-composer .fw-ov-pill-bar {
-  display: flex !important;
-  flex-wrap: wrap !important;
-  align-items: center !important;
-  gap: 6px !important;
-  width: 100% !important;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
 }
 #promptComposer.fw-t3-pill-composer .fw-ov-pill-bar > span { display: none !important; }
-#promptComposer.fw-t3-pill-composer #composerAttachBtn { order: 1 !important; margin-left: 0 !important; }
-#promptComposer.fw-t3-pill-composer #composerToolsPillBtn { order: 2 !important; }
+#promptComposer.fw-t3-pill-composer #composerAttachBtn { order: 1; margin-left: 0; }
+#promptComposer.fw-t3-pill-composer #composerToolsPillBtn { order: 2; }
 #promptComposer.fw-t3-pill-composer #composerTargetWrap {
-  order: 3 !important;
-  margin-left: auto !important;
-  flex: 0 1 auto !important;
+  order: 3;
+  margin-left: auto;
+  flex: 0 1 auto;
 }
-#promptComposer.fw-t3-pill-composer #composerVoiceBtn { order: 4 !important; }
-#promptComposer.fw-t3-pill-composer #composerSendBtn { order: 5 !important; }
+#promptComposer.fw-t3-pill-composer #composerVoiceBtn { order: 4; }
+#promptComposer.fw-t3-pill-composer #composerSendBtn { order: 5; }

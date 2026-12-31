@@ -7,156 +7,156 @@
 #tab-constellation .orb-panel,
 #tab-constellation .orb-kpi-grid,
 #tab-constellation .fw-declutter-details {
-  box-sizing: border-box !important;
-  max-width: 100% !important;
-  min-width: 0 !important;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
 }
 #tab-constellation .orb-console {
   container-type: inline-size;
   container-name: orbConsole;
-  width: 100% !important;
+  width: 100%;
 }
 #tab-constellation .orb-kpi-grid {
-  width: 100% !important;
-  height: auto !important;
-  min-height: 0 !important;
-  align-self: start !important;
-  align-content: start !important;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  align-self: start;
+  align-content: start;
 }
 #tab-constellation .orb-kpi-cell {
-  min-width: 0 !important;
-  min-height: 0 !important;
-  height: auto !important;
-  padding: 9px 12px !important;
-  gap: 3px !important;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 9px 12px;
+  gap: 3px;
   justify-content: center;
 }
 #tab-constellation .orb-kpi-label,
 #tab-constellation .orb-kpi-val {
-  min-width: 0 !important;
-  max-width: 100% !important;
-  line-height: 1.25 !important;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 @media (max-width: 639px) {
   #tab-constellation .orb-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    grid-auto-rows: auto !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: auto;
   }
   #tab-constellation .orb-kpi-cell {
-    padding: 9px 11px !important;
-    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+    padding: 9px 11px;
+    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
   }
-  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
-  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0; }
+  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0; }
   #tab-constellation .orb-bezel {
-    padding: 10px 12px !important;
-    gap: 10px !important;
+    padding: 10px 12px;
+    gap: 10px;
   }
   #tab-constellation .orb-bezel-top {
-    flex-wrap: wrap !important;
-    gap: 8px !important;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   #tab-constellation .orb-stage-header-bar {
-    flex-wrap: wrap !important;
-    gap: 8px !important;
-    padding: 10px 12px !important;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
   }
   #tab-constellation .orb-stage-header-actions {
-    flex-wrap: wrap !important;
-    max-width: 100% !important;
-    min-width: 0 !important;
+    flex-wrap: wrap;
+    max-width: 100%;
+    min-width: 0;
   }
   #tab-constellation .orb-stage-hud-bottom {
-    flex-wrap: wrap !important;
-    gap: 6px !important;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   #tab-constellation .orb-cam-controls {
-    flex-wrap: wrap !important;
-    max-width: 100% !important;
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 }
 @container orbConsole (max-width: 440px) {
   #tab-constellation .orb-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    grid-auto-rows: auto !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: auto;
   }
   #tab-constellation .orb-kpi-cell {
-    padding: 9px 11px !important;
-    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+    padding: 9px 11px;
+    border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
   }
-  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
-  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+  #tab-constellation .orb-kpi-cell:nth-child(2n) { border-right: 0; }
+  #tab-constellation .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0; }
 }
 #tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] {
-  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-  grid-auto-rows: auto !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: auto;
 }
 #tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell {
-  padding: 9px 11px !important;
-  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  padding: 9px 11px;
+  border-right: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
-#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-child(2n) { border-right: 0 !important; }
-#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0 !important; }
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-child(2n) { border-right: 0; }
+#tab-constellation .orb-kpi-grid[data-orb-kpi-compact="1"] .orb-kpi-cell:nth-last-child(-n+2) { border-bottom: 0; }
 
 /* Local Host Hub & Orbis Inspector Header: ON toggle + controls strictly inside card bounds */
 #tab-constellation .orb-panel-head {
-  display: flex !important;
-  flex-wrap: wrap !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 8px !important;
-  max-width: 100% !important;
-  min-width: 0 !important;
-  box-sizing: border-box !important;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 #tab-constellation .orb-panel-title-wrap {
-  flex: 1 1 115px !important;
-  min-width: 0 !important;
-  max-width: 100% !important;
+  flex: 1 1 115px;
+  min-width: 0;
+  max-width: 100%;
 }
 #tab-constellation .orb-panel-title {
-  min-width: 0 !important;
-  max-width: 100% !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 #tab-constellation .orb-panel-head > .fw-head-right {
-  flex: 0 1 auto !important;
-  flex-grow: 0 !important;
-  flex-wrap: nowrap !important;
-  margin-left: auto !important;
-  max-width: 100% !important;
-  min-width: 0 !important;
+  flex: 0 1 auto;
+  flex-grow: 0;
+  flex-wrap: nowrap;
+  margin-left: auto;
+  max-width: 100%;
+  min-width: 0;
 }
 #tab-constellation .orb-power-toggle {
-  flex-shrink: 0 !important;
-  max-width: 100% !important;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 #tab-constellation .orb-insp-grid,
 #tab-constellation .orb-insp-stat,
 #tab-constellation .orb-insp-stat-val,
 #tab-constellation .orb-chip-row,
 #tab-constellation .orb-neighbor-chip {
-  min-width: 0 !important;
-  max-width: 100% !important;
-  box-sizing: border-box !important;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 #tab-constellation .orb-insp-stat-val {
-  overflow-wrap: anywhere !important;
-  word-break: break-word !important;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* All Orbis/Monitor/Fleet/Project cards strictly inside viewport & container bounds */
 #tab-quotas #overviewLiveWorkStack.overview-live-work-stack {
-  width: 100% !important;
-  max-width: 100% !important;
-  margin-inline: 0 !important;
+  width: 100%;
+  max-width: 100%;
+  margin-inline: 0;
 }
 #tab-quotas .panel,
 #tab-quotas .fw-proj-detail-card,
@@ -174,7 +174,7 @@
 #tab-fleet .fleet-delegate-strip,
 #tab-fleet .fw-declutter-details,
 #tab-fleet .switch-row {
-  box-sizing: border-box !important;
-  max-width: 100% !important;
-  min-width: 0 !important;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
 }

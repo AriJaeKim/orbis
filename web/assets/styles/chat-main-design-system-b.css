@@ -1,29 +1,19 @@
-.tag.accent {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-}
-.tag.ok {
-  background: var(--ok-soft, rgba(52, 211, 153, 0.13)) !important;
-  border-color: var(--ok-line, rgba(52, 211, 153, 0.28)) !important;
-  color: var(--ok, #34d399) !important;
-}
 .tag.amber {
-  background: var(--amber-soft, rgba(251, 191, 36, 0.13)) !important;
-  border-color: var(--amber-line, rgba(251, 191, 36, 0.30)) !important;
-  color: var(--amber, #fbbf24) !important;
+  background: var(--amber-soft, rgba(251, 191, 36, 0.13));
+  border-color: var(--amber-line, rgba(251, 191, 36, 0.30));
+  color: var(--amber, #fbbf24);
 }
 
 /* Primary CTA pills follow active theme accent */
 .fw-loop-add-btn,
 .mini-btn.is-primary,
 button.btn-primary {
-  background: linear-gradient(135deg, var(--gem-accent, #4285f4), var(--violet, #7c6cf6)) !important;
-  border: 1px solid transparent !important;
-  color: var(--gem-accent-ink, #ffffff) !important;
-  font-weight: 600 !important;
-  border-radius: 999px !important;
-  box-shadow: 0 4px 14px var(--gem-accent-soft, rgba(66, 133, 244, 0.28)) !important;
+  background: linear-gradient(135deg, var(--gem-accent, #4285f4), var(--violet, #7c6cf6));
+  border: 1px solid transparent;
+  color: var(--gem-accent-ink, #ffffff);
+  font-weight: 600;
+  border-radius: 999px;
+  box-shadow: 0 4px 14px var(--gem-accent-soft, rgba(66, 133, 244, 0.28));
 }
 .fw-loop-add-btn:hover,
 .mini-btn.is-primary:hover,
@@ -35,37 +25,37 @@ button.btn-primary:hover {
 .mini-btn,
 .keycap-btn,
 .fw-loop-edit-btn {
-  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06)) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.11)) !important;
-  color: var(--gem-ink, var(--ink, #e8eaed)) !important;
-  border-radius: 999px !important;
+  background: var(--gem-surface-2, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.11));
+  color: var(--gem-ink, var(--ink, #e8eaed));
+  border-radius: 999px;
 }
 .mini-btn:hover,
 .keycap-btn:hover,
 .fw-loop-edit-btn:hover {
-  background: var(--gem-surface-hover, rgba(255, 255, 255, 0.12)) !important;
-  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.18)) !important;
+  background: var(--gem-surface-hover, rgba(255, 255, 255, 0.12));
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.18));
 }
 
 /* Unified Chat-style switches (theme-aware) */
 .hw-toggle {
-  background: var(--gem-surface-2, #282a2c) !important;
-  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25) !important;
+  background: var(--gem-surface-2, #282a2c);
+  border: 1px solid var(--gem-line-strong, rgba(255, 255, 255, 0.14));
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 .hw-toggle::after,
 .hw-toggle::before {
-  background: var(--gem-ink-3, #9aa0a6) !important;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35) !important;
+  background: var(--gem-ink-3, #9aa0a6);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 .hw-toggle[aria-checked="true"] {
-  background: linear-gradient(135deg, var(--gem-accent, #4285f4), var(--violet, #7c6cf6)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.5)) !important;
-  box-shadow: 0 0 0 2px var(--gem-accent-soft, rgba(138, 180, 248, 0.16)) !important;
+  background: linear-gradient(135deg, var(--gem-accent, #4285f4), var(--violet, #7c6cf6));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.5));
+  box-shadow: 0 0 0 2px var(--gem-accent-soft, rgba(138, 180, 248, 0.16));
 }
 .hw-toggle[aria-checked="true"]::after,
 .hw-toggle[aria-checked="true"]::before {
-  background: #ffffff !important;
+  background: #ffffff;
 }
 
 /* ── 6. UNIFIED DRAWERS, SHEETS & MODALS ── */
@@ -74,19 +64,19 @@ button.btn-primary:hover {
 .settings-sheet,
 .fws-dialog,
 dialog[open] {
-  background: var(--bg-shell, var(--gem-surface, #131314)) !important;
-  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.10)) !important;
-  color: var(--gem-ink, var(--ink, #e8eaed)) !important;
-  box-shadow: var(--gem-shadow-lg, 0 16px 44px rgba(0, 0, 0, 0.48)) !important;
+  background: var(--bg-shell, var(--gem-surface, #131314));
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.10));
+  color: var(--gem-ink, var(--ink, #e8eaed));
+  box-shadow: var(--gem-shadow-lg, 0 16px 44px rgba(0, 0, 0, 0.48));
 }
 .fw-wave-status.is-ok {
-  color: #34d399 !important;
+  color: #34d399;
 }
 .fw-wave-status.is-err {
-  color: #f87171 !important;
+  color: #f87171;
 }
 .fw-wave-status.is-warn {
-  color: #fbbf24 !important;
+  color: #fbbf24;
 }
 
 /* ── 7. CALM TAILSCALE RECONNECT PILL & LEFT-MENU WORKERS / SUBAGENTS TAB ── */
@@ -103,8 +93,6 @@ dialog[open] {
   border-radius: 999px;
   border: 1px solid var(--amber-line, rgba(251, 191, 36, 0.35));
   background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 94%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   color: var(--gem-ink, var(--ink, #e8eaed));
   font: 500 12px/1.2 var(--font-sans);
   box-shadow: var(--gem-shadow, 0 6px 24px rgba(0, 0, 0, 0.28));
@@ -215,14 +203,14 @@ dialog[open] {
   flex: none;
 }
 .fw-sb-workers-icon-btn {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 28px;
   min-width: 28px;
   height: 28px;
-  min-height: 28px !important;
-  padding: 0 !important;
+  min-height: 28px;
+  padding: 0;
 }
 .fw-sb-workers-list {
   flex: 1 1 auto;
@@ -280,9 +268,9 @@ dialog[open] {
   width: 26px;
   min-width: 26px;
   height: 26px;
-  min-height: 26px !important;
-  padding: 0 !important;
-  font-size: 15px !important;
+  min-height: 26px;
+  padding: 0;
+  font-size: 15px;
   flex: none;
 }
 .fw-sb-wd-meta {

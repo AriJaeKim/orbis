@@ -19,80 +19,78 @@
 
 /* 1. Docked Chat Header — Clean 3-zone hierarchy */
 #orchPage.is-docked-main .orch-top {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 10px !important;
-  min-height: 54px !important;
-  padding: 6px 12px !important;
-  background: color-mix(in srgb, var(--gem-bg, #131314) 88%, transparent) !important;
-  backdrop-filter: blur(18px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(140%) !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 54px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--gem-bg, #131314) 88%, transparent);
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 #orchPage.is-docked-main .orch-top-left {
-  display: flex !important;
-  align-items: center !important;
-  gap: 10px !important;
-  min-width: 0 !important;
-  flex: 1 1 auto !important;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 #orchPage.is-docked-main .orch-title-stack {
-  min-width: 0 !important;
-  flex: 1 1 auto !important;
-  display: flex !important;
-  flex-direction: column !important;
-  gap: 1px !important;
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 #orchPage.is-docked-main #orchPageTitle {
-  margin: 0 !important;
-  font-size: 15.5px !important;
-  font-weight: 600 !important;
-  line-height: 1.2 !important;
-  letter-spacing: -0.015em !important;
-  color: var(--ink, #f1f5f9) !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--ink, #f1f5f9);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 #orchPage.is-docked-main .orch-subtitle {
-  font-size: 11.5px !important;
-  font-weight: 400 !important;
-  line-height: 1.25 !important;
-  color: var(--ink-3, #94a3b8) !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  color: var(--ink-3, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 #orchPage.is-docked-main .orch-top-actions {
-  display: flex !important;
-  align-items: center !important;
-  gap: 4px !important;
-  flex: 0 0 auto !important;
-  overflow: visible !important;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  overflow: visible;
 }
 
 /* Quiet ghost icon buttons in header so the eye focuses on title + conversation */
 #orchPage.is-docked-main #orchDockedThreadsBtn,
 #orchPage.is-docked-main #orchDockedSettingsBtn {
-  width: 36px !important;
-  height: 36px !important;
-  min-width: 36px !important;
-  min-height: 36px !important;
-  padding: 0 !important;
-  border-radius: 999px !important;
-  border: 1px solid transparent !important;
-  background: transparent !important;
-  color: var(--ink-2, #cbd5e1) !important;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2, #cbd5e1);
   display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  transition: background 140ms ease, color 140ms ease !important;
+  align-items: center;
+  justify-content: center;
+  transition: background 140ms ease, color 140ms ease;
 }
 #orchPage.is-docked-main #orchDockedThreadsBtn:hover,
 #orchPage.is-docked-main #orchDockedSettingsBtn:hover {
-  background: var(--gem-surface-2, rgba(255, 255, 255, 0.08)) !important;
-  color: var(--ink, #fff) !important;
+  background: var(--gem-surface-2, rgba(255, 255, 255, 0.08));
+  color: var(--ink, #fff);
 }
 /* Redundant top-right ephemeral workers button removed (lives in Left Menu Workers / Subagents tab) */
 #orchOpenInspectorBtn,
@@ -104,39 +102,39 @@
 
 /* Primary New Chat pill: subtle accent, clean contrast */
 #orchPage.is-docked-main #orchDockedNewBtn {
-  height: 34px !important;
-  min-height: 34px !important;
-  padding: 0 12px !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  font-size: 12.5px !important;
-  font-weight: 600 !important;
-  letter-spacing: -0.01em !important;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.14));
+  color: var(--gem-accent, #8ab4f8);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
+  align-items: center;
+  justify-content: center;
 }
 
 /* Desktop: soften Files & Git / PRs so they recede cleanly behind title */
 @media (min-width: 1024px) {
   #orchPage.is-docked-main #orchToggleFilesBtn,
   #orchPage.is-docked-main #orchToggleGitBtn {
-    height: 32px !important;
-    min-height: 32px !important;
-    padding: 0 10px !important;
-    border-radius: 999px !important;
-    border: 1px solid transparent !important;
-    background: transparent !important;
-    color: var(--ink-2, #94a3b8) !important;
-    font-size: 12px !important;
-    font-weight: 500 !important;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-2, #94a3b8);
+    font-size: 12px;
+    font-weight: 500;
   }
   #orchPage.is-docked-main #orchToggleFilesBtn:hover,
   #orchPage.is-docked-main #orchToggleGitBtn:hover {
-    background: var(--gem-surface-2, rgba(255, 255, 255, 0.08)) !important;
-    color: var(--ink, #fff) !important;
+    background: var(--gem-surface-2, rgba(255, 255, 255, 0.08));
+    color: var(--ink, #fff);
   }
 }
 
@@ -149,29 +147,29 @@
     display: none !important;
   }
   #orchPage.is-docked-main .orch-top {
-    min-height: 52px !important;
-    padding: 4px 10px !important;
-    gap: 8px !important;
+    min-height: 52px;
+    padding: 4px 10px;
+    gap: 8px;
   }
   #orchPage.is-docked-main #orchDockedThreadsBtn,
   #orchPage.is-docked-main #orchDockedSettingsBtn {
-    width: 38px !important;
-    height: 38px !important;
-    min-width: 38px !important;
-    min-height: 38px !important;
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
   }
   #orchPage.is-docked-main #orchDockedNewBtn {
-    height: 34px !important;
-    min-height: 34px !important;
-    padding: 0 11px !important;
-    font-size: 12px !important;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 11px;
+    font-size: 12px;
   }
 
   /* Native Chat header cleanup */
   .fw-chats-header {
-    padding: 8px 10px !important;
-    gap: 8px !important;
-    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+    padding: 8px 10px;
+    gap: 8px;
+    border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
   }
   .fw-chats-header #chatsActiveSourceTag,
   .fw-chats-header #chatsOpenInspectorBtn {
@@ -180,49 +178,49 @@
 
   /* Native Chat composer: keep Clarify OFF visible instead of clipping behind Send */
   #composerTogglesBar .composer-inline-scroll {
-    flex-wrap: wrap !important;
-    overflow: visible !important;
-    row-gap: 6px !important;
+    flex-wrap: wrap;
+    overflow: visible;
+    row-gap: 6px;
   }
 
   /* Main Orchestrator composer: zero overlap/clipping on right edge at 390px */
   #orchPage.is-docked-main .orch-compose {
-    padding: 4px 10px max(10px, env(safe-area-inset-bottom)) !important;
+    padding: 4px 10px max(10px, env(safe-area-inset-bottom));
   }
   #orchPage.is-docked-main .orch-compose-card {
-    padding: 8px 8px 8px 10px !important;
-    gap: 4px !important;
-    box-sizing: border-box !important;
-    max-width: 100% !important;
+    padding: 8px 8px 8px 10px;
+    gap: 4px;
+    box-sizing: border-box;
+    max-width: 100%;
   }
   #orchPage.is-docked-main .orch-tools-pill,
   #orchPage.is-docked-main .orch-pill-icon,
   #orchPage.is-docked-main .orch-send-circle {
-    width: 38px !important;
-    height: 38px !important;
-    min-width: 38px !important;
-    min-height: 38px !important;
-    flex: 0 0 38px !important;
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+    flex: 0 0 38px;
   }
   #orchPage.is-docked-main #orchTargetBtn {
-    margin-left: auto !important;
-    max-width: 108px !important;
-    min-width: 0 !important;
-    padding: 0 8px !important;
-    height: 34px !important;
-    flex: 0 1 auto !important;
+    margin-left: auto;
+    max-width: 108px;
+    min-width: 0;
+    padding: 0 8px;
+    height: 34px;
+    flex: 0 1 auto;
   }
 
   /* Right Drawer footer: prevent Refresh Live from clipping off right edge */
   .inbox-foot {
     display: flex !important;
-    flex-wrap: wrap !important;
-    align-items: center !important;
-    justify-content: space-between !important;
-    gap: 8px !important;
-    padding: 10px 14px !important;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
   }
   .inbox-foot #inboxResetBtn {
-    flex-shrink: 0 !important;
+    flex-shrink: 0;
   }
 }

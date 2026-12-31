@@ -6,13 +6,9 @@
     .orch-delegate-sheet, #fwModelSheet .fw-ms-panel, .bottom-nav.is-pill-open, .fw-nav-pill
   ) {
     background: var(--u-overlay) !important;
-    backdrop-filter: var(--u-surface-blur) !important;
-    -webkit-backdrop-filter: var(--u-surface-blur) !important;
   }
   :root[data-fw-surface="transparent"] body :is(.bottom-nav.is-pill-open, .fw-nav-pill) {
     background: color-mix(in srgb, var(--bg-shell, var(--gem-surface, #18191b)) 92%, transparent) !important;
-    backdrop-filter: var(--u-surface-blur) !important;
-    -webkit-backdrop-filter: var(--u-surface-blur) !important;
   }
   :root[data-fw-surface="transparent"][data-theme="light"] body :is(.bottom-nav.is-pill-open, .fw-nav-pill) {
     background: color-mix(in srgb, var(--bg-shell, #f8fafd) 92%, transparent) !important;
@@ -55,15 +51,9 @@
     :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) & {
       background: var(--u-card) !important;
       border-color: var(--u-line) !important;
-      backdrop-filter: var(--u-surface-blur) !important;
-      -webkit-backdrop-filter: var(--u-surface-blur) !important;
     }
   }
   :root:is([data-fw-surface="ultra_clear"], [data-fw-surface="transparent"]) {
-    & :is(.fw-mode-picker-backdrop, #settingsBackdrop, .fw-mode-picker-sheet, #settingsSheet, #settingsSheet select) {
-      backdrop-filter: var(--u-surface-blur) !important;
-      -webkit-backdrop-filter: var(--u-surface-blur) !important;
-    }
     & :is(.fw-mode-picker-sheet, #settingsSheet) {
       background: var(--u-surface) !important;
       border-color: var(--u-line) !important;
@@ -83,7 +73,6 @@
     --menu-selected: color-mix(in srgb, var(--accent, #93c5fd) 24%, var(--bg-raised, #20232b));
     --menu-fill: var(--menu-paper);
     --menu-field: var(--menu-paper);
-    --menu-blur: none;
     --menu-shadow: 0 12px 32px rgb(0 0 0 / 32%);
   }
   :root[data-theme="light"] {
@@ -96,7 +85,6 @@
   :root:is([data-fw-surface="transparent"], [data-fw-surface="ultra_clear"]) {
     --menu-fill: color-mix(in srgb, var(--menu-paper) 94%, transparent);
     --menu-field: color-mix(in srgb, var(--menu-paper) 76%, transparent);
-    --menu-blur: var(--u-surface-blur, blur(18px));
   }
   select {
     color-scheme: dark !important;
@@ -139,8 +127,6 @@
     color: var(--menu-text) !important;
     border: 1px solid color-mix(in srgb, var(--menu-text) 20%, transparent) !important;
     box-shadow: var(--menu-shadow) !important;
-    backdrop-filter: var(--menu-blur) !important;
-    -webkit-backdrop-filter: var(--menu-blur) !important;
     border-radius: 12px;
     padding: 6px;
   }
@@ -183,12 +169,50 @@
       content-visibility: auto;
       contain-intrinsic-block-size: auto var(--estimated-row-height);
     }
-    :root body :is(.fw-chats-thread-item, .fw-subs-card, .fw-proj-card) {
-      -webkit-backdrop-filter: none !important;
-      backdrop-filter: none !important;
-    }
   }
 }
+/* Status metadata only. Filter buttons, navigation, legends and controls
+   keep their selected, hover and focus treatments. */
+@layer status-metadata {
+  :is(.tag, .badge, .chip, .pill, .fw-badge, .fw-status-pill, .status-pill,
+      .preview-pill, .trust-pill, .guidance-pill, .guidance-chip, .demo-brand-badge,
+      .inbox-count-pill, .inbox-state-pill, .inbox-type-tag, .theme-card-badge,
+      .fw-chats-sb-badge, .fw-hc-badge, .fw-hc-status-pill, .fw-oto-status-pill,
+      .fw-oto-stage-pill, .fw-trace-badge, .fw-p3-row-pill, .fw-ti-chip,
+      .orch-t3-pill, .orch-pipeline-pill, .orch-floating-badge, .pc-phase-badge,
+      .pc-log-tag, .pc-trace-badge, .fw-work-chip, .fw-proj-chip, .maxtoken-prov-chip,
+      .maxu-mini-chip, .maxu-live-pill, .swimlane-chip, .backlog-pill, .eta-conf-pill,
+      .orb-live-badge, .orb-real-live-badge, .orb-hud-tag, .orb-calm-summary-pill,
+      .fw-reconnect-pill, .fw-clarify-mode-badge, .fw-ms-pill, .fw-pmf-pill,
+      .fw-vp-rag-pill, .frc-pill, .fwte-badge, .fwm-pill):not(
+      button, a, [role="button"], [aria-pressed], [aria-selected], [role="option"]
+    ) {
+    --signal-ink: var(--ink-2, var(--fw-text-secondary));
+    --signal-edge: var(--line, var(--fw-border-color));
+    --signal-fill: var(--bg-raised, var(--fw-surface-2));
+
+    &:is(.pending, .is-pending, .is-decision, [data-status="pending"]) {
+      --signal-ink: var(--fw-decision);
+      --signal-edge: currentColor;
+    }
+    &:is(.amber, .warn, .warning, .is-warn, .is-warning, [data-status="warning"]) {
+      --signal-ink: var(--fw-warn);
+      --signal-edge: currentColor;
+    }
+    &:is(.bad, .danger, .error, .is-bad, .is-danger, .is-error, .is-err,
+        .is-blocker, .is-failed, .is-denied, [data-status="error"], [data-status="failed"]) {
+      --signal-ink: var(--fw-bad);
+      --signal-edge: currentColor;
+    }
+
+    /* The same metadata may have inline status colors or a glass card fill. */
+    color: var(--signal-ink) !important;
+    background: var(--signal-fill) !important;
+    border-color: var(--signal-edge) !important;
+    box-shadow: none !important;
+  }
+}
+
 @layer ultra-clear {
   :root[data-fw-surface="ultra_clear"] body :where(
     .panel, .card, .fw-card, .fwm-card,
@@ -247,8 +271,6 @@
   ) {
     background: var(--u-card) !important;
     border: 1px solid var(--u-line) !important;
-    backdrop-filter: var(--u-surface-blur) !important;
-    -webkit-backdrop-filter: var(--u-surface-blur) !important;
     color: var(--ink) !important;
     --ink-3: var(--ink-2);
   }
@@ -280,8 +302,6 @@
   ) {
     background: var(--u-card) !important;
     border: 1px solid var(--u-line) !important;
-    backdrop-filter: var(--u-surface-blur) !important;
-    -webkit-backdrop-filter: var(--u-surface-blur) !important;
     color: var(--ink) !important;
   }
 

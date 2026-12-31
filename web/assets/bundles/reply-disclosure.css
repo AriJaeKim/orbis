@@ -25,7 +25,7 @@
 .reply-preview > small { flex: none; opacity: 0.8; }
 @media (max-width: 640px) {
   .reply-toggle { min-height: 2.25rem; }
-  #orchPage .orch-top { flex-wrap: wrap !important; }
+  #orchPage .orch-top { flex-wrap: wrap; }
 }
 
 #orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }

@@ -32,12 +32,12 @@
 /* Live Thinking & Task Activity Card inside #fwOrchWorkingBubble */
 #orchPage .fw-gem-activity-card,
 .fw-gem-activity-card {
-  border-radius: 20px !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 94%, transparent) !important;
-  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.36)) !important;
-  box-shadow: var(--gem-shadow, 0 6px 24px rgba(0, 0, 0, 0.28)) !important;
-  padding: 13px 15px !important;
-  gap: 9px !important;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 94%, transparent);
+  border: 1px solid var(--gem-accent-line, rgba(138, 180, 248, 0.36));
+  box-shadow: var(--gem-shadow, 0 6px 24px rgba(0, 0, 0, 0.28));
+  padding: 13px 15px;
+  gap: 9px;
 }
 .fw-gem-activity-card .fw-work-text {
   font-weight: 500;
@@ -221,13 +221,13 @@
 
 /* Toggleable Live Pipeline Tracker in .orch-floating-bar */
 .orch-pipeline-pill {
-  gap: 7px !important;
+  gap: 7px;
   transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
 .orch-pipeline-pill.is-active {
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.45)) !important;
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
-  color: var(--gem-ink, var(--ink)) !important;
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.45));
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15));
+  color: var(--gem-ink, var(--ink));
 }
 .orch-pipeline-pill[aria-expanded="true"] .orch-pipeline-chev {
   transform: rotate(180deg);
@@ -239,31 +239,31 @@
 }
 
 .orch-floating-bar {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  flex-wrap: nowrap !important;
-  overflow: hidden !important;
-  touch-action: none !important;
-  gap: 5px !important;
-  padding: 0 4px 4px !important;
-  width: 100% !important;
-  box-sizing: border-box !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  touch-action: none;
+  gap: 5px;
+  padding: 0 4px 4px;
+  width: 100%;
+  box-sizing: border-box;
 }
 .orch-floating-pill {
-  flex: 0 1 auto !important;
-  min-width: 0 !important;
-  min-height: 24px !important;
-  height: 24px !important;
-  padding: 2px 8px !important;
-  gap: 4px !important;
-  font-size: 10px !important;
-  line-height: 1 !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  white-space: nowrap !important;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  height: 24px;
+  padding: 2px 8px;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.orch-floating-pill svg { width: 10px !important; height: 10px !important; flex: 0 0 auto !important; }
+.orch-floating-pill svg { width: 10px; height: 10px; flex: 0 0 auto; }
 .orch-pipeline-card {
   flex: 0 0 auto;
   width: 100%;

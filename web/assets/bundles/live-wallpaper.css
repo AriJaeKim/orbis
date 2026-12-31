@@ -149,12 +149,12 @@
 #fwLiveBgLayer.is-scrolling .fw-live-wave,
 #fwLiveBgLayer.is-paused .fw-live-aurora-blob,
 #fwLiveBgLayer.is-paused .fw-live-wave {
-  animation-play-state: paused !important;
+  animation-play-state: paused;
 }
 @media (prefers-reduced-motion: reduce) {
   #fwLiveBgLayer:not([data-motion-override="1"]) .fw-live-aurora-blob,
   #fwLiveBgLayer:not([data-motion-override="1"]) .fw-live-wave {
-    animation-play-state: paused !important;
+    animation-play-state: paused;
   }
   #fwLiveBgLayer.fw-live-bg-layer {
     transition: none !important;

@@ -449,7 +449,5 @@
 /* Ultra-clear surface integration */
 :root[data-fw-surface="ultra_clear"] .fw-p3-row,
 :root[data-fw-surface="ultra_clear"] .fw-p3-delegate-card {
-  background: rgba(255, 255, 255, 0.03) !important;
-  backdrop-filter: blur(18px) saturate(135%) !important;
-  -webkit-backdrop-filter: blur(18px) saturate(135%) !important;
+  background: rgba(255, 255, 255, 0.03);
 }

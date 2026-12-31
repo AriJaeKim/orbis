@@ -1,85 +1,85 @@
 /* Shell tabs & node list unified */
 #tab-constellation .orb-shell-tabs {
-  display: flex !important;
+  display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 14px !important;
-  background: transparent !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  padding: 10px 14px;
+  background: transparent;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
 }
 #tab-constellation .orb-shell-tab {
-  height: 28px !important;
-  padding: 0 12px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  border-radius: 999px !important;
-  background: transparent !important;
-  font-family: var(--font-sans) !important;
-  font-size: 12px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0 !important;
-  text-transform: none !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  border-radius: 999px;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--gem-ink-2, #c4c7c5);
 }
 #tab-constellation .orb-shell-tab.is-active {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  box-shadow: none !important;
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  color: var(--gem-accent, #8ab4f8);
+  box-shadow: none;
 }
 #tab-constellation .orb-node-row {
-  padding: 9px 12px !important;
-  border-color: var(--gem-line, rgba(255, 255, 255, 0.06)) !important;
+  padding: 9px 12px;
+  border-color: var(--gem-line, rgba(255, 255, 255, 0.06));
 }
 #tab-constellation .orb-node-row-name {
-  font-family: var(--font-sans) !important;
-  font-size: 12.5px !important;
-  font-weight: 500 !important;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 #tab-constellation .orb-node-row-stat {
-  font-variant-numeric: tabular-nums !important;
-  font-size: 11px !important;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
 }
 
 /* Orbis Prompter & W5 Duplicate Tiles + Project Mini Orbis Stage unified */
 #tab-constellation .orbit-prompter,
 #tab-constellation .fw5-tile,
 .fw-proj-orbis-stage {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.09));
+  background: var(--gem-surface, #1e1f20);
 }
 #fwOrbPrompterDetails .orbit-prompter {
-  border: none !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 2px 0 0 !important;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 2px 0 0;
 }
 #fwOrbPrompterDetails .orbit-prompter-title,
 #fwOrbPrompterDetails .orbit-prompter-top > .fw-head-right {
   display: none !important;
 }
 #fwOrbPrompterDetails .orbit-prompter-top {
-  padding: 0 !important;
+  padding: 0;
   gap: 8px;
 }
 @media (max-width: 859px) {
   #tab-constellation .orb-bezel-top {
-    padding-right: 44px !important;
+    padding-right: 44px;
   }
   .panel-head {
-    flex-wrap: wrap !important;
-    gap: 8px !important;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .panel-head > .fw-head-right {
-    display: flex !important;
-    flex: 1 1 auto !important;
+    display: flex;
+    flex: 1 1 auto;
     flex-wrap: wrap !important;
     justify-content: flex-start !important;
-    margin-left: 0 !important;
-    max-width: 100% !important;
-    min-width: 0 !important;
-    gap: 6px !important;
+    margin-left: 0;
+    max-width: 100%;
+    min-width: 0;
+    gap: 6px;
   }
   .panel-head > .fw-head-right > .mini-btn,
   .panel-head > .fw-head-right > .keycap-btn {
@@ -92,23 +92,23 @@
   }
 }
 .fw-proj-orbis-stage {
-  background-color: var(--gem-bg, #131314) !important;
-  background-image: radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--gem-accent, #8ab4f8) 8%, transparent) 0%, transparent 72%) !important;
+  background-color: var(--gem-bg, #131314);
+  background-image: radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--gem-accent, #8ab4f8) 8%, transparent) 0%, transparent 72%);
 }
 .fw-proj-orbis-stage .orb-reticle {
-  display: none !important;
+  display: none;
 }
 
 /* ── 3. COLLAPSIBLE SECONDARY DISCLOSURE PRIMITIVE (.fw-declutter-details) ── */
 details.fw-declutter-details {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: var(--gem-surface, #1e1f20);
   overflow: hidden;
   transition: border-color 110ms ease;
 }
 details.fw-declutter-details:hover {
-  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.14)) !important;
+  border-color: var(--gem-line-strong, rgba(255, 255, 255, 0.14));
 }
 details.fw-declutter-details > summary.fw-declutter-summary {
   list-style: none;
@@ -177,31 +177,29 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 .fw-declutter-body > .guidance-strip,
 .fw-declutter-body > .orbit-prompter,
 .fw-declutter-body > .orb-panel {
-  border: 0 !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  padding: 12px 0 0 !important;
-  margin: 0 !important;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 12px 0 0;
+  margin: 0;
 }
 .fw-declutter-body > .panel > .panel-head,
 .fw-declutter-body > .orb-panel > .orb-panel-head {
-  padding: 0 0 10px !important;
-  margin-bottom: 10px !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
+  padding: 0 0 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
 }
 .fw-declutter-body > .panel > .panel-head .panel-title > span:not(.tag):not(.led):not(.fw-min-summary) {
-  color: var(--gem-ink-3, #8e918f) !important;
-  font-size: 12.5px !important;
-  font-weight: 500 !important;
+  color: var(--gem-ink-3, #8e918f);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 .fw-declutter-body .fw-json-bar {
-  margin: 12px 0 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  background: transparent !important;
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 /* ── 4. NON-CHATS VISUAL BREATHING ROOM, HAIRLINES & ANTI-CLUTTER ── */
@@ -211,21 +209,21 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 #tab-monitor .simple-shell,
 #tab-fleet .stack,
 #tab-fleet .simple-shell {
-  gap: 18px !important;
+  gap: 18px;
 }
 
 #tab-quotas .panel,
 #tab-monitor .panel,
 #tab-fleet .panel,
 #tab-monitor .kpi-box {
-  padding: 18px 20px !important;
+  padding: 18px 20px;
 }
 @media (max-width: 767px) {
   #tab-quotas .panel,
   #tab-monitor .panel,
   #tab-fleet .panel,
   #tab-monitor .kpi-box {
-    padding: 15px 16px !important;
+    padding: 15px 16px;
   }
 }
 
@@ -246,66 +244,66 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 #tab-quotas .rag-query-bar,
 #tab-monitor .rag-query-bar,
 #tab-fleet .rag-query-bar {
-  background: transparent !important;
-  border: 0 !important;
-  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
-  border-radius: 0 !important;
-  padding: 0 0 10px !important;
-  margin-bottom: 12px !important;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  border-radius: 0;
+  padding: 0 0 10px;
+  margin-bottom: 12px;
 }
 #tab-quotas .rag-stage,
 #tab-monitor .dfh-col,
 #tab-monitor .kpi-cell {
-  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 42%, transparent) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
-  border-radius: 14px !important;
-  box-shadow: none !important;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 42%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  border-radius: 14px;
+  box-shadow: none;
 }
 #tab-quotas .fw-proj-card,
 #tab-quotas .fw-proj-detail-card,
 #tab-quotas .fw-proj-detail-top {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: var(--gem-surface, #1e1f20) !important;
-  padding: 16px 18px !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: var(--gem-surface, #1e1f20);
+  padding: 16px 18px;
 }
 #tab-quotas .fw-proj-row,
 #tab-fleet .switch-row,
 #tab-monitor .maxu-mod-row {
-  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 46%, transparent) !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07)) !important;
-  border-radius: 16px !important;
-  padding: 12px 14px !important;
+  background: color-mix(in srgb, var(--gem-surface-2, #282a2c) 46%, transparent);
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.07));
+  border-radius: 16px;
+  padding: 12px 14px;
 }
 #tab-fleet .fleet-delegate-strip {
-  padding: 14px 18px !important;
-  border-radius: 22px !important;
+  padding: 14px 18px;
+  border-radius: 22px;
 }
 
 /* Sub-tabs unified as calm Gemini pill rail */
 #tab-fleet .sub-tabs,
 #tab-monitor .sub-tabs {
-  gap: 6px !important;
-  padding: 4px 0 !important;
-  border: 0 !important;
-  background: transparent !important;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
 }
 #tab-fleet .sub-tab,
 #tab-monitor .sub-tab {
-  border-radius: 999px !important;
-  padding: 6px 14px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
-  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 72%, transparent) !important;
-  color: var(--gem-ink-2, #c4c7c5) !important;
-  font-weight: 500 !important;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease !important;
+  border-radius: 999px;
+  padding: 6px 14px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--gem-surface, #1e1f20) 72%, transparent);
+  color: var(--gem-ink-2, #c4c7c5);
+  font-weight: 500;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 #tab-fleet .sub-tab.is-active,
 #tab-monitor .sub-tab.is-active {
-  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15)) !important;
-  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34)) !important;
-  color: var(--gem-accent, #8ab4f8) !important;
-  font-weight: 600 !important;
+  background: var(--gem-accent-soft, rgba(138, 180, 248, 0.15));
+  border-color: var(--gem-accent-line, rgba(138, 180, 248, 0.34));
+  color: var(--gem-accent, #8ab4f8);
+  font-weight: 600;
 }
 
 /* Hide noisy unavailable backing-path strings & redundant preview/pro micro-badges */
@@ -316,7 +314,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 #tab-fleet .preview-pill,
 #tab-constellation .preview-pill {
   opacity: 0.72;
-  font-size: 10px !important;
+  font-size: 10px;
 }
 
 /* Tabular numerals across all telemetry metrics */
@@ -332,11 +330,11 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
 /* Keep .timeline-quota-details consistent with .fw-declutter-details */
 #tab-monitor details.timeline-quota-details {
-  border-radius: 22px !important;
-  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08)) !important;
+  border-radius: 22px;
+  border: 1px solid var(--gem-line, rgba(255, 255, 255, 0.08));
 }
 #tab-monitor details.timeline-quota-details > summary {
-  padding: 14px 18px !important;
+  padding: 14px 18px;
 }
 
 /* Simple mode Fleet Safety Guardrails header declutter */
@@ -479,6 +477,6 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
    mid-screen where it covers header buttons (user-dragged positions are untouched). */
 @media (max-width: 1023px) {
   body:where(.fw-ov-inactive):not(#_._) .bottom-nav:not(.has-custom-pos):not(.is-pill-open) {
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 22px) !important;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 22px);
   }
 }

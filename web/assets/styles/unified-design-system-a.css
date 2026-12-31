@@ -30,7 +30,7 @@
   --u-accent: var(--accent, #8ab4f8);
   --u-accent-ink: var(--gem-accent-ink, #0b1b33);
   --u-accent-soft: var(--accent-soft, rgba(138, 180, 248, 0.15));
-  --u-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 14px rgba(0, 0, 0, 0.20);
+  --u-shadow: none;
   --u-shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.35);
   --u-shadow-sheet: 0 18px 48px rgba(0, 0, 0, 0.45);
   --u-toggle-off: rgba(255, 255, 255, 0.16);
@@ -47,7 +47,7 @@
   --u-ink-2: var(--ink-2, #3f4443);
   --u-ink-3: var(--ink-3, #5f6462);
   --u-accent-ink: var(--gem-accent-ink, #ffffff);
-  --u-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.06);
+  --u-shadow: none;
   --u-shadow-thumb: 0 1px 2px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.04);
   --u-shadow-sheet: 0 18px 48px rgba(15, 23, 42, 0.20);
   --u-toggle-off: rgba(15, 23, 42, 0.22);
@@ -72,17 +72,17 @@
 
 /* ── 1. DRAWERS / SHEETS / DIALOGS  (22px) ─────────────────────────────── */
 html body #fwChatsSidebar,
-html body .fw-chats-sidebar { border-radius: 0 var(--u-r-sheet) var(--u-r-sheet) 0 !important; overflow: hidden; }
+html body .fw-chats-sidebar { border-radius: 0 var(--u-r-sheet) var(--u-r-sheet) 0; overflow: hidden; }
 html body #fwRightDrawer,
-html body .inbox-drawer { border-radius: var(--u-r-sheet) 0 0 var(--u-r-sheet) !important; overflow: hidden; }
+html body .inbox-drawer { border-radius: var(--u-r-sheet) 0 0 var(--u-r-sheet); overflow: hidden; }
 html body .settings-sheet,
 html body #fwThreadInspectorDialog,
 html body .fws-dialog,
-html body dialog[open] { border-radius: var(--u-r-sheet) !important; }
+html body dialog[open] { border-radius: var(--u-r-sheet); }
 @media (max-width: 719px) {
   html body .settings-sheet,
   html body #fwThreadInspectorDialog,
-  html body .fws-dialog { border-radius: var(--u-r-sheet) var(--u-r-sheet) 0 0 !important; }
+  html body .fws-dialog { border-radius: var(--u-r-sheet) var(--u-r-sheet) 0 0; }
 }
 html body #fwChatsSidebar,
 html body .fw-chats-sidebar,
@@ -91,10 +91,10 @@ html body .inbox-drawer,
 html body .settings-sheet,
 html body #fwThreadInspectorDialog,
 html body .fws-dialog {
-  background: var(--u-surface) !important;
-  border: 1px solid var(--u-line) !important;
-  box-shadow: var(--u-shadow-sheet) !important;
-  color: var(--u-ink) !important;
+  background: var(--u-surface);
+  border: 1px solid var(--u-line);
+  box-shadow: var(--u-shadow-sheet);
+  color: var(--u-ink);
 }
 
 /* ── 2. UNIFIED HEADERS  (padding 12/14, hairline, 15px/600 title) ─────── */
@@ -102,31 +102,31 @@ html body .fw-chats-sb-head,
 html body .fw-rdrawer-top,
 html body .sheet-head,
 html body .fw-ti-head {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 10px !important;
-  padding: var(--u-head-pad) !important;
-  min-height: 0 !important;
-  background: var(--u-surface) !important;
-  border: 0 !important;
-  border-bottom: 1px solid var(--u-line) !important;
-  box-shadow: none !important;
-  box-sizing: border-box !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: var(--u-head-pad);
+  min-height: 0;
+  background: var(--u-surface);
+  border: 0;
+  border-bottom: 1px solid var(--u-line);
+  box-shadow: none;
+  box-sizing: border-box;
 }
 html body .fw-chats-sb-title,
 html body .fw-chats-sb-title > span,
 html body .sheet-title,
 html body .fw-ti-title,
 html body .inbox-head .sheet-title {
-  font-family: var(--u-font-ui) !important;
-  font-size: 15px !important;
-  font-weight: 600 !important;
-  line-height: 1.25 !important;
-  letter-spacing: 0 !important;
-  color: var(--u-ink) !important;
+  font-family: var(--u-font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0;
+  color: var(--u-ink);
 }
-html body .fw-rdrawer-top { justify-content: flex-start !important; }
+html body .fw-rdrawer-top { justify-content: flex-start; }
 html body .fw-rdrawer-top .fw-rdrawer-tabs { flex: 1 1 auto; min-width: 0; }
 
 /* ── 3. CARDS / PANELS / DETAILS  (16px, one elevation) ────────────────── */
@@ -150,7 +150,7 @@ html body .fw-rag-opt,
 html body .companion-avatar-opt,
 html body .fw-sb-guide,
 html body details {
-  border-radius: var(--u-r-card) !important;
+  border-radius: var(--u-r-card);
 }
 html body .panel,
 html body .card,
@@ -167,12 +167,12 @@ html body .inbox-item,
 html body .inbox-card,
 html body .fw-ti-node,
 html body details {
-  background: var(--u-card) !important;
-  border: 1px solid var(--u-line) !important;
-  box-shadow: var(--u-shadow) !important;
+  background: var(--u-card);
+  border: var(--fw-border-hairline);
+  box-shadow: none;
 }
-html body details > summary { border-radius: var(--u-r-card) !important; }
-html body details[open] > summary { border-radius: var(--u-r-card) var(--u-r-card) 0 0 !important; }
+html body details > summary { border-radius: var(--u-r-card); }
+html body details[open] > summary { border-radius: var(--u-r-card) var(--u-r-card) 0 0; }
 
 /* ── 4. LIST ROWS / INPUTS / LOG BOXES  (12px) ─────────────────────────── */
 html body .list-row,
@@ -189,25 +189,29 @@ html body pre.log,
 html body .telemetry-log,
 html body .log-box,
 html body .fw-log,
-html body .terminal-log { border-radius: var(--u-r-row) !important; }
+html body .terminal-log { border-radius: var(--u-r-row); }
 html body .fw-rdrawer-pane .live-empty-note,
 html body .list-row,
 html body .switch-row,
-html body .setting-row { box-shadow: none !important; }
+html body .setting-row { box-shadow: none; }
+html body :is(.list-row, .switch-row, .setting-row) {
+  padding-block: var(--fw-row-pad-y);
+  padding-inline: var(--fw-row-pad-x);
+}
 html body input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
 html body textarea,
 html body select {
-  background: var(--u-recess) !important;
-  border: 1px solid var(--u-line) !important;
-  color: var(--u-ink) !important;
-  box-shadow: none !important;
+  background: var(--u-recess);
+  border: 1px solid var(--u-line);
+  color: var(--u-ink);
+  box-shadow: none;
   font-family: var(--u-font-ui);
 }
 html body input::placeholder,
-html body textarea::placeholder { color: var(--u-ink-3) !important; opacity: 1; }
+html body textarea::placeholder { color: var(--u-ink-3); opacity: 1; }
 html body input:focus,
 html body textarea:focus,
-html body select:focus { border-color: var(--u-accent) !important; outline: 0 !important; box-shadow: 0 0 0 3px var(--u-accent-soft) !important; }
+html body select:focus { border-color: var(--u-accent); outline: 0; box-shadow: 0 0 0 3px var(--u-accent-soft); }
 
 /* ── 5. BUTTONS: every interactive button is a 999px pill ──────────────── */
 html body .mini-btn,
@@ -249,13 +253,13 @@ html body .pc-sec-toggle,
 html body .fw-cfg-add-btn,
 html body .fw-json-mini-btn,
 html body #orbitPromptSendBtn {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 6px !important;
-  border-radius: var(--u-r-pill) !important;
-  font-family: var(--u-font-ui) !important;
-  font-weight: 500 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--u-r-pill);
+  font-family: var(--u-font-ui);
+  font-weight: 500;
   box-sizing: border-box;
   text-align: center;
 }
@@ -295,7 +299,7 @@ html body .fw4-btn:hover,
 html body .fws-btn:hover,
 html body .fwm-btn:hover,
 html body .frc-btn:hover,
-html body .chip-btn:hover { background: var(--u-thumb) !important; border-color: var(--u-line-strong) !important; }
+html body .chip-btn:hover { background: var(--u-thumb); border-color: var(--u-line-strong); }
 /* primary / accent / active buttons — theme accent, no neon gradients */
 html body .mini-btn.is-accent,
 html body .keycap-btn.is-accent,
@@ -317,11 +321,11 @@ html body .orb-bar-btn.is-active,
 html body .orb-mode-btn.is-active,
 html body .fw-ti-chip.is-active,
 html body .maxu-mini-chip.is-on {
-  background: var(--u-accent) !important;
-  background-image: none !important;
-  border-color: var(--u-accent) !important;
-  color: var(--u-accent-ink) !important;
-  box-shadow: none !important;
+  background: var(--u-accent);
+  background-image: none;
+  border-color: var(--u-accent);
+  color: var(--u-accent-ink);
+  box-shadow: none;
 }
 html body .send-btn,
 html body #orbitPromptSendBtn { padding-left: 14px; padding-right: 14px; }
@@ -339,19 +343,19 @@ html body .icon-btn,
 html body .fw-icon-btn,
 html body #chatsCloseSidebarBtn,
 html body #fwSidebarWorkersRefreshBtn {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  width: var(--u-icon-btn) !important;
-  min-width: var(--u-icon-btn) !important;
-  height: var(--u-icon-btn) !important;
-  min-height: var(--u-icon-btn) !important;
-  padding: 0 !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--u-line-strong) !important;
-  background: var(--u-card) !important;
-  color: var(--u-ink) !important;
-  box-shadow: none !important;
-  flex: 0 0 auto !important;
-  line-height: 1 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--u-icon-btn);
+  min-width: var(--u-icon-btn);
+  height: var(--u-icon-btn);
+  min-height: var(--u-icon-btn);
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--u-line-strong);
+  background: var(--u-card);
+  color: var(--u-ink);
+  box-shadow: none;
+  flex: 0 0 auto;
+  line-height: 1;
 }

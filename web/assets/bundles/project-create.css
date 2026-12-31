@@ -1,8 +1,8 @@
 
 #orchProjectCreate.is-on, #composerProjectCreate.is-on {
-  border-color: var(--ok-line, rgba(52, 211, 153, 0.5)) !important;
-  background: var(--ok-soft, rgba(16, 185, 129, 0.14)) !important;
-  color: var(--ok, #6ee7b7) !important;
+  border-color: var(--ok-line, rgba(52, 211, 153, 0.5));
+  background: var(--ok-soft, rgba(16, 185, 129, 0.14));
+  color: var(--ok, #6ee7b7);
 }
 .fw-pc-created-banner {
   display: flex;

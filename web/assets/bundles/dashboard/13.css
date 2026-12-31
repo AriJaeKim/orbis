@@ -238,8 +238,6 @@
   }
   .inbox-type-tag.is-decision { border-color: var(--amber-line); background: var(--amber-soft); color: var(--amber); }
   .inbox-type-tag.is-blocker { border-color: var(--danger-line); background: var(--danger-soft); color: var(--danger); }
-  .inbox-type-tag.is-milestone { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
-  .inbox-type-tag.is-digest { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
   .inbox-state-pill {
     font-family: var(--font-mono);
     font-size: 9.5px;
@@ -248,9 +246,7 @@
     border: 1px solid var(--line-strong);
     color: var(--ink-2);
   }
-  .inbox-state-pill.is-approved { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
   .inbox-state-pill.is-denied { border-color: var(--danger-line); background: var(--danger-soft); color: var(--danger); }
-  .inbox-state-pill.is-recommended { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
   .inbox-state-pill.is-deferred { border-color: var(--line-strong); background: var(--bg-raised); color: var(--ink-2); }
   .inbox-item-time {
     font-family: var(--font-mono);

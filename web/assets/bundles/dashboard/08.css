@@ -374,9 +374,9 @@
   [data-overview-block].fw-has-menu.fw-has-menu,
   .overview-block.fw-has-menu.fw-has-menu,
   section.fw-has-menu.fw-has-menu {
-    position: relative !important;
-    z-index: 995 !important;
-    overflow: visible !important;
+    position: relative;
+    z-index: 995;
+    overflow: visible;
   }
 
   .delegate-menu-head {
