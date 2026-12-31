@@ -8,7 +8,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
    - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
    - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
-   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.8.2` these include 11 Rust crates, 74 MCP tools, 18 CLI commands and 72 desktop IPC commands.
+   - README counts must match the [feature catalog](FEATURE_CATALOG.md). For `0.9.0` these include 11 Rust crates, 74 MCP tools, 19 CLI commands and 79 desktop IPC commands.
 2. Run the offline checks with Python 3.11+ on a clean checkout. Substitute the proposed tag for `vX.Y.Z`.
    ```bash
    python -I -B -X utf8 tools/check_release_docs.py --strict-release --tag vX.Y.Z
