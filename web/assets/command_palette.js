@@ -142,9 +142,9 @@
   }
 
   /** Closes a "/" palette, putting the typed text back at the start of the composer. */
-  function returnToComposer() {
+  function returnToComposer(suffix = "") {
     const target = composer;
-    const typed = cmdInput.value;
+    const typed = cmdInput.value + suffix;
     closeCmd();
     if (!target) return null;
     target.value = typed + target.value;
@@ -170,6 +170,10 @@
     if (ev.key === "Tab") ev.preventDefault();
     else if (ev.key === "ArrowDown") { ev.preventDefault(); selIdx = (selIdx + 1) % count; renderCmdList(); }
     else if (ev.key === "ArrowUp") { ev.preventDefault(); selIdx = (selIdx - 1 + count) % count; renderCmdList(); }
+    else if (ev.key === "Enter" && ev.shiftKey) {
+      ev.preventDefault();
+      if (composer) returnToComposer("\n");
+    }
     else if (ev.key === "Enter" && currentItems[selIdx]) { ev.preventDefault(); run(currentItems[selIdx]); }
     else if (ev.key === "Enter" && composer) {
       ev.preventDefault();

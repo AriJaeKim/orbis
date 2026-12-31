@@ -213,15 +213,20 @@
     }
 
     function markSeen(tid, atMs) {
-      if (!tid) return;
-      const at = Number.isFinite(atMs) ? atMs : Date.now();
-      if (!(seen[tid] >= at)) { seen[tid] = at; saveSeen(); }
+      if (!tid || !Number.isFinite(atMs) || atMs <= 0) return false;
+      if (seen[tid] >= atMs) return false;
+      seen[tid] = atMs;
+      saveSeen();
+      return true;
     }
 
-    function activeTid() {
-      const list = doc.getElementById("chatsThreadList");
-      const active = list ? list.querySelector("[data-chat-tid].is-active, .fw-chats-thread-item.is-active") : null;
-      return active ? active.getAttribute("data-chat-tid") : null;
+    function confirmSeen(tid, updatedAt) {
+      if (!tid || doc.hidden) return false;
+      const revMs = parseTimestampMs(updatedAt);
+      if (!Number.isFinite(revMs) || revMs <= 0) return false;
+      const changed = markSeen(tid, revMs);
+      decorate({ renderOnly: true });
+      return changed;
     }
 
     function decorateRow(row, nowMs, openTid) {
@@ -234,7 +239,8 @@
       const rowOpts = effectiveRowOptions(density, customLayout);
       let age = line.querySelector(".fw-t3-row-age");
       let dot = line.querySelector(".fw-t3-row-unread");
-      const unread = rowOpts.showUnread && isUnread(seen, tid, updatedMs, openTid, baselineMs);
+      // Unconfirmed selections stay unread until the visible transcript revision is confirmed.
+      const unread = rowOpts.showUnread && isUnread(seen, tid, updatedMs, null, baselineMs);
       if (unread && !dot) {
         dot = doc.createElement("span");
         dot.className = "fw-t3-row-unread";
@@ -258,13 +264,11 @@
       age.setAttribute("data-relative-age", label);
     }
 
-    function decorate(options) {
+    function decorate() {
       const list = doc.getElementById("chatsThreadList");
       if (!list) return;
       const nowMs = Date.now();
-      const openTid = activeTid();
-      if (!(options && options.renderOnly) && openTid) markSeen(openTid, nowMs);
-      list.querySelectorAll(ROW_SELECTOR).forEach((row) => decorateRow(row, nowMs, openTid));
+      list.querySelectorAll(ROW_SELECTOR).forEach((row) => decorateRow(row, nowMs, null));
     }
 
     function onListKeyDown(event) {
@@ -282,13 +286,6 @@
       if (next === null) return;
       event.preventDefault();
       rows[next].focus();
-    }
-
-    function onListClick(event) {
-      const row = event.target && event.target.closest ? event.target.closest(ROW_SELECTOR) : null;
-      if (!row) return;
-      markSeen(row.getAttribute("data-chat-tid"), Date.now());
-      decorateRow(row, Date.now(), row.getAttribute("data-chat-tid"));
     }
 
     function toggleLayoutEditor(anchor) {
@@ -401,10 +398,9 @@
       if (list) {
         list.setAttribute("data-keyboard-nav", "true");
         list.addEventListener("keydown", onListKeyDown);
-        list.addEventListener("click", onListClick, true);
         if (typeof win.MutationObserver === "function") {
           // Only direct children: renderThreadList swaps them via innerHTML; our own edits are deeper.
-          new win.MutationObserver(decorate).observe(list, { childList: true });
+          new win.MutationObserver(() => decorate()).observe(list, { childList: true });
         }
       }
       decorate();
@@ -419,7 +415,7 @@
     }
 
     return {
-      init, decorate, setDensity, setCustomLayout, markSeen,
+      init, decorate, setDensity, setCustomLayout, markSeen, confirmSeen,
       get density() { return density; },
       get customLayout() { return Object.assign({}, customLayout); },
       get seen() { return Object.assign({}, seen); },

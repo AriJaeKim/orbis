@@ -198,6 +198,10 @@
       }
       if (data?.id != null && data.id !== chat.id) throw new Error("T3 thread changed");
       paintNativeT3(chat, { tail: data, etag: poll.etag });
+      if (data && data.snapshot_status !== "degraded" && typeof document !== "undefined" && !document.hidden && currentT3() === chat) {
+        const rev = data.updated_at || chat.work?.updated_at || chat.thread?.updated_at || data.created_at || "";
+        window.FwT3TextThreads?.controller?.confirmSeen?.(String(chat.tid), rev);
+      }
     } catch (error) {
       if (currentT3() !== chat || chat.removed) return;
       if (error?.status === 404 && ["thread_deleted", "t3_thread_not_found"].includes(error.message)) {

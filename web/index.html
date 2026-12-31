@@ -608,6 +608,829 @@ window.__fwCreatePressHold = fwCreatePressHold;
 }
 .fw-project-lead .tag,.fw-project-lead .fw-proj-row-sub {color:var(--accent,#66baff);font-weight:700}
 </style>
+<style id="fwAiRoutingStyle">
+  /* Default + Vibe Coders: Auto only. Engineer / Complex / Pro: per-task choice + Auto-Generate. */
+  html[data-mode="default"] .fw-route-manual,
+  html[data-mode="vibe"] .fw-route-manual,
+  html[data-mode="default"] .fw-route-manual-only,
+  html[data-mode="vibe"] .fw-route-manual-only { display: none !important; }
+  html[data-mode="engineer"] .fw-route-simple,
+  html[data-mode="complex"] .fw-route-simple,
+  html[data-mode="pro"] .fw-route-simple { display: none !important; }
+  .fw-route-auto-line { font-size: 12px; opacity: 0.85; padding: 6px 2px; overflow-wrap: anywhere; }
+  .fw-route-gen-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0 8px; }
+  .fw-route-note { font-size: 12px; opacity: 0.75; min-width: 0; overflow-wrap: anywhere; }
+  .fw-route-btn {
+    min-height: 40px; min-width: 40px; padding: 0 14px; border-radius: 10px; cursor: pointer;
+    border: 1px solid var(--line, rgba(255, 255, 255, 0.16)); background: transparent; color: inherit; font: inherit;
+  }
+  .fw-route-btn.is-on, .fw-route-gen-row .fw-route-btn { border-color: var(--accent, #38BDF8); color: var(--accent, #38BDF8); }
+  .fw-route-btn:focus-visible { outline: 2px solid var(--accent, #38BDF8); outline-offset: 2px; }
+  .fw-route-seg { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+  .fw-route-table { display: grid; gap: 8px; margin-top: 6px; }
+  .fw-route-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
+  .fw-route-task { font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+  .fw-route-select { min-height: 40px; min-width: 0; max-width: 100%; }
+  @media (min-width: 720px) {
+    .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
+  }
+</style>
+<link rel="stylesheet" href="/assets/styles/thread_media.css">
+<link id="fwUx5Style" rel="stylesheet" href="/assets/bundles/ux5.css">
+<link id="fwUxW2Style" rel="stylesheet" href="/assets/bundles/ux-w2.css">
+<link id="fwTokenEconChartsStyle" rel="stylesheet" href="/assets/bundles/token-econ-charts.css">
+<link id="fwUxW3Style" rel="stylesheet" href="/assets/bundles/ux-w3.css">
+<link id="fwW4Style" rel="stylesheet" href="assets/styles/wave4-layout.css">
+<link id="fwW5Style" rel="stylesheet" href="/assets/bundles/w5.css">
+<link id="fwThreadInspectorCss" rel="stylesheet" href="assets/styles/thread-inspector.css">
+<link id="fwLayoutGridW6" rel="stylesheet" href="/assets/bundles/layout-grid-w6.css">
+<style id="fwImportExportStyle">
+  .ie-group .ie-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, rgba(255,255,255,.07)); }
+  .ie-group .ie-row:first-of-type { border-top: 0; }
+  .ie-row-label { font-size: 14px; color: var(--ink, #EDEFF2); min-width: 120px; }
+  .ie-row-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ie-msg { font-size: 12px; min-height: 1em; padding-top: 6px; color: var(--ink-3, #9097A1); overflow-wrap: anywhere; }
+  .ie-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
+  .ie-msg[data-tone="bad"] { color: var(--danger, #E05252); }
+  .ie-sub { display: flex; flex-direction: column; gap: 0; margin: 0 0 0 30px; padding-left: 10px; border-left: 2px solid var(--line, rgba(255,255,255,.07)); }
+  .ie-sub[hidden], .ie-glob[hidden] { display: none; }
+  .ie-glob { margin: 4px 0 0 40px; display: flex; flex-direction: column; gap: 4px; }
+  .ie-seg { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ie-preview { display: flex; flex-direction: column; gap: 2px; max-height: 42vh; overflow-y: auto;
+    border: 1px solid var(--line, rgba(255,255,255,.07)); border-radius: var(--radius-sm, 6px); padding: 4px 8px; }
+  .ie-preview:empty { display: none; }
+  .ie-item { display: flex; align-items: flex-start; gap: 10px; min-height: 40px; padding: 6px 0; border-top: 1px solid var(--line, rgba(255,255,255,.07)); cursor: pointer; }
+  .ie-item:first-child { border-top: 0; }
+  .ie-item input { width: 20px; height: 20px; margin-top: 2px; flex: 0 0 auto; accent-color: var(--accent, #5A8DEE); }
+  .ie-item[data-off="1"] { cursor: default; opacity: .72; }
+  .ie-item-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .ie-item-title { font-size: 14px; overflow-wrap: anywhere; }
+  .ie-item-sub { font-size: 12px; color: var(--ink-3, #9097A1); overflow-wrap: anywhere; }
+  .ie-item-sub[data-tone="warn"] { color: var(--amber, #D9A13B); }
+  .ie-file { font-size: 13px; min-height: 40px; }
+  .ie-dlg-text { font-size: 13px; line-height: 1.45; color: var(--ink-2, #C9CDD3); margin: 0; }
+  .t3s-msg { font-size: 12px; min-height: 1em; color: var(--ink-3, #9097A1); }
+  .t3s-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
+  .t3s-msg[data-tone="bad"] { color: var(--danger, #E05252); }
+  .t3s-days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .t3s-day { min-width: 64px; }
+  .t3s-time { max-width: 180px; }
+  .t3s-time-row[hidden], #fwT3SchedDialog [hidden] { display: none !important; }
+  #fwT3SchedDialog .fws-hint { align-self: stretch; }
+  @media (max-width: 520px) {
+    .ie-row-acts, .ie-row-acts .fws-btn { width: 100%; }
+    .ie-sub { margin-left: 12px; }
+    .ie-glob { margin-left: 22px; }
+  }
+</style>
+<link id="fwTourStyle" rel="lazy-style" href="/assets/bundles/tour.css">
+<style>#fwControlTip{position:fixed;inset:auto;margin:0;max-width:min(320px,calc(100vw - 16px));box-sizing:border-box;padding:6px 10px;
+  border:1px solid var(--line-strong);border-radius:7px;background:var(--bg-raised);color:var(--ink);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);font:13px/1.4 system-ui;
+  overflow-wrap:anywhere;z-index:2147483647;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,0.35)}</style>
+<link id="fwModelSheetAndMobileFixCss" rel="stylesheet" href="/assets/styles/model-sheet-and-mobile-fix.css">
+<link id="fwDesktopResizeUniversalCss" rel="stylesheet" href="assets/styles/desktop-resize-universal.css">
+<link id="fwVizGuideAndPmFlowCss" rel="stylesheet" href="assets/styles/viz-guide-pm-flow.css">
+<link id="fwPinnedBlocksCss" rel="stylesheet" href="assets/styles/pinned-blocks.css">
+<link id="fwMainChatT3DrawersCss" rel="stylesheet" href="assets/styles/main-chat-t3-drawers.css">
+<link id="fwClarifyFlowCss" rel="stylesheet" href="assets/styles/clarify-flow.css">
+<style id="fwProjectCreateCss">
+#orchProjectCreate.is-on, #composerProjectCreate.is-on {
+  border-color: var(--ok-line, rgba(52, 211, 153, 0.5)) !important;
+  background: var(--ok-soft, rgba(16, 185, 129, 0.14)) !important;
+  color: var(--ok, #6ee7b7) !important;
+}
+.fw-pc-created-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin: 6px 0;
+  border-radius: 10px;
+  border: 1px solid var(--ok-line, rgba(52, 211, 153, 0.42));
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--ink, #f1f5f9);
+  font-size: 12px;
+}
+.fw-pc-created-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--ink-2, #cbd5e1);
+}
+</style>
+<style id="fwDefaultOverviewSpecCss">
+/* Default (Guided) Mode Overview Exact Layout Spec */
+html[data-mode="default"] #promptConsolePanel {
+  display: none !important;
+}
+html[data-mode="default"] #simpleStatusCard {
+  min-height: 132px;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+html[data-mode="default"] #promptComposer {
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html[data-mode="default"] #promptComposer #composerTextarea {
+  min-height: 112px;
+}
+html[data-mode="default"] #promptComposer #composerOutput.is-open {
+  min-height: 200px;
+}
+html[data-mode="default"] #promptComposer #composerOutputBody {
+  min-height: 140px;
+}
+@media (max-width: 859px) {
+  html[data-mode="default"] #promptComposer {
+    min-height: 290px;
+  }
+  html[data-mode="default"] #promptComposer #composerTextarea {
+    min-height: 92px;
+  }
+}
+.fw-inline-traces {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
+  background: rgba(2, 6, 23, 0.52);
+}
+html[data-mode="default"] .fw-inline-traces.is-active {
+  display: flex;
+}
+.fw-inline-traces-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fw-inline-traces-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #38bdf8);
+}
+.fw-inline-traces-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.fw-inline-traces-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+</style>
+<link id="fwRoutingRulesGlassCss" rel="stylesheet" href="assets/styles/routing-rules-glass.css">
+<style id="fwOrbisUxFixesCss">
+/* Overview Suggest pill (default OFF) */
+#promptComposer #goalStarters[hidden] {
+  display: none !important;
+}
+#composerSuggestBtn {
+  order: 10;
+  flex: 0 0 auto;
+}
+#composerSuggestBtn.is-active,
+#composerSuggestBtn[aria-expanded="true"] {
+  border-color: var(--accent, #ec4899) !important;
+  background: color-mix(in srgb, var(--accent, #ec4899) 18%, transparent) !important;
+  color: var(--ink, #f8fafc) !important;
+}
+/* Clean 2-row Overview Prompter hierarchy:
+   Row 1: [+] [Mic] [Auto Model] [Send]
+   Row 2: [Suggest] [Clarify] [Project Create] [Auto-Delegate] [Tools] */
+@media (max-width: 640px) {
+  #promptComposer .composer-toolbar.fw-inline-toolbar {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 8px 6px !important;
+    overflow: visible !important;
+  }
+  #promptComposer .composer-inline-scroll {
+    display: contents !important;
+  }
+  #promptComposer #composerAttachBtn { order: 1 !important; flex: 0 0 auto !important; }
+  #promptComposer #composerVoiceBtn { order: 2 !important; flex: 0 0 auto !important; }
+  #promptComposer #composerTargetWrap {
+    order: 3 !important;
+    flex: 1 1 115px !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+  #promptComposer .composer-actions-right {
+    order: 4 !important;
+    flex: 0 0 auto !important;
+    margin-left: auto !important;
+  }
+  #promptComposer #composerSuggestBtn {
+    order: 10 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #composerClarifyToggle {
+    order: 11 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #fwProjectCreateToggle,
+  #promptComposer [id*="projectCreate" i],
+  #promptComposer [data-project-create] {
+    order: 12 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #composerDelegateWrap {
+    order: 13 !important;
+    flex: 0 1 auto !important;
+    margin-left: 0 !important;
+    max-width: calc(100% - 42px) !important;
+  }
+  #promptComposer #customizeFwBtn {
+    order: 14 !important;
+    flex: 0 0 auto !important;
+    margin-left: auto !important;
+  }
+}
+/* Embedded Comprehensive/Quick toggle inside Clarify pill (only visible when Clarify is ON) */
+.fw-clarify-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--accent, #ec4899) 24%, rgba(15, 23, 42, 0.72));
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 55%, rgba(255, 255, 255, 0.16));
+  color: var(--ink, #f8fafc);
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fw-clarify-mode-badge:hover {
+  background: color-mix(in srgb, var(--accent, #ec4899) 36%, rgba(15, 23, 42, 0.8));
+}
+.fw-clarify-mode-badge[hidden] {
+  display: none !important;
+}
+/* Active mic pulsing indicator */
+#composerVoiceBtn.is-listening,
+#orchVoiceBtn.is-listening {
+  color: #fff !important;
+  background: #ef4444 !important;
+  border-color: #f87171 !important;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.35);
+  animation: fwMicPulse 1.15s ease-in-out infinite;
+}
+</style>
+<link id="fwUxPolish20261208bCss" rel="stylesheet" href="/assets/bundles/ux-polish.css">
+<link id="fwWorkingRoutingCss" rel="stylesheet" href="assets/styles/working-routing.css">
+<style id="fwSafeAttachMenuCss">
+.fw-attach-popover {
+  position: fixed;
+  z-index: 2147483000;
+  min-width: 216px;
+  padding: 6px;
+  border-radius: var(--radius-md, 16px);
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.24));
+  background: var(--bg-card, #141722);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-card, 0 12px 32px rgba(0, 0, 0, 0.36));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+:root[data-fw-surface="transparent"] .fw-attach-popover {
+  background: rgba(18, 22, 34, 0.62) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+:root[data-fw-surface="ultra_clear"] .fw-attach-popover {
+  background: rgba(14, 18, 28, 0.38) !important;
+  backdrop-filter: blur(26px) saturate(1.35) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(1.35) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+.fw-attach-popover[hidden] { display: none !important; }
+.fw-attach-opt {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-sm, 10px);
+  background: transparent;
+  color: var(--ink, #f8fafc);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.fw-attach-opt svg {
+  flex-shrink: 0;
+  color: var(--ink-2, #cbd5e1);
+}
+.fw-attach-opt:hover,
+.fw-attach-opt:active {
+  background: color-mix(in srgb, var(--accent, #ec4899) 14%, rgba(255, 255, 255, 0.06));
+}
+.fw-attach-opt:hover svg {
+  color: var(--accent, #ec4899);
+}
+.fw-attach-direct-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
+}
+</style>
+<link id="fwT3MarkdownAndSubagentsCss" rel="stylesheet" href="assets/styles/t3-markdown-subagents.css">
+<link id="fwSubthreadsTrayCss" rel="stylesheet" href="assets/styles/subthreads-tray.css">
+<link id="fwSteerQueueCss" rel="stylesheet" href="assets/styles/steer-queue.css">
+<style>
+#sideChat {
+  position:absolute; inset:8px 8px 8px auto; width:320px; z-index:8;
+  box-sizing:border-box; padding:14px; border-radius:16px; font-size:14px;
+  color:var(--menu-text); background:var(--menu-fill); box-shadow:var(--menu-shadow);
+  border:1px solid var(--line-strong);
+  -webkit-backdrop-filter:var(--menu-blur); backdrop-filter:var(--menu-blur);
+}
+#sideChat:not([hidden]) { display:flex; flex-direction:column; gap:8px }
+#sideChat:not([hidden]) ~ #orchStream { margin-inline-end:336px }
+#sideChat :is(header,footer,label,nav) { display:flex; align-items:center; gap:6px }
+#sideChat :is(header,footer) { justify-content:space-between }
+#sideNotes { overflow:auto; flex:1; overscroll-behavior:contain }
+#sideNotes article { border-top:1px solid var(--line-strong); padding:10px 0 }
+#sideNotes p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 8px }
+#sideNotes span { padding:4px 8px; border-radius:20px; background:var(--menu-selected); margin-right:auto; font-size:12px }
+#sideNotes [data-state="Failed"] { outline:1px solid currentColor }
+#sideChat :is(button,textarea) { color:inherit; background:var(--menu-field); border:1px solid var(--line-strong); border-radius:10px; padding:7px; font:inherit }
+#sideChat button { cursor:pointer; min-width:36px }
+#sideChat button:disabled { opacity:.55; cursor:default }
+#sideChat textarea { width:100%; box-sizing:border-box; resize:vertical; max-height:25vh }
+#sideChat :focus-visible { outline:2px solid var(--menu-ring); outline-offset:-2px }
+@media (max-width: 800px) {
+  #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
+  #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
+  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
+  #sideChat textarea { font-size:16px }
+}
+</style>
+<link id="fwFleetMeshStyle" rel="stylesheet" href="assets/styles/fleet-mesh.css">
+<link id="fwGeminiDesignSystem" rel="stylesheet" href="assets/styles/gemini-design-system-a.css">
+<link id="fwGeminiDesignSystemB" rel="stylesheet" href="assets/styles/gemini-design-system-b.css">
+<link id="fwWebviewQuickWinsCss" rel="stylesheet" href="assets/styles/webview-quick-wins.css">
+<link id="fwOrchThinkingPipelineCss" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-a.css">
+<link id="fwOrchThinkingPipelineCssB" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-b.css">
+<link id="fwWaveDEControlsStyle" rel="stylesheet" href="assets/styles/wave-de-controls.css">
+<link id="fwWaveABCLogoStyle" rel="stylesheet" href="assets/styles/wave-abc-logo-a.css">
+<link id="fwWaveABCLogoStyleB" rel="stylesheet" href="assets/styles/wave-abc-logo-b.css">
+<link id="fwCustomConfigStyle" rel="stylesheet" href="assets/styles/custom-config.css">
+<style id="fwWaveHPerfCss">
+/* ============================================================================
+   WAVE H — EXTREME LIVE WEB UI PERFORMANCE (ZERO CAPABILITY LOSS)
+   CSS containment, off-screen content-visibility, and GPU-composited drawers.
+   ============================================================================ */
+.tab-panel:not(.is-active),
+.fleet-subpanel:not(.is-active) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
+}
+.tab-panel.is-active,
+.fleet-subpanel.is-active {
+  content-visibility: visible;
+}
+
+/* Heavy off-screen cards & rows in Fleet, Monitor, and Project */
+#tab-fleet .list-row,
+#tab-fleet .machine-swipe-card,
+#tab-monitor .list-row,
+#tab-monitor .machine-swipe-card,
+#tab-monitor .quota-card,
+#tab-quotas .quota-card,
+#tab-quotas .tok-rank-row,
+#simpleQuotasMount .quota-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 128px;
+}
+
+/* Heavy container layout/style isolation (never clips dropdowns/modals) */
+#fleetStoresList,
+#fleet-schedules,
+#fleet-plugins,
+#fleet-skills,
+#fleet-machines,
+#simpleFleetMachines,
+#tokenEconomicsBody,
+#ragChunksList,
+#fwWaveAProvidersCard,
+#fwWaveBRagEngineCard {
+  contain: layout style;
+}
+
+/* Long #orchStream message cards — isolate layout & style recalculation per bubble */
+#orchStream > .orch-entry,
+#orchStream > .orch-msg,
+#orchStream > .fw-gem-activity-card,
+.fw-chats-stream > .fw-chats-msg {
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+#orchStream > .orch-entry[data-streaming="true"],
+#orchStream > .orch-entry[data-streaming="1"],
+#orchStream > .fw-working-bubble {
+  contain: layout style;
+  content-visibility: visible;
+}
+
+/* GPU-composited drawer & sheet transitions (transform/opacity only) */
+.orch-t3-drawer,
+.fw-chats-sidebar,
+.settings-sheet,
+.fw-ms-panel {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+.fw-chats-backdrop {
+  transition: opacity 160ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .orch-t3-drawer,
+  .fw-chats-sidebar,
+  .settings-sheet,
+  .fw-ms-panel,
+  .fw-chats-backdrop {
+    transition: none;
+  }
+}
+</style>
+<link id="fwVisualConsistencySweepCss" rel="stylesheet" href="assets/styles/visual-consistency-sweep.css">
+<link id="fwHeaderBubblePolishCss" rel="stylesheet" href="assets/styles/header-bubble-polish.css">
+<link id="fwChatMainDesignSystemCss" rel="stylesheet" href="assets/styles/chat-main-design-system-a.css">
+<link id="fwChatMainDesignSystemCssB" rel="stylesheet" href="assets/styles/chat-main-design-system-b.css">
+<link id="fwUiPolishPass2Css" rel="stylesheet" href="/assets/bundles/ui-polish-pass2.css">
+<link id="fwOrbisTraceOrbitCss" rel="lazy-style" href="assets/styles/orbis-trace-orbit-a.css">
+<link id="fwOrbisTraceOrbitCssB" rel="lazy-style" href="assets/styles/orbis-trace-orbit-b.css">
+<link id="fwPass3OrbitTimelineCss" rel="stylesheet" href="assets/styles/orbit-timeline-pass3.css">
+<link id="fwPass4PhonePolishCss" rel="stylesheet" href="assets/styles/pass4-phone-polish.css">
+<style id="fwMobileComposerFix20261210">
+/* (b) Tools popovers: opaque dark-glass scrim so chat text never bleeds through the buttons.
+   ID selectors outrank the translucent [data-fw-surface] glass rules. */
+#orchToolsMenu.orch-t3-quick-bar,
+#composerToolsMenu.fw-ov-tools-menu {
+  background: rgba(14, 14, 22, 0.94) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  isolation: isolate;
+}
+/* (d) Keep + / Tools on the left and push Model | Mic | Send flush right,
+   even when the model picker is absent (it used to carry the only auto margin). */
+.orch-compose-card #orchToolsPillBtn { margin-right: auto !important; }
+.orch-compose-card #orchTargetBtn { margin-left: 0 !important; }
+.orch-compose-card #orchVoiceBtn,
+.orch-compose-card #orchStopInlineBtn,
+.orch-compose-card #orchSend { flex: 0 0 auto; }
+@media (max-width: 1023px) {
+  /* (c) Provider / Model picker visible and tappable in the phone composer.
+     The old hide rule keyed off a data-fw-mode attribute nothing sets, so it hid the picker in every mode. */
+  html:root body #orchTargetBtn.orch-pill-target {
+    display: inline-flex !important;
+    pointer-events: auto !important;
+    visibility: visible !important;
+    min-width: 0 !important;
+    max-width: 112px !important;
+    flex: 0 1 auto !important;
+  }
+  html:root body #promptComposer #composerTargetWrap.composer-target-wrap {
+    display: inline-flex !important;
+    pointer-events: auto !important;
+    min-width: 0 !important;
+    flex: 0 1 auto !important;
+  }
+}
+</style>
+<link id="fwToolsMicAttach20261210Css" rel="stylesheet" href="/assets/bundles/tools-mic-attach.css">
+<link id="fwPolishBatch20261210Css" rel="stylesheet" href="/assets/bundles/polish-batch.css">
+<style>
+#fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
+#fwMessageBubblesRow { flex-wrap: wrap; }
+#fwMessageBubblesRow > div { flex: 1 1 12rem; }
+</style>
+<link id="fwUnifiedDesignSystem" rel="stylesheet" href="assets/styles/unified-design-system-a.css">
+<link id="fwUnifiedDesignSystemB" rel="stylesheet" href="assets/styles/unified-design-system-b.css">
+<style id="fwDesktopDrawersAndPolishCss">
+.fw-drawer-resizer { display: none; }
+@media (min-width: 1024px) {
+  html body.fw-drawer-resizing,
+  html body.fw-drawer-resizing * {
+    user-select: none !important;
+    cursor: col-resize !important;
+  }
+  html body #tab-overview .fw-chats-shell:not(.is-sidebar-collapsed) {
+    grid-template-columns: var(--fw-left-drawer-w, 276px) minmax(0, 1fr) !important;
+  }
+  html body #tab-overview .fw-chats-shell.is-drawer-resizing {
+    transition: none !important;
+  }
+  html body #fwChatsSidebar {
+    position: relative !important;
+  }
+  html body #fwRightDrawer,
+  html body .inbox-drawer {
+    position: relative !important;
+    width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
+    max-width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
+  }
+  html body .fw-drawer-resizer {
+    display: block;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 30;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+  }
+  html body .fw-drawer-resizer-left { right: 0; }
+  html body .fw-drawer-resizer-right { left: 0; }
+  html body .fw-drawer-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: transparent;
+    transition: background-color 140ms ease;
+    pointer-events: none;
+  }
+  html body .fw-drawer-resizer-left::after { right: 0; }
+  html body .fw-drawer-resizer-right::after { left: 0; }
+  html body .fw-drawer-resizer:hover::after,
+  html body .fw-drawer-resizer.is-dragging::after,
+  html body .fw-drawer-resizer:focus-visible::after {
+    background: var(--u-accent, var(--accent, #60a5fa));
+  }
+}
+</style>
+<link id="fwPolishBatch10Items20261210Css" rel="stylesheet" href="assets/styles/polish-batch-10items.css">
+<link id="fwHeaderAndGesturesPolish20261210Css" rel="stylesheet" href="assets/styles/header-gestures-polish.css">
+<link id="fwFourItemMicropass20261210Css" rel="stylesheet" href="/assets/bundles/four-item-micropass.css">
+<link id="fwOrbisAnd2dGrid20261210Css" rel="stylesheet" href="assets/styles/orbis-2d-grid.css">
+<link id="fwEightItemPolish20261210Css" rel="stylesheet" href="assets/styles/polish-batch-8items.css">
+<style id="studioStyles">
+.studio-row, #fwThinkingAnimSeg, #fwSurfaceStyleSeg {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-block:10px;
+}
+.studio-row label {display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap}
+.studio-row input, .studio-row select {max-width:100%; width:auto}
+#studioSample {padding:14px; border:2px solid; border-radius:12px}
+#studioSample span {display:inline-block; margin-inline-start:12px}
+#fwThinkingAnimCard .setting-desc {padding:8px 12px}
+:root[data-fw-thinking] .fw-gem-dot.is-working {background:var(--accent); animation:studioOrbit 1.6s ease-out infinite}
+@keyframes studioOrbit {from {transform:scale(.8);opacity:1} to {transform:scale(1.35);opacity:.45}}
+:root[data-fw-thinking="trace"] .fw-gem-dot.is-working {
+  width:30px; background:linear-gradient(100deg,var(--accent),var(--bg-card),var(--accent)) 0 0 / 200% 100%;
+  animation:studioTrace 1.4s linear infinite;
+}
+@keyframes studioTrace {to {background-position:200% 0}}
+:root[data-fw-thinking="pulse"] .fw-gem-dot.is-working {
+  margin-inline:10px; width:6px; height:6px; color:var(--accent);
+  box-shadow:-9px 0 currentColor, 9px 0 currentColor; animation:studioDots 1.4s ease-in-out infinite alternate;
+}
+:root[data-fw-thinking="bar"] .fw-gem-dot.is-working {width:28px; height:5px; animation:studioBar .8s ease-in-out infinite alternate}
+@keyframes studioDots {to {transform:translateY(-3px); opacity:.55}}
+@keyframes studioBar {from {transform:scaleX(.25)}}
+:root[data-fw-thinking="static"] .fw-gem-dot.is-working {animation:none}
+@media (prefers-reduced-motion:reduce) {
+  :root[data-fw-thinking] .fw-gem-dot.is-working {animation:none!important}
+}
+:root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
+  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
+  -webkit-backdrop-filter:blur(var(--studio-blur))!important;
+  backdrop-filter:blur(var(--studio-blur))!important;
+}
+:root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
+:root[data-fw-surface="liquid"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,var(--accent))}
+#fwLiveBgLayer[data-live-preset="stars"] .fw-live-bg-stage {
+  background:radial-gradient(circle,var(--ink) 1px,transparent 2px) 0 0/71px 83px,
+    radial-gradient(circle,var(--accent) 1px,transparent 3px) 0 0/113px 127px;
+  animation:studioStars calc(40s / var(--studio-speed,1)) linear infinite;
+}
+@keyframes studioStars {to {background-position:71px 83px,113px 127px}}
+#fwLiveBgLayer[data-live-preset="calm"] .fw-live-bg-stage {
+  background:linear-gradient(120deg,var(--accent),transparent,var(--violet)) 0 0/200% 100%;
+  animation:studioTrace calc(36s / var(--studio-speed,1)) ease-in-out infinite alternate;
+}
+#fwLiveBgLayer.is-paused[data-live-preset] .fw-live-bg-stage {animation-play-state:paused}
+#settingsPageProviders .studio-help {display:inline-block; margin:4px; text-transform:none; letter-spacing:normal}
+#settingsPageProviders [role="tooltip"] {display:block; padding:10px; max-width:42ch; font:normal 13px/1.5 system-ui; 
+  color:var(--ink); background:var(--bg-card); border:1px solid var(--line); border-radius:10px}
+#settingsPageProviders [role="tooltip"][hidden] {display:none}
+</style>
+<link id="fwLiveWallpaper20261210Css" rel="stylesheet" href="/assets/bundles/live-wallpaper.css">
+<link id="fwThemeAndSurfaceParity20261211Css" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-a.css">
+<link id="fwThemeAndSurfaceParity20261211CssB" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-b.css">
+<link id="fwMainConsoleEditorialCss" rel="stylesheet" href="assets/styles/main-console-editorial.css">
+<link id="fwWave9eLayoutCss" rel="stylesheet" href="assets/styles/wave9e-layout.css">
+<link id="fwAgentRulesEditorCss" rel="stylesheet" href="assets/styles/agent-rules-editor.css">
+<link rel="stylesheet" href="assets/styles/operator-panels.css">
+<link rel="stylesheet" href="assets/styles/options-sheet-opacity.css">
+<link rel="stylesheet" href="assets/styles/t3-text-threads.css">
+<style>
+.reply-toggle {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--line, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.3rem 0.65rem;
+  cursor: pointer;
+  white-space: nowrap;
+  width: fit-content;
+}
+.reply-toggle:hover:enabled { border-color: currentColor; }
+.reply-toggle:disabled { cursor: default; opacity: 0.65; }
+.reply-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.reply-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.reply-preview > span { overflow: hidden; text-overflow: ellipsis; }
+.reply-preview > small { flex: none; opacity: 0.8; }
+@media (max-width: 640px) {
+  .reply-toggle { min-height: 2.25rem; }
+  #orchPage .orch-top { flex-wrap: wrap !important; }
+}
+
+#orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
+#orchStream .orch-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+#orchStream .orch-entry-head > strong,
+#orchStream .orch-entry-head > .orch-entry-meta {
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 0;
+  overflow-wrap: anywhere;
+}
+#orchStream .orch-entry-head > .reply-toggle {
+  flex-shrink: 0;
+  margin: 0;
+}
+#orchStream :is(.orch-outputs-header, .orch-feed-output) > .reply-toggle { margin: 0; flex: none; }
+#fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
+:root[data-theme="light"] .orch-outputs-header,
+:root[data-theme="light"] #fwOrchOutputs { --muted: var(--ink-2); }
+:root[data-theme="light"] #fwOrchOutputs .reply-preview { color: var(--ink-2); }
+#orchStream .orch-feed-output { display: flex; flex-wrap: wrap; align-items: start; min-width: 0; }
+#orchStream .orch-feed-output > .reply-preview { flex-basis: 100%; }
+#orchStream .reply-preview[hidden], #orchStream .fw-md[hidden],
+#orchToggleAll[hidden] { display: none !important; }
+</style>
+<style>
+#environmentBadge { cursor:pointer; font:600 11px system-ui; letter-spacing:.05em; padding:4px 8px;
+  border-radius:20px; border:1px solid currentColor; color:inherit; background:transparent; max-width:14ch; overflow:hidden; text-overflow:ellipsis }
+#environmentBadge[data-env="PROD"] { background:#742736; color:#fff1f2 }
+#environmentBadge[data-env="STAGING"] { background:#ffdc90; color:#422600 }
+#environmentBadge[data-env="DEV"] { background:#16485a; color:#cef5ff }
+#environmentEditor { width:min(26rem,88vw); box-sizing:border-box; border:1px solid #8794aa66; border-radius:16px; padding:22px; color:var(--text,#edf2ff); background:var(--surface,#182130) }
+#environmentEditor::backdrop { background:#050b1880 }
+#environmentEditor form, #environmentEditor label { display:grid; gap:6px; min-width:0 }
+#environmentEditor form { gap:14px }
+#environmentEditor h2, #environmentEditor p { margin:0 }
+#environmentEditor :is(input,textarea,select,button) { font:inherit; color:inherit; background:transparent; border:1px solid #8794aa99; border-radius:8px; padding:8px; min-width:0 }
+#environmentEditor option { background:Canvas; color:CanvasText }
+#environmentEditor button { cursor:pointer }
+#environmentEditor button:disabled { opacity:.45 }
+#environmentEditor .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between }
+#environmentEditor button[type=submit] { background:#365bb7; color:white }
+</style>
+<link id="fwUnifiedSettingsCss" rel="stylesheet" href="/assets/bundles/unified-settings.css">
+<style id="fwSimpleDefaultVibeCss">
+/* Default + Vibe are calm: all-Auto routing (no model picker) and collapsed live activity.
+   Engineer + Complex are untouched. Ids/classes stay in the DOM so scripts and tests keep working. */
+.orch-feed-summary { display: none; order: -1; }
+.orch-floating-badge { display: none; }
+:root[data-mode="default"] .orch-feed-summary,
+:root[data-mode="vibe"] .orch-feed-summary {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
+  padding: 4px 6px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--ink, #e6ebf5); font: 600 12px/1.2 var(--font-sans, system-ui, sans-serif);
+  text-align: left; cursor: pointer;
+}
+:root[data-mode="default"] .orch-feed-summary:hover,
+:root[data-mode="vibe"] .orch-feed-summary:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.12)); }
+:root[data-mode="default"] .orch-feed-summary:focus-visible,
+:root[data-mode="vibe"] .orch-feed-summary:focus-visible { outline: 2px solid var(--accent, #5a8dee); outline-offset: 1px; }
+.orch-feed-summary-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orch-feed-summary-action { flex: 0 0 auto; color: var(--ink-2, var(--muted, #9aa4b2)); font-weight: 500; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary),
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary) { display: none !important; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"],
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0 !important; padding: 4px 8px !important; }
+
+/* Composer: no model/provider picker in Default or Vibe (phone rules force it visible, so out-rank them). */
+html:root[data-mode="default"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="vibe"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="default"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="vibe"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="default"] body #composerTargetPill,
+html:root[data-mode="vibe"] body #composerTargetPill,
+html:root[data-mode="default"] body #orbitModelSheetBtn,
+html:root[data-mode="vibe"] body #orbitModelSheetBtn,
+:root[data-mode="vibe"] .composer-row.row-selects {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* Calm chrome: hide technical telemetry in Default + Vibe. */
+html:root[data-mode="default"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="vibe"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="default"] body #orchToggleAll,
+html:root[data-mode="vibe"] body #orchToggleAll,
+html:root[data-mode="default"] body #orchPipelineTogglePill,
+html:root[data-mode="vibe"] body #orchPipelineTogglePill,
+html:root[data-mode="default"] body #orchPipelineCard,
+html:root[data-mode="vibe"] body #orchPipelineCard,
+html:root[data-mode="default"] body #orchFloatingQueue,
+html:root[data-mode="vibe"] body #orchFloatingQueue,
+html:root[data-mode="default"] body #orchFloatingAgents,
+html:root[data-mode="vibe"] body #orchFloatingAgents,
+html:root[data-mode="default"] body #sideToggle {
+  display: none !important;
+}
+/* Active-work badge: only while agents are running. */
+html:root[data-mode="default"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="vibe"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="default"] body #orchFloatingPill:not([data-active]),
+html:root[data-mode="vibe"] body #orchFloatingPill:not([data-active]) { display: none !important; }
+html:root[data-mode="default"] body #orchFloatingPill .orch-floating-badge,
+html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { display: inline; }
+</style>
+<link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
+<link id="fwMaterial3ExpressiveCss" rel="stylesheet" href="assets/styles/material3-expressive.css">
+<style id="fwPerfP4Css">
+  #tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
+/* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
+.fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
+.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+@media (pointer: coarse), (max-width: 768px) {
+  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  #settingsSheet, .bottom-nav, .app-header, .composer-target-menu, .fw-attach-popover, #orchToolsMenu, #composerToolsMenu,
+  #fwModelSheet { -webkit-backdrop-filter: blur(6px) !important; backdrop-filter: blur(6px) !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+</style>
 <script src="/assets/state_classes.js"></script>
 </head>
 <body>
@@ -816,7 +1639,11 @@ window.__fwCreatePressHold = fwCreatePressHold;
             </span>
             <div style="display:flex;align-items:center;gap:6px;">
               <button class="mini-btn is-accent" id="chatsNewThreadBtn" type="button" title="Start a new chat">+ New</button>
-              <button class="mini-btn fw-chats-sb-close" id="chatsCloseSidebarBtn" type="button" aria-label="Close threads drawer" style="display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-strong, rgba(255,255,255,0.18));"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
+              <button class="mini-btn fw-chats-sb-close" id="chatsCloseSidebarBtn" type="button"
+                aria-label="Close threads drawer"
+                style="display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-strong, rgba(255,255,255,0.18));">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg></button>
             </div>
           </div>
           <div class="fw-chats-sb-tabs" id="fwSidebarMainTabs" role="tablist" aria-label="Sidebar views">
@@ -827,7 +1654,9 @@ window.__fwCreatePressHold = fwCreatePressHold;
             </button>
           </div>
           <div class="fw-chats-sb-search" id="fwChatsSearchWrap">
-            <input class="fw-chats-search-input" id="chatsRagSearchInput" type="search" placeholder="Search threads (RAG)…" autocomplete="off" aria-label="Search all threads and conversations via RAG">
+            <input class="fw-chats-search-input" id="chatsRagSearchInput" type="search"
+              placeholder="Search threads (RAG)…" autocomplete="off"
+              aria-label="Search all threads and conversations via RAG">
           </div>
           <div class="fw-chats-sb-filters" id="chatsFilterChips" role="group" aria-label="Filter threads">
             <button class="fw-chats-chip is-active" type="button" data-chat-filter="all">All</button>
@@ -6350,33 +7179,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script id="paceGoalScript" src="assets/pace_goal.js"></script>
 <script id="fwPacingModesScript" src="assets/generated/pacing-modes.js"></script>
 <script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>
-<style id="fwAiRoutingStyle">
-  /* Default + Vibe Coders: Auto only. Engineer / Complex / Pro: per-task choice + Auto-Generate. */
-  html[data-mode="default"] .fw-route-manual,
-  html[data-mode="vibe"] .fw-route-manual,
-  html[data-mode="default"] .fw-route-manual-only,
-  html[data-mode="vibe"] .fw-route-manual-only { display: none !important; }
-  html[data-mode="engineer"] .fw-route-simple,
-  html[data-mode="complex"] .fw-route-simple,
-  html[data-mode="pro"] .fw-route-simple { display: none !important; }
-  .fw-route-auto-line { font-size: 12px; opacity: 0.85; padding: 6px 2px; overflow-wrap: anywhere; }
-  .fw-route-gen-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0 8px; }
-  .fw-route-note { font-size: 12px; opacity: 0.75; min-width: 0; overflow-wrap: anywhere; }
-  .fw-route-btn {
-    min-height: 40px; min-width: 40px; padding: 0 14px; border-radius: 10px; cursor: pointer;
-    border: 1px solid var(--line, rgba(255, 255, 255, 0.16)); background: transparent; color: inherit; font: inherit;
-  }
-  .fw-route-btn.is-on, .fw-route-gen-row .fw-route-btn { border-color: var(--accent, #38BDF8); color: var(--accent, #38BDF8); }
-  .fw-route-btn:focus-visible { outline: 2px solid var(--accent, #38BDF8); outline-offset: 2px; }
-  .fw-route-seg { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
-  .fw-route-table { display: grid; gap: 8px; margin-top: 6px; }
-  .fw-route-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-items: center; min-width: 0; }
-  .fw-route-task { font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
-  .fw-route-select { min-height: 40px; min-width: 0; max-width: 100%; }
-  @media (min-width: 720px) {
-    .fw-route-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.6fr); }
-  }
-</style>
 <script src="/assets/backlog_panel.js" defer></script>
 <script src="/assets/oss_onboarding.js" defer></script>
 <script src="/assets/peer_failover.js" defer></script>
@@ -6397,7 +7199,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script src="/assets/dispatch_preview.js"></script>
 <script src="/assets/schedule-run.js"></script>
 <script src="/assets/schedule-state.js"></script>
-<link rel="stylesheet" href="/assets/styles/thread_media.css">
 <script src="/assets/thread_documents.js"></script>
 <script src="/assets/thread_media.js"></script>
 <script src="/assets/rich_text_markdown.js"></script>
@@ -6422,21 +7223,14 @@ window.__fwCreatePressHold = fwCreatePressHold;
 <script id="fwMcpServersScript" src="/assets/mcp_servers_panel.js"></script>
 <script src="/assets/bundles/dashboard.js"></script>
 <!-- ═══ FW UX5: Providers Quick Connect / Advanced, Engine Apply bar, Token histogram, Overview packing ═══ -->
-<link id="fwUx5Style" rel="stylesheet" href="/assets/bundles/ux5.css">
-<link id="fwUxW2Style" rel="stylesheet" href="/assets/bundles/ux-w2.css">
 <script id="fwW4ControlsSuite" src="/assets/bundles/w4-controls-suite.js"></script>
-<link id="fwTokenEconChartsStyle" rel="stylesheet" href="/assets/bundles/token-econ-charts.css">
 <script id="fwTokenEconChartsScript" src="/assets/bundles/token-econ-charts.js"></script>
 <script id="fwUxW2Script" src="/assets/bundles/ux-w2.js"></script>
 <script id="fwUx5Script" src="/assets/bundles/ux5.js"></script>
 
-<link id="fwUxW3Style" rel="stylesheet" href="/assets/bundles/ux-w3.css">
 <script src="/assets/fleet_graph.js"></script>
 <script id="fwUxW3Script" src="/assets/fleet_visualizer.js"></script>
-<link id="fwW4Style" rel="stylesheet"
-  href="assets/styles/wave4-layout.css">
 <script id="fwUxW4Script" src="/assets/bundles/ux-w4.js"></script>
-<link id="fwW5Style" rel="stylesheet" href="/assets/bundles/w5.css">
 <script id="fwRagVisualScript" src="/assets/bundles/rag-visual.js"></script>
 <script id="fwW5Script" src="/assets/bundles/w5.js"></script>
 
@@ -6449,8 +7243,6 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
 <script id="fwUxPolishWaveScript" src="/assets/bundles/ux-polish-wave.js"></script>
 
-<link id="fwThreadInspectorCss" rel="stylesheet"
-  href="assets/styles/thread-inspector.css">
 
 <dialog id="fwProvUsageDialog" aria-labelledby="fwPuTitle">
   <header class="fw-ti-head">
@@ -6633,48 +7425,7 @@ function subsCardPreview(item) {
 </script>
 <script id="fwThreadInspectorScript" src="/assets/bundles/thread-inspector.js"></script>
 
-<link id="fwLayoutGridW6" rel="stylesheet" href="/assets/bundles/layout-grid-w6.css">
-<style id="fwImportExportStyle">
-  .ie-group .ie-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line, rgba(255,255,255,.07)); }
-  .ie-group .ie-row:first-of-type { border-top: 0; }
-  .ie-row-label { font-size: 14px; color: var(--ink, #EDEFF2); min-width: 120px; }
-  .ie-row-acts { display: flex; flex-wrap: wrap; gap: 8px; }
-  .ie-msg { font-size: 12px; min-height: 1em; padding-top: 6px; color: var(--ink-3, #9097A1); overflow-wrap: anywhere; }
-  .ie-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
-  .ie-msg[data-tone="bad"] { color: var(--danger, #E05252); }
-  .ie-sub { display: flex; flex-direction: column; gap: 0; margin: 0 0 0 30px; padding-left: 10px; border-left: 2px solid var(--line, rgba(255,255,255,.07)); }
-  .ie-sub[hidden], .ie-glob[hidden] { display: none; }
-  .ie-glob { margin: 4px 0 0 40px; display: flex; flex-direction: column; gap: 4px; }
-  .ie-seg { display: flex; flex-wrap: wrap; gap: 6px; }
-  .ie-preview { display: flex; flex-direction: column; gap: 2px; max-height: 42vh; overflow-y: auto;
-    border: 1px solid var(--line, rgba(255,255,255,.07)); border-radius: var(--radius-sm, 6px); padding: 4px 8px; }
-  .ie-preview:empty { display: none; }
-  .ie-item { display: flex; align-items: flex-start; gap: 10px; min-height: 40px; padding: 6px 0; border-top: 1px solid var(--line, rgba(255,255,255,.07)); cursor: pointer; }
-  .ie-item:first-child { border-top: 0; }
-  .ie-item input { width: 20px; height: 20px; margin-top: 2px; flex: 0 0 auto; accent-color: var(--accent, #5A8DEE); }
-  .ie-item[data-off="1"] { cursor: default; opacity: .72; }
-  .ie-item-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .ie-item-title { font-size: 14px; overflow-wrap: anywhere; }
-  .ie-item-sub { font-size: 12px; color: var(--ink-3, #9097A1); overflow-wrap: anywhere; }
-  .ie-item-sub[data-tone="warn"] { color: var(--amber, #D9A13B); }
-  .ie-file { font-size: 13px; min-height: 40px; }
-  .ie-dlg-text { font-size: 13px; line-height: 1.45; color: var(--ink-2, #C9CDD3); margin: 0; }
-  .t3s-msg { font-size: 12px; min-height: 1em; color: var(--ink-3, #9097A1); }
-  .t3s-msg[data-tone="ok"] { color: var(--ok, #34B37E); }
-  .t3s-msg[data-tone="bad"] { color: var(--danger, #E05252); }
-  .t3s-days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-  .t3s-day { min-width: 64px; }
-  .t3s-time { max-width: 180px; }
-  .t3s-time-row[hidden], #fwT3SchedDialog [hidden] { display: none !important; }
-  #fwT3SchedDialog .fws-hint { align-self: stretch; }
-  @media (max-width: 520px) {
-    .ie-row-acts, .ie-row-acts .fws-btn { width: 100%; }
-    .ie-sub { margin-left: 12px; }
-    .ie-glob { margin-left: 22px; }
-  }
-</style>
 <script id="fwImportExportScript" src="/assets/bundles/import-export.js"></script>
-<link id="fwTourStyle" rel="stylesheet" href="/assets/bundles/tour.css">
 <link id="fwTourScript" rel="lazy-script" href="/assets/bundles/tour.js">
 <script id="fwScaleControls">
 /* Appearance > Font Size + Menu Size controls. Config, clamp and boot apply live in #fwScaleBoot (window.FW_UI_SCALE). */
@@ -6760,9 +7511,6 @@ function subsCardPreview(item) {
   S.get = () => ({ font: state.font, menu: state.menu });
 })();
 </script>
-<style>#fwControlTip{position:fixed;inset:auto;margin:0;max-width:min(320px,calc(100vw - 16px));box-sizing:border-box;padding:6px 10px;
-  border:1px solid var(--line-strong);border-radius:7px;background:var(--bg-raised);color:var(--ink);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);font:13px/1.4 system-ui;
-  overflow-wrap:anywhere;z-index:2147483647;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,0.35)}</style>
 <script>
 (() => {
  const sel='button,a[href],input:not([type=hidden]),select,textarea,summary,[role=button],[role=switch],[role=tab],[role=checkbox],[role=radio],[tabindex="0"]';
@@ -6860,7 +7608,6 @@ function subsCardPreview(item) {
  window.addEventListener("resize", hide, {passive: true});
 })();
 </script>
-<link id="fwModelSheetAndMobileFixCss" rel="stylesheet" href="/assets/styles/model-sheet-and-mobile-fix.css">
 
 <dialog id="fwModelSheet" aria-label="Choose model and effort">
   <div class="fw-ms-panel">
@@ -6899,314 +7646,17 @@ function subsCardPreview(item) {
 <script src="/assets/model_sheet_catalog.js"></script>
 <script src="/assets/model_sheet_gestures.js"></script>
 <script id="fwModelSheetScript" src="/assets/model_sheet.js"></script>
-<link id="fwDesktopResizeUniversalCss" rel="stylesheet"
-  href="assets/styles/desktop-resize-universal.css">
-<link id="fwVizGuideAndPmFlowCss" rel="stylesheet"
-  href="assets/styles/viz-guide-pm-flow.css">
 <script id="fwVizGuideAndPmFlowScript" src="/assets/bundles/viz-guide-and-pm-flow.js"></script>
-<link id="fwPinnedBlocksCss" rel="stylesheet"
-  href="assets/styles/pinned-blocks.css">
 <script id="fwPinnedBlocksScript" src="assets/pinned_blocks.js"></script>
-<link id="fwMainChatT3DrawersCss" rel="stylesheet"
-  href="assets/styles/main-chat-t3-drawers.css">
 <script id="fwMainChatT3DrawersScript" src="/assets/bundles/main-chat-t3-drawers.js"></script>
-<link id="fwClarifyFlowCss" rel="stylesheet"
-  href="assets/styles/clarify-flow.css">
 <script id="fwClarifyFlowScript" src="assets/clarify_flow.js"></script>
-<style id="fwProjectCreateCss">
-#orchProjectCreate.is-on, #composerProjectCreate.is-on {
-  border-color: var(--ok-line, rgba(52, 211, 153, 0.5)) !important;
-  background: var(--ok-soft, rgba(16, 185, 129, 0.14)) !important;
-  color: var(--ok, #6ee7b7) !important;
-}
-.fw-pc-created-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 9px 12px;
-  margin: 6px 0;
-  border-radius: 10px;
-  border: 1px solid var(--ok-line, rgba(52, 211, 153, 0.42));
-  background: rgba(16, 185, 129, 0.1);
-  color: var(--ink, #f1f5f9);
-  font-size: 12px;
-}
-.fw-pc-created-meta {
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
-  color: var(--ink-2, #cbd5e1);
-}
-</style>
 <script src="/assets/project_overview.js"></script>
 <script id="fwProjectCreateScript" src="/assets/project_create.js"></script>
-<style id="fwDefaultOverviewSpecCss">
-/* Default (Guided) Mode Overview Exact Layout Spec */
-html[data-mode="default"] #promptConsolePanel {
-  display: none !important;
-}
-html[data-mode="default"] #simpleStatusCard {
-  min-height: 132px;
-  padding-top: 18px;
-  padding-bottom: 18px;
-}
-html[data-mode="default"] #promptComposer {
-  min-height: 360px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-html[data-mode="default"] #promptComposer #composerTextarea {
-  min-height: 112px;
-}
-html[data-mode="default"] #promptComposer #composerOutput.is-open {
-  min-height: 200px;
-}
-html[data-mode="default"] #promptComposer #composerOutputBody {
-  min-height: 140px;
-}
-@media (max-width: 859px) {
-  html[data-mode="default"] #promptComposer {
-    min-height: 290px;
-  }
-  html[data-mode="default"] #promptComposer #composerTextarea {
-    min-height: 92px;
-  }
-}
-.fw-inline-traces {
-  display: none;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
-  background: rgba(2, 6, 23, 0.52);
-}
-html[data-mode="default"] .fw-inline-traces.is-active {
-  display: flex;
-}
-.fw-inline-traces-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.fw-inline-traces-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--accent, #38bdf8);
-}
-.fw-inline-traces-meta {
-  font-family: var(--font-mono, monospace);
-  font-size: 10.5px;
-  color: var(--ink-3, #94a3b8);
-}
-.fw-inline-traces-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 150px;
-  overflow-y: auto;
-}
-</style>
 <script id="fwDefaultOverviewSpecScript" src="assets/default_overview.js"></script>
-<link id="fwRoutingRulesGlassCss" rel="stylesheet" href="assets/styles/routing-rules-glass.css">
-<style id="fwOrbisUxFixesCss">
-/* Overview Suggest pill (default OFF) */
-#promptComposer #goalStarters[hidden] {
-  display: none !important;
-}
-#composerSuggestBtn {
-  order: 10;
-  flex: 0 0 auto;
-}
-#composerSuggestBtn.is-active,
-#composerSuggestBtn[aria-expanded="true"] {
-  border-color: var(--accent, #ec4899) !important;
-  background: color-mix(in srgb, var(--accent, #ec4899) 18%, transparent) !important;
-  color: var(--ink, #f8fafc) !important;
-}
-/* Clean 2-row Overview Prompter hierarchy:
-   Row 1: [+] [Mic] [Auto Model] [Send]
-   Row 2: [Suggest] [Clarify] [Project Create] [Auto-Delegate] [Tools] */
-@media (max-width: 640px) {
-  #promptComposer .composer-toolbar.fw-inline-toolbar {
-    display: flex !important;
-    flex-wrap: wrap !important;
-    align-items: center !important;
-    justify-content: flex-start !important;
-    gap: 8px 6px !important;
-    overflow: visible !important;
-  }
-  #promptComposer .composer-inline-scroll {
-    display: contents !important;
-  }
-  #promptComposer #composerAttachBtn { order: 1 !important; flex: 0 0 auto !important; }
-  #promptComposer #composerVoiceBtn { order: 2 !important; flex: 0 0 auto !important; }
-  #promptComposer #composerTargetWrap {
-    order: 3 !important;
-    flex: 1 1 115px !important;
-    min-width: 0 !important;
-    max-width: 100% !important;
-  }
-  #promptComposer .composer-actions-right {
-    order: 4 !important;
-    flex: 0 0 auto !important;
-    margin-left: auto !important;
-  }
-  #promptComposer #composerSuggestBtn {
-    order: 10 !important;
-    flex: 0 0 auto !important;
-    height: 30px !important;
-    padding: 0 9px !important;
-    font-size: 11px !important;
-  }
-  #promptComposer #composerClarifyToggle {
-    order: 11 !important;
-    flex: 0 0 auto !important;
-    height: 30px !important;
-    padding: 0 9px !important;
-    font-size: 11px !important;
-  }
-  #promptComposer #fwProjectCreateToggle,
-  #promptComposer [id*="projectCreate" i],
-  #promptComposer [data-project-create] {
-    order: 12 !important;
-    flex: 0 0 auto !important;
-    height: 30px !important;
-    padding: 0 9px !important;
-    font-size: 11px !important;
-  }
-  #promptComposer #composerDelegateWrap {
-    order: 13 !important;
-    flex: 0 1 auto !important;
-    margin-left: 0 !important;
-    max-width: calc(100% - 42px) !important;
-  }
-  #promptComposer #customizeFwBtn {
-    order: 14 !important;
-    flex: 0 0 auto !important;
-    margin-left: auto !important;
-  }
-}
-/* Embedded Comprehensive/Quick toggle inside Clarify pill (only visible when Clarify is ON) */
-.fw-clarify-mode-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: 5px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-  background: color-mix(in srgb, var(--accent, #ec4899) 24%, rgba(15, 23, 42, 0.72));
-  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 55%, rgba(255, 255, 255, 0.16));
-  color: var(--ink, #f8fafc);
-  line-height: 1.35;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.fw-clarify-mode-badge:hover {
-  background: color-mix(in srgb, var(--accent, #ec4899) 36%, rgba(15, 23, 42, 0.8));
-}
-.fw-clarify-mode-badge[hidden] {
-  display: none !important;
-}
-/* Active mic pulsing indicator */
-#composerVoiceBtn.is-listening,
-#orchVoiceBtn.is-listening {
-  color: #fff !important;
-  background: #ef4444 !important;
-  border-color: #f87171 !important;
-  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.35);
-  animation: fwMicPulse 1.15s ease-in-out infinite;
-}
-</style>
 <script id="fwOrbisUxFixesScript" src="assets/orbis_ux_fixes.js"></script>
-<link id="fwUxPolish20261208bCss" rel="stylesheet" href="/assets/bundles/ux-polish.css">
-
-<link id="fwWorkingRoutingCss" rel="stylesheet" href="assets/styles/working-routing.css">
 
 
-<style id="fwSafeAttachMenuCss">
-.fw-attach-popover {
-  position: fixed;
-  z-index: 2147483000;
-  min-width: 216px;
-  padding: 6px;
-  border-radius: var(--radius-md, 16px);
-  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.24));
-  background: var(--bg-card, #141722);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  box-shadow: var(--shadow-card, 0 12px 32px rgba(0, 0, 0, 0.36));
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-:root[data-fw-surface="transparent"] .fw-attach-popover {
-  background: rgba(18, 22, 34, 0.62) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-}
-:root[data-fw-surface="ultra_clear"] .fw-attach-popover {
-  background: rgba(14, 18, 28, 0.38) !important;
-  backdrop-filter: blur(26px) saturate(1.35) !important;
-  -webkit-backdrop-filter: blur(26px) saturate(1.35) !important;
-  border-color: rgba(255, 255, 255, 0.18) !important;
-}
-.fw-attach-popover[hidden] { display: none !important; }
-.fw-attach-opt {
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 12px;
-  border: 0;
-  border-radius: var(--radius-sm, 10px);
-  background: transparent;
-  color: var(--ink, #f8fafc);
-  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-  font-size: 13.5px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-  box-sizing: border-box;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-.fw-attach-opt svg {
-  flex-shrink: 0;
-  color: var(--ink-2, #cbd5e1);
-}
-.fw-attach-opt:hover,
-.fw-attach-opt:active {
-  background: color-mix(in srgb, var(--accent, #ec4899) 14%, rgba(255, 255, 255, 0.06));
-}
-.fw-attach-opt:hover svg {
-  color: var(--accent, #ec4899);
-}
-.fw-attach-direct-input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
-  font-size: 16px;
-}
-</style>
+
 <script id="fwSafeAttachMenuScript" src="assets/safe_attach_menu.js"></script>
 <script id="fwModeTailoredComposerScript">
 (() => {
@@ -7285,10 +7735,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   window.setTimeout(syncModeComposerCopy, 150);
 })();
 </script>
-<link id="fwT3MarkdownAndSubagentsCss" rel="stylesheet"
-  href="assets/styles/t3-markdown-subagents.css">
-<link id="fwSubthreadsTrayCss" rel="stylesheet"
-  href="assets/styles/subthreads-tray.css">
 <script id="fwT3MarkdownRendererScript">
 (function () {
   "use strict";
@@ -7483,37 +7929,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   window.renderFwMarkdown = renderFwMarkdown;
 })();
 </script>
-<link id="fwSteerQueueCss" rel="stylesheet" href="assets/styles/steer-queue.css">
 <script id="fwSteerQueueScript" src="/assets/bundles/steer-queue.js"></script>
-<style>
-#sideChat {
-  position:absolute; inset:8px 8px 8px auto; width:320px; z-index:8;
-  box-sizing:border-box; padding:14px; border-radius:16px; font-size:14px;
-  color:var(--menu-text); background:var(--menu-fill); box-shadow:var(--menu-shadow);
-  border:1px solid var(--line-strong);
-  -webkit-backdrop-filter:var(--menu-blur); backdrop-filter:var(--menu-blur);
-}
-#sideChat:not([hidden]) { display:flex; flex-direction:column; gap:8px }
-#sideChat:not([hidden]) ~ #orchStream { margin-inline-end:336px }
-#sideChat :is(header,footer,label,nav) { display:flex; align-items:center; gap:6px }
-#sideChat :is(header,footer) { justify-content:space-between }
-#sideNotes { overflow:auto; flex:1; overscroll-behavior:contain }
-#sideNotes article { border-top:1px solid var(--line-strong); padding:10px 0 }
-#sideNotes p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 8px }
-#sideNotes span { padding:4px 8px; border-radius:20px; background:var(--menu-selected); margin-right:auto; font-size:12px }
-#sideNotes [data-state="Failed"] { outline:1px solid currentColor }
-#sideChat :is(button,textarea) { color:inherit; background:var(--menu-field); border:1px solid var(--line-strong); border-radius:10px; padding:7px; font:inherit }
-#sideChat button { cursor:pointer; min-width:36px }
-#sideChat button:disabled { opacity:.55; cursor:default }
-#sideChat textarea { width:100%; box-sizing:border-box; resize:vertical; max-height:25vh }
-#sideChat :focus-visible { outline:2px solid var(--menu-ring); outline-offset:-2px }
-@media (max-width: 800px) {
-  #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
-  #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
-  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
-  #sideChat textarea { font-size:16px }
-}
-</style>
 <script id="mainConsoleRouteScript">
 (() => {
   const select = document.getElementById("mainConsoleRoute");
@@ -7800,35 +8216,25 @@ html[data-mode="default"] .fw-inline-traces.is-active {
 </script>
 
 <!-- ═══ Fleet Mesh Sharing (Per-Machine Toggles + Shared Peer Local LLMs) ═══ -->
-<link id="fwFleetMeshStyle" rel="stylesheet"
-  href="assets/styles/fleet-mesh.css">
 <script id="fwFleetMeshScript" src="/assets/bundles/fleet-mesh.js"></script>
 
 <script src="/assets/bundles/console-polish.js"></script>
 
-<link id="fwGeminiDesignSystem" rel="stylesheet" href="assets/styles/gemini-design-system-a.css">
-<link id="fwGeminiDesignSystemB" rel="stylesheet" href="assets/styles/gemini-design-system-b.css">
 
 <script src="/assets/bundles/composer-extras.js"></script>
 
 <script src="assets/collapsible_bottom_nav.js"></script>
-<link id="fwWebviewQuickWinsCss" rel="stylesheet"
-  href="assets/styles/webview-quick-wins.css">
 
 <script id="fwWebviewQuickWinsScript" src="assets/webview_quick_wins.js"></script>
 <script src="assets/slash_score.js"></script>
 <script src="assets/command_palette.js"></script>
 
-<link id="fwOrchThinkingPipelineCss" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-a.css">
-<link id="fwOrchThinkingPipelineCssB" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-b.css">
 
 <script id="fwOrchThinkingPipelineScript" src="assets/orch_thinking_pipeline.js"></script>
 
 <!-- ══════════════════════════════════════════════════
      WAVE D & E: App/Connection Settings + Live JSON Inspector
      ══════════════════════════════════════════════════ -->
-<link id="fwWaveDEControlsStyle" rel="stylesheet"
-  href="assets/styles/wave-de-controls.css">
 
 <dialog id="fwJsonInspectorDialog" aria-labelledby="fwJiTitle">
   <header class="fw-ji-head">
@@ -7879,8 +8285,6 @@ function openServerOrigin(raw) {
 <!-- ═══════════════════════════════════════════════════════════════════════════
      ORBIS LOGO + WAVE A/B/C LIVE UI + BACKING FILE INFO TRANSPARENCY
      ═══════════════════════════════════════════════════════════════════════════ -->
-<link id="fwWaveABCLogoStyle" rel="stylesheet" href="assets/styles/wave-abc-logo-a.css">
-<link id="fwWaveABCLogoStyleB" rel="stylesheet" href="assets/styles/wave-abc-logo-b.css">
 
 <!-- Wave B: Gemini-Styled Loop Editor Dialog -->
 <dialog id="fwLoopEditDialog" aria-labelledby="fwLoopEditTitle">
@@ -7958,8 +8362,6 @@ function openServerOrigin(raw) {
 
 <script id="fwWaveABCLogoScript" src="/assets/bundles/wave-abc-logo.js"></script>
 
-<link id="fwCustomConfigStyle" rel="stylesheet"
-  href="assets/styles/custom-config.css">
 
 <dialog id="fwCustomConfigDialog" aria-labelledby="fwCfgDlgTitle">
   <header class="fw-cfg-head">
@@ -7998,95 +8400,10 @@ function openServerOrigin(raw) {
 
 <script id="fwCustomConfigScript" src="/assets/bundles/custom-config.js"></script>
 
-<style id="fwWaveHPerfCss">
-/* ============================================================================
-   WAVE H — EXTREME LIVE WEB UI PERFORMANCE (ZERO CAPABILITY LOSS)
-   CSS containment, off-screen content-visibility, and GPU-composited drawers.
-   ============================================================================ */
-.tab-panel:not(.is-active),
-.fleet-subpanel:not(.is-active) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 420px;
-}
-.tab-panel.is-active,
-.fleet-subpanel.is-active {
-  content-visibility: visible;
-}
 
-/* Heavy off-screen cards & rows in Fleet, Monitor, and Project */
-#tab-fleet .list-row,
-#tab-fleet .machine-swipe-card,
-#tab-monitor .list-row,
-#tab-monitor .machine-swipe-card,
-#tab-monitor .quota-card,
-#tab-quotas .quota-card,
-#tab-quotas .tok-rank-row,
-#simpleQuotasMount .quota-card {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 128px;
-}
 
-/* Heavy container layout/style isolation (never clips dropdowns/modals) */
-#fleetStoresList,
-#fleet-schedules,
-#fleet-plugins,
-#fleet-skills,
-#fleet-machines,
-#simpleFleetMachines,
-#tokenEconomicsBody,
-#ragChunksList,
-#fwWaveAProvidersCard,
-#fwWaveBRagEngineCard {
-  contain: layout style;
-}
 
-/* Long #orchStream message cards — isolate layout & style recalculation per bubble */
-#orchStream > .orch-entry,
-#orchStream > .orch-msg,
-#orchStream > .fw-gem-activity-card,
-.fw-chats-stream > .fw-chats-msg {
-  contain: layout style;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
-#orchStream > .orch-entry[data-streaming="true"],
-#orchStream > .orch-entry[data-streaming="1"],
-#orchStream > .fw-working-bubble {
-  contain: layout style;
-  content-visibility: visible;
-}
-
-/* GPU-composited drawer & sheet transitions (transform/opacity only) */
-.orch-t3-drawer,
-.fw-chats-sidebar,
-.settings-sheet,
-.fw-ms-panel {
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
-}
-.fw-chats-backdrop {
-  transition: opacity 160ms ease;
-}
-@media (prefers-reduced-motion: reduce) {
-  .orch-t3-drawer,
-  .fw-chats-sidebar,
-  .settings-sheet,
-  .fw-ms-panel,
-  .fw-chats-backdrop {
-    transition: none;
-  }
-}
-</style>
-
-<link id="fwVisualConsistencySweepCss" rel="stylesheet"
-  href="assets/styles/visual-consistency-sweep.css">
-
-<link id="fwHeaderBubblePolishCss" rel="stylesheet"
-  href="assets/styles/header-bubble-polish.css">
-
-<link id="fwChatMainDesignSystemCss" rel="stylesheet" href="assets/styles/chat-main-design-system-a.css">
-<link id="fwChatMainDesignSystemCssB" rel="stylesheet" href="assets/styles/chat-main-design-system-b.css">
 <script id="fwAutoModePr4UiScript" src="/assets/bundles/auto-mode-pr4-ui.js"></script>
-<link id="fwUiPolishPass2Css" rel="stylesheet" href="/assets/bundles/ui-polish-pass2.css">
 <script id="fwUiPolishPass2Script">
 (function () {
   if (window.__fwUiPolishPass2Wired) return;
@@ -8165,13 +8482,8 @@ function openServerOrigin(raw) {
   }
 })();
 </script>
-<link id="fwOrbisTraceOrbitCss" rel="stylesheet" href="assets/styles/orbis-trace-orbit-a.css">
-<link id="fwOrbisTraceOrbitCssB" rel="stylesheet" href="assets/styles/orbis-trace-orbit-b.css">
 <link id="fwOrbisTraceOrbitScript" rel="lazy-script" href="/assets/bundles/orbis-trace-orbit.js">
-<link id="fwPass3OrbitTimelineCss" rel="stylesheet"
-  href="assets/styles/orbit-timeline-pass3.css">
 <script id="fwPass3OrbitTimelineScript" src="/assets/bundles/pass3-orbit-timeline.js"></script>
-<link id="fwPass4PhonePolishCss" rel="stylesheet" href="assets/styles/pass4-phone-polish.css">
 <script id="fwPass4PhonePolishScript">
 (function initPass4PhonePolish() {
   "use strict";
@@ -8317,52 +8629,9 @@ function openServerOrigin(raw) {
 })();
 </script>
 
-<style id="fwMobileComposerFix20261210">
-/* (b) Tools popovers: opaque dark-glass scrim so chat text never bleeds through the buttons.
-   ID selectors outrank the translucent [data-fw-surface] glass rules. */
-#orchToolsMenu.orch-t3-quick-bar,
-#composerToolsMenu.fw-ov-tools-menu {
-  background: rgba(14, 14, 22, 0.94) !important;
-  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
-  isolation: isolate;
-}
-/* (d) Keep + / Tools on the left and push Model | Mic | Send flush right,
-   even when the model picker is absent (it used to carry the only auto margin). */
-.orch-compose-card #orchToolsPillBtn { margin-right: auto !important; }
-.orch-compose-card #orchTargetBtn { margin-left: 0 !important; }
-.orch-compose-card #orchVoiceBtn,
-.orch-compose-card #orchStopInlineBtn,
-.orch-compose-card #orchSend { flex: 0 0 auto; }
-@media (max-width: 1023px) {
-  /* (c) Provider / Model picker visible and tappable in the phone composer.
-     The old hide rule keyed off a data-fw-mode attribute nothing sets, so it hid the picker in every mode. */
-  html:root body #orchTargetBtn.orch-pill-target {
-    display: inline-flex !important;
-    pointer-events: auto !important;
-    visibility: visible !important;
-    min-width: 0 !important;
-    max-width: 112px !important;
-    flex: 0 1 auto !important;
-  }
-  html:root body #promptComposer #composerTargetWrap.composer-target-wrap {
-    display: inline-flex !important;
-    pointer-events: auto !important;
-    min-width: 0 !important;
-    flex: 0 1 auto !important;
-  }
-}
-</style>
 
-<link id="fwToolsMicAttach20261210Css" rel="stylesheet" href="/assets/bundles/tools-mic-attach.css">
 <script id="fwToolsMicAttach20261210Script" src="assets/tools_mic_attach.js"></script>
 
-<link id="fwPolishBatch20261210Css" rel="stylesheet" href="/assets/bundles/polish-batch.css">
-<style>
-#fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
-#fwMessageBubblesRow { flex-wrap: wrap; }
-#fwMessageBubblesRow > div { flex: 1 1 12rem; }
-</style>
 <script id="fwMessageBubbles">
 (function initMessageBubbles() {
   "use strict";
@@ -8663,63 +8932,6 @@ function openServerOrigin(raw) {
 })();
 </script>
 
-<link id="fwUnifiedDesignSystem" rel="stylesheet" href="assets/styles/unified-design-system-a.css">
-<link id="fwUnifiedDesignSystemB" rel="stylesheet" href="assets/styles/unified-design-system-b.css">
-<style id="fwDesktopDrawersAndPolishCss">
-.fw-drawer-resizer { display: none; }
-@media (min-width: 1024px) {
-  html body.fw-drawer-resizing,
-  html body.fw-drawer-resizing * {
-    user-select: none !important;
-    cursor: col-resize !important;
-  }
-  html body #tab-overview .fw-chats-shell:not(.is-sidebar-collapsed) {
-    grid-template-columns: var(--fw-left-drawer-w, 276px) minmax(0, 1fr) !important;
-  }
-  html body #tab-overview .fw-chats-shell.is-drawer-resizing {
-    transition: none !important;
-  }
-  html body #fwChatsSidebar {
-    position: relative !important;
-  }
-  html body #fwRightDrawer,
-  html body .inbox-drawer {
-    position: relative !important;
-    width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
-    max-width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
-  }
-  html body .fw-drawer-resizer {
-    display: block;
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 6px;
-    z-index: 30;
-    cursor: col-resize;
-    touch-action: none;
-    background: transparent;
-  }
-  html body .fw-drawer-resizer-left { right: 0; }
-  html body .fw-drawer-resizer-right { left: 0; }
-  html body .fw-drawer-resizer::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    width: 2px;
-    background: transparent;
-    transition: background-color 140ms ease;
-    pointer-events: none;
-  }
-  html body .fw-drawer-resizer-left::after { right: 0; }
-  html body .fw-drawer-resizer-right::after { left: 0; }
-  html body .fw-drawer-resizer:hover::after,
-  html body .fw-drawer-resizer.is-dragging::after,
-  html body .fw-drawer-resizer:focus-visible::after {
-    background: var(--u-accent, var(--accent, #60a5fa));
-  }
-}
-</style>
 <script id="fwDesktopDrawersResizerScript">
 (function () {
   "use strict";
@@ -8909,8 +9121,6 @@ function openServerOrigin(raw) {
   else init();
 })();
 </script>
-<link id="fwPolishBatch10Items20261210Css" rel="stylesheet"
-  href="assets/styles/polish-batch-10items.css">
 <script id="fwPolishBatch10Items20261210Script">
 (function initFwPolishBatch10Items() {
   "use strict";
@@ -9003,10 +9213,7 @@ function openServerOrigin(raw) {
   else initScrollBottom();
 })();
 </script>
-<link id="fwHeaderAndGesturesPolish20261210Css" rel="stylesheet"
-  href="assets/styles/header-gestures-polish.css">
 <script id="fwHeaderAndGesturesPolish20261210Script" src="assets/header_and_gestures_polish.js"></script>
-<link id="fwFourItemMicropass20261210Css" rel="stylesheet" href="/assets/bundles/four-item-micropass.css">
 <script id="fwFourItemMicropass20261210Script">
 (function initFwFourItemMicropass() {
   "use strict";
@@ -9091,8 +9298,6 @@ function openServerOrigin(raw) {
   }
 })();
 </script>
-<link id="fwOrbisAnd2dGrid20261210Css" rel="stylesheet"
-  href="assets/styles/orbis-2d-grid.css">
 <script id="fwOrbisKpiCompactObserver20261210">
 (function initOrbisKpiCompactObserver() {
   "use strict";
@@ -9114,61 +9319,8 @@ function openServerOrigin(raw) {
   }
 })();
 </script>
-<link id="fwEightItemPolish20261210Css" rel="stylesheet"
-  href="assets/styles/polish-batch-8items.css">
 <script id="fwEightItemPolish20261210Script" src="assets/eight_item_polish.js"></script>
 <script id="fwSettingsSectionsScript" src="assets/settings_sections.js"></script>
-<style id="studioStyles">
-.studio-row, #fwThinkingAnimSeg, #fwSurfaceStyleSeg {
-  display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-block:10px;
-}
-.studio-row label {display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap}
-.studio-row input, .studio-row select {max-width:100%; width:auto}
-#studioSample {padding:14px; border:2px solid; border-radius:12px}
-#studioSample span {display:inline-block; margin-inline-start:12px}
-#fwThinkingAnimCard .setting-desc {padding:8px 12px}
-:root[data-fw-thinking] .fw-gem-dot.is-working {background:var(--accent); animation:studioOrbit 1.6s ease-out infinite}
-@keyframes studioOrbit {from {transform:scale(.8);opacity:1} to {transform:scale(1.35);opacity:.45}}
-:root[data-fw-thinking="trace"] .fw-gem-dot.is-working {
-  width:30px; background:linear-gradient(100deg,var(--accent),var(--bg-card),var(--accent)) 0 0 / 200% 100%;
-  animation:studioTrace 1.4s linear infinite;
-}
-@keyframes studioTrace {to {background-position:200% 0}}
-:root[data-fw-thinking="pulse"] .fw-gem-dot.is-working {
-  margin-inline:10px; width:6px; height:6px; color:var(--accent);
-  box-shadow:-9px 0 currentColor, 9px 0 currentColor; animation:studioDots 1.4s ease-in-out infinite alternate;
-}
-:root[data-fw-thinking="bar"] .fw-gem-dot.is-working {width:28px; height:5px; animation:studioBar .8s ease-in-out infinite alternate}
-@keyframes studioDots {to {transform:translateY(-3px); opacity:.55}}
-@keyframes studioBar {from {transform:scaleX(.25)}}
-:root[data-fw-thinking="static"] .fw-gem-dot.is-working {animation:none}
-@media (prefers-reduced-motion:reduce) {
-  :root[data-fw-thinking] .fw-gem-dot.is-working {animation:none!important}
-}
-:root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
-  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
-  -webkit-backdrop-filter:blur(var(--studio-blur))!important;
-  backdrop-filter:blur(var(--studio-blur))!important;
-}
-:root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
-:root[data-fw-surface="liquid"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,var(--accent))}
-#fwLiveBgLayer[data-live-preset="stars"] .fw-live-bg-stage {
-  background:radial-gradient(circle,var(--ink) 1px,transparent 2px) 0 0/71px 83px,
-    radial-gradient(circle,var(--accent) 1px,transparent 3px) 0 0/113px 127px;
-  animation:studioStars calc(40s / var(--studio-speed,1)) linear infinite;
-}
-@keyframes studioStars {to {background-position:71px 83px,113px 127px}}
-#fwLiveBgLayer[data-live-preset="calm"] .fw-live-bg-stage {
-  background:linear-gradient(120deg,var(--accent),transparent,var(--violet)) 0 0/200% 100%;
-  animation:studioTrace calc(36s / var(--studio-speed,1)) ease-in-out infinite alternate;
-}
-#fwLiveBgLayer.is-paused[data-live-preset] .fw-live-bg-stage {animation-play-state:paused}
-#settingsPageProviders .studio-help {display:inline-block; margin:4px; text-transform:none; letter-spacing:normal}
-#settingsPageProviders [role="tooltip"] {display:block; padding:10px; max-width:42ch; font:normal 13px/1.5 system-ui; 
-  color:var(--ink); background:var(--bg-card); border:1px solid var(--line); border-radius:10px}
-#settingsPageProviders [role="tooltip"][hidden] {display:none}
-</style>
-<link id="fwLiveWallpaper20261210Css" rel="stylesheet" href="/assets/bundles/live-wallpaper.css">
 <script id="studioWallpaperControls">
 (() => {
   const SPEED_KEY = "fw.motionSpeed.v1", FIT_KEY = "fw.wallpaperFit.v1";
@@ -9268,76 +9420,6 @@ function openServerOrigin(raw) {
 })();
 </script>
 <script id="fwT3VisualsAndSecretsScript" src="assets/t3_visuals_and_secrets.js"></script>
-<link id="fwThemeAndSurfaceParity20261211Css" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-a.css">
-<link id="fwThemeAndSurfaceParity20261211CssB" rel="stylesheet" href="assets/styles/theme-surface-parity-20261211-b.css">
-<link id="fwMainConsoleEditorialCss" rel="stylesheet" href="assets/styles/main-console-editorial.css">
-<link id="fwWave9eLayoutCss" rel="stylesheet" href="assets/styles/wave9e-layout.css">
-<link id="fwAgentRulesEditorCss" rel="stylesheet" href="assets/styles/agent-rules-editor.css">
-<link rel="stylesheet" href="assets/styles/operator-panels.css">
-<link rel="stylesheet" href="assets/styles/options-sheet-opacity.css">
-<link rel="stylesheet" href="assets/styles/t3-text-threads.css">
-<style>
-.reply-toggle {
-  background: transparent;
-  color: inherit;
-  border: 1px solid var(--line, currentColor);
-  border-radius: 999px;
-  font: inherit;
-  font-size: 0.8rem;
-  padding: 0.3rem 0.65rem;
-  cursor: pointer;
-  white-space: nowrap;
-  width: fit-content;
-}
-.reply-toggle:hover:enabled { border-color: currentColor; }
-.reply-toggle:disabled { cursor: default; opacity: 0.65; }
-.reply-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.reply-preview {
-  display: flex;
-  align-items: baseline;
-  gap: 0.6rem;
-  min-width: 0;
-  white-space: nowrap;
-}
-.reply-preview > span { overflow: hidden; text-overflow: ellipsis; }
-.reply-preview > small { flex: none; opacity: 0.8; }
-@media (max-width: 640px) {
-  .reply-toggle { min-height: 2.25rem; }
-  #orchPage .orch-top { flex-wrap: wrap !important; }
-}
-
-#orchStream .reply-toggle { margin: 0 0.5rem 0.35rem; }
-#orchStream .orch-entry-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-#orchStream .orch-entry-head > strong,
-#orchStream .orch-entry-head > .orch-entry-meta {
-  min-width: 0;
-  max-width: 100%;
-  margin-bottom: 0;
-  overflow-wrap: anywhere;
-}
-#orchStream .orch-entry-head > .reply-toggle {
-  flex-shrink: 0;
-  margin: 0;
-}
-#orchStream :is(.orch-outputs-header, .orch-feed-output) > .reply-toggle { margin: 0; flex: none; }
-#fwOrchOutputs:not([hidden]) { display: flex; flex-direction: column; gap: inherit; }
-:root[data-theme="light"] .orch-outputs-header,
-:root[data-theme="light"] #fwOrchOutputs { --muted: var(--ink-2); }
-:root[data-theme="light"] #fwOrchOutputs .reply-preview { color: var(--ink-2); }
-#orchStream .orch-feed-output { display: flex; flex-wrap: wrap; align-items: start; min-width: 0; }
-#orchStream .orch-feed-output > .reply-preview { flex-basis: 100%; }
-#orchStream .reply-preview[hidden], #orchStream .fw-md[hidden],
-#orchToggleAll[hidden] { display: none !important; }
-</style>
 <script id="orchReplyDisclosure">
 (() => {
   const ORCH_COLLAPSE_PREVIEW_CHARS = 120;
@@ -9616,85 +9698,6 @@ function openServerOrigin(raw) {
   load();
 })();
 </script>
-<style>
-#environmentBadge { cursor:pointer; font:600 11px system-ui; letter-spacing:.05em; padding:4px 8px; border-radius:20px; border:1px solid currentColor; color:inherit; background:transparent; max-width:14ch; overflow:hidden; text-overflow:ellipsis }
-#environmentBadge[data-env="PROD"] { background:#742736; color:#fff1f2 }
-#environmentBadge[data-env="STAGING"] { background:#ffdc90; color:#422600 }
-#environmentBadge[data-env="DEV"] { background:#16485a; color:#cef5ff }
-#environmentEditor { width:min(26rem,88vw); box-sizing:border-box; border:1px solid #8794aa66; border-radius:16px; padding:22px; color:var(--text,#edf2ff); background:var(--surface,#182130) }
-#environmentEditor::backdrop { background:#050b1880 }
-#environmentEditor form, #environmentEditor label { display:grid; gap:6px; min-width:0 }
-#environmentEditor form { gap:14px }
-#environmentEditor h2, #environmentEditor p { margin:0 }
-#environmentEditor :is(input,textarea,select,button) { font:inherit; color:inherit; background:transparent; border:1px solid #8794aa99; border-radius:8px; padding:8px; min-width:0 }
-#environmentEditor option { background:Canvas; color:CanvasText }
-#environmentEditor button { cursor:pointer }
-#environmentEditor button:disabled { opacity:.45 }
-#environmentEditor .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between }
-#environmentEditor button[type=submit] { background:#365bb7; color:white }
-</style>
-<link id="fwUnifiedSettingsCss" rel="stylesheet" href="/assets/bundles/unified-settings.css">
-<style id="fwSimpleDefaultVibeCss">
-/* Default + Vibe are calm: all-Auto routing (no model picker) and collapsed live activity.
-   Engineer + Complex are untouched. Ids/classes stay in the DOM so scripts and tests keep working. */
-.orch-feed-summary { display: none; order: -1; }
-.orch-floating-badge { display: none; }
-:root[data-mode="default"] .orch-feed-summary,
-:root[data-mode="vibe"] .orch-feed-summary {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
-  padding: 4px 6px; border: 0; border-radius: 8px; background: transparent;
-  color: var(--ink, #e6ebf5); font: 600 12px/1.2 var(--font-sans, system-ui, sans-serif);
-  text-align: left; cursor: pointer;
-}
-:root[data-mode="default"] .orch-feed-summary:hover,
-:root[data-mode="vibe"] .orch-feed-summary:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.12)); }
-:root[data-mode="default"] .orch-feed-summary:focus-visible,
-:root[data-mode="vibe"] .orch-feed-summary:focus-visible { outline: 2px solid var(--accent, #5a8dee); outline-offset: 1px; }
-.orch-feed-summary-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.orch-feed-summary-action { flex: 0 0 auto; color: var(--ink-2, var(--muted, #9aa4b2)); font-weight: 500; }
-:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary),
-:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary) { display: none !important; }
-:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"],
-:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0 !important; padding: 4px 8px !important; }
-
-/* Composer: no model/provider picker in Default or Vibe (phone rules force it visible, so out-rank them). */
-html:root[data-mode="default"] body #orchTargetBtn.orch-pill-target,
-html:root[data-mode="vibe"] body #orchTargetBtn.orch-pill-target,
-html:root[data-mode="default"] body #promptComposer #composerTargetWrap.composer-target-wrap,
-html:root[data-mode="vibe"] body #promptComposer #composerTargetWrap.composer-target-wrap,
-html:root[data-mode="default"] body #composerTargetPill,
-html:root[data-mode="vibe"] body #composerTargetPill,
-html:root[data-mode="default"] body #orbitModelSheetBtn,
-html:root[data-mode="vibe"] body #orbitModelSheetBtn,
-:root[data-mode="vibe"] .composer-row.row-selects {
-  display: none !important;
-  pointer-events: none !important;
-}
-
-/* Calm chrome: hide technical telemetry in Default + Vibe. */
-html:root[data-mode="default"] body #orchPage #orchDevicesBtn.orch-devices-btn,
-html:root[data-mode="vibe"] body #orchPage #orchDevicesBtn.orch-devices-btn,
-html:root[data-mode="default"] body #orchToggleAll,
-html:root[data-mode="vibe"] body #orchToggleAll,
-html:root[data-mode="default"] body #orchPipelineTogglePill,
-html:root[data-mode="vibe"] body #orchPipelineTogglePill,
-html:root[data-mode="default"] body #orchPipelineCard,
-html:root[data-mode="vibe"] body #orchPipelineCard,
-html:root[data-mode="default"] body #orchFloatingQueue,
-html:root[data-mode="vibe"] body #orchFloatingQueue,
-html:root[data-mode="default"] body #orchFloatingAgents,
-html:root[data-mode="vibe"] body #orchFloatingAgents,
-html:root[data-mode="default"] body #sideToggle {
-  display: none !important;
-}
-/* Active-work badge: only while agents are running. */
-html:root[data-mode="default"] body #orchFloatingPill[data-active="0"],
-html:root[data-mode="vibe"] body #orchFloatingPill[data-active="0"],
-html:root[data-mode="default"] body #orchFloatingPill:not([data-active]),
-html:root[data-mode="vibe"] body #orchFloatingPill:not([data-active]) { display: none !important; }
-html:root[data-mode="default"] body #orchFloatingPill .orch-floating-badge,
-html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { display: inline; }
-</style>
 <dialog id="environmentEditor" aria-labelledby="environmentTitle">
   <form>
     <div class="actions"><h2 id="environmentTitle">Environment profiles</h2><button type="button" id="envClose">Close</button></div>
@@ -10080,22 +10083,6 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/safety_guardrails_panel.js"></script>
 <script defer src="assets/t3_text_threads.js"></script>
 <script defer src="assets/ui_theme_sync.js"></script>
-<link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
-<link id="fwMaterial3ExpressiveCss" rel="stylesheet" href="assets/styles/material3-expressive.css">
 <script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
-<style id="fwPerfP4Css">
-  #tab-fleet .pro-only.work-expanded, #tab-monitor .pro-only.work-expanded { display: flex !important; flex-direction: column; }
-/* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
-.fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
-.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-@media (pointer: coarse), (max-width: 768px) {
-  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-  #settingsSheet, .bottom-nav, .app-header, .composer-target-menu, .fw-attach-popover, #orchToolsMenu, #composerToolsMenu,
-  #fwModelSheet { -webkit-backdrop-filter: blur(6px) !important; backdrop-filter: blur(6px) !important; }
-}
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
-}
-</style>
 </body>
 </html>

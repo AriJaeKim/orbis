@@ -81,6 +81,7 @@ function makeDom({ storage = {}, now = Date.now() } = {}) {
       <button data-chat-tid="c" data-chat-updated=""><div class="fw-chats-thread-row1"><span>C</span></div></button>
     </div></body>`, { url: "https://example.invalid/" });
   for (const [k, v] of Object.entries(storage)) dom.window.localStorage.setItem(k, v);
+  Object.defineProperty(dom.window.document, "hidden", { value: false, configurable: true });
   return dom;
 }
 
@@ -104,14 +105,19 @@ test("controller mounts the toggle, applies body density, decorates rows and per
   assert.ok(rowB.querySelector(".fw-t3-row-unread"));
   assert.equal(rowB.querySelector(".fw-t3-row-age").textContent, "2m");
   const rowA = document.querySelector('[data-chat-tid="a"]');
-  assert.equal(rowA.classList.contains("is-unread"), false, "open thread is never unread");
-  assert.ok(ctl.seen.a >= now, "open thread marked seen");
+  assert.equal(rowA.classList.contains("is-unread"), true, "unconfirmed active thread stays unread");
+  assert.equal(ctl.seen.a, undefined, "init/redraw never marks active thread seen");
   const rowC = document.querySelector('[data-chat-tid="c"]');
   assert.equal(rowC.querySelector(".fw-t3-row-age"), null, "no timestamp, no age");
 
   rowB.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
-  assert.equal(rowB.classList.contains("is-unread"), false, "click marks seen");
-  assert.ok(JSON.parse(localStorage.getItem(t3.SEEN_KEY)).b > 0);
+  assert.equal(rowB.classList.contains("is-unread"), true, "click alone does not clear unread");
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null, "click alone does not persist seen");
+
+  const rowBUpdated = document.querySelector('[data-chat-tid="b"]').getAttribute("data-chat-updated");
+  assert.equal(ctl.confirmSeen("b", rowBUpdated), true);
+  assert.equal(rowB.classList.contains("is-unread"), false, "confirmed transcript clears unread");
+  assert.equal(JSON.parse(localStorage.getItem(t3.SEEN_KEY)).b, Date.parse(rowBUpdated));
 
   toggle.click();
   assert.equal(ctl.density, "cards");
@@ -236,5 +242,113 @@ test("named editable custom thread layout persists, applies base density and row
   assert.equal(rowB.querySelector(".fw-t3-row-age"), null, "age hidden by custom layout");
   assert.equal(rowB.querySelector(".fw-t3-row-unread"), null, "unread dot hidden by custom layout");
   assert.equal(rowB.classList.contains("is-unread"), false);
+  dom.window.close();
+});
+
+test("confirmSeen rejects hidden tabs, invalid timestamps and never uses wall clock", () => {
+  const now = Date.now();
+  const revMs = now - 120_000;
+  const dom = makeDom({ now, storage: { [t3.SEEN_KEY + ".baseline"]: String(now - 3_600_000) } });
+  const { document, localStorage } = dom.window;
+  const ctl = t3.createController(document, dom.window);
+  ctl.init();
+  const rowB = document.querySelector('[data-chat-tid="b"]');
+  assert.equal(ctl.markSeen("b"), false, "missing timestamp never writes wall time");
+  assert.equal(ctl.confirmSeen("b", ""), false);
+  assert.equal(ctl.confirmSeen("b", "not-a-date"), false);
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  Object.defineProperty(document, "hidden", { value: true, configurable: true });
+  assert.equal(ctl.confirmSeen("b", new Date(revMs).toISOString()), false, "hidden redraw never marks seen");
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  assert.equal(rowB.classList.contains("is-unread"), true);
+  Object.defineProperty(document, "hidden", { value: false, configurable: true });
+  assert.equal(ctl.confirmSeen("b", new Date(revMs).toISOString()), true);
+  assert.equal(JSON.parse(localStorage.getItem(t3.SEEN_KEY)).b, revMs, "advances to exact revision, not wall time");
+  assert.equal(rowB.classList.contains("is-unread"), false);
+  dom.window.close();
+});
+
+test("loadThread keeps thread unread on HTTP 503, stale fallback, superseded load and hidden tab, clearing only on visible retry", async () => {
+  const vm = require("node:vm");
+  const now = Date.now();
+  const revIso = new Date(now - 60_000).toISOString();
+  const dom = makeDom({ now, storage: { [t3.SEEN_KEY + ".baseline"]: String(now - 3_600_000) } });
+  const { document, window: win, localStorage } = dom.window;
+  const ctl = t3.createController(document, win);
+  ctl.init();
+  win.FwT3TextThreads = { controller: ctl };
+
+  const loadThreadSrc = readFileSync(join(ROOT, "web", "assets", "bundles", "console-polish", "11-fw-reply-t3.js"), "utf8");
+  const fnStart = loadThreadSrc.indexOf("  async function loadThread(");
+  const fnBody = loadThreadSrc.slice(fnStart);
+  const stream = document.createElement("div");
+  document.body.appendChild(stream);
+  let nextFetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  const cache = new Map();
+  let rendered = 0;
+  const ctx = {
+    window: win, document, AbortController, Map, Set, Date, Array, Error, Number, String, JSON,
+    Boolean, Math, Promise, setTimeout, clearTimeout,
+    activeThreadId: null, isDockedOrch: false, orchStream: null, streamEl: stream,
+    titleEl: null, orchTitleEl: null, srcTagEl: null,
+    allThreads: [{ id: "b", thread_id: "b", title: "B", updated_at: revIso }],
+    archivedThreads: [], allSchedules: [], t3Snapshot: [], t3Page: [], nativeT3: null,
+    MAIN_CONSOLE_ID: "main-console", localThreadsCache: cache,
+    setDrawerOpen() {}, saveMainConsoleSnapshot() {},
+    clearThreadLoad() { if (ctx.loadThread._abort) { ctx.loadThread._abort.abort("superseded"); ctx.loadThread._abort = null; } return null; },
+    setActiveChatThread(tid) { ctx.activeThreadId = tid; },
+    renderThreadList() {}, reattachWorkingTurn() {},
+    threadHistoryUrl: (tid) => "/v1/threads/" + tid,
+    fwPickThreadMessages: (server, cached) => (server.length ? server : cached),
+    fwSyncThreadCache: (c, tid, msgs) => c.set(String(tid), msgs),
+    budgetConfirmedHistory() {},
+    renderConversation() { rendered += 1; },
+    fetch: (url, init) => nextFetch(url, init),
+    loadV1Routes: async () => ({}),
+    threadsRouteBase: () => "/v1/threads",
+    fetchChatList: async () => ({}),
+    findSubagentById: () => null,
+    renderSubagentThreadFallback: () => false,
+    restoreMainConsoleView() {},
+    formatThreadSource: () => "Native",
+    esc: (s) => String(s),
+    fwAfterPaint: (fn) => fn(),
+  };
+  vm.runInNewContext(fnBody, ctx);
+
+  // 1. HTTP 503 with no cache
+  await ctx.loadThread("b", null, null, { silent: true });
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), true);
+
+  // 2. HTTP 503 with stale cache fallback
+  cache.set("b", [{ id: "old", role: "assistant", content: "stale" }]);
+  await ctx.loadThread("b", null, null, { silent: true });
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), true);
+
+  // 3. Superseded load
+  let resolveFirst;
+  nextFetch = () => new Promise((resolve) => { resolveFirst = resolve; });
+  const first = ctx.loadThread("b", null, null, { silent: true });
+  ctx.activeThreadId = "a";
+  resolveFirst({ ok: true, status: 200, json: async () => ({ thread: { id: "b", updated_at: revIso }, messages: [{ id: "m1", role: "assistant", content: "hi" }] }) });
+  await first;
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), true);
+
+  // 4. Hidden tab redraw
+  Object.defineProperty(document, "hidden", { value: true, configurable: true });
+  nextFetch = async () => ({ ok: true, status: 200, json: async () => ({ thread: { id: "b", updated_at: revIso }, messages: [{ id: "m1", role: "assistant", content: "hi" }] }) });
+  await ctx.loadThread("b", null, null, { silent: true });
+  assert.equal(localStorage.getItem(t3.SEEN_KEY), null);
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), true);
+
+  // 5. Successful visible retry
+  Object.defineProperty(document, "hidden", { value: false, configurable: true });
+  await ctx.loadThread("b", null, null, { silent: true });
+  assert.equal(JSON.parse(localStorage.getItem(t3.SEEN_KEY)).b, Date.parse(revIso));
+  assert.equal(document.querySelector('[data-chat-tid="b"]').classList.contains("is-unread"), false);
+  assert.ok(rendered >= 2);
   dom.window.close();
 });

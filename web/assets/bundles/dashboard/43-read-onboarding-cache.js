@@ -310,7 +310,9 @@
 
   function openOnboardingModal(preferredMode) {
     closeHeaderModeMenu();
-    const loading = window.fwTour ? null : window.fwLoadScript?.("fwTourScript");
+    const styleLoad = window.fwLoadStyle?.("fwTourStyle")?.catch?.(() => {});
+    const scriptLoad = window.fwTour ? null : window.fwLoadScript?.("fwTourScript");
+    const loading = scriptLoad ? Promise.all([styleLoad, scriptLoad]) : null;
     // Without the tour script, the older modal still opens.
     if (loading) loading.catch(() => {}).then(() => showOnboarding(preferredMode));
     else showOnboarding(preferredMode);
