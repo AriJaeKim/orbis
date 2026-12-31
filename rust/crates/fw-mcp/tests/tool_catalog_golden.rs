@@ -524,10 +524,46 @@ fn natural_language_top_three_recall_covers_every_enabled_tool() {
         cases.iter().map(|&(name, _)| name).collect::<BTreeSet<_>>(),
         registered
     );
-    let mut server = fx.server(false);
+    assert_top_three_recall(&mut fx.server(false), &cases);
+}
+
+#[test]
+fn short_keyword_queries_also_meet_the_recall_floor() {
+    let fx = FullFixture::new("keyword");
+    let cases = [
+        ("usage_status", "current Claude usage limits"),
+        ("usage_history", "past quota windows"),
+        ("queue_status", "inspect queued work"),
+        ("pace_status", "weekly pace and reset"),
+        ("delegate_task", "delegate a job to another worker"),
+        ("task_list", "list delegated jobs"),
+        ("task_status", "check progress of a task"),
+        ("task_cancel", "cancel delegated work"),
+        ("orchestrator_capabilities", "provider options and available models"),
+        ("dispatch_evaluate", "dry run routing and approvals"),
+        ("schedule_task", "set a reminder for tomorrow"),
+        ("project_memory_upsert", "update an existing memory"),
+        ("message_poll", "poll for unread mail"),
+        ("thread_launch", "new thread in this project"),
+        ("thread_send", "send a prompt to an existing thread"),
+        ("thread_interrupt", "interrupt the current thread"),
+        ("preview_snapshot", "extract text from a rendered page"),
+        ("device_screenshot", "capture Android screen"),
+        ("preview_screenshot", "take a browser screenshot"),
+        ("environment_link", "link a peer machine"),
+        ("rag_search", "search indexed conversations"),
+        ("watch_pull_request", "watch github pull request"),
+        ("ci_rerun", "rerun failed actions"),
+        ("collab_headers", "read collab headers"),
+        ("lesson_match", "match prompt to coach lessons"),
+    ];
+    assert_top_three_recall(&mut fx.server(false), &cases);
+}
+
+fn assert_top_three_recall(server: &mut McpServer, cases: &[(&str, &str)]) {
     let mut misses = Vec::new();
-    for (name, query) in cases {
-        let hits = search(&mut server, json!({"query":query}));
+    for &(name, query) in cases {
+        let hits = search(server, json!({"query":query}));
         let top: Vec<_> = hits
             .as_array()
             .unwrap()

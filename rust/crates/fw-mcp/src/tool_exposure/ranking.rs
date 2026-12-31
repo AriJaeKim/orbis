@@ -124,6 +124,8 @@ fn synonyms(word: &str) -> &'static [&'static str] {
         "progress" | "progressing" | "state" => &["status"],
         "conversation" | "conversations" | "chat" | "chats" => &["thread"],
         "start" | "spawn" => &["launch"],
+        "new" => &["create", "launch"],
+        "update" | "edit" | "modify" => &["upsert"],
         "show" | "browse" => &["list"],
         "recurring" | "periodic" | "cron" => &["schedule"],
         "remove" | "forget" => &["delete"],
