@@ -12,7 +12,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | API operations (excluding HEAD) | 408 |
 | MCP tools | 77 |
 | CLI commands | 21 |
-| Web tabs | 5 |
+| Web tabs | 4 |
 | Settings groups | 76 |
 | Tauri commands | 79 |
 | Desktop views | 8 |
@@ -30,14 +30,14 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **270 of 274** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **406** entries. Manifest overrides determine **7** entries.
+Found client requests for **270 of 274** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **405** entries. Manifest overrides determine **7** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
 | API route families | 69 | 1 | 4 | 0 | 74 |
 | MCP tools | 77 | 0 | 0 | 0 | 77 |
 | CLI commands | 21 | 0 | 0 | 0 | 21 |
-| Web tabs | 5 | 0 | 0 | 0 | 5 |
+| Web tabs | 4 | 0 | 0 | 0 | 4 |
 | Settings groups | 75 | 0 | 1 | 0 | 76 |
 | Tauri commands | 79 | 0 | 0 | 0 | 79 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
@@ -45,7 +45,7 @@ Found client requests for **270 of 274** distinct literals or dynamic prefixes a
 | Hook modes | 16 | 0 | 0 | 0 | 16 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
-| **Total** | 404 | 3 | 6 | 0 | 413 |
+| **Total** | 403 | 3 | 6 | 0 | 412 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -56,7 +56,7 @@ Found client requests for **270 of 274** distinct literals or dynamic prefixes a
 | API route families | Partially Wired / Drifted | `v1/(root)`, `v1/loops`, `v1/providers`, `v1/schedules` |
 | MCP tools | Live & Wired | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `blackboard_ack`, `blackboard_post`, `blackboard_read`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove` |
 | CLI commands | Live & Wired | `auth`, `backlog`, `colab`, `compact-output`, `completions`, `config`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `onboard`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch` |
-| Web tabs | Live & Wired | `chats`, `fleet`, `home`, `usage`, `work` |
+| Web tabs | Live & Wired | `chats`, `fleet`, `home`, `work` |
 | Settings groups | Live & Wired | `Account Watch`, `App & Connection`, `Auto Mode Policy & Routing Matrix`, `Auto Task Delegation`, `Automation Blueprints`, `Backgrounds & Local Wallpaper`, `Built-in SVG Avatars (Zero External URLs)`, `Check this computer`, `Connect a page to Orbis`, `Connected browsers and phones`, `Context Lifecycle & Clear/Restore`, `Custom Color Pickers`, `Custom Harnesses`, `Customizability Prompt`, `Diagnostics & Reset`, `Drawer Swipes`, `Engine Limits & Refill`, `Experience Presets`, `FW Review Process`, `File Visibility & Access`, `Font Size`, `Guide & Help`, `Hook Timers & Custom Scripts`, `Import & Export`, `Improvement & 24/7 Autopilot Loops`, `Install / Connect Your Own Core`, `Interface Style`, `License & Build`, `Live Background & Wallpaper`, `Live Subsystem JSON Inspector`, `Local Engine Core (Bundled or Custom Daemon)`, `Login & Remote Access`, `MCP Servers`, `Main Console`, `Menu Size`, `Model + Effort Routing`, `Model Drift`, `Model catalog & runtime checks`, `Multi-Project Elastic Pools`, `OSS reuse`, `Opt-In Companion Widget`, `Orbis Display & Nodes`, `Orbis Ring Order`, `Overview Blocks`, `Overview Compute & Provider Cards`, `PR Watch & CI Logs`, `Peer Nodes`, `Per-Provider Granularity`, `Phone Settings`, `Pick a project folder & start`, `Polymath Packs`, `Pro Operator Envelope`, `Pro Routing Rules`, `Prompt Budget`, `Provider & Compute Blocks`, `Providers & Models`, `Quick Jump & Live Commands`, `RAG Engine Type`, `Reply defaults`, `Reset Layout (Per Page)`, `Restart Daemon`, `Safety & Hooks`, `Saved Model Preference`, `Saved Themes`, `Schedule Incidents`, `Subscription Optimization`, `T3 Code`, `Theme Presets`, `Theme Studio`, `Thread Mailbox`, `Turn Events`, `Universal Providers (+ Add Any Provider)`, `User Cores`, `Vibe a Theme`, `Write Scan Waivers` |
 | Settings groups | Partially Wired / Drifted | `Quick Connect` |
 | Tauri commands | Live & Wired | `activate_license_token`, `check_update_manifest`, `daemon_ack_message`, `daemon_append_thread_message`, `daemon_cancel_delegate`, `daemon_change_peer_config`, `daemon_change_thread`, `daemon_change_thread_context`, `daemon_clear_thread`, `daemon_close_events`, `daemon_create_delegate`, `daemon_create_thread`, `daemon_download_media`, `daemon_evaluate_thread_lifecycle`, `daemon_get_balance`, `daemon_get_delegate`, `daemon_get_fleet_peers`, `daemon_get_peers`, `daemon_get_t3_thread`, `daemon_get_thread`, `daemon_get_thread_bookmark`, `daemon_get_thread_health`, `daemon_get_thread_page`, `daemon_get_thread_profile`, `daemon_get_toggles`, `daemon_harness_prompt`, `daemon_list_custom_providers`, `daemon_list_delegate_directory`, `daemon_list_delegates`, `daemon_list_messages`, `daemon_list_projects`, `daemon_list_t3_threads`, `daemon_list_thread_summaries`, `daemon_list_threads`, `daemon_panel_request`, `daemon_patch_thread_profile`, `daemon_patch_toggles`, `daemon_poll_events`, `daemon_prepare_html_preview`, `daemon_probe_media`, `daemon_put_balance_policy`, `daemon_read_image`, `daemon_read_workspace_file`, `daemon_restore_thread_bookmark`, `daemon_save_custom_provider`, `daemon_save_project`, `daemon_save_thread_bookmark`, `daemon_schedule`, `daemon_send_message`, `daemon_steer_thread`, `daemon_stream_events`, `daemon_upload_attachment`, `daemon_web_prompt`, `export_diagnostics_bundle`, `export_diagnostics_report`, `get_daemon_license_status`, `get_daemon_live_view`, `get_dashboard_snapshot`, `get_license_details`, `get_license_status`, `get_orbis_snapshot`, `get_provider_config`, `get_providers_pacing`, `get_token_economics`, `get_update_status`, `import_license_json`, `open_external_url`, `owner_cancel_secret`, `owner_check_approval`, `owner_list_approvals`, `owner_list_secrets`, `owner_login`, `owner_logout`, `owner_respond_approval`, `owner_submit_secret`, `set_provider_pacing_mode`, `start_local_daemon`, `take_deep_link`, `verify_license_token` |
@@ -422,7 +422,7 @@ Discovery patterns cover standalone test suites; inline Rust tests run under `ca
 
 Home, Chats, Work, Fleet and Usage share navigation with Desktop. Settings opens from the header. Legacy links to Project and Monitor open Work and Usage. Constellation opens Orbit under Fleet.
 
-Tab IDs · `home`, `chats`, `work`, `fleet`, `usage`
+Tab IDs · `home`, `chats`, `work`, `fleet`
 
 | Catalog category | Settings labels |
 | --- | --- |
@@ -430,7 +430,7 @@ Tab IDs · `home`, `chats`, `work`, `fleet`, `usage`
 | Automation & governance | `File Visibility & Access`, `FW Review Process`, `Auto Task Delegation`, `Improvement & 24/7 Autopilot Loops`, `Safety & Hooks`, `Hook Timers & Custom Scripts`, `Auto Mode Policy & Routing Matrix` |
 | Connections & operations | `App & Connection`, `Phone Settings`, `T3 Code`, `Pro Operator Envelope`, `Live Subsystem JSON Inspector`, `Diagnostics & Reset`, `License & Build`, `Connect a page to Orbis`, `Connected browsers and phones`, `Quick Connect`, `Import & Export` |
 | General & experience | `Peer Nodes`, `Multi-Project Elastic Pools`, `OSS reuse`, `Experience Presets`, `Reply defaults`, `Restart Daemon`, `Login & Remote Access`, `Overview Blocks`, `Quick Jump & Live Commands`, `Opt-In Companion Widget`, `MCP Servers`, `Main Console`, `PR Watch & CI Logs`, `Prompt Budget`, `Automation Blueprints`, `Schedule Incidents`, `Account Watch`, `Write Scan Waivers`, `Turn Events`, `Context Lifecycle & Clear/Restore`, `Thread Mailbox`, `Customizability Prompt`, `Guide & Help`, `Pick a project folder & start` |
-| Providers & routing | `Subscription Optimization`, `Providers & Models`, `Custom Harnesses`, `Polymath Packs`, `Model Drift`, `Saved Model Preference`, `Universal Providers (+ Add Any Provider)`, `Overview Compute & Provider Cards`, `RAG Engine Type`, `Local Engine Core (Bundled or Custom Daemon)`, `User Cores`, `Provider & Compute Blocks`, `Install / Connect Your Own Core`, `Model + Effort Routing`, `Check this computer`, `Model catalog & runtime checks`, `Engine Limits & Refill`, `Pro Routing Rules`, `Per-Provider Granularity` |
+| Providers & routing | `Subscription Optimization`, `Providers & Models`, `Custom Harnesses`, `Polymath Packs`, `Model Drift`, `Saved Model Preference`, `Universal Providers (+ Add Any Provider)`, `Overview Compute & Provider Cards`, `Provider & Compute Blocks`, `RAG Engine Type`, `Local Engine Core (Bundled or Custom Daemon)`, `Install / Connect Your Own Core`, `User Cores`, `Model + Effort Routing`, `Check this computer`, `Model catalog & runtime checks`, `Engine Limits & Refill`, `Pro Routing Rules`, `Per-Provider Granularity` |
 
 ### Desktop Tauri views, panels & components
 

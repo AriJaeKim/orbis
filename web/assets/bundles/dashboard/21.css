@@ -91,7 +91,7 @@
     transition: background .15s, border-color .15s, color .15s;
   }
   body.fw-hide-help-tips .fw-help-btn,
-  body.fw-hide-help-tips #openGlossaryBtn { display: none !important; }
+  body.fw-hide-help-tips .topbar #openGlossaryBtn { display: none !important; }
   .fw-help-btn:hover,
   .fw-help-btn[aria-expanded="true"] {
     background: rgba(90, 141, 238, 0.18);

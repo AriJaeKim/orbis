@@ -271,8 +271,8 @@
   let activeRightTab = "inbox";
 
   function selectRightDrawerTab(tab) {
-    const json = tab === "json" && rightDrawerEl?.querySelector?.('[data-rdrawer-pane="json"]');
-    const next = (tab === "files" || tab === "git" || json) ? tab : "inbox";
+    const panes = Array.from(rightDrawerEl?.querySelectorAll(".fw-rdrawer-pane") || []);
+    const next = panes.some(pane => pane.dataset.rdrawerPane === tab) ? tab : "inbox";
     activeRightTab = next;
     if (rightTabsWrap) {
       rightTabsWrap.querySelectorAll(".fw-rdrawer-tab").forEach((btn) => {
@@ -282,8 +282,9 @@
       });
     }
     if (rightDrawerEl) {
-      rightDrawerEl.querySelectorAll(".fw-rdrawer-pane").forEach((pane) => {
-        const isAct = pane.getAttribute("data-rdrawer-pane") === next;
+      panes.forEach(pane => {
+        const isAct = pane.dataset.rdrawerPane === next;
+        if (!isAct && !pane.hidden) pane.dispatchEvent(new Event("close"));
         pane.classList.toggle("is-active", isAct);
         pane.hidden = !isAct;
       });

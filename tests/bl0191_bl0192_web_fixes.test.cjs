@@ -313,7 +313,7 @@ test("multi-image ingest uses bounded concurrency (3), preserves order, reports 
 });
 
 test("BL-0191 Web Settings consolidates everyday controls first, collapses advanced folds, and preserves all settings", () => {
-  const settingsHtml = section('id="settingsSheet"', 'id="customizeFwBackdrop"');
+  const settingsHtml = section('id="settingsSheet"', 'id="onboardingBackdrop"');
 
   // Everyday sections precede Advanced folds
   assert.ok(settingsHtml.indexOf('id="fwReplySettings"') < settingsHtml.indexOf('id="settingsFileVisibilityFold"'));
@@ -359,7 +359,7 @@ test("BL-0191 Web Settings consolidates everyday controls first, collapses advan
     "modelCatalogPanel", "fwWaProviderForm", "customHarnessPanel", "packPanel", "reviewProcessPanel",
     "settingsOrbitRingOrderList", "settingsAutoDelegateToggle", "fwEngineAddCustomLoopBtn",
     "fwEngineRagEngineSelect", "settingsCoreGroup", "userCores", "automationPanel",
-    "settingsProEnvGroup", "fwEngineJsonInspectorBar", "engineResetAppearanceBtn",
+    "settingsProEnvGroup", "engineViewJsonBtn", "engineResetAppearanceBtn",
   ];
   for (const id of preservedIds) {
     assert.ok(settingsHtml.includes(`id="${id}"`), `preserved setting ID missing: ${id}`);

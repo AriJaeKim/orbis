@@ -10,10 +10,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class ModelSheetCssTests(unittest.TestCase):
     def test_index_loads_model_sheet_css_root_relative(self) -> None:
         html = (REPO_ROOT / "web/index.html").read_text(encoding="utf-8")
+        bundle = "assets/styles/chat-main-design-system-b.css"
         self.assertIn(
-            '<link id="fwModelSheetAndMobileFixCss" rel="stylesheet" href="/assets/styles/model-sheet-and-mobile-fix.css">',
+            f'<link id="fwChatMainDesignSystemCssB" rel="stylesheet" href="{bundle}">',
             html,
         )
+        css = (REPO_ROOT / "web" / bundle).read_text(encoding="utf-8")
+        css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+        self.assertRegex(
+            css,
+            r'\A(?:\s*@import\s+[^;]+;)*\s*'
+            r'@import url\("/assets/styles/model-sheet-and-mobile-fix\.css"\);',
+        )
+        self.assertTrue((REPO_ROOT / "web/assets/styles/model-sheet-and-mobile-fix.css").is_file())
 
     def test_surface_parity_layers_do_not_box_model_sheet_rows_or_groups(self) -> None:
         parity_a = (REPO_ROOT / "web/assets/styles/theme-surface-parity-20261211-a.css").read_text(encoding="utf-8")

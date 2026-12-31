@@ -41,6 +41,8 @@ function createFakeEl(tag, id = "") {
       contains: (n) => classes.has(n),
     },
     get firstChild() { return children[0] || null; },
+    hasAttribute(k) { return attrs.has(k); },
+    focus() { this.focused = true; },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     append(...nodes) { children.push(...nodes); },
@@ -140,7 +142,8 @@ function loadCockpit(options = {}) {
   const slice17 = PART_17.slice(PART_17.indexOf(HC_JS_17_MARKER));
   assert.ok(slice16.includes("HOME_QUICK_ACCESS"), "missing quick access registry in 16-render-companion-widget.js");
   assert.ok(slice17.includes("fwHomeCockpitModel"), "missing cockpit model in 17-render-overview-status.js");
-  vm.runInContext(slice16 + "\n" + slice17, ctx, { filename: "home_cockpit_slices.js" });
+  const reveal = PART_16.slice(PART_16.indexOf("  function revealWorkTarget"), PART_16.indexOf("  function wireDestinations"));
+  vm.runInContext(reveal + slice16 + "\n" + slice17, ctx, { filename: "home_cockpit_slices.js" });
 
   return { api: ctx.window.fwHomeCockpit, ctx, elements, calls, document, state, docListeners, winListeners };
 }

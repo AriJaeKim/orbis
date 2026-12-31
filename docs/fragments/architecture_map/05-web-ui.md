@@ -5,7 +5,7 @@ Large scripts and styles are bundles under `web/assets/bundles/`. A bundle eithe
 The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). Parts are fragments that share one scope, so
 they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.
 
-Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `work`, `fleet`, `usage`
+Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `work`, `fleet`
 
 ### Dashboard assets in document order
 
@@ -298,6 +298,7 @@ Settings groups in document order.
 | Saved Model Preference |
 | Universal Providers (+ Add Any Provider) |
 | Overview Compute & Provider Cards |
+| Provider & Compute Blocks |
 | Orbis Display & Nodes |
 | Orbis Ring Order |
 | Auto Task Delegation |
@@ -305,6 +306,7 @@ Settings groups in document order.
 | RAG Engine Type |
 | Customizability Prompt |
 | Local Engine Core (Bundled or Custom Daemon) |
+| Install / Connect Your Own Core |
 | User Cores |
 | Safety & Hooks |
 | Hook Timers & Custom Scripts |
@@ -313,8 +315,6 @@ Settings groups in document order.
 | Diagnostics & Reset |
 | Guide & Help |
 | License & Build |
-| Provider & Compute Blocks |
-| Install / Connect Your Own Core |
 | Model + Effort Routing |
 | Connect a page to Orbis |
 | Connected browsers and phones |

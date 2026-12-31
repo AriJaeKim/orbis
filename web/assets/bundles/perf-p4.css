@@ -43,3 +43,51 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Four-surface shell. The live badge keeps its text for readers and status tracking. */
+#fwStatusRefresh {
+  display: inline-grid;
+  place-items: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+#fwStatusRefresh #demoBrandBadge.is-live {
+  display: inline-flex;
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: currentColor;
+  font-size: 0;
+  overflow: hidden;
+}
+#fwStatusRefresh #demoBrandBadge.is-live::before { content: none; }
+#tab-fleet .fw-system-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fw-space-2);
+  margin-block: var(--fw-space-3);
+}
+#tab-fleet .fw-system-tools :is(#openSettingsBtn, #headerModeWrap),
+html body .app-header .header-controls #openInboxBtn { display: inline-flex !important; }
+#fwRightDrawer .fw-reconnect-pill { position: static; transform: none; }
+#fwRightDrawer .fw-rdrawer-pane[data-transient] {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  border: 0;
+  box-shadow: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#fwRightDrawer .fw-rdrawer-pane[data-transient] > header { flex-wrap: wrap; }
+#fwRightDrawer :is(#glossaryBackdrop, #orbGuideBackdrop) { padding: var(--fw-space-3); }
+#fwRightDrawer .fw-rdrawer-tabs { overflow-x: auto; }
+#fwRightDrawer .fw-rdrawer-tab { flex-shrink: 0; }

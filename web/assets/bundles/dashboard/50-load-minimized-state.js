@@ -101,7 +101,7 @@
   function openOrbitGuideModal(section) {
     const bd = $("orbGuideBackdrop");
     if (!bd) return;
-    openExclusiveDrawer(bd, closeOrbitGuideModal);
+    window.__fwOpenRightDrawer?.("orbit-guide");
     markOrbitGuideSeen();
     const targetSection = section === "legend" ? "legend" : "controls";
     setOrbitGuideActiveTab(targetSection);
@@ -113,7 +113,7 @@
   function closeOrbitGuideModal() {
     const bd = $("orbGuideBackdrop");
     if (!bd) return;
-    bd.classList.remove("is-open");
+    if (!bd.hidden) window.__fwCloseRightDrawer?.();
   }
 
   function initPass8Ui() {

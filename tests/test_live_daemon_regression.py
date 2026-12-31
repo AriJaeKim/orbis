@@ -313,13 +313,15 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertEqual(unversioned, WEB_INDEX.read_bytes().decode("utf-8"))
         self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
         self.assertIn("<title>Orbis</title>", html)
-        for tab in ("home", "chats", "work", "fleet", "usage"):
+        for tab in ("home", "chats", "work", "fleet"):
             self.assertIn('data-tab="%s"' % tab, html, "Orbis tab %s missing" % tab)
         self.assertIn('id="openSettingsBtn"', html)
         # Work and Usage reuse the project and monitor panels. Orbit stays inside Fleet.
         for panel in ("quotas", "monitor", "constellation"):
             self.assertIn('id="tab-%s"' % panel, html)
-        self.assertIn('data-tab="constellation"', html)
+        for route in ("usage", "constellation"):
+            self.assertNotIn('data-tab="%s"' % route, html)
+            self.assertIn('data-system-route="%s"' % route, html)
         for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
             self.assertIn('<script id="%s"' % script_id, html)
         scripts = inline_classic_scripts(html)

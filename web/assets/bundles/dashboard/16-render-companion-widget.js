@@ -208,15 +208,15 @@
       return;
     }
     const routes = {
-      home: "home", overview: "overview", chats: "overview",
-      project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas",
+      now: "home", home: "home", chat: "overview", overview: "overview", chats: "overview",
+      project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas", openPrs: "quotas", gateQueue: "quotas",
       orbit: "constellation", constellation: "constellation",
-      fleet: "fleet", safety: "fleet",
+      system: "fleet", fleet: "fleet", safety: "fleet",
       monitor: "monitor", usage: "monitor", limits: "monitor",
       devices: "monitor", queues: "monitor", pipeline: "monitor"
     };
     const targetTab = Object.hasOwn(routes, tabName) ? routes[tabName] : "home";
-    const navTabKey = { overview: "chats", quotas: "work", constellation: "fleet", monitor: "usage" }[targetTab] || targetTab;
+    const navTabKey = { overview: "chats", quotas: "work", constellation: "fleet", monitor: "fleet" }[targetTab] || targetTab;
     const jumpSafety = tabName === "safety";
     if (jumpSafety) switchFleetSub("safety");
     if (targetTab === "monitor") {
@@ -236,9 +236,13 @@
       btn.classList.toggle("is-active", bt === navTabKey);
     });
     if (targetTab === "home") renderHome(liveData);
+    if (tabName === "openPrs") revealWorkTarget("workOpenPrsList");
+    if (tabName === "gateQueue") revealWorkTarget("workCoreQueueList");
     if (jumpSafety) {
       window.requestAnimationFrame(() => {
-        const el = [$("fleetSafetySimpleSection"), $("fleetSafetyProSection")].find((n) => n && n.offsetParent !== null);
+        const pools = $("fwSafetyTeamGateDetails");
+        if (pools) pools.open = true;
+        const el = [pools, $("fleetSafetySimpleSection"), $("fleetSafetyProSection")].find((n) => n && n.offsetParent !== null);
         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
@@ -303,7 +307,45 @@
     if (!pins.length) $("homeProjects").textContent = "No pinned projects";
   }
 
+  function revealWorkTarget(id) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    for (let node = target; node; node = node.parentElement) {
+      if (node.tagName === "DETAILS") node.open = true;
+      const key = node.dataset.overviewBlock;
+      if (key && state.overviewBlocks?.[key] === false) {
+        state.overviewBlocks[key] = true;
+        saveCustomization();
+        renderCustomizeModal();
+      }
+      const minId = node.dataset.minId;
+      if (minId && minimizedMap[minId]) toggleMinimizedBox(minId);
+      node.classList.remove("overview-block-hidden", "panel-minimized", "is-minimized");
+    }
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "center" });
+  }
+
   function wireDestinations() {
+    $("chatNew")?.addEventListener("click", () => window.fwStartNewChat());
+    document.querySelectorAll("[data-system-route]").forEach(button => {
+      button.addEventListener("click", () => {
+        switchTab(button.dataset.systemRoute);
+        const target = button.getAttribute("aria-controls");
+        if (target) revealWorkTarget(target);
+      });
+    });
+    document.querySelectorAll("[data-system-settings]").forEach(button => {
+      button.addEventListener("click", () => {
+        window.fwOpenSettings(button.dataset.systemSettings);
+        if (button.dataset.systemSettings === "engine") {
+          const card = $("fwEngineRagEngineGroup");
+          window.fwSettingsSections?.reveal(card);
+          window.requestAnimationFrame(() => card?.scrollIntoView?.({ block: "start" }));
+        }
+      });
+    });
     const picker = $("workProjectScope");
     if (!picker) return;
     picker.addEventListener("change", () => {
@@ -423,6 +465,7 @@
       node.scrollIntoView?.({ behavior: "smooth", block: "start" });
       return true;
     };
+    if (targetId === "openPrs" || targetId === "gateQueue") { switchTab(targetId); return true; }
     if (targetId === "chats" || targetId === "fleet" || targetId === "usage") { switchTab(targetId); return true; }
     if (targetId === "backlog") {
       switchTab("work");
@@ -430,7 +473,7 @@
       if (!panel) return false;
       const isDefaultMode = state.mode === "default" || document.documentElement?.getAttribute?.("data-mode") === "default";
       if (isDefaultMode) panel.classList?.add?.("is-hc-revealed");
-      panel.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      revealWorkTarget("backlogPanel");
       return true;
     }
     if (targetId === "schedules") {

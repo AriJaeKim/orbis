@@ -6,6 +6,8 @@
     const enabled = proj.enabled && proj.activeCount > 0;
     const tone = hold ? "amber" : enabled ? "accent" : "";
     const mode = proj.telemetryUnknown ? "HOLD" : enabled ? "ON" : "OFF";
+    const summary = $("nowMaxTokenState");
+    if (summary) summary.textContent = mode;
     const scope = maxUsageScope();
     const disabled = !maxUsageEditable();
     document.querySelectorAll("#maxuMasterToggle, #settingsMaxUsageToggle, #ovMaxTokenToggle, [data-maxu-mod]")
@@ -401,6 +403,10 @@
     const bd = $("inboxBackdrop");
     if (bd) bd.classList.remove("is-open");
     if (bd) bd.inert = true;
+    // Close transient inspectors on every dismissal path (Escape, swipe, or another sheet).
+    if (bd?.querySelector?.(".fw-rdrawer-pane.is-active[data-transient]")) {
+      window.__fwSelectRightDrawerTab?.("inbox");
+    }
     const launcher = [inboxLauncher, $("orchRightDrawerBtn"), $("fwRightDrawerEdgeHandle"), $("openInboxBtn")]
       .find(el => el && el !== document.body && el.getClientRects().length && !el.closest("[inert]"));
     launcher?.focus();

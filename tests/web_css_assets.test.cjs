@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
-const { bundle } = require("./support/web_page.cjs");
+const { bundle, stylesheetImports } = require("./support/web_page.cjs");
 
 const ROOT = join(__dirname, "..");
 const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
@@ -14,7 +14,10 @@ const embeddedBundlesRs = readFileSync(
   join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_bundles.rs"),
   "utf8",
 );
-const bundleNames = [...html.matchAll(/["']\/assets\/bundles\/([^"']+)["']/g)].map(m => m[1]);
+const entries = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/[^"]+)"[^>]*>/g)];
+const styles = entries.flatMap(([, path]) => [...stylesheetImports(path), path]);
+const imported = entries.flatMap(([, path]) => stylesheetImports(path)).map(path => '"/' + path + '"').join("\n");
+const bundleNames = [...(html + imported).matchAll(/["']\/assets\/bundles\/([^"']+)["']/g)].map(m => m[1]);
 
 test("every bundle the page names is embedded with the parts its list gives, in order", () => {
   const embedded = new Map([...embeddedBundlesRs.matchAll(/\("bundles\/([^"]+)", (?:JS|CSS), ([\s\S]*?)\.as_bytes\(\)\)/g)]
@@ -42,7 +45,7 @@ test("the embedded dashboard includes every local stylesheet, script and dynamic
     assert.ok(!assets.has(name), 'duplicate asset ' + name);
     assets.set(name, { type, file: join(source, file) });
   }
-  const text = html + bundleNames.map(name => bundle(name)).join("\n");
+  const text = html + imported + bundleNames.map(name => bundle(name)).join("\n");
   const refs = new Set([...text.matchAll(/["'](?:\.?\/)?assets\/(?!bundles\/)([^"']+)["']/g)].map(m => m[1]));
   for (const name of ["peer_nodes.js", "project_pools.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
     assert.ok(refs.has(name), "expected dashboard dependency " + name);
@@ -56,8 +59,10 @@ test("the embedded dashboard includes every local stylesheet, script and dynamic
 });
 
 test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
-  const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?assets\/(styles\/[^"]+)"[^>]*>/g)]
-    .map((m) => m[1]);
+  assert.ok(entries.length <= 18);
+  assert.ok(entries.every(m => m.index < html.indexOf("</head>")));
+  assert.equal(new Set(styles).size, styles.length);
+  const links = styles.filter(path => path.startsWith("assets/styles/")).map(path => path.slice(7));
   assert.ok(links.length >= 34, `expected >= 34 extracted CSS links, got ${links.length}`);
   const unique = new Set(links);
   assert.equal(unique.size, links.length, "duplicate extracted stylesheet links in web/index.html");
@@ -74,7 +79,7 @@ test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is
   }
 });
 
-test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes the base diff exceed the file-size gate) are linked from web/index.html, non-empty, and keep their original ids", () => {
+test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes the base diff exceed the file-size gate) load through the dashboard cascade and stay non-empty", () => {
   const expected = [
     ["fwWaveABCLogoStyle", "wave-abc-logo-a.css"],
     ["fwWaveABCLogoStyleB", "wave-abc-logo-b.css"],
@@ -87,7 +92,7 @@ test("BL-0015 wave 3 stylesheets (ui-polish-pass2 deferred: its removal makes th
   ];
   for (const [id, file] of expected) {
     assert.ok(
-      html.includes(`<link id="${id}" rel="stylesheet" href="assets/styles/${file}">`),
+      styles.includes(`assets/styles/${file}`),
       `${id} must link assets/styles/${file}`,
     );
     assert.ok(!html.includes(`<style id="${id}">`), `${id} must no longer be an inline <style>`);
@@ -118,28 +123,25 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
   ];
   let previous = -1;
   let previousCss = -1;
-  const headEnd = html.indexOf("</head>");
   for (const [id, file] of assets) {
     const attr = id ? ` id="${id}"` : "";
     const isCss = file.endsWith(".css");
     const tag = isCss
-      ? id === "fwModelSheetAndMobileFixCss"
-        ? `<link${attr} rel="stylesheet" href="/assets/${file}">`
-        : `<link${attr} rel="stylesheet" href="assets/${file}">`
+      ? `assets/${file}`
       : id === "fwAiRoutingScript"
         ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
         : `<script${attr} src="assets/${file}"></script>`;
-    assert.equal(html.split(tag).length, 2, tag);
-    const pos = html.indexOf(tag);
+    const pos = isCss ? styles.indexOf(tag) : html.indexOf(tag);
     if (isCss) {
-      assert.ok(pos < headEnd, tag + " must stay in <head>");
+      assert.equal(styles.filter(path => path === tag).length, 1, tag);
       assert.ok(pos > previousCss, tag);
       previousCss = pos;
     } else {
+      assert.equal(html.split(tag).length, 2, tag);
       assert.ok(pos > previous, tag);
       previous = pos;
     }
-    if (id) assert.equal(html.split(attr).length, 2, id);
+    if (id && !isCss) assert.equal(html.split(attr).length, 2, id);
     assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
     const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
     assert.doesNotMatch(body, /(?<!\r)\n|\r(?!\n)/, file);

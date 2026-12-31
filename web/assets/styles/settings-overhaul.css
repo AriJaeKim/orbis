@@ -1,3 +1,34 @@
+/* Ordered dashboard dependencies. Keep imports before all style rules. */
+@import url("/assets/bundles/ui-polish-pass2.css");
+@import url("/assets/styles/orbit-timeline-pass3.css");
+@import url("/assets/styles/pass4-phone-polish.css");
+@import url("/assets/bundles/mobile-composer.css");
+@import url("/assets/bundles/tools-mic-attach.css");
+@import url("/assets/bundles/polish-batch.css");
+@import url("/assets/bundles/message-bubbles.css");
+@import url("/assets/styles/unified-design-system-a.css");
+@import url("/assets/styles/unified-design-system-b.css");
+@import url("/assets/bundles/desktop-drawers.css");
+@import url("/assets/styles/polish-batch-10items.css");
+@import url("/assets/styles/header-gestures-polish.css");
+@import url("/assets/bundles/four-item-micropass.css");
+@import url("/assets/styles/orbis-2d-grid.css");
+@import url("/assets/styles/polish-batch-8items.css");
+@import url("/assets/bundles/studio.css");
+@import url("/assets/bundles/live-wallpaper.css");
+@import url("/assets/styles/theme-surface-parity-20261211-a.css");
+@import url("/assets/styles/theme-surface-parity-20261211-b.css");
+@import url("/assets/styles/main-console-editorial.css");
+@import url("/assets/styles/wave9e-layout.css");
+@import url("/assets/styles/agent-rules-editor.css");
+@import url("/assets/styles/operator-panels.css");
+@import url("/assets/styles/options-sheet-opacity.css");
+@import url("/assets/styles/t3-text-threads.css");
+@import url("/assets/bundles/reply-disclosure.css");
+@import url("/assets/bundles/environment-profiles.css");
+@import url("/assets/bundles/unified-settings.css");
+@import url("/assets/bundles/simple-default-vibe.css");
+
 /* Settings overhaul: section headers, subtitles, spacing and the Login & Remote Access card.
    Pairs with assets/settings_sections.js (collapse) and assets/remote_access_status.js.
    Collapse mechanics (.fw-sg-*) stay in polish-batch-8items.css; this file only sets

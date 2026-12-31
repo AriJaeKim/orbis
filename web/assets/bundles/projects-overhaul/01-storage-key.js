@@ -150,6 +150,7 @@
     window.__fwHasOpenOverlay = () => !!document.querySelector(
       "dialog[open], [role='dialog'].is-open, #settingsBackdrop.is-open, .settings-backdrop.is-open, " +
       ".sheet-backdrop.is-open, #fwModelSheet.is-open, .fw-chats-sidebar.is-open, .inbox-backdrop.is-open, " +
+      "#fwRightDrawer.is-open, #fwThreadInspectorDialog.is-open, " +
       ".fw-mode-picker-backdrop:not([hidden]), .fw-cmd-backdrop:not([hidden]), .fw4-overlay, " +
       ".orch-delegate-sheet:not([hidden]), #orchPage.has-side-drawer"
     );

@@ -22,12 +22,20 @@ function bundle(name, read = readWeb) {
 /** web/index.html exactly as it is on disk. */
 const rawPage = () => readWeb("index.html");
 
+// Follow the same local cascade as the browser. Imports precede each entry's rules.
+function stylesheetImports(path, read = readWeb) {
+  return [...read(path).matchAll(/^@import url\("\/(assets\/(?:styles|bundles)\/[\w.-]+\.css)"\);/gm)].map(m => m[1]);
+}
+
 /** web/index.html with every bundle inline, including the ones loaded on demand. */
 function dashboardPage(read = readWeb) {
   // Tests run page code with web/index.html as the file name, so imports must be relative to it.
   const inlineScript = name => bundle(name, read).replaceAll('import("/assets/', 'import("./assets/');
   const id = attrs => attrs.match(/ id="[^"]+"/)?.[0] ?? "";
   return read("index.html")
+    .replace(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?(assets\/styles\/[^"]+)"[^>]*>/g,
+      (link, path) => stylesheetImports(path, read).map(dep => dep.startsWith("assets/bundles/")
+        ? '<style>' + bundle(dep.slice("assets/bundles/".length), read) + '</style>' : "").join("") + link)
     .replace(/<script\b([^>]*) src="\/assets\/bundles\/([^"]+)"><\/script>/g,
       (_, attrs, name) => `<script${id(attrs)}>${inlineScript(name)}</script>`)
     .replace(/<link\b([^>]*) href="\/assets\/bundles\/([^"]+)">/g, (_, attrs, name) => name.endsWith(".css")
@@ -53,4 +61,4 @@ function scriptBlocks(html) {
   return blocks;
 }
 
-module.exports = { bundle, dashboardPage, rawPage, scriptBlocks };
+module.exports = { stylesheetImports, bundle, dashboardPage, rawPage, scriptBlocks };

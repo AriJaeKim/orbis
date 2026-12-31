@@ -13,7 +13,7 @@ function shell(saved) {
   const w = dom.window;
   const $ = id => w.document.getElementById(id);
   Object.assign(w, {
-    $, state: {}, liveData: null, orbitEngine: null, prefsHydrating: true,
+    $, state: {}, minimizedMap: {}, liveData: null, orbitEngine: null, prefsHydrating: true,
     readLivePrefs: () => saved, saveLivePrefs() {}, liveFetchErr: null, liveUsingCachedSnapshot: false,
     fwDemoActive: () => false, fwAfterPaint: fn => fn(), requestAnimationFrame: fn => fn(),
     closeSettings: () => $("settingsBackdrop").classList.remove("is-open"),
@@ -26,15 +26,15 @@ function shell(saved) {
   w.prefsHydrating = false;
   return { w, $, dom };
 }
-test("both navigation bars start on Home, with Settings available from the header", t => {
+test("both navigation bars start on Now, with Settings available in System", t => {
   const { w, $, dom } = shell(null);
   t.after(() => dom.window.close());
   for (const bar of [".desktop-nav", ".bottom-nav"]) {
     assert.deepEqual([...w.document.querySelectorAll(bar + " [data-tab]")].map(b => b.textContent.trim()),
-      ["Home", "Chats", "Work", "Fleet", "Usage"]);
+      ["Now", "Chat", "Work", "System"]);
   }
   assert.equal(w.state.tab, "home");
-  assert.ok($("openSettingsBtn"));
+  assert.ok($("openSettingsBtn").closest("#tab-fleet"));
   assert.equal($("homeJobs").textContent, "Prompts Unknown · Gates Unknown");
   w.dispatchEvent(new w.CustomEvent("fw:live-connected", { detail: {
     gate_queue: { running: [{}] }, active_prompts: [], providers: { codex: { ok: true, weekly_pct: 0 } },
@@ -63,7 +63,7 @@ test("restore uses the original Web keys, including overview, quotas and timelin
   w.prefsHydrating = true;
   for (const [key, tab, active] of [
     ["overview", "overview", "chats"], ["quotas", "quotas", "work"], ["timeline", "quotas", "work"],
-    ["constellation", "constellation", "fleet"], ["monitor", "monitor", "usage"], ["fleet", "fleet", "fleet"],
+    ["constellation", "constellation", "fleet"], ["monitor", "monitor", "fleet"], ["fleet", "fleet", "fleet"],
     ["__proto__", "home", "home"],
   ]) {
     saved.tab = key;
@@ -111,4 +111,74 @@ test("Work uses the existing project detail editor and all-projects action", t =
   assert.equal(w.selected, null);
   for (const id of ["fwProjDetGoalInput", "fwProjectMemory", "fwProjDetailSectionPills", "fwProjPrompterTarget",
     "parallelLanesList", "fwApprovalInbox"]) assert.ok($(id).closest("#tab-quotas"), id);
+});
+
+test("Now and System shortcuts reach the canonical Work, Safety, Usage, Orbit and Engine controls", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  const click = selector => w.document.querySelector(selector).click();
+  click("#tab-home [data-system-route=work]");
+  assert.equal(w.state.tab, "quotas");
+  for (const [route, tab] of [["usage", "monitor"], ["constellation", "constellation"], ["safety", "fleet"]]) {
+    w.switchTab("system");
+    click("#tab-fleet [data-system-route=" + route + "]");
+    assert.equal(w.state.tab, tab);
+    assert.ok(w.document.querySelector(".desktop-nav [data-tab=fleet]").classList.contains("is-active"));
+  }
+  assert.equal($("fwSafetyTeamGateDetails").open, true);
+  const events = [];
+  w.fwOpenSettings = page => events.push(page);
+  w.fwSettingsSections = { reveal: card => events.push(card.id) };
+  click("#tab-fleet [data-system-settings=engine]");
+  click("#tab-fleet [data-system-settings=about]");
+  assert.deepEqual(events, ["engine", "fwEngineRagEngineGroup", "about"]);
+});
+test("explicit Work routes reveal only the requested panel before focus and scroll", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  const min = dashboard("50-load-minimized-state");
+  w.eval(min.slice(min.indexOf("  function saveMinimizedState"), min.indexOf("  function markOrbitGuideSeen")));
+  Object.assign(w, { minimizedMap: { unrelated: true }, saveCustomization() {}, renderCustomizeModal() {} });
+  w.state.overviewBlocks = { unrelated: false };
+  for (const id of ["workOpenPrsList", "workCoreQueueList", "backlogPanel"]) {
+    const list = $(id), box = list.closest("[data-overview-block]");
+    const { overviewBlock: key, minId } = box.dataset;
+    const details = w.document.createElement("details");
+    list.before(details);
+    details.append(list);
+    let scrolls = 0;
+    list.scrollIntoView = () => {
+      assert.equal(w.document.activeElement, list);
+      assert.ok(details.open);
+      assert.ok(!box.matches(".overview-block-hidden,.panel-minimized,.is-minimized"));
+      scrolls++;
+    };
+    for (const direct of (id === "backlogPanel" ? [false] : [false, true])) {
+      details.open = false;
+      box.classList.add("overview-block-hidden", "panel-minimized");
+      w.state.overviewBlocks[key] = false;
+      w.minimizedMap[minId] = true;
+      w.applyMinimizedState();
+      if (id === "backlogPanel") assert.equal(w.navigateHomeTarget("backlog"), true);
+      else if (direct) w.switchTab(key);
+      else w.document.querySelector('[aria-controls="' + id + '"]').click();
+      assert.equal(w.state.tab, "quotas");
+      assert.equal(w.state.overviewBlocks[key], true);
+      assert.equal(box.querySelector(".fw-min-btn").getAttribute("aria-expanded"), "true");
+      assert.deepEqual(w.minimizedMap, { unrelated: true });
+      assert.equal(w.state.overviewBlocks.unrelated, false);
+    }
+    assert.equal(scrolls, id === "backlogPanel" ? 1 : 2);
+  }
+});
+test("Hide help tips leaves the About guide available", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  w.document.body.classList.add("fw-hide-help-tips");
+  const guide = $("openGlossaryBtn");
+  assert.ok(guide.closest("#settingsPageAbout"));
+  for (const file of ["assets/styles/unified-design-system-b.css", "assets/bundles/dashboard/21.css"]) {
+    const selector = read(file).match(/[^\n{,]*fw-hide-help-tips[^\n{,]*#openGlossaryBtn/)[0];
+    assert.equal(guide.matches(selector), false);
+  }
 });

@@ -1,14 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
-import { html as dashboardHtml } from "./webDashboardFixture";
+import { html as dashboardHtml, importedStyles } from "./webDashboardFixture";
 
 let html: string;
 let page: Document;
-let readWebFile: (relPath: string) => string;
-beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  readWebFile = (relPath: string) => fs.readFileSync(`../web/${relPath.replace(/^\/+/, "")}`, "utf8");
+beforeAll(() => {
   html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
 });
@@ -156,14 +152,9 @@ it("distinguishes unavailable and malformed RAG responses from a successful refr
 });
 
 it("keeps the Agents controls from shrinking into the filter row", () => {
-  const cssNode = page.getElementById("fwThreadInspectorCss")!;
-  if (cssNode.tagName === "LINK") {
-    const style = document.createElement("style");
-    style.textContent = readWebFile(cssNode.getAttribute("href")!);
-    document.body.append(style);
-  } else {
-    document.body.append(cssNode.cloneNode(true));
-  }
+  const style = document.createElement("style");
+  style.textContent = importedStyles(page, "fwChatMainDesignSystemCssB", "thread-inspector");
+  document.body.append(style);
   document.body.append(page.getElementById("fwThreadInspectorDialog")!.cloneNode(true));
   const header = byId("fwTiRefreshBtn").closest("header")!;
   for (const row of [header, byId("fwTiFilterBar"), byId("fwTiRagBar")]) {

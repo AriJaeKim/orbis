@@ -15,7 +15,8 @@ const sections = require("../web/assets/settings_sections.js");
 const remote = require("../web/assets/remote_access_status.js");
 
 const SETTINGS_START = html.indexOf('id="settingsSheetBody"');
-const SETTINGS_END = html.indexOf("CUSTOMIZE FLEET WATCH MODAL", SETTINGS_START);
+const SETTINGS_END = html.indexOf('id="onboardingBackdrop"', SETTINGS_START);
+assert.ok(SETTINGS_END > SETTINGS_START);
 const settingsMarkup = html.slice(SETTINGS_START, SETTINGS_END);
 const settingsDoc = new JSDOM("<div " + settingsMarkup.slice(settingsMarkup.indexOf("id=")) + "</div>").window.document;
 

@@ -156,7 +156,7 @@
       }
     });
 
-    // 5 Settings Page Tabs
+    // Settings page tabs
     document.querySelectorAll("#settingsPageTabs [data-settings-page]").forEach((tabBtn) => {
       tabBtn.addEventListener("click", () => {
         switchSettingsPage(tabBtn.getAttribute("data-settings-page"));

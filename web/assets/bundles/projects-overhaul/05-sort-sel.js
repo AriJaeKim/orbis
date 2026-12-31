@@ -113,8 +113,7 @@
 
   const openOrbisBtn = byId("fwProjOpenOrbisBtn");
   if (openOrbisBtn) openOrbisBtn.addEventListener("click", () => {
-    const orbTab = document.querySelector('.nav-tab[data-tab="constellation"]') || document.querySelector('.bottom-tab[data-tab="constellation"]');
-    if (orbTab) orbTab.click();
+    window.switchTab?.("constellation");
   });
 
   const mAddBtn = byId("fwProjMileAddBtn");

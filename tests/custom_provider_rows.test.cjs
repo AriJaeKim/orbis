@@ -74,7 +74,8 @@ test("a blank load stays unknown and a measured zero stays zero, before and afte
     assert.deepEqual(facts("zero"), [0, null, null, null, "Idle", "Idle"], when);
     h.reload();
   }
-  for (const id of ["addProvPct", "settingsAddProvPct"]) {
+  assert.doesNotMatch(html, /id="addProvPct"/);
+  for (const id of ["settingsAddProvPct"]) {
     assert.doesNotMatch(html.match(new RegExp('<input[^>]*id="' + id + '"[^>]*>'))[0], /\bvalue=/, id);
   }
 });

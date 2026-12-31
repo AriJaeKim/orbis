@@ -375,8 +375,9 @@
   setTimeout(pinAdvancedBottom, 350);
   setTimeout(pinAdvancedBottom, 1200);
 
-  attachSheetFlickDismiss(puDlg, puBody);
-  attachSheetFlickDismiss(document.getElementById("fwThreadInspectorDialog"), document.getElementById("fwTiBody"));
+  // Drawer gestures already own the embedded inspectors.
+  if (puDlg?.tagName === "DIALOG") attachSheetFlickDismiss(puDlg, puBody);
+  attachSheetFlickDismiss(document.getElementById("fwThreadInspectorDialog"), body);
   attachSheetFlickDismiss(document.getElementById("fwSafetyBuilderDialog"), document.getElementById("fwSafetyBuilderBody"));
 
   // Unified Edit & Remove CRUD Bottom Sheet for Guardrails, Schedules, Skills, Services, Stores (Opus IA)

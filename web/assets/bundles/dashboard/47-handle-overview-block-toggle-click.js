@@ -402,17 +402,22 @@
     const SETTINGS_PAGES = ["general", "appearance", "providers", "orbit", "engine", "about"];
     function switchSettingsPage(pageId) {
       const target = SETTINGS_PAGES.indexOf(pageId) !== -1 ? pageId : "general";
+      // Orbit and About remain valid saved destinations within their parent tabs.
+      const group = page => page === "orbit" ? "appearance" : page === "about" ? "engine" : page;
       state.settingsPage = target;
       document.querySelectorAll("#settingsPageTabs [data-settings-page]").forEach((btn) => {
-        const isAct = btn.getAttribute("data-settings-page") === target;
+        const isAct = btn.getAttribute("data-settings-page") === group(target);
         btn.classList.toggle("is-active", isAct);
         btn.setAttribute("aria-selected", String(isAct));
       });
       document.querySelectorAll("#settingsSheetBody [data-settings-page-panel]").forEach((panel) => {
-        panel.classList.toggle("is-active", panel.getAttribute("data-settings-page-panel") === target);
+        panel.classList.toggle("is-active", group(panel.getAttribute("data-settings-page-panel")) === group(target));
       });
       const body = $("settingsSheetBody");
       if (body) body.scrollTop = 0;
+      if (target !== group(target)) document.defaultView?.requestAnimationFrame?.(() => {
+        if (state.settingsPage === target) $(target === "orbit" ? "settingsPageOrbit" : "settingsPageAbout")?.scrollIntoView?.({ block: "start" });
+      });
     }
 
     let settingsOpenId = 0;
