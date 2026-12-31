@@ -3,7 +3,7 @@ import { View } from 'react-native';
 import type {
   ApprovalAnswer, ApprovalCard, ApprovalChoice, ApprovalQuestion, ApprovalSecretMetadata,
 } from '../generated/v1-approvals';
-import { Button, Card, Copy, Field, Metric } from '../ui';
+import { Button, Copy, Field, ListRow, Metric } from '../ui';
 import { ApprovalController, validReply } from '../api/approvalController';
 
 type Props = { controller: ApprovalController; card: ApprovalCard | ApprovalSecretMetadata };
@@ -52,7 +52,7 @@ function Secret({ controller, card }: { controller: ApprovalController; card: Ap
     wipe();
     if (cancel || input) void controller.secret(card, cancel ? undefined : input);
   }
-  return <Card title={card.label}>
+  return <ListRow title={card.label}>
     <Copy>{card.hint}</Copy>
     <Metric label="Delivery" value={card.delivery} />
     <Metric label="Expires" value={card.expires_at} />
@@ -63,7 +63,7 @@ function Secret({ controller, card }: { controller: ApprovalController; card: Ap
       submitBehavior="submit" onSubmitEditing={() => submit(false)} />}
     <Button label="Submit secret" disabled={!enabled} onPress={() => submit(false)} />
     <Button label="Cancel request" disabled={!controller.canSecret(card, true)} onPress={() => submit(true)} />
-  </Card>;
+  </ListRow>;
 }
 
 export function InteractionCard({ controller, card }: Props) {
@@ -74,13 +74,13 @@ export function InteractionCard({ controller, card }: Props) {
   useLayoutEffect(() => controller.onWipe(clear), [controller]);
   if ('request_id' in card) return <Secret card={card} controller={controller} />;
   const b = card.body;
-  if (b.kind === 'secret') return <Card title="Waiting in T3">
+  if (b.kind === 'secret') return <ListRow title="Waiting in T3">
     <Copy>{b.label}</Copy><Copy>{b.hint}</Copy><Copy>Complete in T3</Copy>
-  </Card>;
+  </ListRow>;
   const status = controller.attempt(card)?.state ?? card.state;
   const reply = { kind: 'question', answers } as const;
   const enabled = controller.canReply(card);
-  return <Card title={b.kind === 'approval' ? b.title : 'T3 question'}>
+  return <ListRow title={b.kind === 'approval' ? b.title : 'T3 question'}>
     <Metric label="Requested by" value={card.requested_by} />
     <Metric label="Thread" value={card.thread_id} />
     {!!card.expires_at && <Metric label="Expires" value={card.expires_at} />}
@@ -111,5 +111,5 @@ export function InteractionCard({ controller, card }: Props) {
       ? <Button label="Check status" disabled={state.readOnly || state.loading}
           onPress={() => void controller.check(controller.key(card))} />
       : <Copy>Check in T3</Copy>)}
-  </Card>;
+  </ListRow>;
 }

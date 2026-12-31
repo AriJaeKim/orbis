@@ -3,12 +3,15 @@ import { InvalidDaemonResponse, parseBacklog } from './api/contracts';
 import { DAEMON_REQUEST_TIMEOUT_MS, type DaemonFetch } from './api/daemonClient';
 import { V1_CLIENT, V1_ROUTES } from './generated/v1-client';
 
-export const tabs = ['Home', 'Chats', 'Approvals', 'Work', 'Fleet', 'Usage'] as const;
-export type Destination = typeof tabs[number] | 'Settings';
+export const tabs = ['Now', 'Chat', 'Work', 'System'] as const;
+export type Destination = typeof tabs[number];
 export function restoreDestination(name: string | null): Destination {
-  if (name === 'Console') return 'Chats';
-  if (name === 'Monitor') return 'Usage';
-  return name === 'Settings' ? name : tabs.find(tab => tab === name) ?? 'Home';
+  switch (name) {
+    case 'Home': case 'Approvals': return 'Now';
+    case 'Console': case 'Chats': return 'Chat';
+    case 'Fleet': case 'Usage': case 'Monitor': case 'Settings': return 'System';
+    default: return tabs.find(tab => tab === name) ?? 'Now';
+  }
 }
 
 type Row = Record<string, unknown>;

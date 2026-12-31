@@ -29,7 +29,7 @@ export function HeldPrompts({ view, controller }: { view: HostView; controller: 
     {held.slice(0, MAX_LISTED).map(item => <Copy key={item.id} tone="muted" lines={2}>
       {(snapshot.threads.find(thread => thread.id === item.threadId)?.title ?? item.threadId) + ' · ' + item.text}
     </Copy>)}
-    {held.length > MAX_LISTED && <Copy tone="muted">{held.length - MAX_LISTED} more in Console.</Copy>}
+    {held.length > MAX_LISTED && <Copy tone="muted">{held.length - MAX_LISTED} more in Chat.</Copy>}
     {!!error && <Copy tone="error">{error}</Copy>}
     <View style={styles.row}>
       <Button label={'Send ' + count} selected disabled={busy}

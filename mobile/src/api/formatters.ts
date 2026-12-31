@@ -41,3 +41,7 @@ export function formatCapabilities(capabilities: readonly string[] | null | unde
   if (capabilities == null) return UNKNOWN;
   return capabilities.length ? capabilities.join(', ') : 'None';
 }
+
+export function formatCount(value: number | null | undefined): string {
+  return finite(value)?.toString() ?? UNKNOWN;
+}

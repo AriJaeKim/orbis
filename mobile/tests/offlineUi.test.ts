@@ -93,17 +93,46 @@ test('the app has no WebView and polls only in the foreground', () => {
   }
   const app = readFileSync(join(root, 'App.tsx'), 'utf8');
   assert.match(app, /controller\.setForeground\(state === 'active'\)/);
-  for (const screen of ['HomeScreen', 'MonitorScreen', 'FleetScreen']) {
-    assert.match(app, new RegExp('<' + screen + '[^>]*active=\\{foreground\\}'));
-  }
+  assert.match(app, /<NowScreen[^>]*active=\{foreground\}/);
+  const system = readFileSync(join(root, 'screens/SettingsScreen.tsx'), 'utf8');
+  assert.match(system, /controller\.refresh\(\), usage\.current\?\.\(\), fleet\.current\?\.\(\)/);
   for (const screen of ['MonitorScreen', 'FleetScreen']) {
-    assert.match(app, new RegExp('<' + screen + '[^>]*controller=\\{controller\\}'));
+    assert.match(system, new RegExp('<' + screen + '[^>]*key=\\{active.key\\}[^>]*active=\\{foreground\\}'));
     const source = readFileSync(join(root, 'screens', screen + '.tsx'), 'utf8');
-    assert.match(source, /refresh=\{[\s\S]*controller\.refresh\(\)|const refresh = [^\n]*controller\.refresh\(\)/);
+    assert.match(source, /useImperativeHandle\(refresh,/);
+    assert.match(source, /useReading\(client\.\w+, \w+, active\)/);
   }
   const manager = readFileSync(join(root, 'components/HostManager.tsx'), 'utf8');
   assert.match(manager, /if \(activeId && activeId !== owner\) \{\s*setOwner\(activeId\);\s*close\(\);\s*setNotice\(undefined\);/);
-  assert.match(app, /active=\{tab === 'Chats' && foreground\}/);
+  assert.match(app, /active=\{tab === 'Chat' && foreground\}/);
   assert.match(app, /active=\{foreground && tab === 'Work'\}/);
-  assert.match(readFileSync(join(root, 'screens/SettingsScreen.tsx'), 'utf8'), /<GrantsEditor key=\{active\.key\}/);
+  assert.match(system, /<GrantsEditor key=\{active\.key\}/);
+});
+
+test('the thumb bar stays on one row and host and project choices open native sheets', () => {
+  const source = (file: string) => readFileSync(join(__dirname, '../src', file + '.tsx'), 'utf8');
+  const ui = source('ui');
+  const tabs = ui.slice(ui.indexOf('tabs: {'));
+  assert.match(tabs, /flexDirection: 'row'.*borderTopWidth: StyleSheet.hairlineWidth/);
+  assert.match(tabs, /tab: \{ flex: 1, minHeight: 52/);
+  assert.doesNotMatch(tabs, /flexWrap/);
+  assert.match(ui, /pill: \{ height: 40/);
+  assert.match(ui, /<Modal transparent .*onRequestClose=\{onClose\}/);
+  assert.doesNotMatch(source('App'), /label="Settings"/);
+  const hosts = source('components/HostBar');
+  assert.doesNotMatch(hosts, /ScrollView/);
+  assert.match(hosts, /<Pill[\s\S]*<Sheet title="Hosts"[\s\S]*controller\.switchTo\(host.uuid\)/);
+  assert.match(source('screens/ConsoleScreen'), /<Pill label=\{'Project: '[\s\S]*<Sheet title="Project"/);
+});
+
+test('Now and System own pull-to-refresh and only expanded System sections need live readings', () => {
+  const screen = (name: string) => readFileSync(join(__dirname, '../src/screens', name + 'Screen.tsx'), 'utf8');
+  const now = screen('Now');
+  assert.match(now, /<Page title="Now"[\s\S]*approvals\.refresh\(\)[\s\S]*<ApprovalsScreen[\s\S]*<Card title=\{view.profile.name\}/);
+  for (const name of ['Fleet', 'Approvals']) assert.doesNotMatch(screen(name), /<Page|label="Refresh/);
+  const system = screen('Settings');
+  assert.deepEqual(Array.from(system.matchAll(/<DisclosureRow[^>]*title="([^"]+)"/g), match => match[1]),
+    ['Usage', 'Fleet', 'Hosts & Appearance', 'Standing Grants']);
+  assert.match(system, /<DisclosureRow key=\{active\?\.key\} title="Standing Grants" keepMounted>/);
+  assert.doesNotMatch(system, /title="Standing Grants"[^>]*initiallyOpen/);
 });

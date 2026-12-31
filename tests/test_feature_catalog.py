@@ -168,7 +168,7 @@ class FeatureCatalogTests(unittest.TestCase):
             "Token Economics, Meters & Pacing": ("Subscription Optimization", "/v1/colab/pacing", "catch_up"),
             "RAG, Knowledge & Memory": ("FTS5", "int8", "Hybrid RRF", "/v1/rag/sync", "Project Rules"),
             "Governance, Safety & Review": ("/v1/file-policy", "/v1/review-process", "test_oss_privacy_guard"),
-            "Client Surfaces": ("Model + Effort Routing", "TimelinePanel", "FleetScreen", "fleet-watch", "lesson_verify"),
+            "Client Surfaces": ("Model + Effort Routing", "TimelinePanel", "NowScreen", "fleet-watch", "lesson_verify"),
             "How Continuous Updates Work": ("--check", "--out", "RAG sync"),
         }.items():
             section = doc.split("## " + heading + "\n", 1)[1].split("\n## ", 1)[0]

@@ -2,13 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { destinationReads, projectsFrom, restoreDestination, scoped, tabs, workFrom } from '../src/routeRegistry';
 
-test('six destinations including Approvals, Settings and safe restoration', () => {
-  assert.deepEqual(tabs, ['Home', 'Chats', 'Approvals', 'Work', 'Fleet', 'Usage']);
-  for (const tab of [...tabs, 'Settings']) assert.equal(restoreDestination(tab), tab);
-  assert.equal(restoreDestination('Console'), 'Chats');
-  assert.equal(restoreDestination('Monitor'), 'Usage');
-  assert.equal(restoreDestination(null), 'Home');
-  assert.equal(restoreDestination('unknown'), 'Home');
+test('four destinations restore current and legacy tabs, defaulting safely to Now', () => {
+  assert.deepEqual(tabs, ['Now', 'Chat', 'Work', 'System']);
+  for (const tab of tabs) assert.equal(restoreDestination(tab), tab);
+  for (const value of ['Home', 'Approvals', null, 'unknown', 'constructor']) assert.equal(restoreDestination(value), 'Now');
+  for (const value of ['Console', 'Chats']) assert.equal(restoreDestination(value), 'Chat');
+  for (const value of ['Fleet', 'Usage', 'Monitor', 'Settings']) assert.equal(restoreDestination(value), 'System');
 });
 
 test('project pins, detail and backlog scope use project IDs, including duplicate names', () => {

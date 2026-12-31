@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Alert, Switch, View } from 'react-native';
 import type { Connection } from '../api/connection';
 import type { HostProfile } from '../storage/types';
-import { Button, Card, Copy, Field, Metric, errorText, styles } from '../ui';
+import { Button, Copy, Field, ListRow, Metric, errorText, styles } from '../ui';
 import type { HostController, HostState } from './hostController';
 import { deleteWarning, draftFrom, emptyDraft, planEdit, testTarget, type HostDraft } from './hostForm';
 import { formatAge } from './staleness';
@@ -86,14 +86,14 @@ export function HostManager({ state, controller, test, loadSaved }: {
   }
 
   const locked = busy || switchingTo !== undefined;
-  return <Card title="Hosts">
+  return <>
     {!!state.pendingCleanup && <>
       <Copy tone="error">Local cleanup pending for {state.pendingCleanup} removed host(s).</Copy>
       <Button label="Retry cleanup" disabled={busy}
         onPress={() => void act(controller.retryCleanup, 'Local cleanup complete.')} />
     </>}
     {!profiles.length && <Copy tone="muted">No hosts yet. Add one to connect.</Copy>}
-    {profiles.map(host => <Card key={host.uuid} title={host.name}>
+    {profiles.map(host => <ListRow key={host.uuid} title={host.name}>
       <Copy tone="muted">{host.url}</Copy>
       <Metric label="Last connected" value={host.lastConnectedAt === null ? 'Never'
         : formatAge(host.lastConnectedAt, Date.now()) ?? 'Unknown'} />
@@ -103,9 +103,9 @@ export function HostManager({ state, controller, test, loadSaved }: {
         <Button label="Edit" disabled={locked} onPress={() => open(host)} />
         <Button label="Delete" disabled={locked} onPress={() => remove(host)} />
       </View>
-    </Card>)}
+    </ListRow>)}
     {editing === undefined ? <Button label="Add host" disabled={locked} onPress={() => open(null)} />
-      : <Card title={editing ? 'Edit ' + editing.name : 'Add host'}>
+      : <ListRow title={editing ? 'Edit ' + editing.name : 'Add host'}>
         <Field label="Name" value={draft.name} editable={!busy} placeholder="Studio PC"
           onChangeText={name => set({ name })} />
         <Field label="Server URL" value={draft.url} editable={!busy} keyboardType="url"
@@ -127,7 +127,7 @@ export function HostManager({ state, controller, test, loadSaved }: {
           <Button label={editing ? 'Save host' : 'Add host'} selected disabled={locked} onPress={save} />
           {!!profiles.length && <Button label="Cancel" disabled={busy} onPress={close} />}
         </View>
-      </Card>}
+      </ListRow>}
     {notice && <Copy tone={notice.failed ? 'error' : undefined}>{notice.text}</Copy>}
-  </Card>;
+  </>;
 }

@@ -1,33 +1,29 @@
 import { createContext, useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from 'react';
 import {
-  Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
+  Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
   type TextInputProps, type ViewProps,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
+const obsidian = {
+  bg: '#080A0E', card: '#12151A', line: '#1E2228', text: '#EDF0F6',
+  accent: '#7DC9FC', onAccent: '#080A0E', muted: '#C9D0D9', error: '#F9A19E',
+};
 const palettes = {
-  dark: {
-    bg: '#080A0E', card: '#12151A', text: '#EDF0F6', muted: '#C9D0D9', line: '#1E2228',
-    accent: '#7DC9FC', onAccent: '#080A0E', error: '#F9A19E',
-  },
+  dark: obsidian,
   light: {
-    bg: '#F2F0EA', card: '#FDFCF9', text: '#10151D', muted: '#3F4550', line: '#EBEAE2',
-    accent: '#1159B8', onAccent: '#FDFCF9', error: '#B02429',
+    ...obsidian, bg: obsidian.text, card: '#FFFFFF', text: obsidian.bg,
+    muted: obsidian.card, line: obsidian.line, error: '#B02429',
   },
-  'high-contrast': {
-    bg: '#000000', card: '#07090C', text: '#FFFFFF', muted: '#E2E7ED', line: '#171B20',
-    accent: '#94DFFD', onAccent: '#000000', error: '#FBAFAE',
-  },
-  'xreal-hud': {
-    bg: '#000000', card: '#040406', text: '#F6FBFC', muted: '#DAE5E7', line: '#57F4EF',
-    accent: '#57F4EF', onAccent: '#000000', error: '#FCB8B3',
-  },
+  'high-contrast': { ...obsidian, line: obsidian.text, muted: obsidian.text },
+  'xreal-hud': { ...obsidian, muted: obsidian.accent, line: obsidian.accent },
 };
 export type ThemeName = keyof typeof palettes;
 export const Theme = createContext(palettes.dark);
 export const usePalette = () => useContext(Theme);
 export const paletteFor = (theme: ThemeName) => palettes[theme];
 export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
-export const NOT_CONNECTED = 'Add a host in Settings.';
+export const NOT_CONNECTED = 'Add a host in System under Hosts & Appearance.';
 
 export function useReading<T>(read: (signal: AbortSignal) => Promise<T>, intervalMs?: number, enabled = true) {
   const [data, setData] = useState<T>();
@@ -119,6 +115,62 @@ export function Card({ title, children, onLayout }: {
   </View>;
 }
 
+export function ListRow({ title, children }: { title: string; children: ReactNode }) {
+  const colors = usePalette();
+  return <View style={[styles.listRow, { borderColor: colors.line }]}>
+    <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>{title}</Text>
+    {children}
+  </View>;
+}
+
+export function Pill({ label, status, onPress }: { label: string; status?: string; onPress: () => void }) {
+  const colors = usePalette();
+  return <Pressable accessibilityRole="button" accessibilityLabel={[label, status].filter(Boolean).join(', ')}
+    onPress={onPress} hitSlop={4} style={[styles.pill, { backgroundColor: colors.card }]}>
+    <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.text }}>{label}</Text>
+    <Text style={{ color: colors.muted }}>{status ? ' · ' + status : ''} ▾</Text>
+  </Pressable>;
+}
+
+export function Sheet({ title, open, onClose, children }: {
+  title: string; open: boolean; onClose: () => void; children: ReactNode;
+}) {
+  const colors = usePalette();
+  if (!open) return null;
+  return <Modal transparent animationType="slide" onRequestClose={onClose}>
+    <View style={styles.backdrop}>
+      <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={onClose} />
+      <SafeAreaView edges={['bottom', 'left', 'right']} accessibilityViewIsModal
+        style={[styles.sheet, { backgroundColor: colors.bg }]}>
+        <View style={styles.row}>
+          <Text accessibilityRole="header" style={[styles.fill, styles.heading, { color: colors.text }]}>{title}</Text>
+          <Button label="Close" onPress={onClose} />
+        </View>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetContent}>
+          {children}
+        </ScrollView>
+      </SafeAreaView>
+    </View>
+  </Modal>;
+}
+
+export function DisclosureRow({ title, children, initiallyOpen = false, keepMounted = false }: {
+  title: string; children: ReactNode; initiallyOpen?: boolean; keepMounted?: boolean;
+}) {
+  const colors = usePalette();
+  const [expanded, setExpanded] = useState(initiallyOpen);
+  const [visited, setVisited] = useState(initiallyOpen);
+  return <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.line }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ expanded }}
+      style={styles.disclosure} onPress={() => { setVisited(true); setExpanded(!expanded); }}>
+      <Text style={[styles.fill, styles.heading, { color: colors.text }]}>{title}</Text>
+      <Text style={{ color: colors.muted }}>{expanded ? '▴' : '▾'}</Text>
+    </Pressable>
+    {(expanded || (keepMounted && visited)) &&
+      <View style={expanded ? styles.section : styles.hidden}>{children}</View>}
+  </View>;
+}
+
 export function Copy({ children, tone, lines }: { children: ReactNode; tone?: 'error' | 'muted'; lines?: number }) {
   const colors = usePalette();
   return <Text accessibilityRole={tone === 'error' ? 'alert' : undefined} numberOfLines={lines}
@@ -137,7 +189,13 @@ export function Button({ label, onPress, disabled = false, selected = false, tab
   label: string; onPress: () => void; disabled?: boolean; selected?: boolean; tab?: boolean;
 }) {
   const colors = usePalette();
-  return <Pressable accessibilityRole={tab ? 'tab' : 'button'} accessibilityState={{ disabled, selected }}
+  if (tab) return <Pressable accessibilityRole="tab" accessibilityState={{ selected, disabled }}
+    disabled={disabled} onPress={onPress} style={styles.tab}>
+    <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.indicator, {
+      backgroundColor: selected ? colors.accent : 'transparent', color: selected ? colors.onAccent : colors.text,
+    }]}>{label}</Text>
+  </Pressable>;
+  return <Pressable accessibilityRole="button" accessibilityState={{ disabled, selected }}
     disabled={disabled} onPress={onPress} style={({ pressed }) => [
       styles.button, { backgroundColor: selected ? colors.accent : colors.card, borderColor: colors.line,
         opacity: disabled || pressed ? 0.6 : 1 },
@@ -166,15 +224,24 @@ export const styles = StyleSheet.create({
   copy: { fontSize: 15, lineHeight: 22 },
   metric: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
   metricLabel: { flex: 1, fontSize: 15 },
-  metricValue: { fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  metricValue: { flexShrink: 1, maxWidth: '70%', textAlign: 'right',
+    fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
   button: { minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 9,
     alignItems: 'center', justifyContent: 'center', borderWidth: StyleSheet.hairlineWidth },
   row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
   field: { gap: 6 },
   bar: { paddingHorizontal: 18, paddingTop: 8, gap: 8 },
-  hosts: { gap: 8 },
+  listRow: { gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth },
+  pill: { height: 40, maxWidth: '100%', alignSelf: 'flex-start', flexDirection: 'row',
+    alignItems: 'center', paddingHorizontal: 16, borderRadius: 20 },
+  backdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.5)' },
+  sheet: { maxHeight: '80%', paddingHorizontal: 18, paddingTop: 12, borderTopLeftRadius: 22, borderTopRightRadius: 22 },
+  sheetContent: { paddingVertical: 12, gap: 8 },
+  disclosure: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  section: { paddingBottom: 14, gap: 10 },
   input: { borderWidth: 1, borderRadius: 9, minHeight: 46, padding: 10, fontSize: 16 },
   editor: { minHeight: 120, textAlignVertical: 'top' },
-  tabs: { flexDirection: 'row', justifyContent: 'space-evenly', paddingVertical: 8,
-    gap: 4, flexWrap: 'wrap', borderTopWidth: StyleSheet.hairlineWidth },
+  tabs: { flexDirection: 'row', borderTopWidth: StyleSheet.hairlineWidth },
+  tab: { flex: 1, minHeight: 52, alignItems: 'center', justifyContent: 'center' },
+  indicator: { maxWidth: '100%', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 20, overflow: 'hidden', fontWeight: '600' },
 });

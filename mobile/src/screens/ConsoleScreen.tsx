@@ -6,7 +6,7 @@ import { messages as approvalMessages } from '../api/humanApprovals';
 import type { ThreadPage, ThreadSummary } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { scoped, type DestinationReads } from '../routeRegistry';
-import { formatListTruncation, formatPercent, formatReset, UNKNOWN } from '../api/formatters';
+import { formatCount, formatListTruncation, UNKNOWN } from '../api/formatters';
 import { imageGroups, mediaBasename } from '../api/threadImages';
 import {
   extractMessageRichMedia, type ExternalLinkRef, formatExternalLinkLabel, isSafeExternalUrl,
@@ -20,7 +20,7 @@ import { MediaAttachmentCard } from '../components/MediaAttachmentCard';
 import type { HostController, HostView } from '../components/hostController';
 import { ThreadHistory } from './threadHistory';
 import { latestReply, PREVIEW_HEIGHT, ThreadPreviews } from './threadPreviews';
-import { Button, Card, Copy, Field, Metric, Page, errorText, styles, usePalette, useReading } from '../ui';
+import { Button, Card, Copy, Field, ListRow, Metric, Page, Pill, Sheet, errorText, styles, usePalette, useReading } from '../ui';
 import type { ThreadOutbox } from './threadOutbox';
 
 const SCHEDULER_LABELS: Record<string, string> = {
@@ -29,10 +29,6 @@ const SCHEDULER_LABELS: Record<string, string> = {
   disabled: 'Disabled',
   unavailable: 'Unavailable',
 };
-
-function formatCount(value: number | null | undefined): string {
-  return typeof value === 'number' && Number.isFinite(value) ? String(value) : UNKNOWN;
-}
 
 export function ConsoleScreen({ view, controller, active, refreshing, approvals }: {
   approvals?: ApprovalController;
@@ -72,7 +68,7 @@ export function ConsoleScreen({ view, controller, active, refreshing, approvals 
     refreshThread.current?.();
   };
 
-  return <Page title="Chats" busy={refreshing || listing.busy} refresh={refreshAll}
+  return <Page title="Chat" busy={refreshing || listing.busy} refresh={refreshAll}
     onViewport={previews.viewport} shiftScroll={shiftScroll}>
     {!threads.length && <Copy tone="muted">{live || listing.data ? 'No active threads.'
       : connection === 'connecting' || listing.busy ? 'Loading threads…' : 'No threads saved on this device.'}</Copy>}
@@ -304,37 +300,6 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
   </Card>;
 }
 
-const HOME_REFRESH_MS = 30_000;
-
-export function HomeScreen({ view, reads, active, onProject }: {
-  view: HostView; reads: DestinationReads; active: boolean; onProject: (id: string) => void;
-}) {
-  const projects = useReading(reads.projects, HOME_REFRESH_MS, active);
-  const decisions = useReading(reads.decisions, HOME_REFRESH_MS, active);
-  const jobs = useReading(reads.jobs, HOME_REFRESH_MS, active);
-  const quotas = useReading(view.client.fetchStatus, HOME_REFRESH_MS, active);
-  const pins = projects.data?.filter(project => project.pinned);
-  const live = view.connection === 'live';
-  return <Page title="Home" busy={projects.busy || decisions.busy || jobs.busy || quotas.busy}
-    refresh={() => { for (const item of [projects, decisions, jobs, quotas]) void item.refresh(); }}>
-    <Card title={view.profile.name}>
-      <Metric label="Health" value={view.connection} />
-      <Metric label="Pending decisions" value={live ? formatCount(decisions.data) : UNKNOWN} />
-      <Metric label="Running jobs" value={live ? formatCount(jobs.data) : UNKNOWN} />
-    </Card>
-    <Card title="Usage">
-      {!live || !quotas.data?.length ? <Copy>{UNKNOWN}</Copy> : quotas.data.map(provider =>
-        <Metric key={provider.provider} label={provider.provider} value={provider.windows.map(w =>
-          w.label + ' ' + formatPercent(formatReset(w.resetsAt, Date.now()) === 'Reset time passed' ? null : w.percent)
-        ).join(' · ') || UNKNOWN} />)}
-    </Card>
-    <Card title="Pinned projects">
-      {pins?.map(p => <Button key={p.id} label={p.name} onPress={() => onProject(p.id)} />)}
-      {!pins?.length && <Copy>{pins ? 'No pinned projects' : UNKNOWN}</Copy>}
-    </Card>
-  </Page>;
-}
-
 function ProjectMemory({ id, reads, active }: { id: string; reads: DestinationReads; active: boolean }) {
   const read = useMemo(() => (signal: AbortSignal) => reads.memory(id, signal), [reads, id]);
   const memory = useReading(read, undefined, active);
@@ -349,14 +314,22 @@ export function WorkScreen({ view, reads, active, scope, setScope, openChat }: {
   const backlog = useReading(reads.backlog, undefined, active);
   const schedules = useReading(view.client.fetchSchedules, undefined, active);
   const selected = projects.data?.find(p => p.id === scope);
+  const [choosing, setChoosing] = useState(false);
+  function choose(id: string) {
+    setScope(id);
+    setChoosing(false);
+  }
+  const projectName = selected?.name ?? (scope ? projects.busy ? 'Loading…' : 'Unavailable' : 'All');
   return <Page title="Work" busy={projects.busy || backlog.busy || schedules.busy}
     refresh={() => { void projects.refresh(); void backlog.refresh(); void schedules.refresh(); }}>
-    <Card title="Project">
-      <Button label="All projects" selected={!scope} onPress={() => setScope('')} />
-      {projects.data?.map(p => <Button key={p.id} label={p.name} selected={scope === p.id} onPress={() => setScope(p.id)} />)}
+    <Pill label={'Project: ' + projectName} onPress={() => setChoosing(true)} />
+    <Sheet title="Project" open={active && choosing} onClose={() => setChoosing(false)}>
+      <Button label="All projects" selected={!scope} onPress={() => choose('')} />
+      {projects.data?.map(p => <Button key={p.id} label={p.name} selected={scope === p.id} onPress={() => choose(p.id)} />)}
       {!!projects.error && <Copy tone="error">{projects.error}</Copy>}
-      {!!scope && !selected && !projects.busy && <Copy>Project unavailable</Copy>}
-    </Card>
+    </Sheet>
+    {!!projects.error && <Copy tone="error">{projects.error}</Copy>}
+    {!!scope && !selected && !projects.busy && <Copy>Project unavailable</Copy>}
     {selected && <>
       <Card title={selected.name}>
         <Metric label="Goal" value={selected.goal || UNKNOWN} />
@@ -414,7 +387,7 @@ function BacklogCard({ client, backlog, scope, repoKeys }: {
     {items?.length === 0 && <Copy tone="muted">No matching items in this page.</Copy>}
     {items?.map(item => {
       const canAct = item.status === 'todo' && !busyId;
-      return <Card key={item.id} title={[item.priority ?? UNKNOWN, item.id, item.repo].join(' · ')}>
+      return <ListRow key={item.id} title={[item.priority ?? UNKNOWN, item.id, item.repo].join(' · ')}>
         <Copy>{item.title}</Copy>
         <Metric label="Status" value={item.status ?? UNKNOWN} />
         {item.status === 'todo' && <View style={styles.row}>
@@ -426,7 +399,7 @@ function BacklogCard({ client, backlog, scope, repoKeys }: {
               () => client.closeBacklogItem(item.id, 'Dropped from mobile console'),
               'Dropped ' + item.id + '.')} />
         </View>}
-      </Card>;
+      </ListRow>;
     })}
   </Card>;
 }
@@ -465,13 +438,13 @@ function SchedulesCard({ client, schedules }: {
     {!!schedules.error && <Copy tone="error">{schedules.error}</Copy>}
     {notice && <Copy tone={notice.failed ? 'error' : 'muted'}>{notice.text}</Copy>}
     {schedules.data?.schedules.length === 0 && <Copy tone="muted">No schedules configured.</Copy>}
-    {schedules.data?.schedules.map(item => <Card key={item.id} title={item.name}>
+    {schedules.data?.schedules.map(item => <ListRow key={item.id} title={item.name}>
       <Metric label="Status" value={item.status} />
       <Metric label="Runs" value={formatCount(item.runCount)} />
       <Metric label="Last outcome" value={item.lastOutcome ?? UNKNOWN} />
       <Button label={runningId === item.id ? 'Queueing…' : 'Run now'}
         disabled={!canExecute || runningId !== undefined}
         onPress={() => void trigger(item.id, item.name)} />
-    </Card>)}
+    </ListRow>)}
   </Card>;
 }

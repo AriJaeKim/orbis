@@ -4,7 +4,6 @@ import { randomUUID } from 'expo-crypto';
 import { requireOptionalNativeModule } from 'expo';
 import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
 import { createApprovalSessions } from './api/approvalController';
-import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import * as SecureStore from 'expo-secure-store';
 import preferences from 'expo-sqlite/kv-store';
 import { createLegacyConnectionStore } from './storage/legacyConnection';
@@ -16,9 +15,8 @@ import { HeldPrompts } from './components/HeldPrompts';
 import { HostBar } from './components/HostBar';
 import { HostController } from './components/hostController';
 import { destinationReads, restoreDestination, tabs, type Destination } from './routeRegistry';
-import { ConsoleScreen, HomeScreen, WorkScreen } from './screens/ConsoleScreen';
-import { FleetScreen } from './screens/FleetScreen';
-import { MonitorScreen } from './screens/MonitorScreen';
+import { ConsoleScreen, WorkScreen } from './screens/ConsoleScreen';
+import { NowScreen } from './screens/NowScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { createConnectionStore } from './storage/connectionStore';
 import { openMobileStorage } from './storage/native';
@@ -39,7 +37,7 @@ const testConnection = async (connection: Connection) => {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<Destination>('Home');
+  const [tab, setTab] = useState<Destination>('Now');
   const [scope, setScope] = useState({ host: '', id: '' });
   const navigated = useRef(false);
   const saving = useRef(Promise.resolve());
@@ -68,7 +66,7 @@ export default function App() {
     return () => { unsubscribe(); approvals.activate(false); };
   }, [approvals, active?.key]);
   useEffect(() => {
-    if (tab === 'Approvals' || tab === 'Chats') void approvals?.refresh();
+    if (tab === 'Now' || tab === 'Chat') void approvals?.refresh();
   }, [tab, approvals]);
   const reads = useMemo(() => {
     if (!active) return;
@@ -86,7 +84,7 @@ export default function App() {
     void controller.start();
     void SecureStore.getItemAsync(ROUTE_KEY, KEYCHAIN_OPTIONS).then(value => {
       if (mounted && !navigated.current) setTab(restoreDestination(value));
-    }, () => { /* First visit opens Home. */ });
+    }, () => { /* First visit opens Now. */ });
     void preferences.getItem(THEME_KEY).then(async saved => {
       if (saved !== null) return saved;
       const legacy = await SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS);
@@ -130,33 +128,26 @@ export default function App() {
         </Page>}
         {status === 'ready' && <>
           {!!themeError && <Copy tone="error">{themeError}</Copy>}
-          <View style={styles.row}>
-            <View style={{ flex: 1 }}><HostBar state={hosts} controller={controller} /></View>
-            <Button label="Settings" selected={tab === 'Settings'} onPress={() => navigate('Settings')} />
-          </View>
+          <HostBar state={hosts} controller={controller} />
           {active && <HeldPrompts key={'held:' + active.key} view={active} controller={controller} />}
           <View style={styles.fill}>
-            {active && <View key={'chats:' + active.key} style={tab === 'Chats' ? styles.fill : styles.hidden}>
+            {active && <View key={'chats:' + active.key} style={tab === 'Chat' ? styles.fill : styles.hidden}>
               <ConsoleScreen view={active} controller={controller} refreshing={hosts.refreshing} approvals={approvals}
-                active={tab === 'Chats' && foreground} />
+                active={tab === 'Chat' && foreground} />
             </View>}
-            {approvals && tab === 'Approvals' && <ApprovalsScreen key={active?.key} controller={approvals} />}
-            {tab === 'Settings' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
+            {tab === 'System' && <SettingsScreen {...{ hosts, controller, theme }} test={testConnection}
               loadSaved={store.load} setTheme={changeTheme} />}
-            {!active && tab !== 'Settings' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
-              <Button label="Open Settings" onPress={() => navigate('Settings')} />
+            {!active && tab !== 'System' && <Page title={tab}><Copy>{NOT_CONNECTED}</Copy>
+              <Button label="Open System" onPress={() => navigate('System')} />
             </Page>}
-            {active && reads && tab === 'Home' && <HomeScreen key={'home:' + active.key} view={active} reads={reads}
+            {active && reads && approvals && tab === 'Now' && <NowScreen key={active.key}
+              view={active} reads={reads} approvals={approvals} controller={controller}
               active={foreground} onProject={id => { setScope({ host: active.key, id }); navigate('Work'); }} />}
             {active && reads && <View key={'work:' + active.key} style={tab === 'Work' ? styles.fill : styles.hidden}>
               <WorkScreen view={active} reads={reads} active={foreground && tab === 'Work'}
                 scope={scope.host === active.key ? scope.id : ''} setScope={id => setScope({ host: active.key, id })}
-                openChat={id => { void controller.select(id); navigate('Chats'); }} />
+                openChat={id => { void controller.select(id); navigate('Chat'); }} />
             </View>}
-            {active && tab === 'Usage' && <MonitorScreen key={'monitor:' + active.key} view={active}
-              controller={controller} active={foreground} />}
-            {active && tab === 'Fleet' && <FleetScreen key={'fleet:' + active.key} view={active}
-              controller={controller} active={foreground} />}
           </View>
           <View accessibilityRole="tablist" style={[styles.tabs, { borderColor: colors.line }]}>
             {tabs.map(item => <Button key={item} tab label={item} selected={item === tab}
