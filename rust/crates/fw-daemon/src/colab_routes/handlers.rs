@@ -7,15 +7,22 @@ pub(crate) fn status_json_response(status: ColabStatus) -> Response {
 pub(crate) fn apply_live_runtime_probes(
     status: &mut ColabStatus,
     probe_runtime: bool,
-    probe_fn: impl Fn(GpuTier) -> &'static str,
+    mut probe_fn: impl FnMut(GpuTier) -> &'static str,
 ) -> Option<&'static str> {
+    let mut probed_tiers: std::collections::BTreeMap<&'static str, &'static str> =
+        std::collections::BTreeMap::new();
+    let mut probe_once = |tier: GpuTier| -> &'static str {
+        probed_tiers
+            .entry(probe::endpoint(tier))
+            .or_insert_with(|| probe_fn(tier))
+    };
     let mut live_health: Option<(&'static str, GpuTier)> = None;
     if let Some(fleet) = status.fleet.as_mut() {
         for runtime in &mut fleet.runtimes {
             if runtime.endpoint_url.is_none() {
                 continue;
             }
-            let health = probe_fn(runtime.tier);
+            let health = probe_once(runtime.tier);
             let managed = runtime.lease_id.is_some();
             if matches!(health, "healthy" | "authorization required") {
                 if !managed || runtime.status == ColabRuntimeState::Running {
@@ -55,7 +62,7 @@ pub(crate) fn apply_live_runtime_probes(
             .as_ref()
             .is_none_or(|f| f.runtimes.iter().all(|r| r.lease_id.is_none()))
     {
-        let health = probe_fn(GpuTier::T4);
+        let health = probe_once(GpuTier::T4);
         if matches!(health, "healthy" | "authorization required") {
             status.status = ColabRuntimeState::Running;
             status.gpu_tier = Some(GpuTier::T4);
@@ -65,14 +72,19 @@ pub(crate) fn apply_live_runtime_probes(
     live_health.map(|(h, _)| h)
 }
 
-fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
+fn build_status_payload(
+    status: ColabStatus,
+    probe_runtime: bool,
+    mut probe_tier: impl FnMut(GpuTier) -> &'static str,
+    fallback_health: impl FnOnce(&ColabStatus) -> &'static str,
+) -> Value {
     let mut status = status.sanitized();
+    let mut probed_tiers: std::collections::BTreeMap<&'static str, &'static str> =
+        std::collections::BTreeMap::new();
     let live_health = apply_live_runtime_probes(&mut status, probe_runtime, |tier| {
-        if probe_runtime {
-            probe::runtime_health(tier)
-        } else {
-            probe::cached_runtime_health(tier)
-        }
+        *probed_tiers
+            .entry(probe::endpoint(tier))
+            .or_insert_with(|| probe_tier(tier))
     });
     let endpoint = status.gpu_tier.map(probe::endpoint);
     let mut payload = json!({
@@ -94,10 +106,14 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
         payload["fleet"] = json!(fleet);
     }
     if probe_runtime {
-        payload["endpoint_health"] = json!(probe::health(
-            &status,
-            &crate::provider_ingest::LoopbackIngestTransport,
-        ));
+        let health = match (status.status, status.gpu_tier) {
+            (ColabRuntimeState::Running, Some(tier)) => probed_tiers
+                .get(probe::endpoint(tier))
+                .copied()
+                .unwrap_or_else(|| fallback_health(&status)),
+            _ => "unknown",
+        };
+        payload["endpoint_health"] = json!(health);
     } else if let Some(health) = live_health {
         payload["endpoint_health"] = json!(health);
     }
@@ -106,6 +122,22 @@ fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
     {
         obj.insert("last_error".to_owned(), Value::String(last_error));
     }
+    payload
+}
+
+fn status_response(status: ColabStatus, probe_runtime: bool) -> Response {
+    let payload = build_status_payload(
+        status,
+        probe_runtime,
+        |tier| {
+            if probe_runtime {
+                probe::runtime_health(tier)
+            } else {
+                probe::cached_runtime_health(tier)
+            }
+        },
+        |status| probe::health(status, &crate::provider_ingest::LoopbackIngestTransport),
+    );
     json_response(200, &payload)
 }
 
@@ -480,5 +512,59 @@ mod tests {
             ColabRuntimeState::Unknown
         );
         assert!(!stale.fleet.as_ref().unwrap().can_dispatch(&stale, &url));
+    }
+
+    #[test]
+    fn colab_tier_probes_are_deduplicated_across_fleet_and_top_level_health() {
+        let url = probe::endpoint(GpuTier::T4).to_owned();
+        let make_rt = |id: &str| RuntimeInfo {
+            runtime_id: id.into(),
+            tier: GpuTier::T4,
+            status: ColabRuntimeState::Running,
+            endpoint_url: Some(url.clone()),
+            endpoint_health: "unknown".into(),
+            pinned: false,
+            lease_id: Some(format!("lease-{id}")),
+            job: None,
+            busy: Some(false),
+            idle_timeout_s: Some(60),
+            settled_cu: 1.0,
+            committed_cu: Some(2.0),
+            cu_per_hour: Some(1.32),
+            teardown_verified: false,
+        };
+        let status = ColabStatus {
+            status: ColabRuntimeState::Running,
+            gpu_tier: Some(GpuTier::T4),
+            fleet: Some(RuntimeFleet {
+                max_concurrent_runtimes: 2,
+                runtimes: vec![make_rt("rt-1"), make_rt("rt-2")],
+                cu_per_hour: Some(1.32),
+                committed_cu: Some(2.0),
+                active_workers: Some(0),
+            }),
+            ..ColabStatus::unknown()
+        };
+
+        let mut tier_probe_calls = 0usize;
+        let mut fallback_calls = 0usize;
+        let payload = build_status_payload(
+            status,
+            true,
+            |_tier| {
+                tier_probe_calls += 1;
+                "healthy"
+            },
+            |_status| {
+                fallback_calls += 1;
+                "unreachable"
+            },
+        );
+        assert_eq!(tier_probe_calls, 1, "duplicate tier probes must be deduplicated");
+        assert_eq!(
+            fallback_calls, 0,
+            "top-level probe must reuse fleet-probed running tier result"
+        );
+        assert_eq!(payload["endpoint_health"], "healthy");
     }
 }

@@ -357,6 +357,7 @@ fn live_filters_rag_report_by_file_policy_and_fails_closed_when_blocked() {
         files_truncated: false,
         languages: None,
         backend: Some("stub".into()),
+        stats_stale: false,
     };
     let live = LiveServices::new()
         .with_daemon_dir(&dir)
@@ -535,6 +536,7 @@ fn live_cache_invalidates_without_refresh_when_policy_changes() {
         files_truncated: false,
         languages: None,
         backend: Some("stub".into()),
+        stats_stale: false,
     };
     // Independent policy_dir without daemon_dir on LiveServices must still enforce file-policy.json.
     let live = LiveServices::new()

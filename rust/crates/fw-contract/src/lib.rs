@@ -221,6 +221,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/schedules", Ui, "Create a schedule", true),
     route("GET", "/v1/loops/catalog", Ui, "List available automation loops", true),
     route("GET", "/v1/models/catalog", Ui, "List available models", true),
+    route("POST", "/v1/models/refresh", Operator, "Refresh discovered provider model catalogs", true),
     route("GET", "/v1/models/registry", Operator, "Read the model registry", true),
     route("POST", "/v1/models/probe", Operator, "Probe a registered model", true),
     route("GET", "/v1/models/drift", Operator, "Read model drift telemetry", true),

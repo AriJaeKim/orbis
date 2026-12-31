@@ -29,6 +29,7 @@ const CONFIG_FILE: &str = "local-llm.json";
 pub(crate) const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const LOCAL_LLM_HEALTH_TIMEOUT_MS: u64 = 600;
 const LOCAL_LLM_STOP_TIMEOUT_MS: u64 = 3_000;
+const LOCAL_LLM_STATUS_CACHE_TTL_SECS: u64 = 5;
 #[cfg(windows)]
 const WINDOWS_CONNECT_TIMEOUT_MS: u64 = 150;
 const STOP_POLL_INTERVAL_MS: u64 = 35;
@@ -402,6 +403,21 @@ struct Managed {
     runtime: &'static str,
 }
 
+#[derive(Clone, Debug)]
+struct ManagedSnapshot {
+    pid: u32,
+    endpoint: Endpoint,
+    started_at: DateTime<Utc>,
+    model_name: String,
+    runtime: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StateSnapshot {
+    managed: Option<ManagedSnapshot>,
+    unexpected_exit: bool,
+}
+
 #[derive(Default)]
 struct State {
     managed: Option<Managed>,
@@ -418,11 +434,64 @@ impl State {
         }
         Ok(())
     }
+
+    fn snapshot(&self) -> StateSnapshot {
+        StateSnapshot {
+            managed: self.managed.as_ref().map(|process| ManagedSnapshot {
+                pid: process.pid,
+                endpoint: process.endpoint,
+                started_at: process.started_at,
+                model_name: process.model_name.clone(),
+                runtime: process.runtime,
+            }),
+            unexpected_exit: self.unexpected_exit,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigFingerprint {
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ConfigFingerprint {
+    fn of(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(meta) => Self {
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StatusCacheEntry {
+    root: PathBuf,
+    config_fp: ConfigFingerprint,
+    generation: u64,
+    cached_at: Instant,
+    value: Value,
+}
+
+#[derive(Default)]
+struct StatusCache {
+    generation: u64,
+    entry: Option<StatusCacheEntry>,
 }
 
 #[derive(Default)]
 pub(crate) struct LocalLlm {
     state: Mutex<State>,
+    status_cache: Mutex<StatusCache>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

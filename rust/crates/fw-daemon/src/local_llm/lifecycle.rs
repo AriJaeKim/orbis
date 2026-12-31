@@ -8,6 +8,15 @@ impl LocalLlm {
         }
     }
 
+    fn invalidate_status_cache(&self) {
+        let mut cache = self
+            .status_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entry = None;
+    }
+
     fn handle(&self, action: Action, root: &Path, body: &[u8]) -> Result<Value, ApiError> {
         if action != Action::Config && !body.is_empty() {
             return Err(ApiError(
@@ -16,6 +25,58 @@ impl LocalLlm {
                 "This action takes no request body.",
             ));
         }
+        let config_path = root.join(CONFIG_FILE);
+        if action == Action::Status {
+            let config_fp = ConfigFingerprint::of(&config_path);
+            let cache_gen = {
+                let cache = self
+                    .status_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = &cache.entry
+                    && entry.root == root
+                    && entry.config_fp == config_fp
+                    && entry.generation == cache.generation
+                    && entry.cached_at.elapsed()
+                        < Duration::from_secs(LOCAL_LLM_STATUS_CACHE_TTL_SECS)
+                {
+                    return Ok(entry.value.clone());
+                }
+                cache.generation
+            };
+            // Snapshot managed process state and release the lifecycle mutex BEFORE
+            // executing config reads, endpoint probes, or filesystem discovery.
+            let (snapshot, child_unverified) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let child_unverified = state.refresh_child().is_err();
+                (state.snapshot(), child_unverified)
+            };
+            let config = match load_config(&config_path) {
+                Ok(config) => config,
+                Err(message) => return Ok(unknown_config_from_snapshot(&snapshot, message)),
+            };
+            let endpoint = Endpoint::from_config(&config);
+            let probe = endpoint.probe();
+            let value = status_from_snapshot(root, &snapshot, config, Some(probe), child_unverified);
+            let mut cache = self
+                .status_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.generation == cache_gen {
+                cache.entry = Some(StatusCacheEntry {
+                    root: root.to_path_buf(),
+                    config_fp,
+                    generation: cache_gen,
+                    cached_at: Instant::now(),
+                    value: value.clone(),
+                });
+            }
+            return Ok(value);
+        }
+
         let mut state = self.state.try_lock().map_err(|_| {
             ApiError(
                 503,
@@ -23,15 +84,15 @@ impl LocalLlm {
                 "Another Local LLM request is in progress. Try again.",
             )
         })?;
+        self.invalidate_status_cache();
         let child_status = state.refresh_child();
-        if child_status.is_err() && action != Action::Status {
+        if child_status.is_err() {
             return Err(ApiError(
                 503,
                 "process_unverified",
                 "Orbis could not check the managed process. Try again.",
             ));
         }
-        let config_path = root.join(CONFIG_FILE);
         if action == Action::Config {
             if state.managed.is_some() {
                 return Err(ApiError(
@@ -92,6 +153,7 @@ impl LocalLlm {
                     ApiError(503, "config_write_failed", "Could not save local-llm.json.")
                 })?;
             state.unexpected_exit = false;
+            self.invalidate_status_cache();
             return Ok(status(root, &state, config, None, false));
         }
 
@@ -104,7 +166,8 @@ impl LocalLlm {
         };
         let config = match load_config(&config_path) {
             Ok(config) => config,
-            Err(message) if action == Action::Status || stopped_endpoint.is_some() => {
+            Err(message) if stopped_endpoint.is_some() => {
+                self.invalidate_status_cache();
                 return Ok(unknown_config(&state, message));
             }
             Err(message) => return Err(ApiError(409, "invalid_local_llm_config", message)),
@@ -115,7 +178,7 @@ impl LocalLlm {
         } else {
             endpoint.probe()
         };
-        match action {
+        let result = match action {
             Action::Start => start(root, &mut state, config, endpoint, probe),
             Action::Stop if probe != Probe::Closed && stopped_endpoint.is_none() => {
                 Err(unmanaged_port_error(probe))
@@ -127,7 +190,9 @@ impl LocalLlm {
                 Some(probe),
                 child_status.is_err(),
             )),
-        }
+        };
+        self.invalidate_status_cache();
+        result
     }
 }
 
@@ -151,6 +216,16 @@ fn load_config(path: &Path) -> Result<Config, &'static str> {
 fn status(
     root: &Path,
     state: &State,
+    config: Config,
+    probe: Option<Probe>,
+    child_unverified: bool,
+) -> Value {
+    status_from_snapshot(root, &state.snapshot(), config, probe, child_unverified)
+}
+
+fn status_from_snapshot(
+    root: &Path,
+    state: &StateSnapshot,
     config: Config,
     probe: Option<Probe>,
     child_unverified: bool,
@@ -251,6 +326,10 @@ fn status(
 }
 
 fn unknown_config(state: &State, message: &'static str) -> Value {
+    unknown_config_from_snapshot(&state.snapshot(), message)
+}
+
+fn unknown_config_from_snapshot(state: &StateSnapshot, message: &'static str) -> Value {
     let managed = state.managed.as_ref();
     json!({
         "status": "unknown",

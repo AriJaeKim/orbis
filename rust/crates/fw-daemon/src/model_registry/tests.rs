@@ -607,3 +607,84 @@ fn sundown_fields_are_served_but_never_saved() {
     registry.ingest_discovered_models("claudeAgent",[("claude-haiku-5-5",Capabilities::default())],now()).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("sundowned"));
 }
+
+#[test]
+fn read_cache_avoids_reparsing_unchanged_file_and_detects_external_writes() {
+    let r = store().registry;
+    assert_eq!(seed_astra(&r), 1);
+    let path = r.dir.join(FILE);
+    invalidate_cached_doc(&path);
+
+    let before_first = disk_parses_for(&path);
+    let s1 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s1["total_models"], 1);
+    let after_first = disk_parses_for(&path);
+    assert_eq!(after_first, before_first + 1);
+
+    // Repeated summary/list calls across fresh ModelRegistry instances must hit the cache.
+    let s2 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s2, s1);
+    assert_eq!(ModelRegistry::new(&r.dir).list().unwrap().len(), 1);
+    assert_eq!(disk_parses_for(&path), after_first);
+
+    // An external writer modifying model_registry.json invalidates the cache via mtime/size.
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut second_model = doc["models"][0].clone();
+    second_model["model_id"] = json!("gpt-6.2-astra");
+    doc["models"].as_array_mut().unwrap().push(second_model);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let s3 = ModelRegistry::new(&r.dir).summary(now()).unwrap();
+    assert_eq!(s3["total_models"], 2);
+    assert_eq!(disk_parses_for(&path), after_first + 1);
+
+    // External deletion is also immediately reflected.
+    std::fs::remove_file(&path).unwrap();
+    assert!(ModelRegistry::new(&r.dir).list().unwrap().is_empty());
+}
+
+#[test]
+fn read_cache_revalidates_equal_length_same_mtime_edit_after_ttl() {
+    let r = store().registry;
+    assert_eq!(seed_astra(&r), 1);
+    let path = r.dir.join(FILE);
+    invalidate_cached_doc(&path);
+
+    let t0 = std::time::Instant::now();
+    let reader = ModelRegistry::new(&r.dir);
+    let initial = reader.load_cached_at(t0).unwrap();
+    assert_eq!(initial.models[0].model_id, "gpt-6.3-astra");
+    let parses_after_initial = disk_parses_for(&path);
+
+    // Perform an equal-length external replacement and restore the exact original mtime.
+    let orig_meta = std::fs::metadata(&path).unwrap();
+    let orig_len = orig_meta.len();
+    let orig_mtime = orig_meta.modified().unwrap();
+    let orig_text = std::fs::read_to_string(&path).unwrap();
+    let replaced_text = orig_text.replacen("gpt-6.3-astra", "gpt-6.4-astra", 1);
+    assert_eq!(replaced_text.len() as u64, orig_len);
+    std::fs::write(&path, replaced_text.as_bytes()).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    let restored_meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(restored_meta.len(), orig_len);
+    assert_eq!(restored_meta.modified().unwrap(), orig_mtime);
+
+    // Before TTL expires, the matching (len, mtime) stamp serves the cached document.
+    let before_ttl = reader
+        .load_cached_at(t0 + std::time::Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS - 1))
+        .unwrap();
+    assert_eq!(before_ttl.models[0].model_id, "gpt-6.3-astra");
+    assert_eq!(disk_parses_for(&path), parses_after_initial);
+
+    // Once TTL expires, the cache revalidates from disk even with unchanged (len, mtime).
+    let after_ttl = reader
+        .load_cached_at(t0 + std::time::Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS))
+        .unwrap();
+    assert_eq!(after_ttl.models[0].model_id, "gpt-6.4-astra");
+    assert_eq!(disk_parses_for(&path), parses_after_initial + 1);
+}

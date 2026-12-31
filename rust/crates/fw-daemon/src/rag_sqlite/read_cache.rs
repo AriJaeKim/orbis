@@ -8,8 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TTL: Duration = Duration::from_millis(750);
-const MAX_TEXT: usize = 128 * 1024;
+const TTL_MS: u64 = 750;
+const TTL: Duration = Duration::from_millis(TTL_MS);
+const MAX_TEXT_BYTES: usize = 128 * 1024;
 
 const MAX_ENTRIES: usize = 64;
 
@@ -93,8 +94,13 @@ impl SearchCache {
         if let Some(version) = before
             && let Ok(mut entries) = self.0.lock()
         {
-            entries
-                .retain(|entry| entry.started.elapsed() < TTL && entry.generation.0 == version.0);
+            entries.retain(|entry| {
+                let docs_match = match (entry.generation.1, version.1) {
+                    (Some(entry_docs), Some(current_docs)) => entry_docs == current_docs,
+                    _ => true,
+                };
+                entry.started.elapsed() < TTL && entry.generation.0 == version.0 && docs_match
+            });
             if let Some(entry) = entries.iter().rev().find(|e| {
                 e.mode == mode
                     && e.generation == version
@@ -117,7 +123,7 @@ impl SearchCache {
                 .sum::<usize>()
                 + terms.iter().map(String::len).sum::<usize>()
                 + project.map_or(0, str::len)
-                <= MAX_TEXT
+                <= MAX_TEXT_BYTES
             && generation(index, docs).as_ref() == Some(&before)
             && let Ok(mut slot) = self.0.lock()
         {
@@ -204,6 +210,103 @@ mod tests {
         assert_eq!(search()[0].path, "latest.rs");
         reader::FIXTURE_POOL.take();
         drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn docs_generation_change_evicts_stale_docs_entries_without_dropping_symbol_entries() {
+        reader::FIXTURE_POOL.set(Some(Default::default()));
+        let dir = crate::storage::tests::temp_root("rag-docs-generations");
+        let sym_path = dir.join("symbols.sqlite3");
+        let docs_path = dir.join("docs.sqlite3");
+        let sym_db = rusqlite::Connection::open(&sym_path).unwrap();
+        sym_db
+            .execute_batch(
+                "CREATE TABLE symbols(name TEXT, file TEXT);
+                INSERT INTO symbols VALUES ('router', 'sym.rs');",
+            )
+            .unwrap();
+        let docs_db = rusqlite::Connection::open(&docs_path).unwrap();
+        docs_db
+            .execute_batch(
+                "CREATE TABLE chunks(path TEXT, body TEXT);
+                INSERT INTO chunks VALUES ('doc1.md', 'router guide');",
+            )
+            .unwrap();
+
+        let cache = SearchCache::default();
+        let terms = ["router".to_owned()];
+        let sample_hit = |p: &str| {
+            vec![RawRagProbeHit {
+                path: p.into(),
+                symbol: String::new(),
+                snippet: p.into(),
+                source: "orbis".into(),
+                kind: "doc".into(),
+                lines: 1,
+                score: Some(1.0),
+                tokens_est: 4,
+                file_tokens_est: Some(10),
+            }]
+        };
+
+        // Insert a symbols-only entry and a docs-bearing entry.
+        let sym_key = Key {
+            index: &sym_path,
+            docs: None,
+            terms: &terms,
+            limit: 1,
+            project: None,
+            mode: Mode::Symbols,
+        };
+        assert_eq!(
+            cache.get_or_query(sym_key, || Some(sample_hit("sym.rs"))).unwrap()[0].path,
+            "sym.rs"
+        );
+        let doc_key = Key {
+            index: &sym_path,
+            docs: Some(&docs_path),
+            terms: &terms,
+            limit: 1,
+            project: None,
+            mode: Mode::Probe,
+        };
+        assert_eq!(
+            cache.get_or_query(doc_key, || Some(sample_hit("doc1.md"))).unwrap()[0].path,
+            "doc1.md"
+        );
+        assert_eq!(cache.0.lock().unwrap().len(), 2);
+
+        // Mutate docs.sqlite3 only; symbols generation stays unchanged.
+        docs_db
+            .execute_batch("UPDATE chunks SET path='doc2.md';")
+            .unwrap();
+        let refreshed_doc_key = Key {
+            index: &sym_path,
+            docs: Some(&docs_path),
+            terms: &terms,
+            limit: 1,
+            project: None,
+            mode: Mode::Probe,
+        };
+        assert_eq!(
+            cache
+                .get_or_query(refreshed_doc_key, || Some(sample_hit("doc2.md")))
+                .unwrap()[0]
+                .path,
+            "doc2.md"
+        );
+        // Stale doc1.md entry was evicted while sym.rs and fresh doc2.md remain (len == 2).
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.hits[0].path == "sym.rs"));
+        assert!(entries.iter().any(|e| e.hits[0].path == "doc2.md"));
+        assert!(!entries.iter().any(|e| e.hits[0].path == "doc1.md"));
+        drop(entries);
+
+        reader::FIXTURE_POOL.take();
+        drop(docs_db);
+        drop(sym_db);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -125,6 +125,7 @@ export const V1_ROUTES = Object.freeze({
   patchModelsDriftConfig: "/v1/models/drift/config",
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",
+  postModelsRefresh: "/v1/models/refresh",
   getModelsRegistry: "/v1/models/registry",
   postOnboardingApply: "/v1/onboarding/apply",
   getOnboardingDiscover: "/v1/onboarding/discover",

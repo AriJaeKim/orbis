@@ -131,6 +131,7 @@ export const V1_ROUTES = Object.freeze({
   patchModelsDriftConfig: "/v1/models/drift/config",
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",
+  postModelsRefresh: "/v1/models/refresh",
   getModelsRegistry: "/v1/models/registry",
   postOnboardingApply: "/v1/onboarding/apply",
   getOnboardingDiscover: "/v1/onboarding/discover",
@@ -390,6 +391,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postModelsDriftOutcome); },
   async postModelsProbe<T>(request: Request<"POST", typeof V1_ROUTES.postModelsProbe, T>) {
     return request("POST", V1_ROUTES.postModelsProbe); },
+  async postModelsRefresh<T>(request: Request<"POST", typeof V1_ROUTES.postModelsRefresh, T>) {
+    return request("POST", V1_ROUTES.postModelsRefresh); },
   async getModelsRegistry<T>(request: Request<"GET", typeof V1_ROUTES.getModelsRegistry, T>) {
     return request("GET", V1_ROUTES.getModelsRegistry); },
   async postOnboardingApply<T>(request: Request<"POST", typeof V1_ROUTES.postOnboardingApply, T>) {
