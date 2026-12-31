@@ -471,3 +471,37 @@ fn bearerless_paired_token_is_scoped_and_cors_is_gated() {
     let head = parse_head(&disconnect).unwrap();
     assert_eq!(cors_headers(Some(&root), &head, &disconnect, "127.0.0.1", NOW), allow_origin(APP));
 }
+
+/// After a restart the daemon no longer knows a temporary token. The page must be able to
+/// read that refusal, or it cannot tell it from an outage.
+#[test]
+fn a_page_can_read_that_its_saved_token_is_unknown() {
+    let root = temp_root("pairing-routes-stale");
+    let daemon = BearerToken::new(DAEMON_TOKEN).unwrap();
+    let c = caller(&root, Some(&daemon));
+    let allowed = |response: &Response| header(response, "Access-Control-Allow-Origin");
+    let ask = |headers: &str, c: &Caller<'_>| respond(&request("GET", SESSIONS, headers, ""), c);
+    let stale = bearer(&"x".repeat(43));
+    let from_app = format!("{stale}{}", origin(APP));
+
+    let refused = ask(&from_app, &c);
+    assert_eq!(code(&refused), (401, "unauthorized".into()));
+    assert_eq!(allowed(&refused).as_deref(), Some(APP));
+    assert!(header(&refused, "Access-Control-Allow-Credentials").is_none());
+    let options = |path: &str| respond(&request("OPTIONS", path, &origin(APP), ""), &c);
+    assert_eq!(options(SESSIONS).status, 204, "the check sends a header, so it needs a preflight");
+    assert_eq!(options("/v1/doctor").status, 403);
+
+    let remote = Caller { source: "100.64.0.7", ..caller(&root, Some(&daemon)) };
+    assert!(allowed(&ask(&from_app, &remote)).is_none());
+    assert!(allowed(&ask(&origin(APP), &c)).is_none(), "no token, nothing to report");
+    let (token, _) = pair(&root, &daemon, false);
+    let stolen = ask(&format!("{}{}", bearer(&token), origin(OTHER)), &c);
+    assert_eq!(code(&stolen), (403, "pairing_origin_mismatch".into()));
+    assert!(allowed(&stolen).is_none());
+    let operator = ask(&format!("{}{}", bearer(DAEMON_TOKEN), origin(OTHER)), &c);
+    assert!(allowed(&operator).is_none(), "a listing is never readable cross-origin");
+}
+
+#[path = "pairing_device_tests.rs"]
+mod devices;

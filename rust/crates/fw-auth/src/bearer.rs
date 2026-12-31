@@ -52,9 +52,14 @@ impl Credentials<'_> {
         digest.update(self.secret.as_bytes());
         hex::encode(digest.finalize())
     }
-    /// Constant-time comparison against a presented secret.
+    /// Constant-time comparison against a presented secret, or against the device key when
+    /// this request was accepted for one.
     pub fn matches(&self, presented: &str) -> bool {
-        digest_eq(self.digest, presented.as_bytes())
+        let expected = match self.browser {
+            auth::Browser::Device(hash) => hash,
+            _ => self.digest,
+        };
+        digest_eq(expected, presented.as_bytes())
     }
     /// Check an `Authorization` header value: `Bearer` (any case), one or more spaces,
     /// then a token68 credential. Missing or malformed values never match.
@@ -142,7 +147,8 @@ impl Credentials<'_> {
                 auth::Browser::Denied
                 | auth::Browser::RemoteLoginDisabled
                 | auth::Browser::Peer(..)
-                | auth::Browser::Paired(_) => false,
+                | auth::Browser::Paired(_)
+                | auth::Browser::Device(_) => false,
                 auth::Browser::Session(hash) => digest_eq(hash, credential.as_bytes()),
             }
     }

@@ -23,6 +23,7 @@ STORES = {
     "schedules.json", "schedule-submit.lock", "schedules.json.lock", "schedules.worker.lock",
     "status.json", "team_collab.json", "toggles.json", "toggles.json.lock",
     "rag-engine.json", "loops-config.json", "custom-hooks.json", "hooks_toggles.json",
+    "device-credentials/auth.lock", "device-credentials/devices.enc", "device-credentials/devices.key",
     "sessions/permission-ceilings/main-console.json",
     "sessions/threads/.threads.lock",
     "sessions/threads/main-console.json",

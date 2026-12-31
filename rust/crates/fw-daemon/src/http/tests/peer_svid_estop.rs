@@ -207,11 +207,8 @@ fn peer_estop_preserves_local_stop_and_appends_peer_audit() {
     assert_eq!(record["prior_activated_by"], "local_api");
 }
 
-#[test]
-fn peer_estop_owner_dispatch_and_svid_restart_recovery_over_tls() {
-    use crate::{tailnet_dispatch, workload_balancer::{PeerEndpoint, PeerConfig, WorkloadBalancer}};
-    let mut mesh = PeerMesh::new();
-    mesh.set_mode("require");
+/// Give `server` a TLS port for [`RECEIVER_ID`] and return it with a client that trusts it.
+fn listen_tls(server: &mut LoopbackServer) -> (u16, Arc<rustls::ClientConfig>) {
     let cert = rcgen::generate_simple_self_signed(vec![RECEIVER_ID.into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
@@ -220,11 +217,19 @@ fn peer_estop_owner_dispatch_and_svid_restart_recovery_over_tls() {
         rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
     ).unwrap();
     let port = listener.socket.local_addr().unwrap().port();
-    mesh.server.tls = Some(listener);
+    server.tls = Some(listener);
+    (port, Arc::new(crate::tls::Mode::default().client(roots).unwrap()))
+}
+
+#[test]
+fn peer_estop_owner_dispatch_and_svid_restart_recovery_over_tls() {
+    use crate::{tailnet_dispatch, workload_balancer::{PeerEndpoint, PeerConfig, WorkloadBalancer}};
+    let mut mesh = PeerMesh::new();
+    mesh.set_mode("require");
+    let (port, client) = listen_tls(&mut mesh.server);
     let server = Arc::new(mesh.server);
     let snap = Snapshot { status: &live_delegate_status(), providers: &providers() };
     let _dispatch = server.start_dispatch(&snap, Some(mesh.svc), None, None).unwrap();
-    let client = Arc::new(crate::tls::Mode::default().client(roots).unwrap());
     let id = mesh.peer.trim().strip_prefix("Authorization: Peer ").unwrap();
     let endpoint = PeerEndpoint {
         name: RECEIVER_ID.into(), ip: "127.0.0.1".into(), config: PeerConfig { port },

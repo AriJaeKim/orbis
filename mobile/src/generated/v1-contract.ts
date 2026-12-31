@@ -73,9 +73,10 @@ import type {
   AuthInitRequest, AuthInitResponse, AuthStatus, DoctorResponse, EfficiencyApply, EfficiencyReport,
   EfficiencyRestored, EfficiencyRollback, EfficiencyStatus, HealthReport, HealthResponse,
   HookRepairRequest, LoginRequest, PaceModel, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSessions,
-  ProviderAuthResponse, ProviderPacingRequest, ProviderPacingResponse, ProviderSettings,
-  ProvidersResponse, ReadyResponse, RepairReport, SessionResponse
+  PairingBeginRequest, PairingDeviceIssued, PairingDeviceRequest, PairingDisconnectRequest,
+  PairingDisconnected, PairingGrant, PairingSessions, ProviderAuthResponse, ProviderPacingRequest,
+  ProviderPacingResponse, ProviderSettings, ProvidersResponse, ReadyResponse, RepairReport,
+  SessionResponse
 } from "./v1-onboarding";
 export type {
   AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
@@ -83,11 +84,12 @@ export type {
   EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
   EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
   Finding, Health, HealthReport, HealthResponse, HookRepairRequest, Issue, LoginRequest, PaceModel,
-  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
-  PairingDisconnected, PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
-  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest, ProviderPacingResponse,
-  ProviderRegistry, ProviderSettings, ProvidersResponse, ReadyResponse, RepairChange, RepairError,
-  RepairReport, Scope, SessionResponse, Unrepairable
+  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDevice, PairingDeviceIssued,
+  PairingDeviceRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
+  PairingSessions, Provider, ProviderAuth, ProviderAuthResponse, ProviderPacingMode,
+  ProviderPacingRequest, ProviderPacingResponse, ProviderRegistry, ProviderSettings,
+  ProvidersResponse, ReadyResponse, RepairChange, RepairError, RepairReport, Scope, SessionResponse,
+  Unrepairable
 } from "./v1-onboarding";
 import type {
   OnboardingApply, OnboardingDesired, OnboardingDiscovery, OnboardingPlan, OnboardingReceipt,
@@ -323,6 +325,7 @@ export type V1Requests = {
   postOnboardingVerify: OnboardingVerifyRequest;
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
+  postPairingDevice: PairingDeviceRequest;
   postPairingDisconnect: PairingDisconnectRequest;
   postPeersEstop: EstopRequest;
   postPreviewFetch: PreviewFetchRequest;
@@ -420,6 +423,7 @@ export type V1Responses = {
   postOnboardingVerify: OnboardingVerifyResponse;
   postPairingApprove: PairingApproved;
   postPairingBegin: PairingGrant;
+  postPairingDevice: PairingDeviceIssued;
   postPairingDisconnect: PairingDisconnected;
   getPairingSessions: PairingSessions;
   getPeers: PeerReadinessView | Record<string, unknown>;

@@ -43,7 +43,7 @@ pub(crate) fn authorize_requester(
         && token.is_some_and(|t| {
             !matches!(
                 t.browser,
-                Browser::Peer(..) | Browser::Paired(_) | Browser::Session(_)
+                Browser::Peer(..) | Browser::Paired(_) | Browser::Session(_) | Browser::Device(_)
             ) && t.authorizes(head.authorization)
         })
     {

@@ -57,7 +57,7 @@ fn auth_lock_unlocks_on_drop_even_with_duplicated_handle() {
     drop(dup);
     let _ = fs::remove_dir_all(&root);
 }
-fn fixture() -> (PathBuf, Vec<String>) {
+pub(super) fn fixture() -> (PathBuf, Vec<String>) {
     let root = storage::tests::temp_root("auth-store");
     let codes = init(&root, USER, PASS).unwrap();
     (root, codes)

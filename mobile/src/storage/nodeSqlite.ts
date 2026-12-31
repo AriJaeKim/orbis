@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { TestContext } from 'node:test';
 import type { DaemonFetch } from '../api/daemonClient';
+import { V1_ROUTES } from '../generated/v1-client';
 import { openHostProfiles } from './hostProfiles';
 import type { SQLite } from './sql';
 import type { ProfileStorage } from './hostProfiles';
@@ -26,7 +27,11 @@ export function nodeSQLite(directory: string): SQLite {
   };
 }
 
-export function fixture(t: TestContext, transport: DaemonFetch) {
+/** Unless a test answers `pairing`, the daemon is one from before device keys. */
+export function fixture(t: TestContext, api: DaemonFetch,
+  pairing: DaemonFetch = async () => response({}, 404)) {
+  const transport: DaemonFetch = (url, init) =>
+    (new URL(url).pathname === V1_ROUTES.postPairingDevice ? pairing : api)(url, init);
   const directory = mkdtempSync(join(__dirname, '../../node_modules/orbis-sqlite-'));
   const sqlite = nodeSQLite(directory);
   const secrets = new Map<string, string>();

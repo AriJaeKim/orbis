@@ -317,7 +317,7 @@ Settings groups in document order.
 | Install / Connect Your Own Core |
 | Model + Effort Routing |
 | Connect a page to Orbis |
-| Connected browsers |
+| Connected browsers and phones |
 | Check this computer |
 | Pick a project folder & start |
 | Model catalog & runtime checks |

@@ -22,7 +22,7 @@ test("nine categories cover every catalog group once and navigate to real editor
     "Pick a project folder & start", "Drawer Swipes", "Reset Layout (Per Page)",
     "Per-Provider Granularity", "Quick Connect", "Auto Mode Policy & Routing Matrix",
     "Engine Limits & Refill", "Model + Effort Routing", "Multi-Project Elastic Pools",
-    "Pro Routing Rules", "Connect a page to Orbis", "Connected browsers",
+    "Pro Routing Rules", "Connect a page to Orbis", "Connected browsers and phones",
     "Import & Export", "Check this computer", "Peer Nodes",
   ].sort());
   assert.deepEqual(titles.slice().sort(), catalog.sort());

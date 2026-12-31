@@ -96,7 +96,7 @@
     "Integrations": [
       "Account Watch",
       "Connect a page to Orbis",
-      "Connected browsers",
+      "Connected browsers and phones",
       "Import & Export",
       "MCP Servers",
       "PR Watch & CI Logs",

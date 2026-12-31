@@ -113,6 +113,7 @@ where
     // Prime the non-blocking CPU delta baseline once at startup so the first
     // `/v1/live` request can compute a real delta without blocking.
     let _ = crate::host::sample_cpu_pct();
+    crate::api::adopt_previous_bearer(dir, descriptor, options.environment);
     let (api, http, phone_pwa) = Api::bind_with_listeners(
         dir,
         descriptor,
@@ -432,6 +433,7 @@ where
     let restart = http.as_ref().and_then(|server| server.restart_control()).unwrap_or_default();
     restart.arm(shutdown::restart_plan(options));
     let gate = restart.gate();
+    let phone_pwa = phone_pwa.map(|server| server.with_devices(dir, options.environment));
     let phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let hook_timer_worker = hook_timer_access
         .service()

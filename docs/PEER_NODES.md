@@ -25,7 +25,11 @@
 5. To disconnect, choose Unlink. This removes the outgoing link and requests remote logout.
    An unreachable peer cannot confirm logout. The credential expires under the receiving
    daemon's session policy. Account reset also revokes sessions. Links survive a sender
-   restart. Sign in again after expiry or revocation. Unlinking does not cancel accepted work.
+   restart. Unlinking does not cancel accepted work.
+   A peer session ends after 30 minutes without use or 12 hours in total. When both owners have
+   pinned the other computer's identity, the sender signs a request and gets a new session
+   without a pairing code. Without pinned identities, link the computers again after expiry.
+   Renewal never brings back a session that was revoked, unlinked or signed out.
 
 The sender exchanges the password once over verified TLS for a scoped session. It retains
 the session and pinned endpoint in encrypted, owner-only files under the daemon state

@@ -47,7 +47,7 @@ def owners():
     paths = set()
     for _, _, _, module in stores():
         # Explicitly crate-qualified owners also cover stores written outside the daemon.
-        if module.startswith(("fw_hooks::", "fw_core::")):
+        if module.startswith(("fw_auth::", "fw_hooks::", "fw_core::")):
             crate, *parts = module.split("::")
             base = (RUST / "crates" / crate.replace("_", "-") / "src").joinpath(*parts)
         else:

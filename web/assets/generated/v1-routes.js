@@ -138,6 +138,7 @@ export const V1_ROUTES = Object.freeze({
   putPacksIdWaivers: "/v1/packs/{id}/waivers",
   postPairingApprove: "/v1/pairing/approve",
   postPairingBegin: "/v1/pairing/begin",
+  postPairingDevice: "/v1/pairing/device",
   postPairingDisconnect: "/v1/pairing/disconnect",
   getPairingSessions: "/v1/pairing/sessions",
   getPeers: "/v1/peers",

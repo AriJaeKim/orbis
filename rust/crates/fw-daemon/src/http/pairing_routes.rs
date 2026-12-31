@@ -5,13 +5,19 @@
 //! with the exact `Origin` it was approved for. It reaches only the read-only routes
 //! named in [`paired_allowed`], never satisfies a daemon-bearer-only route and can never
 //! approve another pairing.
+//!
+//! An owner device (the phone app) instead exchanges the daemon bearer for its own durable
+//! key at `/v1/pairing/device`. That key works like the bearer on normal routes from any
+//! allowed connection. It cannot create keys or approve pairings, and it can be revoked.
 
 use super::*;
+use crate::auth_store::device_credentials::{self, Device, Issued};
+use crate::bearer::bearer_credential;
 use crate::pairing::{self, PairingError};
 use fw_contract::pairing as wire;
 use fw_contract::{
-    PAIRING_APPROVE as APPROVE, PAIRING_BEGIN as BEGIN, PAIRING_DISCONNECT as DISCONNECT,
-    PAIRING_SESSIONS as SESSIONS,
+    PAIRING_APPROVE as APPROVE, PAIRING_BEGIN as BEGIN, PAIRING_DEVICE as DEVICE,
+    PAIRING_DISCONNECT as DISCONNECT, PAIRING_SESSIONS as SESSIONS,
 };
 use std::{net::IpAddr, path::Path};
 
@@ -30,16 +36,6 @@ pub(super) struct Caller<'a> {
     pub token: Option<&'a BearerToken>,
     /// The daemon serves its own web UI, so its session cookie is a valid operator login.
     pub cookie_ui: bool,
-}
-
-/// The token68 credential of a `Bearer` header, without comparing it to anything.
-pub(super) fn bearer_credential(header: Option<&str>) -> Option<&str> {
-    let (scheme, credential) = header?.split_once(' ')?;
-    let credential = credential.trim_start_matches(' ');
-    (scheme.eq_ignore_ascii_case("bearer")
-        && credential.len() <= MAX_TOKEN_LEN
-        && bearer::is_token68(credential))
-    .then_some(credential)
 }
 
 /// A direct loopback request: loopback peer, strict loopback `Host`, no proxy headers.
@@ -71,8 +67,9 @@ fn paired(
     })
 }
 
-/// Auth scope for one request. A paired token from the wrong origin is rejected here, so
-/// it fails the same way whether or not the daemon has a bearer token configured.
+/// Auth scope for one request with a device key or a paired token. A paired token from the
+/// wrong origin is rejected here, so it fails the same way whether or not the daemon has a
+/// bearer token configured.
 pub(super) fn scope(
     token: Option<&BearerToken>,
     root: Option<&Path>,
@@ -84,8 +81,13 @@ pub(super) fn scope(
     let Some(credential) = bearer_credential(head.authorization) else {
         return Ok(None);
     };
-    if token.is_some_and(|token| token.matches(credential)) {
-        return Ok(None);
+    if let Some(token) = token {
+        if token.matches(credential) {
+            return Ok(None);
+        }
+        if let Some(device) = token.for_device(root, credential, now) {
+            return Ok(Some(device));
+        }
     }
     let Some(found) = paired(root, head, raw, source, now) else {
         return Ok(None);
@@ -141,7 +143,7 @@ pub(super) fn check_paired_route(
 }
 
 pub(super) fn is_route(head: &Head<'_>) -> bool {
-    matches!(head.path, BEGIN | APPROVE | DISCONNECT | SESSIONS)
+    matches!(head.path, BEGIN | APPROVE | DISCONNECT | SESSIONS | DEVICE)
         || (head.method == "OPTIONS" && head.path.starts_with("/v1/") && cross_origin(head))
 }
 
@@ -194,11 +196,25 @@ pub(super) fn cors_headers(
     Vec::new()
 }
 
+/// Let a page read that its saved token no longer works, such as after a restart. The
+/// answer holds only the error code. Without CORS headers it looks like an outage.
+fn readable_refusal(head: &Head<'_>, raw: &[u8], source: &str, mut refused: Response) -> Response {
+    if let Some(origin) = head.origin.filter(|origin| pairing::valid_origin(origin))
+        && bearer_credential(head.authorization).is_some()
+        && cross_origin(head)
+        && local(head, raw, source)
+    {
+        refused.headers.extend(allow_origin(origin));
+    }
+    refused
+}
+
 /// Answer a browser CORS preflight. It carries no credential, so it is allowed for
-/// `begin` and for an origin that has at least one paired browser.
+/// `begin`, for `sessions` (see [`readable_refusal`]) and for an origin that has at least
+/// one paired browser.
 fn cors_preflight(head: &Head<'_>, raw: &[u8], caller: &Caller<'_>) -> Response {
     let known = |origin: &str| {
-        head.path == BEGIN
+        matches!(head.path, BEGIN | SESSIONS)
             || pairing::sessions(caller.root, caller.now)
                 .is_ok_and(|list| list.iter().any(|session| session.origin == origin))
     };
@@ -278,6 +294,63 @@ fn session_wire(session: pairing::Session) -> wire::PairingSession {
     }
 }
 
+fn device_wire(device: Device) -> wire::PairingDevice {
+    wire::PairingDevice {
+        device_id: device.id,
+        name: device.name,
+        created_at: device.created_at,
+        last_used_at: device.last_used_at,
+        expires_at: device.expires_at,
+        fixed_expiry: device.per_launch,
+    }
+}
+
+/// The owner device that sent the request, if it used a current device key.
+fn calling_device(head: &Head<'_>, caller: &Caller<'_>) -> Result<Option<Device>, Response> {
+    let (Some(root), Some(token), Some(credential)) =
+        (caller.root, caller.token, bearer_credential(head.authorization))
+    else {
+        return Ok(None);
+    };
+    device_credentials::verify(root, token.environment, credential, caller.now)
+        .map_err(|e| fail(PairingError::Io(e)))
+}
+
+/// Exchange the bearer a phone was paired with for that phone's own durable key. This takes
+/// the bearer of the running launch, or the one taken over from before the update until its
+/// fixed expiry. A durable key cannot create another key. Keys already exchanged for a bearer
+/// keep working after that bearer is revoked, and each is revoked on its own.
+fn device(head: &Head<'_>, caller: &Caller<'_>) -> Result<Response, Response> {
+    if cross_origin(head) {
+        return Err(error(403, "origin_mismatch"));
+    }
+    let Some(token) = caller.token else {
+        return Err(error(409, "daemon_has_no_token"));
+    };
+    if !token.authorizes(head.authorization) {
+        match calling_device(head, caller)? {
+            Some(device) if device.per_launch => {}
+            Some(_) => return Err(error(403, "pairing_scope")),
+            None => return Err(error(401, "unauthorized")),
+        }
+    }
+    let Some(root) = caller.root else {
+        return Err(error(503, "pairing_remember_unavailable"));
+    };
+    let request: wire::PairingDeviceRequest = body(head)?;
+    let issued = device_credentials::issue(
+        root, token.environment, &request.client_id, &request.name, caller.now,
+    );
+    match issued.map_err(|e| fail(PairingError::Io(e)))? {
+        Issued::Granted(key, device) => Ok(json_response(200, &json!(wire::PairingDeviceIssued {
+            token: key.to_string(),
+            device: device_wire(device),
+        }))),
+        Issued::TooManyDevices => Err(error(409, "too_many_devices")),
+        Issued::InvalidRequest => Err(error(400, "invalid_device")),
+    }
+}
+
 fn begin(head: &Head<'_>, raw: &[u8], caller: &Caller<'_>) -> Result<Response, Response> {
     if !local(head, raw, caller.source) {
         return Err(error(403, "loopback_only"));
@@ -306,35 +379,52 @@ fn approve(head: &Head<'_>, raw: &[u8], caller: &Caller<'_>) -> Result<Response,
 }
 
 fn disconnect(head: &Head<'_>, raw: &[u8], caller: &Caller<'_>) -> Result<Response, Response> {
-    let own = paired(caller.root, head, raw, caller.source, caller.now).transpose()?;
+    let own = match paired(caller.root, head, raw, caller.source, caller.now).transpose()? {
+        Some(browser) => Some(browser.session_id),
+        None => calling_device(head, caller)?.map(|device| device.id),
+    };
     if own.is_none() {
         operator(head, raw, caller)?;
     }
     let request: wire::PairingDisconnectRequest = body(head)?;
     let id = match (own, request.session_id) {
-        // A paired browser can end only its own connection.
-        (Some(own), Some(asked)) if asked != own.session_id => return Err(error(403, "pairing_scope")),
-        (Some(own), _) => own.session_id,
+        // A paired browser or a device can end only its own connection.
+        (Some(own), Some(asked)) if asked != own => return Err(error(403, "pairing_scope")),
+        (Some(own), _) => own,
         (None, Some(asked)) => asked,
         (None, None) => return Err(error(400, "missing_session_id")),
     };
-    let disconnected = pairing::disconnect(caller.root, &id).map_err(|e| fail(PairingError::Io(e)))?;
+    let io = |e| fail(PairingError::Io(e));
+    let mut disconnected = pairing::disconnect(caller.root, &id).map_err(io)?;
+    if let (false, Some(root), Some(token)) = (disconnected, caller.root, caller.token) {
+        disconnected = device_credentials::revoke(root, token.environment, &id, caller.now).map_err(io)?;
+    }
     Ok(json_response(200, &json!(wire::PairingDisconnected { disconnected })))
 }
 
 fn sessions(head: &Head<'_>, raw: &[u8], caller: &Caller<'_>) -> Result<Response, Response> {
+    let io = |e| fail(PairingError::Io(e));
     let own = paired(caller.root, head, raw, caller.source, caller.now).transpose()?;
-    let (list, pending) = match own {
-        Some(own) => (vec![own], Vec::new()),
-        None => {
-            operator(head, raw, caller)?;
-            let list = pairing::sessions(caller.root, caller.now).map_err(|e| fail(PairingError::Io(e)))?;
-            (list, pairing::pending(caller.root, caller.now))
-        }
+    let (list, pending, devices) = if let Some(own) = own {
+        (vec![own], Vec::new(), Vec::new())
+    } else if let Some(device) = calling_device(head, caller)? {
+        (Vec::new(), Vec::new(), vec![device])
+    } else {
+        operator(head, raw, caller)
+            .map_err(|refused| readable_refusal(head, raw, caller.source, refused))?;
+        let devices = match (caller.root, caller.token) {
+            (Some(root), Some(token)) => {
+                device_credentials::list(root, token.environment, caller.now).map_err(io)?
+            }
+            _ => Vec::new(),
+        };
+        let list = pairing::sessions(caller.root, caller.now).map_err(io)?;
+        (list, pairing::pending(caller.root, caller.now), devices)
     };
     Ok(json_response(200, &json!(wire::PairingSessions {
         sessions: list.into_iter().map(session_wire).collect(),
         pending: pending.into_iter().map(grant_wire).collect(),
+        devices: devices.into_iter().map(device_wire).collect(),
     })))
 }
 
@@ -356,6 +446,7 @@ pub(super) fn respond(raw: &[u8], caller: &Caller<'_>) -> Response {
         BEGIN => begin(&head, raw, caller),
         APPROVE => approve(&head, raw, caller),
         DISCONNECT => disconnect(&head, raw, caller),
+        DEVICE => device(&head, caller),
         _ => sessions(&head, raw, caller),
     };
     result.unwrap_or_else(|response| response)

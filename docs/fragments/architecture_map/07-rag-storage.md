@@ -57,6 +57,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
 | `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
 | `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `device-credentials/auth.lock` | state_dir | LockOrLog | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.enc` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.key` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |

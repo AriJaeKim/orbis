@@ -114,6 +114,14 @@ function threadSummary(value: unknown): ThreadSummary {
     ...(data.updated_at == null ? {} : { updatedAt: string(data.updated_at) }),
   };
 }
+export const DEVICE_KEY = /^orb_d1_[a-f0-9]{64}$/;
+
+export function parseDeviceKey(value: unknown): string {
+  const key = string(object(value).token);
+  if (!DEVICE_KEY.test(key)) throw new InvalidDaemonResponse();
+  return key;
+}
+
 export function parsePeers(value: unknown): Peer[] {
   const data = envelope(value);
   return list(data.peers).map(item => {

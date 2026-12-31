@@ -1,7 +1,9 @@
 //! Optional single-owner browser login. The host CLI and daemon serialize all
 //! read/modify/write transactions under the same OS file lock.
 #![forbid(unsafe_code)]
+pub mod device_credentials;
 pub mod peer_links;
+mod sealed_file;
 mod stream_session;
 pub use stream_session::StreamSession;
 pub use fw_contract::environment::RuntimeEnvironment;
@@ -118,6 +120,9 @@ struct Session {
     peer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_source: Option<Hash>,
+    /// The verified host identity that renewed this peer session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_id: Option<String>,
     // Legacy records have no trusted issuer. Keep the store readable but require a new login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<RuntimeEnvironment>,
@@ -495,6 +500,8 @@ pub fn redeem_pairing(
 }
 
 pub mod owner;
+mod peer_renewal;
+pub use peer_renewal::{PEER_ENROLLMENT_IDLE_SECS, renew_peer, revoke_peer};
 mod sessions;
 pub use sessions::*;
 use sessions::grant_session;
