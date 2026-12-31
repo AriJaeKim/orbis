@@ -64,6 +64,7 @@ PURE = (
     "test_llm_work_templates.py",
     "test_macos_install.py",
     "test_model_sheet_css.py",
+    "test_obp_golden_codec.py",
     "test_oss_metadata.py",
     "test_oss_privacy_guard.py",
     "test_perf_v0100_harness.py",
