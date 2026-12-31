@@ -37,10 +37,13 @@ pub(crate) struct Binding {
 }
 
 pub(super) fn resolved(prior: &Receipt, row: &Receipt) -> bool {
-    let (Some(old), Some(new)) = (&prior.worker, &row.worker) else {
+    let Some(old) = &prior.worker else {
         return false;
     };
-    old.worker_id == new.worker_id
+    let Some(new) = &row.worker else {
+        return old.worker_id.is_none() && row.status == Some(204) && row.peer.is_none();
+    };
+    (old.worker_id.is_none() || old.worker_id == new.worker_id)
         && old.provider == new.provider
         && old.model == new.model
         && old.worktree == new.worktree

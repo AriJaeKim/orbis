@@ -221,6 +221,14 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
                 }
                 continue;
             }
+            // The rollback writer can project a completed worker and then
+            // prune it. A 502 still represents an unresolved launch.
+            if prior.phase == Phase::Confirmed && prior.worker.is_some()
+                && prior.status != Some(502)
+                && prior.finished_ms.is_some_and(|t| now.saturating_sub(t) >= TTL_MS)
+            {
+                continue;
+            }
             if prior.finished_ms.is_some() {
                 return Ok(Successor::Reject);
             }
@@ -229,12 +237,18 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             let mut claim = prior.clone();
             claim.phase = Phase::OutcomeUnknown;
             let submitted = *claim.submitted_ms.get_or_insert(claim.prepared_ms);
-            claim.finished_ms = Some(now.max(claim.owner.heartbeat_ms).max(submitted));
+            // Keep a retry identical if a spill was published before a crash.
+            claim.finished_ms = Some(claim.owner.heartbeat_ms.max(submitted));
             recovered.push(claim);
             continue;
         };
         // A pruned key can name an entirely new execution.
-        if row.prepared_ms > prior.prepared_ms && !retain(prior) {
+        let settled_by_legacy = !prior.pinned
+            && (prior.phase == Phase::Submitted
+                || (prior.phase == Phase::OutcomeUnknown
+                    && (prior.peer.is_some() || prior.worker.is_some())))
+            && row.prepared_ms.saturating_sub(prior.prepared_ms) >= TTL_MS;
+        if row.prepared_ms > prior.prepared_ms && (!retain(prior) || settled_by_legacy) {
             continue;
         }
         if row.fingerprint != prior.fingerprint
@@ -260,7 +274,32 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
     }
     let mut entries = new.entries.clone();
     entries.extend(recovered);
-    Ok(Successor::Repair(serde_json::to_vec(&Journal { version: VERSION, entries })?))
+    if entries.len() > MAX_TRACKED_REQUEST_IDS {
+        entries.retain(retain);
+    }
+    // The snapshot owns the SQLite writer. Publish v0.9 spills first, just
+    // like a rollback writer. archived() imports them on the next lookup.
+    let mut journal = Journal { version: VERSION, entries };
+    loop {
+        if journal.entries.len() <= MAX_TRACKED_REQUEST_IDS {
+            let bytes = serde_json::to_vec(&journal)?;
+            if bytes.len() <= MAX_BYTES {
+                return Ok(Successor::Repair(bytes));
+            }
+        }
+        let Some(index) = journal.entries.iter().rposition(|r| !r.pinned && inline_unknown(r)) else {
+            return Ok(Successor::Reject);
+        };
+        let claim = journal.entries.swap_remove(index);
+        let path = overflow_path(dir, &claim.key);
+        if storage::regular_exists_no_follow(&path)? {
+            if !archive::matching_spill(dir, &claim)? {
+                return Ok(Successor::Reject);
+            }
+        } else {
+            storage::atomic_private(&path, &serde_json::to_vec(&claim)?)?;
+        }
+    }
 }
 
 fn mutate<T>(
