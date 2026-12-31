@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod context;
+#[cfg(test)] pub(crate) use context::{V3_UPGRADE_FAIL_AT, V3UpgradeFailAt};
 
 use super::{
     model::{
@@ -103,6 +104,7 @@ impl ThreadStore {
             ),
         };
         store.ensure_main_console()?;
+        store.recover_v3_upgrade_if_pending()?;
         crate::t3_handoff::reconcile_profiles(state_dir, &store);
         Ok(store)
     }
@@ -166,17 +168,11 @@ impl ThreadStore {
     }
 
     fn local_context_policy(&self) -> Result<Option<(ContextPolicy, bool)>, StoreError> {
+        self.recover_v3_upgrade_if_pending()?;
         let Some(bytes) = self.context_policy_bytes()? else {
             return Ok(None);
         };
-        let stored: StoredContextPolicy =
-            parse_strict_record(&bytes, Self::MAX_CONTEXT_POLICY_BYTES)?;
-        if stored.schema_version != STORE_SCHEMA_VERSION {
-            return Err(StoreError::Corrupt(format!(
-                "unsupported context_policy schema_version {}",
-                stored.schema_version
-            )));
-        }
+        let stored = context::parse_stored_context_policy(&bytes)?;
         let legacy = stored.context_policy.is_legacy_schema();
         let policy = if legacy {
             let (migrated, _) = stored.context_policy.migrate_legacy();
@@ -184,9 +180,7 @@ impl ThreadStore {
         } else {
             stored.context_policy
         };
-        policy
-            .validate_persisted()
-            .map_err(|err| StoreError::Corrupt(err.into()))?;
+        policy.validate_persisted().map_err(|err| StoreError::Corrupt(err.into()))?;
         Ok(Some((policy, legacy)))
     }
 
@@ -217,20 +211,14 @@ impl ThreadStore {
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
         let _guard = self.thread_lock()?;
-        let (local, legacy) = match self.local_context_policy() {
-            Ok(Some(saved)) => saved,
-            Err(err) if policy.managed_auto_clear.is_some() || policy.managed_auto_restore.is_some() => {
-                return Err(err);
-            }
-            _ => (ContextPolicy::default(), true),
-        };
+        self.recover_v3_upgrade_locked()?;
+        let (local, legacy) = self.local_context_policy()?.unwrap_or_else(|| (ContextPolicy::default(), true));
         let bytes = Self::encoded_context_policy(&policy, &local)?;
-        // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
-        // a failure leaves the previous policy in place and the upgrade runs again next time.
         if legacy {
-            self.persist_legacy_override_migrations(&policy)?;
+            self.commit_v3_upgrade_locked(&policy, &bytes)?;
+        } else {
+            atomic(&self.context_policy_path, &bytes, None)?;
         }
-        atomic(&self.context_policy_path, &bytes, None)?;
         Ok((policy, bytes))
     }
 

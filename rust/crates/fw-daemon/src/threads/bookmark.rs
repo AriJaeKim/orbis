@@ -230,6 +230,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<VerifiedBookmark, StoreError> {
         let _lock = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         self.save_manual_locked(key, input, now, default_bookmark_writer)
     }
 
@@ -377,6 +378,7 @@ impl ThreadStore {
         key: &ThreadKey,
     ) -> Result<(ThreadProfile, Option<VerifiedBookmark>), StoreError> {
         let _lock = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         self.load_bookmark_with_profile_locked(key)
     }
 

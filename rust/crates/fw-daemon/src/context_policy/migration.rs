@@ -80,6 +80,9 @@ fn implied_compact_for_window(context_window_k_tokens: Option<u32>, compact_pct:
 ///
 /// Idempotent: already-valid v3 policies are returned unchanged with `changed == false`.
 pub fn migrate_legacy_policy(mut policy: ContextPolicy) -> (ContextPolicy, bool) {
+    if policy.schema_version >= POLICY_SCHEMA {
+        return (policy, false);
+    }
     let mut changed = false;
 
     if let Some(clear_pct) = policy.auto_clear_threshold_pct

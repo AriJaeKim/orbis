@@ -18,7 +18,7 @@ use std::{
 };
 
 const SCHEMA_VERSION: u32 = 1;
-const MAX_PROFILE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PROFILE_BYTES: usize = 64 * 1024;
 /// Rebuild the same eligible prefix without storing transcript content in the profile.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +93,7 @@ impl ThreadProfile {
         self.overrides = ThreadOverrides::default();
     }
 
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(in crate::threads) fn validate(&self) -> Result<(), StoreError> {
         if let Some(id) = &self.bindings.project_id {
             super::validate_project_id(id)?;
         }
@@ -321,6 +321,7 @@ impl ThreadStore {
 
     /// Revision zero is a virtual profile. Never treat a corrupt record as absent.
     pub fn thread_profile(&self, key: &ThreadKey) -> Result<ThreadProfile, StoreError> {
+        self.recover_v3_upgrade_if_pending()?;
         let path = self.profile_path(key);
         storage::verify_parent_no_reparse(&path)?;
         if !storage::regular_exists_no_follow(&path)? {
@@ -330,13 +331,10 @@ impl ThreadStore {
         if profile.thread_key != key.as_str() {
             return Err(StoreError::Corrupt("invalid thread profile envelope".into()));
         }
-        if profile.has_threshold_overrides() {
-            let (global, legacy) = self
-                .saved_context_policy()
-                .unwrap_or_else(|_| (ContextPolicy::default(), true));
-            if legacy {
-                crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
-            }
+        if profile.has_threshold_overrides()
+            && let Ok((global, true)) = self.saved_context_policy()
+        {
+            crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
         }
         Ok(profile)
     }
@@ -358,19 +356,20 @@ impl ThreadStore {
         Ok(profile)
     }
 
-    /// Upgrade every saved thread override against the first v3 global policy. Call with the
-    /// thread lock held. Unreadable profiles are left as they are and keep failing closed.
-    pub(super) fn persist_legacy_override_migrations(
+    /// Prepare every saved thread override upgrade in memory before any write.
+    /// Call with the thread lock held. Unreadable profiles remain untouched.
+    pub(super) fn prepare_legacy_override_migrations(
         &self,
         global: &ContextPolicy,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<(String, String)>, StoreError> {
         let dir = self.state_dir().join(SESSIONS_DIR).join("profiles");
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err.into()),
         };
         storage::verify_dir_no_reparse(&dir)?;
+        let mut prepared = Vec::new();
         for entry in entries {
             let path = entry?.path();
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -390,13 +389,19 @@ impl ThreadStore {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Corrupt("profile revision exhausted".into()))?;
-            let bytes = serde_json::to_vec(&profile).map_err(io::Error::other)?;
-            if bytes.len() > MAX_PROFILE_BYTES {
+            let contents = serde_json::to_string(&profile).map_err(io::Error::other)?;
+            if contents.len() > MAX_PROFILE_BYTES {
                 return Err(invalid("profile too large"));
             }
-            storage::atomic_private(&path, &bytes)?;
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| StoreError::Corrupt("invalid profile filename".into()))?
+                .to_owned();
+            prepared.push((file_name, contents));
         }
-        Ok(())
+        prepared.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(prepared)
     }
 
     fn edit_profile(
@@ -406,6 +411,7 @@ impl ThreadStore {
         edit: impl FnOnce(&mut ThreadProfile) -> Result<(), StoreError>,
     ) -> Result<ThreadProfile, StoreError> {
         let _guard = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         self.edit_profile_locked(key, now, edit)
     }
 
@@ -533,6 +539,7 @@ impl ThreadStore {
     ) -> Result<(), StoreError> {
         let key = ThreadKey::parse(id)?;
         let _guard = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         let profile = self.thread_profile(&key)?;
         let thread = self.load_thread(id, &self.thread_path(id)?)?;
         if profile.revision != revision

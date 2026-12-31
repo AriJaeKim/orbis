@@ -320,6 +320,7 @@ impl ThreadStore {
         let id = &plan.thread_id;
         let key = ThreadKey::parse(id)?;
         let _lock = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         let path = self.thread_path(id)?;
         let thread = self.load_thread(id, &path)?;
         thread.verified_history()?;

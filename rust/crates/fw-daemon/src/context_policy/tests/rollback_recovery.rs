@@ -1,0 +1,289 @@
+use crate::{
+    context_policy::{ContextPolicy, POLICY_SCHEMA},
+    threads::{STORE_SCHEMA_VERSION, StoreError, ThreadKey, ThreadStore},
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::fs;
+
+fn write_legacy_v2_policy(dir: &std::path::Path) -> std::path::PathBuf {
+    let sessions = dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let policy_path = sessions.join("context-policy.json");
+    let doc = json!({
+        "schema_version": STORE_SCHEMA_VERSION,
+        "context_policy": {
+            "schema_version": 2,
+            "auto_compact_enabled": true,
+            "auto_compact_threshold_pct": 85,
+            "auto_clear_enabled": true,
+            "auto_clear_trigger": "after_task_handoff",
+            "auto_clear_threshold_pct": 95,
+            "compact_rearm_pct": 60,
+            "auto_compact_threshold_tokens": 150_000,
+            "auto_clear_threshold_tokens": 180_000,
+            "context_window_k_tokens": null
+        }
+    });
+    fs::write(&policy_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    policy_path
+}
+
+fn seed_legacy_profile(store: &ThreadStore, name: &str, clear_tok: u64, compact_tok: u64) -> (ThreadKey, std::path::PathBuf, Vec<u8>, u64) {
+    let key = ThreadKey::parse(name).unwrap();
+    let base = store.update_thread_runtime(&key, Utc::now(), |_| {}).unwrap();
+    let mut raw = json!(base);
+    raw["overrides"] = json!({
+        "auto_compact_threshold_tokens": compact_tok,
+        "auto_clear_threshold_tokens": clear_tok,
+    });
+    let path = store
+        .state_dir()
+        .join("sessions/profiles")
+        .join(format!("{}.json", key.storage_key()));
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    (key, path, bytes, base.revision)
+}
+
+#[test]
+fn migrate_legacy_policy_leaves_current_and_future_schema_unchanged() {
+    let mut current = ContextPolicy {
+        schema_version: POLICY_SCHEMA,
+        auto_compact_threshold_pct: 80,
+        auto_clear_threshold_pct: Some(95),
+        ..Default::default()
+    };
+    let (after_v3, changed_v3) = current.clone().migrate_legacy();
+    assert!(!changed_v3);
+    assert_eq!(after_v3, current);
+
+    current.schema_version = POLICY_SCHEMA + 1;
+    let (after_v4, changed_v4) = current.clone().migrate_legacy();
+    assert!(!changed_v4);
+    assert_eq!(after_v4, current);
+}
+
+#[test]
+fn set_context_policy_preserves_newer_schema_and_fields_without_migrating_profiles() {
+    let cases = [
+        (
+            "future-envelope",
+            json!({
+                "schema_version": STORE_SCHEMA_VERSION + 1,
+                "context_policy": ContextPolicy::default(),
+            }),
+            "newer",
+        ),
+        (
+            "future-policy-schema",
+            json!({
+                "schema_version": STORE_SCHEMA_VERSION,
+                "context_policy": {
+                    "schema_version": POLICY_SCHEMA + 1,
+                    "auto_compact_enabled": true,
+                    "auto_compact_threshold_pct": 85,
+                    "auto_clear_enabled": true,
+                    "auto_clear_trigger": "after_task_handoff",
+                    "context_window_k_tokens": null,
+                    "future_flag": true
+                }
+            }),
+            "newer",
+        ),
+        (
+            "unknown-envelope-field",
+            json!({
+                "schema_version": STORE_SCHEMA_VERSION,
+                "context_policy": ContextPolicy::default(),
+                "future_meta": { "source": "v4" }
+            }),
+            "newer",
+        ),
+        (
+            "unknown-policy-field",
+            json!({
+                "schema_version": STORE_SCHEMA_VERSION,
+                "context_policy": {
+                    "schema_version": POLICY_SCHEMA,
+                    "auto_compact_enabled": true,
+                    "auto_compact_threshold_pct": 85,
+                    "auto_clear_enabled": true,
+                    "auto_clear_trigger": "after_task_handoff",
+                    "context_window_k_tokens": null,
+                    "future_policy_setting": 42
+                }
+            }),
+            "unknown field",
+        ),
+    ];
+
+    for (label, doc, expected_msg) in cases {
+        let dir = crate::storage::tests::TempDir::new(label);
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let (_, profile_path, profile_bytes, _) =
+            seed_legacy_profile(&store, "legacy-thread", 190_000, 150_000);
+        let policy_path = dir.path().join("sessions/context-policy.json");
+        let saved_bytes = serde_json::to_vec(&doc).unwrap();
+        fs::write(&policy_path, &saved_bytes).unwrap();
+
+        let err = store.set_context_policy(ContextPolicy::default()).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt(_)), "{label}: {err:?}");
+        assert!(err.to_string().contains(expected_msg), "{label}: {err}");
+        assert_eq!(fs::read(&policy_path).unwrap(), saved_bytes, "{label}");
+        assert_eq!(fs::read(&profile_path).unwrap(), profile_bytes, "{label}");
+        assert!(!store.v3_upgrade_journal_path().exists(), "{label}");
+    }
+}
+
+#[test]
+fn thread_profile_does_not_rewrite_overrides_when_global_policy_is_newer() {
+    let dir = crate::storage::tests::TempDir::new("newer-global-profile-read");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let (key, _, _, _) = seed_legacy_profile(&store, "keep-overrides", 190_000, 150_000);
+    let doc = json!({
+        "schema_version": STORE_SCHEMA_VERSION,
+        "context_policy": {
+            "schema_version": POLICY_SCHEMA + 1,
+            "auto_compact_enabled": true,
+            "auto_compact_threshold_pct": 85,
+            "auto_clear_enabled": true,
+            "auto_clear_trigger": "after_task_handoff",
+            "context_window_k_tokens": null
+        }
+    });
+    fs::write(
+        dir.path().join("sessions/context-policy.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = store.thread_profile(&key).unwrap();
+    assert_eq!(loaded.overrides.auto_clear_threshold_tokens, Some(190_000));
+    assert_eq!(loaded.overrides.auto_compact_threshold_tokens, Some(150_000));
+}
+
+#[test]
+fn multi_profile_oversized_legacy_upgrade_leaves_all_files_unchanged() {
+    let dir = crate::storage::tests::TempDir::new("multi-oversized-v3");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let policy_path = write_legacy_v2_policy(dir.path());
+    let policy_before = fs::read(&policy_path).unwrap();
+
+    let (_, p1_path, p1_bytes, _) = seed_legacy_profile(&store, "aaa-fits", 190_000, 150_000);
+    let (p2_key, p2_path, _, _) = seed_legacy_profile(&store, "zzz-oversized", 190_000, 150_000);
+    let mut raw: Value = serde_json::from_slice(&fs::read(&p2_path).unwrap()).unwrap();
+    raw["overrides"] = json!({ "auto_clear_threshold_tokens": 190_000 });
+    raw["bindings"]["role"] = json!("");
+    let padding = 64 * 1024 - raw.to_string().len();
+    raw["bindings"]["role"] = json!("r".repeat(padding));
+    let p2_bytes = raw.to_string().into_bytes();
+    fs::write(&p2_path, &p2_bytes).unwrap();
+    assert!(store.thread_profile(&p2_key).is_ok());
+
+    let first_v3 = ContextPolicy {
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..Default::default()
+    };
+    let err = store.set_context_policy(first_v3).unwrap_err();
+    assert!(err.to_string().contains("profile too large"), "{err}");
+    assert_eq!(fs::read(&p1_path).unwrap(), p1_bytes);
+    assert_eq!(fs::read(&p2_path).unwrap(), p2_bytes);
+    assert_eq!(fs::read(&policy_path).unwrap(), policy_before);
+    assert!(!store.v3_upgrade_journal_path().exists());
+}
+
+#[test]
+fn interrupted_v3_upgrade_recovers_atomically_on_reopen_without_split_state() {
+    use crate::threads::V3UpgradeFailAt;
+
+    for stage in [
+        V3UpgradeFailAt::AfterJournal,
+        V3UpgradeFailAt::AfterFirstProfile,
+        V3UpgradeFailAt::BeforePolicy,
+    ] {
+        let dir = crate::storage::tests::TempDir::new("interrupted-v3-upgrade");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let policy_path = write_legacy_v2_policy(dir.path());
+        let policy_before = fs::read(&policy_path).unwrap();
+        let (k1, _, _, rev1) = seed_legacy_profile(&store, "alpha", 190_000, 155_000);
+        let (k2, _, _, rev2) = seed_legacy_profile(&store, "beta", 185_000, 150_000);
+        let updated1 = store.thread_profile(&k1).unwrap().updated_at;
+        let updated2 = store.thread_profile(&k2).unwrap().updated_at;
+
+        let first_v3 = ContextPolicy {
+            auto_clear_threshold_tokens: Some(120_000),
+            auto_compact_threshold_tokens: Some(175_000),
+            ..Default::default()
+        };
+
+        crate::threads::V3_UPGRADE_FAIL_AT.set(Some(stage));
+        let err = store.set_context_policy(first_v3.clone());
+        crate::threads::V3_UPGRADE_FAIL_AT.set(None);
+        assert!(err.is_err(), "{stage:?} must fail");
+        assert!(store.v3_upgrade_journal_path().exists(), "{stage:?}");
+        // Global policy file was not yet replaced when the crash hit.
+        assert_eq!(fs::read(&policy_path).unwrap(), policy_before, "{stage:?}");
+
+        // Reopening recovers atomically to consistent v3 global + all profiles.
+        let reopened = ThreadStore::open(dir.path()).unwrap();
+        assert!(!reopened.v3_upgrade_journal_path().exists(), "{stage:?}");
+        let loaded_policy = reopened.context_policy().unwrap();
+        assert_eq!(loaded_policy.schema_version, POLICY_SCHEMA, "{stage:?}");
+        assert_eq!(loaded_policy.auto_clear_threshold_tokens, Some(120_000));
+        assert_eq!(loaded_policy.auto_compact_threshold_tokens, Some(175_000));
+
+        for (key, orig_rev, orig_updated) in [(&k1, rev1, updated1), (&k2, rev2, updated2)] {
+            let p = reopened.thread_profile(key).unwrap();
+            assert_eq!(p.revision, orig_rev + 1, "{stage:?} {key:?}");
+            assert_eq!(p.updated_at, orig_updated, "{stage:?} {key:?}");
+            assert!(
+                p.overrides.auto_clear_threshold_tokens.unwrap()
+                    + crate::context_policy::MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                    <= p.overrides.auto_compact_threshold_tokens.unwrap(),
+                "{stage:?} {key:?}: {:?}",
+                p.overrides
+            );
+        }
+    }
+}
+
+#[test]
+fn future_and_invalid_v3_upgrade_journals_fail_closed() {
+    let dir = crate::storage::tests::TempDir::new("bad-v3-journal");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let policy_path = write_legacy_v2_policy(dir.path());
+    let policy_before = fs::read(&policy_path).unwrap();
+    let (_, p_path, p_bytes, _) = seed_legacy_profile(&store, "alpha", 190_000, 155_000);
+    let journal_path = store.v3_upgrade_journal_path();
+
+    let future = json!({
+        "schema_version": 2,
+        "policy_json": serde_json::to_string(&json!({
+            "schema_version": STORE_SCHEMA_VERSION,
+            "context_policy": ContextPolicy::default(),
+        })).unwrap(),
+        "profiles": []
+    });
+    fs::write(&journal_path, serde_json::to_vec(&future).unwrap()).unwrap();
+    assert!(matches!(ThreadStore::open(dir.path()), Err(StoreError::Corrupt(_))));
+    assert!(matches!(store.context_policy(), Err(StoreError::Corrupt(_))));
+    assert_eq!(fs::read(&policy_path).unwrap(), policy_before);
+    assert_eq!(fs::read(&p_path).unwrap(), p_bytes);
+    assert!(journal_path.exists());
+
+    let traversal = json!({
+        "schema_version": 1,
+        "policy_json": serde_json::to_string(&json!({
+            "schema_version": STORE_SCHEMA_VERSION,
+            "context_policy": ContextPolicy::default(),
+        })).unwrap(),
+        "profiles": [{ "file_name": "../escape.json", "contents": "{}" }]
+    });
+    fs::write(&journal_path, serde_json::to_vec(&traversal).unwrap()).unwrap();
+    assert!(matches!(ThreadStore::open(dir.path()), Err(StoreError::Corrupt(_))));
+    assert_eq!(fs::read(&policy_path).unwrap(), policy_before);
+    assert_eq!(fs::read(&p_path).unwrap(), p_bytes);
+    assert!(journal_path.exists());
+}

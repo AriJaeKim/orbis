@@ -45,6 +45,7 @@ impl ThreadStore {
         inspect: impl FnOnce(&str, &str) -> Option<T>,
     ) -> Result<Option<(BookmarkTransaction, T)>, StoreError> {
         let _lock = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         let (bookmark, previous) = self.build_t3_snapshot(key, summary, now)?;
         let Some(packet) = inspect(
             &bookmark.summary,
@@ -219,6 +220,7 @@ impl ThreadStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let _lock = self.thread_lock()?;
+        self.recover_v3_upgrade_locked()?;
         if self.thread_profile(key)?.pending_t3_context.as_ref() != Some(pending) {
             return Ok(());
         }

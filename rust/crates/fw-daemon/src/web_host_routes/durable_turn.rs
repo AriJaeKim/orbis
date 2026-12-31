@@ -55,6 +55,21 @@ const V3_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS continuation_runs(
     );
     CREATE INDEX IF NOT EXISTS turn_events_thread ON turn_events(thread_id, seq);";
 
+/// Fail closed when the on-disk prompt journal schema is newer than supported
+/// (or negative/corrupt) so an older binary never migrates or reconciles it.
+fn reject_unsupported_user_version(db: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if !(0..=TURNS_USER_VERSION).contains(&version) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+            Some(format!(
+                "prompt journal schema version {version} is unsupported (expected 0..={TURNS_USER_VERSION})"
+            )),
+        ));
+    }
+    Ok(())
+}
+
 /// Open the shared database and apply additive migrations. The sidecar lock is
 /// taken before the write transaction and released before this returns, so no
 /// SQLite write transaction ever waits on a sidecar lock.
@@ -72,12 +87,17 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
         &path,
         rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    // Inspect schema version before changing journal mode or running any DDL.
     connection.execute_batch(
-        "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;
-         PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;
-         PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
+        "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
+    )?;
+    reject_unsupported_user_version(&connection)?;
+    connection.execute_batch(
+        "PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
     )?;
     let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Re-check under the write transaction so a concurrent upgrade cannot slip in.
+    reject_unsupported_user_version(&db)?;
     // Additive migrations only. Older peers must never lower a newer version.
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
@@ -161,6 +181,7 @@ impl Journal {
     pub(crate) fn open(dir: &std::path::Path) -> rusqlite::Result<Self> {
         let mut connection = connect(dir)?;
         let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        reject_unsupported_user_version(&db)?;
         // DEV and the primary can share a state directory. Another process
         // starting is not evidence that its peer stopped executing a turn.
         let owners = db
@@ -454,6 +475,8 @@ impl Drop for Running {
 
 pub(crate) fn maintain_store(dir: &std::path::Path) -> crate::db_maintenance::StoreOutcome {
     crate::db_maintenance::maintain_with_opener(dir, "prompt-turns.sqlite3", |path, flags| {
-        Connection::open_with_flags(path, flags)
+        let conn = Connection::open_with_flags(path, flags)?;
+        reject_unsupported_user_version(&conn)?;
+        Ok(conn)
     })
 }
