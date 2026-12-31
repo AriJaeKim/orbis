@@ -163,40 +163,16 @@ pub async fn daemon_stream_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon_client::{test_support, validate_local_api};
+    use crate::daemon_client::test_support::{self, read_head};
+    use crate::daemon_client::tests::api;
     use serde_json::json;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
     use std::time::Duration;
 
-    const TOKEN: &str = "SECRETtokenVALUE0123456789abcdefghijklmnop";
-
-    fn api(port: u16) -> LocalApi {
-        validate_local_api(&json!({"port": 1, "token": TOKEN, "instance": "i", "http_port": port}))
-            .unwrap()
-            .unwrap()
-    }
-
-    fn read_head(stream: &mut std::net::TcpStream) -> String {
-        let mut buf = [0u8; 4096];
-        let mut got = Vec::new();
-        loop {
-            let n = stream.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            got.extend_from_slice(&buf[..n]);
-            if got.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&got).to_string()
-    }
-
     #[test]
     fn streams_batches_and_eof_over_one_socket() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let endpoint = api(listener.local_addr().unwrap().port());
         let worker = thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
@@ -245,7 +221,7 @@ mod tests {
 
     #[test]
     fn stop_flag_and_sink_disconnect_terminate_cleanly() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let endpoint = api(listener.local_addr().unwrap().port());
         let worker = thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
@@ -266,7 +242,7 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(matches!(got[0], EventStreamMessage::Batch(_)));
 
-        let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener2 = test_support::loopback_listener();
         let endpoint2 = api(listener2.local_addr().unwrap().port());
         let worker2 = thread::spawn(move || {
             let (mut peer, _) = listener2.accept().unwrap();

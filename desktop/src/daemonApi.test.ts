@@ -20,6 +20,7 @@ import {
   pollDaemonEvents,
   sendDaemonHarnessPrompt,
   startDaemonEventStream,
+  subscribeDaemonEvents,
   triageDaemonError,
   type DaemonLiveView,
   type ParsedSseEvent,
@@ -31,6 +32,7 @@ const { invokeMock, isTauriMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {},
   invoke: invokeMock,
   isTauri: isTauriMock,
 }));
@@ -517,4 +519,20 @@ describe("daemonApi", () => {
       }
     });
   });
+});
+
+it("forwards native event batches and closes the matching stream without late deliveries", async () => {
+  const receive = vi.fn();
+  invokeMock.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+  const stop = await subscribeDaemonEvents(receive, { lastEventId: "ep-2" });
+  const [command, args] = invokeMock.mock.calls[invokeMock.mock.calls.length - 1];
+  expect(command).toBe("daemon_stream_events");
+  expect(args.lastEventId).toBe("ep-2");
+  const batch = { type: "batch", frames: [], last_event_id: "ep-3", eof: false };
+  args.onEvent.onmessage(batch);
+  expect(receive).toHaveBeenCalledWith(batch);
+  await stop();
+  expect(invokeMock).toHaveBeenLastCalledWith("daemon_close_events", { streamId: args.streamId });
+  args.onEvent.onmessage({ type: "eof", last_event_id: "ep-3" });
+  expect(receive).toHaveBeenCalledTimes(1);
 });
