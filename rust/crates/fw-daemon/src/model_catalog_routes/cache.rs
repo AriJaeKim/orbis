@@ -28,6 +28,8 @@ struct CatalogCacheEntry {
     cached_at: Option<Instant>,
     in_flight: bool,
     version: u64,
+    next_refresh_seq: u64,
+    committed_refresh_seq: u64,
     commit_lock: Arc<Mutex<()>>,
 }
 
@@ -38,6 +40,8 @@ impl CatalogCacheEntry {
             cached_at: None,
             in_flight: false,
             version: 0,
+            next_refresh_seq: 0,
+            committed_refresh_seq: 0,
             commit_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -80,35 +84,40 @@ impl ModelCatalogCache {
             .get_or_init(|| Self::new(Duration::from_secs(MODEL_CATALOG_CACHE_TTL_SECS)))
     }
 
-    fn commit_lock_for(&self, key: &CatalogCacheKey) -> Arc<Mutex<()>> {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn evict_idle_entries(
+        guard: &mut HashMap<CatalogCacheKey, CatalogCacheEntry>,
+        key: &CatalogCacheKey,
+    ) {
         if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(key) {
-            guard.retain(|_, entry| entry.in_flight);
+            guard.retain(|_, entry| entry.in_flight || Arc::strong_count(&entry.commit_lock) > 1);
         }
-        Arc::clone(
-            &guard
-                .entry(key.clone())
-                .or_insert_with(CatalogCacheEntry::new)
-                .commit_lock,
-        )
     }
 
-    fn store_fresh(&self, key: &CatalogCacheKey, payload: Value) {
+    fn begin_explicit_refresh(&self, key: &CatalogCacheKey) -> (u64, Arc<Mutex<()>>) {
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(key) {
-            guard.retain(|_, entry| entry.in_flight);
-        }
+        Self::evict_idle_entries(&mut guard, key);
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(CatalogCacheEntry::new);
+        entry.next_refresh_seq = entry.next_refresh_seq.wrapping_add(1);
+        (entry.next_refresh_seq, Arc::clone(&entry.commit_lock))
+    }
+
+    fn store_fresh(&self, key: &CatalogCacheKey, payload: Value, refresh_seq: u64) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::evict_idle_entries(&mut guard, key);
         let entry = guard
             .entry(key.clone())
             .or_insert_with(CatalogCacheEntry::new);
         entry.snapshot = Some(payload);
         entry.cached_at = Some(Instant::now());
+        entry.committed_refresh_seq = refresh_seq;
         entry.version = entry.version.wrapping_add(1);
     }
 
@@ -196,6 +205,7 @@ impl ModelCatalogCache {
         P: ModelCatalogProbe + Send + 'static,
     {
         if refresh {
+            let (refresh_seq, commit_lock) = self.begin_explicit_refresh(&key);
             let outcome = match collect_discovery(
                 &refresh_probe,
                 true,
@@ -206,13 +216,28 @@ impl ModelCatalogCache {
                 Ok(outcome) => outcome,
                 Err(resp) => return resp,
             };
-            let commit_lock = self.commit_lock_for(&key);
             let _commit_guard = commit_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let superseded_snapshot = {
+                let guard = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get(&key).and_then(|entry| {
+                    if entry.committed_refresh_seq >= refresh_seq {
+                        entry.snapshot.clone()
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(newer_payload) = superseded_snapshot {
+                return json_response(200, &newer_payload);
+            }
             return match commit_discovery(outcome, true, models, drift, events, now) {
                 Ok(payload) => {
-                    self.store_fresh(&key, payload.clone());
+                    self.store_fresh(&key, payload.clone(), refresh_seq);
                     json_response(200, &payload)
                 }
                 Err(resp) => resp,
@@ -262,9 +287,7 @@ impl ModelCatalogCache {
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(&key) {
-                guard.retain(|_, entry| entry.in_flight);
-            }
+            Self::evict_idle_entries(&mut guard, &key);
             let entry = guard
                 .entry(key.clone())
                 .or_insert_with(CatalogCacheEntry::new);
@@ -719,16 +742,19 @@ mod cache_tests {
         // Release the older background refresh and wait for it to finish.
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut finished = false;
         while Instant::now() < deadline {
             let done = {
                 let guard = cache.entries.lock().unwrap();
                 guard.get(&key).is_some_and(|e| !e.in_flight)
             };
             if done {
+                finished = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(finished, "background refresh did not complete before deadline");
 
         // Registry must contain ONLY the newer refresh model, never the stale background model.
         let ids: Vec<String> = registry
