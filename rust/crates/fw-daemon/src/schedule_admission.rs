@@ -267,6 +267,51 @@ pub(in crate::web_host_routes) fn step_down_route(
     })
 }
 
+/// Whether `providers` explicitly marks a configured model row as retired/sundowned.
+pub(super) fn configured_model_retired(providers: &Value, name: &str, id: &str, base: &str) -> bool {
+    provider_name_aliases(name)
+        .iter()
+        .copied()
+        .chain([name])
+        .filter_map(|key| providers.get(key)?.get("models")?.as_array())
+        .flatten()
+        .any(|row| {
+            let matches_id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case(id) || m.eq_ignore_ascii_case(base));
+            matches_id
+                && (row.get("sundowned").and_then(Value::as_bool) == Some(true)
+                    || row.get("retired").and_then(Value::as_bool) == Some(true))
+        })
+}
+
+/// Whether the live discovery cache marks `id`/`base` sundowned with a replaceable successor.
+fn discovery_model_retired(kind: ProviderKind, id: &str, base: &str) -> bool {
+    use crate::model_catalog_routes::ModelCatalogProbe;
+    if cfg!(test) {
+        return false;
+    }
+    let Some(probe) = crate::model_catalog_routes::LocalProbe::from_env() else {
+        return false;
+    };
+    let Some(catalog) =
+        probe.discover(crate::model_registry::catalog_provider(kind.as_str()), false)
+    else {
+        return false;
+    };
+    let lookup = |key: &str| catalog.models.iter().find(|m| m.id.eq_ignore_ascii_case(key));
+    let Some(model) = lookup(id).or_else(|| lookup(base)) else {
+        return false;
+    };
+    let replaceable = model.superseded_by.as_deref().is_none_or(|next| {
+        crate::ports::models::CATALOG
+            .iter()
+            .any(|m| m.id.eq_ignore_ascii_case(next))
+    });
+    model.sundowned && replaceable
+}
+
 /// A scheduled target is already chosen. A different model's eligibility says
 /// nothing about this pin, even when it uses the same quota meter.
 #[allow(clippy::too_many_arguments)]
@@ -293,11 +338,24 @@ pub(super) fn check_cloud_pin(
         return Err("provider_disabled");
     }
     if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto")) {
-        let base = if kind == ProviderKind::Antigravity {
+        let target = if kind == ProviderKind::Antigravity {
             crate::web_host_routes::agy_cli_target(id, effort).0
         } else {
             id
         };
+        let base = dispatch_eval::effort_matrix::canonical_alias(kind, target);
+        if configured_model_retired(snap.providers, name, id, base)
+            || discovery_model_retired(kind, id, base)
+        {
+            return Err("scheduled_model_retired");
+        }
+        let lower = base.to_ascii_lowercase();
+        let successor = dispatch_eval::effort_matrix::successor(&lower);
+        if successor != lower {
+            eprintln!(
+                "[schedule_admission] warning: scheduled model '{id}' on {name} is retired (successor '{successor}')"
+            );
+        }
         let score_id = dispatch_eval::capability_id(policy, name, id, dispatch_eval::canonical_id(base));
         if !dispatch_eval::effort_matrix::offers_level(snap.providers, kind, id, effort)
             || !policy.is_candidate_capable(name, score_id)
@@ -396,11 +454,14 @@ pub(crate) fn admit_pin(
         let id = crate::threads::project_assignment::canonical(name)?;
         if let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.as_str() == id) {
             if let Some(pin) = model.as_deref() {
-                if !dispatch_eval::catalog_allows(snap.providers, kind, pin, None) {
+                if configured_model_retired(snap.providers, name, pin, pin) {
+                    return Err("scheduled_model_retired".into());
+                }
+                if !dispatch_eval::catalog_allows(snap.providers, kind, pin, effort) {
                     return Err("scheduled_model_unavailable".into());
                 }
             } else {
-                model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, None, false)?;
+                model = dispatch_eval::schedule_default(kind, snap.providers, status, policy, effort, false)?;
             }
         }
         if !matches!(id.as_str(), "qwen4" | "bonsai" | "colab")
@@ -468,9 +529,20 @@ pub(in crate::web_host_routes) fn auto_cli(
     if !decision.allowed || decision.model.as_deref().is_some_and(is_forbidden_model) {
         return None;
     }
+    let provider = decision.provider?;
+    let model = decision.model?;
+    let effort = decision.effort?;
+    if !dispatch_eval::effort_matrix::offers_level(providers, provider, &model, Some(effort.as_str()))
+    {
+        return None;
+    }
     Some(dispatch_eval::FallbackRoute {
-        provider: decision.provider?,
-        model: decision.model?,
-        effort: decision.effort?,
+        provider,
+        model,
+        effort,
     })
 }
+
+#[cfg(test)]
+#[path = "schedule_admission_preflight_tests.rs"]
+mod preflight_tests;

@@ -200,3 +200,39 @@ fn concurrent_persistent_watchers_keep_both_updates() {
     assert_eq!(create().len(), 2);
     assert_eq!(a.list()["count"], 2);
 }
+
+#[test]
+fn undecodable_watch_row_is_isolated_and_preserved_across_writes() {
+    let root = temp_root("pr-watch-corrupt-row");
+    let gh = Arc::new(FakeGh::default());
+    gh.push_view(URL, Ok(view("OPEN", "a", pending(), "")));
+    let other = "https://github.com/acme/widgets/pull/43";
+    gh.push_view(other, Ok(view("OPEN", "b", pending(), "")));
+    let first = PrWatcher::new(gh.clone(), Arc::new(WakeInbox::new()), Some(&root)).unwrap();
+    let valid_id = first.watch(URL, Some("thr_valid"), now()).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(first);
+
+    // Inject one undecodable watch row alongside the valid persisted watch.
+    let path = root.join(STATE_FILE);
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let corrupt_row = json!({"id": "pr_corrupt", "pr": {"owner": 123}});
+    raw["watches"].as_array_mut().unwrap().push(corrupt_row.clone());
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    // Watcher starts cleanly, loads the valid watch, isolates the corrupt row,
+    // and keeps the corrupt row verbatim when persisting new watches.
+    let watcher = PrWatcher::new(gh, Arc::new(WakeInbox::new()), Some(&root)).unwrap();
+    assert_eq!(watcher.len(), 1);
+    let list = watcher.list();
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["quarantined_count"], 1);
+    assert_eq!(list["watches"][0]["id"], valid_id.as_str());
+    watcher.watch(other, Some("thr_other"), now()).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["watches"].as_array().unwrap().len(), 3);
+    assert!(saved["watches"].as_array().unwrap().contains(&corrupt_row));
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -138,3 +138,87 @@ fn clearing_an_owner_waits_for_a_budget_that_is_being_saved() {
     });
     assert_eq!(outages.view(Owner::Thread("t"), NOW), None);
 }
+
+#[test]
+fn an_undecodable_budget_row_is_isolated_without_breaking_other_budgets() {
+    let dir = temp_root("outages-corrupt-row");
+    let (first, _) = ProviderOutages::open(&dir, NOW);
+    let next = first.failed(outage("good", "tg"), NOW).unwrap();
+    first.save_held("tg", "provider_outage", "{}", next);
+    drop(first);
+
+    // Insert a row whose attempts_used passes SQLite STRICT INTEGER + >=0 checks
+    // but overflows u32 when decoded into Budget.
+    let db = rusqlite::Connection::open(dir.join("provider-outages.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO outage_budgets (scope_id, owner_kind, owner_id, route,
+         first_failure_at_ms, attempts_used, next_attempt_at_ms, parked,
+         deadline_at_ms, updated_at_ms, version)
+         VALUES ('corrupt', 'thread', 'tc', 'claude|sonnet', ?1, 5000000000, NULL, 0, ?2, ?1, 1)",
+        rusqlite::params![NOW, NOW + OUTAGE_WINDOW_MS],
+    )
+    .unwrap();
+    drop(db);
+
+    let (second, held) = ProviderOutages::open(&dir, NOW + 1);
+    assert!(second.degraded());
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        second.view(Owner::Thread("tg"), NOW + 1),
+        Some(View {
+            state: "waiting",
+            attempts_used: Some(1),
+            max_attempts: 7,
+            next_attempt_at_ms: Some(next),
+            parked: Some(false),
+        })
+    );
+    assert_eq!(second.admit(ROUTE, "good", NOW + 1), Admission::Wait(next));
+    let unknown = second.view(Owner::Thread("missing"), NOW + 1).unwrap();
+    assert_eq!((unknown.state, unknown.attempts_used, unknown.parked), ("unknown", None, None));
+}
+
+#[test]
+fn a_corrupt_budget_scope_fails_closed_without_granting_retries() {
+    let dir = temp_root("outages-corrupt-fail-closed");
+    let (first, _) = ProviderOutages::open(&dir, NOW);
+    let next_good = first.failed(outage("good", "tg"), NOW).unwrap();
+    first.save_held("tg", "provider_outage", "{}", next_good);
+    drop(first);
+
+    // Corrupt row present at startup.
+    let db = rusqlite::Connection::open(dir.join("provider-outages.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO outage_budgets (scope_id, owner_kind, owner_id, route,
+         first_failure_at_ms, attempts_used, next_attempt_at_ms, parked,
+         deadline_at_ms, updated_at_ms, version)
+         VALUES ('corrupt', 'thread', 'tc', 'claude|sonnet', ?1, 5000000000, NULL, 0, ?2, ?1, 1)",
+        rusqlite::params![NOW, NOW + OUTAGE_WINDOW_MS],
+    )
+    .unwrap();
+    drop(db);
+
+    let (second, _) = ProviderOutages::open(&dir, NOW + 1);
+    assert!(second.degraded());
+    assert_eq!(second.failed(outage("corrupt", "tc"), NOW + 2), None);
+    assert_eq!(second.admit(ROUTE, "corrupt", NOW + 2), Admission::Parked);
+    let view = second.view(Owner::Thread("tc"), NOW + 2).unwrap();
+    assert_eq!((view.state, view.attempts_used, view.parked), ("unknown", None, None));
+
+    // Row corrupted after open() must also fail closed without invoking next(None).
+    let db = rusqlite::Connection::open(dir.join("provider-outages.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO outage_budgets (scope_id, owner_kind, owner_id, route,
+         first_failure_at_ms, attempts_used, next_attempt_at_ms, parked,
+         deadline_at_ms, updated_at_ms, version)
+         VALUES ('post-corrupt', 'thread', 'tp', 'claude|sonnet', ?1, 5000000000, NULL, 0, ?2, ?1, 1)",
+        rusqlite::params![NOW, NOW + OUTAGE_WINDOW_MS],
+    )
+    .unwrap();
+    drop(db);
+
+    assert_eq!(second.failed(outage("post-corrupt", "tp"), NOW + 3), None);
+    assert_eq!(second.admit(ROUTE, "post-corrupt", NOW + 3), Admission::Parked);
+    let post_view = second.view(Owner::Thread("tp"), NOW + 3).unwrap();
+    assert_eq!((post_view.state, post_view.attempts_used, post_view.parked), ("unknown", None, None));
+}
