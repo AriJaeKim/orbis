@@ -62,7 +62,10 @@ mod blackboard_routes_tests {
         let server = start(dir.path());
         let cursor = "cursor=%7B%22updated_ms%22%3A0%2C%22seq%22%3A0%7D";
         page(&server, &format!("{cursor}&reader=r"));
-        for reader in ["", "a%00b"] {
+        for reader in [
+            "",
+            &"r".repeat(crate::collab_blackboard::MAX_AUTHOR_BYTES + 1),
+        ] {
             let path = format!("{BOARD}?topic=build%2Btest&reader={reader}&{cursor}");
             let (status, reply) = schedule_socket_exchange(&server, &get(&path, &schedule_auth()));
             assert_eq!(status, 400);
