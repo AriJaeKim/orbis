@@ -239,9 +239,9 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   function fwBusy() {
     if (Date.now() - lastInputMs < INTERACTION_ACTIVE_MS) return true;
     const running = row => /^(running|working|active|streaming|queued|starting|pending|in_progress)$/i.test(row?.status || row?.state);
-    const anyRunning = rows => Array.isArray(rows) && rows.some(running);
+    const prompts = globalThis.__fwLiveSnapshot?.active_prompts, anyRunning = rows => Array.isArray(rows) && rows.some(running);
     return !!(globalThis.__fwOrchIsRunning?.() || anyRunning(globalThis.__fwAllDelegates)
-      || anyRunning(globalThis.__fwAllAdhocThreads) || globalThis.__fwLiveSnapshot?.active_prompts?.length);
+      || anyRunning(globalThis.__fwAllAdhocThreads) || (Array.isArray(prompts) ? prompts.length : Number.isInteger(prompts) && prompts > 0));
   }
   function noteInput() {
     if (document.hidden) return;

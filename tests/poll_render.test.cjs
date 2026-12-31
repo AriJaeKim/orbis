@@ -2,6 +2,18 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { fixture, section, response } = require("./support/web_telemetry.cjs");
 
+test("fwBusy recognizes prompt counts and legacy arrays", t => {
+  const { win, run } = fixture(t, "<main></main>");
+  run(section("  const INTERACTION_ACTIVE_MS =", "  function noteInput()") + "globalThis.fwBusy = fwBusy;");
+  for (const [active_prompts, expected] of [
+    [1, true], [0, false], [["p1"], true], [null, false],
+    [[], false], [-1, false], [1.5, false], ["1", false],
+  ]) {
+    win.__fwLiveSnapshot = { active_prompts };
+    assert.equal(win.fwBusy(), expected, JSON.stringify(active_prompts));
+  }
+});
+
 function observe(win) {
   const records = [];
   const observer = new win.MutationObserver(batch => records.push(...batch));

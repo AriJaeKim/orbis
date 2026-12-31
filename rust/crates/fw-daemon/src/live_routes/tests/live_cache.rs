@@ -64,6 +64,31 @@ fn active_prompts_distinguishes_unwired_idle_and_running() {
 }
 
 #[test]
+fn active_prompt_changes_invalidate_a_warm_snapshot() {
+    let live = stub();
+    let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+    let raw = http_get("/v1/live", &auth_hdr());
+    let head = crate::http::parse_head(&raw).unwrap();
+    for (count, stats) in [(0, (0, 1)), (0, (1, 1)), (1, (1, 2)), (1, (2, 2)), (0, (2, 3))] {
+        let response = respond_live(
+            &head,
+            &snap,
+            None,
+            Some(&live),
+            Some(count),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Utc::now(),
+        );
+        assert_eq!(parse(&response)["active_prompts"], count);
+        assert_eq!(live.snapshot_cache_stats(), stats);
+    }
+}
+
+#[test]
 fn full_view_revalidates_and_keeps_one_encoding_per_coding() {
     let live = stub();
     let status = json!({"ok": true, "padding": "x".repeat(4096)});
