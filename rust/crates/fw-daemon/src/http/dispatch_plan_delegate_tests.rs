@@ -387,7 +387,8 @@ fn check_text_only_routing(open_prs: usize, clear: bool) {
     }
     let first = send(false, "cli", original, 200);
     assert!(first.get("rag_trace").is_none());
-    // Simulate pruning all expired receipts without waiting five minutes.
+    // Age both copies before simulating a v0.9 JSON-only prune.
+    crate::execution_journal::state_store_tests::expire_confirmations(&root);
     std::fs::write(root.join("execution-journal.json"), br#"{"version":1,"entries":[]}"#).unwrap();
     let conflict = send(false, "cli", "Rewrite the notes", 409);
     assert_eq!(conflict["error"]["code"], "client_request_id_conflict");

@@ -213,7 +213,11 @@ impl Disk {
     fn read_completion(&self) -> io::Result<InboxState> {
         Ok(state_store::snapshot(
             &self.path.with_extension("sqlite3"), &self.path, MAX_BYTES, Self::decode_completion,
-            |old, new| new.sequence >= old.sequence && new.discarded_through >= old.discarded_through,
+            |old, new| Ok(if new.sequence >= old.sequence && new.discarded_through >= old.discarded_through {
+                state_store::Successor::Accept
+            } else {
+                state_store::Successor::Reject
+            }),
         )?.unwrap_or_default())
     }
 

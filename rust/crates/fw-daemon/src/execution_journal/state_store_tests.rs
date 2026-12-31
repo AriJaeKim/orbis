@@ -202,12 +202,15 @@ fn blank_reconcile_is_lazy_and_inline_updates_obey_the_archive_fence() {
     );
     assert_eq!(fs::read(&path).unwrap(), export);
     fs::write(&path, fixture).unwrap();
-    assert!(Ticket::inspect_root(root, "scope", "id", "root").is_err());
-    fs::write(&path, &export).unwrap();
+    assert_eq!(
+        Ticket::inspect_root(root, "scope", "id", "root").unwrap(),
+        Some(Phase::OutcomeUnknown)
+    );
+    let repaired = fs::read(&path).unwrap();
     future(&db);
     assert!(ticket.confirm(200).is_err());
     assert!(Ticket::inspect_root(root, "scope", "id", "root").is_err());
-    assert_eq!(fs::read(path).unwrap(), export);
+    assert_eq!(fs::read(path).unwrap(), repaired);
 }
 
 #[test]
@@ -228,4 +231,105 @@ fn v09_confirmation_survives_reupgrade_and_rejects_a_stale_submission() {
     assert!(matches!(claim().unwrap(), Admission::Replay(row) if row.phase == Phase::Confirmed));
     fs::write(&path, submitted).unwrap();
     assert!(claim().is_err());
+}
+
+pub(crate) fn expire_confirmations(root: &Path) {
+    super::mutate(root, |rows, now| {
+        let past = now - super::TTL_MS - 1;
+        for row in rows
+            .iter_mut()
+            .filter(|r| r.phase == super::Phase::Confirmed)
+        {
+            row.prepared_ms = past;
+            row.submitted_ms = Some(past);
+            row.owner.heartbeat_ms = past;
+            row.finished_ms = Some(past);
+        }
+        Ok(((), true))
+    })
+    .unwrap();
+}
+
+#[test]
+fn v09_prunes_expired_confirmation_and_admits_another_request() {
+    use super::{Admission, JOURNAL, Phase, Ticket, decode_journal, reconcile};
+    let dir = TempDir::new("v09-prune");
+    let root = dir.path();
+    let path = root.join(JOURNAL);
+    let claim = |dir: &Path, id| Ticket::begin_submitted(dir, "scope", id, &"body", "root", None);
+    let Admission::New(ticket) = claim(root, "old").unwrap() else {
+        panic!()
+    };
+    ticket.confirm(200).unwrap();
+    expire_confirmations(root);
+
+    // A separate writer sees only the rollback JSON, never the original DB.
+    let legacy = TempDir::new("v09-prune-writer");
+    let export = legacy.path().join(JOURNAL);
+    fs::copy(&path, &export).unwrap();
+    assert!(matches!(
+        claim(legacy.path(), "new").unwrap(),
+        Admission::New(_)
+    ));
+    assert_eq!(
+        decode_journal(&fs::read(&export).unwrap())
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    fs::copy(export, path).unwrap();
+    reconcile(root).unwrap();
+    assert!(
+        matches!(claim(root, "new").unwrap(), Admission::Replay(r) if r.phase == Phase::Submitted)
+    );
+    assert!(matches!(claim(root, "old").unwrap(), Admission::New(_)));
+}
+
+#[test]
+fn v09_release_recovers_unknown_in_both_copies_and_fences_replay() {
+    use super::{Admission, JOURNAL, Phase, Ticket, decode_journal, reconcile};
+    let dir = TempDir::new("v09-release");
+    let root = dir.path();
+    let path = root.join(JOURNAL);
+    let claim = || Ticket::begin_submitted(root, "scope", "id", &"body", "root", None);
+    assert!(matches!(claim().unwrap(), Admission::New(_)));
+    let legacy = TempDir::new("v09-release-writer");
+    let export = legacy.path().join(JOURNAL);
+    fs::copy(&path, &export).unwrap();
+    let journal = decode_journal(&fs::read(&export).unwrap()).unwrap();
+    Ticket::lookup(legacy.path(), &journal.entries[0])
+        .release()
+        .unwrap();
+    fs::copy(&export, &path).unwrap();
+    reconcile(root).unwrap();
+    let repaired = fs::read(&path).unwrap();
+    assert_eq!(
+        decode_journal(&repaired).unwrap().entries[0].phase,
+        Phase::OutcomeUnknown
+    );
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(claim().unwrap(), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
+    assert_eq!(fs::read(&path).unwrap(), repaired);
+    fs::copy(export, path).unwrap();
+    assert!(reconcile(root).is_err());
+}
+
+#[test]
+fn v09_cannot_drop_pinned_or_unexpired_claims() {
+    use super::{Admission, JOURNAL, T3_REPLY_SCOPE, Ticket, reconcile};
+    for scope in [T3_REPLY_SCOPE, "scope"] {
+        let dir = TempDir::new("v09-protected");
+        let root = dir.path();
+        let Admission::New(ticket) =
+            Ticket::begin_submitted(root, scope, "id", &"body", "root", None).unwrap()
+        else {
+            panic!()
+        };
+        if scope != T3_REPLY_SCOPE {
+            ticket.confirm(200).unwrap();
+        }
+        fs::write(root.join(JOURNAL), br#"{"version":1,"entries":[]}"#).unwrap();
+        assert!(reconcile(root).is_err());
+    }
 }

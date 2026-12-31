@@ -15,6 +15,20 @@ pub(super) fn overflow_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{OVERFLOW_PREFIX}{key}{OVERFLOW_SUFFIX}"))
 }
 
+// Admission and rollback import must agree on which confirmations can expire.
+pub(super) fn retain_claim(dir: &Path, now: i64) -> impl FnMut(&Receipt) -> bool + '_ {
+    let mut pending = None;
+    move |r| {
+        r.phase != Phase::Confirmed
+            || r.pinned
+            || r.worker.as_ref().is_some_and(|w| !w.projected || r.status == Some(502))
+            || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+            || (r.delegate && r.peer.is_none() && local_delegate_active(dir, &r.root))
+            || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
+                .as_ref().map_or(true, |keys| keys.contains(&r.key)))
+    }
+}
+
 /// A root from [`schedule_root`]. Other `sched-` names belong to other callers.
 fn occurrence_root(root: &str) -> bool {
     const DIGITS: usize = 48;

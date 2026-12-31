@@ -105,12 +105,18 @@ pub(crate) fn publish(database: &Path, path: &Path, bytes: &[u8]) -> io::Result<
     })
 }
 
+pub(crate) enum Successor {
+    Accept,
+    Reject,
+    Repair(Vec<u8>),
+}
+
 pub(crate) fn snapshot<T>(
     database: &Path,
     path: &Path,
     limit: usize,
     decode: impl Fn(&[u8]) -> io::Result<T>,
-    successor: impl Fn(&T, &T) -> bool,
+    successor: impl FnOnce(&T, &T) -> io::Result<Successor>,
 ) -> io::Result<Option<T>> {
     if !storage::regular_exists_no_follow(database)? && !storage::regular_exists_no_follow(path)? {
         return Ok(None);
@@ -127,13 +133,24 @@ pub(crate) fn snapshot<T>(
                 .exists([blake3::hash(bytes).as_bytes()])?;
             // A rollback writer only knows JSON. Its update has no intent.
             // The owner validates continuity against the last committed row.
-            if !matches
-                && let Some(old) = &saved
-                && !successor(&decode(old)?, &value)
-            {
-                return Err(MigrationError::VerificationFailed(
-                    "rollback snapshot mismatch",
-                ));
+            if !matches && let Some(old) = &saved {
+                match successor(&decode(old)?, &value)? {
+                    Successor::Accept => {}
+                    Successor::Reject => {
+                        return Err(MigrationError::VerificationFailed(
+                            "rollback snapshot mismatch",
+                        ));
+                    }
+                    Successor::Repair(repaired) => {
+                        // Validate bounds before replacing either copy. If commit fails,
+                        // the repaired export must itself be a valid successor.
+                        let value = decode(&repaired)?;
+                        put(db, "snapshot", &repaired, false)?;
+                        db.execute("DELETE FROM pending", [])?;
+                        storage::atomic_private(path, &repaired)?;
+                        return Ok(Some(value));
+                    }
+                }
             }
             // A shared database may already contain archived receipts.
             put(db, "snapshot", bytes, saved.is_none() && !matches)?;

@@ -41,7 +41,7 @@ fn read(path: &Path) -> io::Result<Option<ScanCache>> {
             }
             Ok(cache)
         },
-        |_, _| true,
+        |_, _| Ok(state_store::Successor::Accept),
     )
 }
 

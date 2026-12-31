@@ -201,26 +201,49 @@ fn decode_journal(bytes: &[u8]) -> io::Result<Journal> {
     Ok(journal)
 }
 
-// A v0.9 writer can add receipts or finish an in-flight request. Reject
-// missing claims and phase reversals rather than reopening a replay window.
-fn journal_successor(old: &Journal, new: &Journal) -> bool {
+fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<state_store::Successor> {
+    use state_store::Successor;
+    let now = Utc::now().timestamp_millis();
+    let mut retain = prune::retain_claim(dir, now);
     let rows: std::collections::HashMap<_, _> =
         new.entries.iter().map(|row| (&row.key, row)).collect();
-    old.entries.iter().all(|prior| {
-        rows.get(&prior.key).is_some_and(|row| {
-            row.fingerprint == prior.fingerprint
-                && row.root == prior.root
-                && row.prepared_ms == prior.prepared_ms
-                && row.owner.epoch == prior.owner.epoch
-                && row.owner.heartbeat_ms >= prior.owner.heartbeat_ms
-                && prior.submitted_ms.is_none_or(|t| row.submitted_ms == Some(t))
-                && prior.finished_ms.is_none_or(|t| {
-                    row.finished_ms == Some(t)
-                        && row.phase == prior.phase
-                        && row.status == prior.status
-                })
-        })
-    })
+    let mut recovered = Vec::new();
+    for prior in &old.entries {
+        let Some(row) = rows.get(&prior.key) else {
+            if !retain(prior) {
+                continue;
+            }
+            if prior.pinned || prior.finished_ms.is_some() {
+                return Ok(Successor::Reject);
+            }
+            // A v0.9 release leaves no proof that dispatch never happened.
+            // Preserve the claim across restarts and subsequent downgrades.
+            let mut claim = prior.clone();
+            claim.phase = Phase::OutcomeUnknown;
+            let submitted = *claim.submitted_ms.get_or_insert(claim.prepared_ms);
+            claim.finished_ms = Some(now.max(claim.owner.heartbeat_ms).max(submitted));
+            recovered.push(claim);
+            continue;
+        };
+        if row.fingerprint != prior.fingerprint
+            || row.root != prior.root
+            || row.prepared_ms != prior.prepared_ms
+            || row.owner.epoch != prior.owner.epoch
+            || row.owner.heartbeat_ms < prior.owner.heartbeat_ms
+            || prior.submitted_ms.is_some_and(|t| row.submitted_ms != Some(t))
+            || prior.finished_ms.is_some_and(|t| {
+                row.finished_ms != Some(t) || row.phase != prior.phase || row.status != prior.status
+            })
+        {
+            return Ok(Successor::Reject);
+        }
+    }
+    if recovered.is_empty() {
+        return Ok(Successor::Accept);
+    }
+    let mut entries = new.entries.clone();
+    entries.extend(recovered);
+    Ok(Successor::Repair(serde_json::to_vec(&Journal { version: VERSION, entries })?))
 }
 
 fn mutate<T>(
@@ -240,7 +263,7 @@ fn mutate<T>(
         &path,
         MAX_BYTES,
         decode_journal,
-        journal_successor,
+        |old, new| journal_successor(dir, old, new),
     )?
     .unwrap_or(Journal {
         version: VERSION,
@@ -408,18 +431,7 @@ impl Ticket {
         let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
-            // T3 uses its request digest as the execution root. Check the
-            // mailbox once, lazily, before expiring any such confirmation.
-            let mut pending = None;
-            rows.retain(|r| {
-                r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
-                    || r.pinned
-                    || r.worker.as_ref().is_some_and(|w| !w.projected)
-                    || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
-                    || (r.delegate && r.peer.is_none() && local_delegate_active(dir, &r.root))
-                    || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
-                        .as_ref().map_or(true, |keys| keys.contains(&r.key)))
-            });
+            rows.retain(prune::retain_claim(dir, now));
             if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
                 return Ok((prior, false));
             }
