@@ -4,7 +4,7 @@ use crate::dispatch_eval::{self as eval, MeterReading, ProviderKind, QuotaWindow
 use crate::runner::SessionService;
 use crate::slot_refill_concurrency::burn_deadline;
 use chrono::{DateTime, Utc};
-use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock};
+use routing::PollClock;
 use fw_core::pacing::burn_plan::{
     BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow, cpu_ceiling_pct,
     State, Task, Window, same_reset,
@@ -509,9 +509,9 @@ pub(super) fn prepare(
     active: Option<usize>,
     additional_hosts: &BTreeMap<String, Vec<Host>>,
     pending: &peer::Pending,
+    clock: PollClock,
 ) -> Batch {
     let now = Utc::now();
-    let clock = ClockReading { wall_ms: now.timestamp_millis(), boot_ms: SystemBootClock.boot_ms() };
     let modes = pacing_modes(status, config, t);
     let mut occupancy = sessions.and_then(|svc| workers(dir, svc));
     if let Some((all, _)) = &mut occupancy {

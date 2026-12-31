@@ -1,6 +1,6 @@
 //! Pair only accepted account observations with the local boot clock.
 use super::*;
-use fw_core::boot_clock::CLOCK_STEP_THRESHOLD_MS;
+use fw_core::boot_clock::ClockReading;
 use fw_core::maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S;
 
 #[derive(Clone, Default)]
@@ -26,7 +26,7 @@ impl AccountHistory {
         self.anchor.is_some()
     }
 
-    fn valid_interval(&self, observed: DateTime<Utc>, clock: ClockReading) -> bool {
+    fn valid_interval(&self, observed: DateTime<Utc>, clock: PollClock) -> bool {
         let (Some(previous), Some(anchor)) = (self.history.observed_at(), self.anchor) else {
             return false;
         };
@@ -34,12 +34,11 @@ impl AccountHistory {
         let observed_ms = (observed - previous).num_milliseconds();
         observed > previous
             && observed_ms <= max_ms as i64
-            && clock.boot_ms > anchor.boot_ms
-            && clock.boot_ms - anchor.boot_ms <= max_ms
-            // A step before the first planning tick is invisible to step_since.
-            && (clock.boot_ms - anchor.boot_ms).abs_diff(observed_ms as u64)
-                <= CLOCK_STEP_THRESHOLD_MS
-            && clock.step_since(&anchor).is_none()
+            && clock.now.boot_ms > anchor.boot_ms
+            && clock.now.boot_ms - anchor.boot_ms <= max_ms
+            // Meter delivery and planning are asynchronous. Only compare
+            // wall and boot times sampled together by the daemon.
+            && clock.continuous_since(previous.timestamp_millis(), anchor)
     }
 
     pub(super) fn plan(
@@ -47,7 +46,7 @@ impl AccountHistory {
         now: DateTime<Utc>,
         r: Reading,
         mut demand: Demand<'_>,
-        clock: ClockReading,
+        clock: PollClock,
         shared: bool,
     ) -> BurnPlan {
         let before = self.history.observed_at();
@@ -58,10 +57,10 @@ impl AccountHistory {
         // Preserve initial calibration and retries of an unspent sample, but
         // never complete a low-burn streak across a broken interval.
         let continuous = match before {
-            None => clock.boot_ms != 0,
-            Some(at) if at == r.observed_at => self.anchor.is_some_and(|anchor| {
-                clock.boot_ms >= anchor.boot_ms && clock.step_since(&anchor).is_none()
-            }),
+            None => clock.continuous_since(r.observed_at.timestamp_millis(), clock.now),
+            Some(at) if at == r.observed_at => self
+                .anchor
+                .is_some_and(|anchor| clock.continuous_since(at.timestamp_millis(), anchor)),
             Some(_) => valid,
         };
         let allow_increase = continuous && !shared && self.peer_baseline < Some(r.observed_at);
@@ -71,7 +70,8 @@ impl AccountHistory {
         if self.history.observed_at() > before {
             // Discard a discontinuous interval. The next distinct good sample
             // becomes a baseline, never a delta across the discontinuity.
-            self.anchor = (clock.boot_ms != 0 && (self.anchor.is_none() || valid)).then_some(clock);
+            self.anchor =
+                (clock.now.boot_ms != 0 && (self.anchor.is_none() || valid)).then_some(clock.now);
             self.peer_baseline = shared.then_some(r.observed_at);
         }
         plan
@@ -82,19 +82,20 @@ impl AccountHistory {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use fw_core::boot_clock::FakeBootClock;
+    use fw_core::boot_clock::{BootClock, FakeBootClock};
 
     const WALL: i64 = 1_800_000_000_000;
     const BOOT: u64 = 60_000;
 
     fn sample(
         account: &mut AccountHistory,
-        clock: ClockReading,
+        clock: impl Into<PollClock>,
         observed_ms: i64,
         used: f64,
         shared: bool,
         active: usize,
     ) -> BurnPlan {
+        let clock = clock.into();
         let at = DateTime::from_timestamp_millis(WALL + observed_ms).unwrap();
         let r = Reading {
             observed_at: at,
@@ -125,12 +126,36 @@ mod tests {
             worker_hours: Some(0.25),
         };
         account.plan(
-            DateTime::from_timestamp_millis(clock.wall_ms).unwrap(),
+            DateTime::from_timestamp_millis(clock.now.wall_ms).unwrap(),
             r,
             demand,
             clock,
             shared,
         )
+    }
+
+    #[test]
+    fn variable_planning_delays_learn_a_rate_and_admit_one_more_worker() {
+        let mut account = AccountHistory::default();
+        let clock = FakeBootClock::new(BOOT, WALL);
+        let mut polls = PollClock::from(clock.reading());
+        for (observed, delay, used) in [
+            (0, 5_000, 10.),
+            (60_000, 20_000, 11.),
+            (120_000, 40_000, 12.),
+        ] {
+            clock.advance((WALL + observed - clock.wall_ms()) as u64);
+            polls.observe(clock.reading());
+            clock.advance(delay);
+            polls.observe(clock.reading());
+            let plan = sample(&mut account, polls, observed, used, false, 1);
+            assert_eq!(
+                plan.observed_pct_per_worker_hr,
+                (observed > 0).then_some(4.)
+            );
+            assert_eq!(plan.new_admissions, usize::from(observed == 120_000));
+            assert_eq!(plan.next_concurrent_workers, 1 + plan.new_admissions);
+        }
     }
 
     #[test]
@@ -156,13 +181,43 @@ mod tests {
     fn step_between_observation_and_first_plan_invalidates_the_next_delta() {
         let mut account = AccountHistory::default();
         let clock = FakeBootClock::new(BOOT, WALL);
+        let mut polls = PollClock::from(clock.reading());
         clock.step_wall(2_001);
-        sample(&mut account, clock.reading(), 0, 10., false, 1);
+        polls.observe(clock.reading());
+        sample(&mut account, polls, 0, 10., false, 1);
         assert!(account.has_baseline());
         clock.advance(1_000);
-        let next = sample(&mut account, clock.reading(), 3_001, 11., false, 1);
+        polls.observe(clock.reading());
+        let next = sample(&mut account, polls, 3_001, 11., false, 1);
         assert_eq!(next.observed_pct_per_worker_hr, None);
         assert!(!account.has_baseline());
+    }
+
+    #[test]
+    fn intervening_polls_fence_a_step_even_if_the_clock_returns_before_planning() {
+        let mut account = AccountHistory::default();
+        let clock = FakeBootClock::new(BOOT, WALL);
+        let mut polls = PollClock::from(clock.reading());
+        sample(&mut account, polls, 0, 10., false, 1);
+        clock.advance(1_000);
+        clock.step_wall(3_000);
+        polls.observe(clock.reading());
+        clock.advance(1_000);
+        clock.step_wall(-3_000);
+        polls.observe(clock.reading());
+        clock.advance(8_000);
+        polls.observe(clock.reading());
+        let crossed = sample(&mut account, polls, 10_000, 20., false, 1);
+        assert_eq!(crossed.observed_pct_per_worker_hr, None);
+        assert_eq!(crossed.new_admissions, 0);
+        assert!(!account.has_baseline());
+        clock.advance(1_000);
+        polls.observe(clock.reading());
+        sample(&mut account, polls, 11_000, 21., false, 1);
+        clock.advance(1_000);
+        polls.observe(clock.reading());
+        let clean = sample(&mut account, polls, 12_000, 22., false, 1);
+        assert_eq!(clean.observed_pct_per_worker_hr, Some(4.));
     }
 
     #[test]

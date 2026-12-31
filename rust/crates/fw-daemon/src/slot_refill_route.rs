@@ -5,6 +5,7 @@ use crate::{
     dispatch_eval::{TaskKind, TierSelection},
     runner::SessionService,
 };
+use fw_core::boot_clock::{BootClock, ClockReading, SystemBootClock};
 
 // Dispatch uses task ID order, while the scan resumes by priority and sequence.
 #[derive(Default)]
@@ -24,19 +25,71 @@ impl HeldCursor {
 
 type Reading = (std::sync::Arc<Value>, Option<f64>);
 
+/// Keep the last discontinuity even when several heartbeats pass between plans.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PollClock {
+    pub now: ClockReading,
+    unsafe_through_ms: Option<i64>,
+}
+
+impl From<ClockReading> for PollClock {
+    fn from(now: ClockReading) -> Self {
+        Self { now, unsafe_through_ms: None }
+    }
+}
+
+impl Default for PollClock {
+    fn default() -> Self {
+        SystemBootClock.reading().into()
+    }
+}
+
+impl PollClock {
+    pub(super) fn observe(&mut self, now: ClockReading) {
+        if self.now.boot_ms == 0 || now.boot_ms < self.now.boot_ms || now.step_since(&self.now).is_some() {
+            // A backward step can make a cached pre-step timestamp look new
+            // once wall time catches up. Exclude the overlap on both scales.
+            let projected = self.now.projected_wall_ms(now.boot_ms).unwrap_or(now.wall_ms);
+            self.unsafe_through_ms = Some(now.wall_ms.max(projected));
+        }
+        self.now = now;
+    }
+
+    pub(super) fn continuous_since(self, observed_ms: i64, anchor: ClockReading) -> bool {
+        self.now.boot_ms != 0
+            && self.now.boot_ms >= anchor.boot_ms
+            && self.now.step_since(&anchor).is_none()
+            && self.unsafe_through_ms.is_none_or(|at| observed_ms > at)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MeterState {
+    reading: Option<Reading>,
+    clock: PollClock,
+}
+
 /// Only the heartbeat publishes here. Direct synchronous callers use their
 /// own status. An invalid newer observation always closes admission.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MeterUpdates(std::sync::Arc<std::sync::Mutex<Option<Reading>>>);
+pub(crate) struct MeterUpdates(std::sync::Arc<std::sync::Mutex<MeterState>>);
 
 impl MeterUpdates {
     pub(crate) fn publish(&self, status: &Value, observed: Option<f64>) {
         let reading = (std::sync::Arc::new(status.clone()), observed);
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(reading);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.clock.observe(SystemBootClock.reading());
+        state.reading = Some(reading);
+    }
+
+    pub(super) fn planning_clock(&self) -> PollClock {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.clock.observe(SystemBootClock.reading());
+        state.clock
     }
 
     pub(crate) fn current(&self) -> Result<Option<std::sync::Arc<Value>>, &'static str> {
-        match self.0.lock().map_err(|_| "provider_held")?.clone() {
+        match self.0.lock().map_err(|_| "provider_held")?.reading.clone() {
             None => Ok(None),
             Some((status, Some(at))) if (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at)) => {
                 Ok(Some(status))
