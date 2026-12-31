@@ -1043,8 +1043,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `child-checkpoints/*` | state_dir | CanonicalJson | `runner::service::checkpoint` |
 | `ci_heal_budget.json` | state_dir | CanonicalJson | `ci_heal::budget` |
 | `ci_heal_budget.lock` | state_dir | LockOrLog | `ci_heal::budget` |
-| `completion-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
+| `completion-outbox.json` | state_dir | ProjectionReadOnly | `wake_inbox::durable` |
 | `completion-outbox.lock` | state_dir | LockOrLog | `wake_inbox::durable` |
+| `completion-outbox.sqlite3` | state_dir | CanonicalSqlite | `wake_inbox::durable` |
 | `config-sync.json` | state_dir | CanonicalJson | `config_sync` |
 | `config-sync.json.lock` | state_dir | LockOrLog | `config_sync` |
 | `config.json` | state_dir | BootstrapOnly | `runtime::config` |
@@ -1058,9 +1059,10 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `device-credentials/devices.enc` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `device-credentials/devices.key` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
-| `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
+| `execution-journal.json` | state_dir | ProjectionReadOnly | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
-| `execution-unknown-*.json` | state_dir | CanonicalJson | `execution_journal` |
+| `execution-unknown-*.json` | state_dir | ProjectionReadOnly | `execution_journal` |
+| `execution-unknown.sqlite3` | state_dir | CanonicalSqlite | `execution_journal` |
 | `failover-leases.json` | state_dir | CanonicalJson | `failover_leases` |
 | `failover-leases.json.lock` | state_dir | LockOrLog | `failover_leases` |
 | `hooks_toggles.json` | state_dir | CanonicalJson | `web_host_routes::hooks_toggle` |
@@ -1068,6 +1070,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `idempotency-receipts.sqlite3` | state_dir | CanonicalSqlite | `idempotency_receipts` |
 | `index/binary_compact.sqlite3` | state_dir | CanonicalSqlite | `rag_binary_compact` |
 | `index/docs.sqlite3` | state_dir | CanonicalSqlite | `project_memory` |
+| `ledger_scan_cache.json` | state_dir | ProjectionReadOnly | `token_economics::ledger_scan_cache` |
+| `ledger_scan_cache.json.lock` | state_dir | LockOrLog | `token_economics::ledger_scan_cache` |
+| `ledger_scan_cache.sqlite3` | state_dir | CanonicalSqlite | `token_economics::ledger_scan_cache` |
 | `local-api.json` | state_dir | ProjectionReadOnly | `api` |
 | `loops-config.json` | state_dir | CanonicalJson | `modular_choices::store` |
 | `media/*.png` | state_dir | StagedMedia | `storage::local_paths` |
@@ -1140,8 +1145,12 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `toggles.json.lock` | state_dir | LockOrLog | `toggles::store::write_guard` |
 | `token-cost-ledger.jsonl` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
+| `token-economics-rates.sqlite3` | state_dir | CanonicalSqlite | `token_economics::rates` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `usage-scan-cache-v2.json` | state_dir | ProjectionReadOnly | `token_economics::ledger_scan_cache` |
+| `usage-scan-cache-v2.json.lock` | state_dir | LockOrLog | `token_economics::ledger_scan_cache` |
+| `usage-scan-cache-v2.sqlite3` | state_dir | CanonicalSqlite | `token_economics::ledger_scan_cache` |
 | `vault/master.key` | state_dir | CanonicalJson | `fw_auth::key_vault` |
 | `vault/master.key.lock` | state_dir | LockOrLog | `fw_auth::key_vault` |
 | `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |

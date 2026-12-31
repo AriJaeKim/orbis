@@ -38,6 +38,7 @@ class RealRepoInternalModuleTests(unittest.TestCase):
         self.assertNotIn("rag_golden_eval", daemon)
         self.assertNotIn("rag_fts_merge_bench", daemon)
         self.assertGreater(len(meters), 0)
+        self.assertEqual(meters.get("transcript_reader"), imc.LIVE)
         self.assertEqual(desktop.get("CommandPalette.tsx"), imc.LIVE)
         self.assertEqual(desktop.get("SubagentInspectorDrawer.tsx"), imc.LIVE)
 

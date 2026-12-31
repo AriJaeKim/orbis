@@ -48,6 +48,11 @@ const SQLITE_STORES: &[&str] = &[
     TRACE_DB,
     "daemon/analytics.sqlite3",
     "daemon/backlog.sqlite3",
+    "daemon/completion-outbox.sqlite3",
+    "daemon/execution-unknown.sqlite3",
+    "daemon/token-economics-rates.sqlite3",
+    "daemon/usage-scan-cache-v2.sqlite3",
+    "daemon/ledger_scan_cache.sqlite3",
     "daemon/delivery-obligations.sqlite3",
     "daemon/prompt-turns.sqlite3",
     "daemon/provider-outages.sqlite3",
@@ -991,6 +996,11 @@ mod tests {
         assert_eq!(status(TRACE_DB), "healthy");
         assert_eq!(status("daemon/backlog.sqlite3"), "damaged");
         assert_eq!(status("daemon/analytics.sqlite3"), "missing");
+        assert_eq!(status("daemon/completion-outbox.sqlite3"), "missing");
+        assert_eq!(status("daemon/execution-unknown.sqlite3"), "missing");
+        assert_eq!(status("daemon/token-economics-rates.sqlite3"), "missing");
+        assert_eq!(status("daemon/usage-scan-cache-v2.sqlite3"), "missing");
+        assert_eq!(status("daemon/ledger_scan_cache.sqlite3"), "missing");
         assert!(outcome.text_output.contains("SQLite: 1 healthy | 1 damaged"));
         drop(healthy);
     }

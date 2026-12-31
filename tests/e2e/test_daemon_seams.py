@@ -15,6 +15,10 @@ else:
 STORES = {
     "prompt-turns.lock", "approval_inbox.lock", "pr_watches.lock", "pr_watches.json", "pr-wake-outbox.json",
     "pr-wake-events.json", "account-wake-events.json", "execution-journal.json", "execution-journal.lock", "completion-outbox.json", "completion-outbox.lock",
+    "completion-outbox.sqlite3", "completion-outbox.sqlite3-wal",
+    "completion-outbox.sqlite3-shm", "completion-outbox.sqlite3-journal",
+    "execution-unknown.sqlite3", "execution-unknown.sqlite3-wal",
+    "execution-unknown.sqlite3-shm", "execution-unknown.sqlite3-journal",
     "index/docs.sqlite3", "index/docs.sqlite3-wal", "index/docs.sqlite3-shm", "index/docs.sqlite3-journal",
     "analytics.sqlite3", "analytics.sqlite3-wal", "analytics.sqlite3-shm", "analytics.sqlite3-journal",
     "backlog.sqlite3", "backlog.sqlite3-wal", "backlog.sqlite3-shm", "backlog.sqlite3-journal",

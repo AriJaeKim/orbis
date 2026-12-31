@@ -42,7 +42,7 @@ impl Ticket {
         id: &str,
         expected_root: &str,
     ) -> io::Result<Option<Phase>> {
-        if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+        if !journal_exists(dir)? {
             return Ok(None);
         }
         let key = digest(&(scope, id))?;
@@ -59,7 +59,7 @@ impl Ticket {
         scope: &str,
         ids: &[String],
     ) -> io::Result<std::collections::HashMap<String, Phase>> {
-        if ids.is_empty() || !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+        if ids.is_empty() || !journal_exists(dir)? {
             return Ok(Default::default());
         }
         mutate(dir, |rows, _| {
@@ -79,7 +79,7 @@ impl Ticket {
     /// Let normal expiry apply to confirmed claims whose request the owner of the request has
     /// closed. An uncertain claim stays, because nothing has settled its outcome.
     pub(crate) fn unpin(dir: &Path, scope: &str, ids: &[String]) -> io::Result<()> {
-        if ids.is_empty() || !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+        if ids.is_empty() || !journal_exists(dir)? {
             return Ok(());
         }
         let keys = ids

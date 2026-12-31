@@ -174,3 +174,58 @@ fn archive_preserves_each_original_and_exports_new_receipts_for_rollback() {
     assert!(archived(dir.path(), &key(3)).is_err());
     assert!(write_archived(dir.path(), &extra).is_err());
 }
+
+#[test]
+fn blank_reconcile_is_lazy_and_inline_updates_obey_the_archive_fence() {
+    use super::{Admission, JOURNAL, Phase, Ticket, archive, reconcile};
+    let dir = TempDir::new("active-claims");
+    let root = dir.path();
+    let path = root.join(JOURNAL);
+    let db = root.join(archive::DB);
+    reconcile(root).unwrap();
+    assert!(!db.exists());
+    let fixture = br#"{"version":1,"entries":[]}"#;
+    fs::write(&path, fixture).unwrap();
+    let Admission::New(ticket) =
+        Ticket::begin_submitted(root, "scope", "id", &"body", "root", None).unwrap()
+    else {
+        panic!("claim not admitted")
+    };
+    original(&db, "snapshot", fixture, 1);
+    let export = fs::read(&path).unwrap();
+    let journal = super::decode_journal(&export).unwrap();
+    assert_eq!(journal.entries[0].phase, Phase::Submitted);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        Ticket::inspect_root(root, "scope", "id", "root").unwrap(),
+        Some(Phase::Submitted)
+    );
+    assert_eq!(fs::read(&path).unwrap(), export);
+    fs::write(&path, fixture).unwrap();
+    assert!(Ticket::inspect_root(root, "scope", "id", "root").is_err());
+    fs::write(&path, &export).unwrap();
+    future(&db);
+    assert!(ticket.confirm(200).is_err());
+    assert!(Ticket::inspect_root(root, "scope", "id", "root").is_err());
+    assert_eq!(fs::read(path).unwrap(), export);
+}
+
+#[test]
+fn v09_confirmation_survives_reupgrade_and_rejects_a_stale_submission() {
+    use super::{Admission, JOURNAL, Phase, Ticket};
+    let dir = TempDir::new("v09-confirm");
+    let root = dir.path();
+    let claim = || Ticket::begin_submitted(root, "scope", "id", &"body", "root", None);
+    assert!(matches!(claim().unwrap(), Admission::New(_)));
+    let path = root.join(JOURNAL);
+    let submitted = fs::read(&path).unwrap();
+    let mut legacy = super::decode_journal(&submitted).unwrap();
+    let row = &mut legacy.entries[0];
+    row.phase = Phase::Confirmed;
+    row.status = Some(200);
+    row.finished_ms = row.submitted_ms;
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(matches!(claim().unwrap(), Admission::Replay(row) if row.phase == Phase::Confirmed));
+    fs::write(&path, submitted).unwrap();
+    assert!(claim().is_err());
+}

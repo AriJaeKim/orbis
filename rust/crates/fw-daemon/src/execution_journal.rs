@@ -25,6 +25,7 @@ pub(crate) mod prune_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod worker;
+use crate::token_economics::state_store;
 use archive::{archived, write_archived};
 use prune::overflow_path;
 
@@ -175,6 +176,53 @@ struct Journal {
     entries: Vec<Receipt>,
 }
 
+fn journal_exists(dir: &Path) -> io::Result<bool> {
+    Ok(storage::regular_exists_no_follow(&dir.join(JOURNAL))?
+        || storage::regular_exists_no_follow(&dir.join(archive::DB))?)
+}
+
+fn decode_journal(bytes: &[u8]) -> io::Result<Journal> {
+    let value = fw_core::json::parse_strict(
+        bytes,
+        fw_core::json::Limits {
+            max_bytes: MAX_BYTES,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| storage::invalid("invalid execution journal"))?;
+    let journal: Journal = serde_json::from_value(value)?;
+    let mut keys = std::collections::HashSet::new();
+    if journal.version != VERSION
+        || journal.entries.len() > MAX_TRACKED_REQUEST_IDS
+        || journal.entries.iter().any(|r| !r.valid() || !keys.insert(&r.key))
+    {
+        return Err(storage::invalid("invalid execution receipt"));
+    }
+    Ok(journal)
+}
+
+// A v0.9 writer can add receipts or finish an in-flight request. Reject
+// missing claims and phase reversals rather than reopening a replay window.
+fn journal_successor(old: &Journal, new: &Journal) -> bool {
+    let rows: std::collections::HashMap<_, _> =
+        new.entries.iter().map(|row| (&row.key, row)).collect();
+    old.entries.iter().all(|prior| {
+        rows.get(&prior.key).is_some_and(|row| {
+            row.fingerprint == prior.fingerprint
+                && row.root == prior.root
+                && row.prepared_ms == prior.prepared_ms
+                && row.owner.epoch == prior.owner.epoch
+                && row.owner.heartbeat_ms >= prior.owner.heartbeat_ms
+                && prior.submitted_ms.is_none_or(|t| row.submitted_ms == Some(t))
+                && prior.finished_ms.is_none_or(|t| {
+                    row.finished_ms == Some(t)
+                        && row.phase == prior.phase
+                        && row.status == prior.status
+                })
+        })
+    })
+}
+
 fn mutate<T>(
     dir: &Path,
     f: impl FnOnce(&mut Vec<Receipt>, i64) -> io::Result<(T, bool)>,
@@ -182,32 +230,23 @@ fn mutate<T>(
     storage::ensure_dir_no_reparse(dir)?;
     let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
     let path = dir.join(JOURNAL);
-    let mut journal: Journal = match storage::read(&path, MAX_BYTES) {
-        Ok(bytes) => {
-            let value = fw_core::json::parse_strict(
-                &bytes,
-                fw_core::json::Limits {
-                    max_bytes: MAX_BYTES,
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| storage::invalid("invalid execution journal"))?;
-            serde_json::from_value(value)?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
-            version: VERSION,
-            entries: vec![],
-        },
-        Err(e) => return Err(e),
-    };
-    let rows = &mut journal.entries;
-    let mut keys = std::collections::HashSet::new();
-    if journal.version != VERSION
-        || rows.len() > MAX_TRACKED_REQUEST_IDS
-        || rows.iter().any(|r| !r.valid() || !keys.insert(&r.key))
-    {
-        return Err(storage::invalid("invalid execution receipt"));
+    let database = dir.join(archive::DB);
+    // Import legacy spills before the active snapshot can stamp the shared schema.
+    if !storage::regular_exists_no_follow(&database)? {
+        archive::migrate(dir)?;
     }
+    let mut journal = state_store::snapshot(
+        &database,
+        &path,
+        MAX_BYTES,
+        decode_journal,
+        journal_successor,
+    )?
+    .unwrap_or(Journal {
+        version: VERSION,
+        entries: vec![],
+    });
+    let rows = &mut journal.entries;
     // Version 1 used to record these reports as confirmed. Recover the
     // unresolved state before a prepare can prune them by age.
     let mut normalized = false;
@@ -224,7 +263,7 @@ fn mutate<T>(
         if bytes.len() > MAX_BYTES {
             return Err(storage::invalid("execution journal full"));
         }
-        storage::atomic(&path, &bytes, None)?;
+        state_store::publish(&database, &path, &bytes)?;
     }
     Ok(result)
 }
@@ -239,7 +278,7 @@ pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
         let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
         archive::migrate(dir)?;
     }
-    if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
+    if !journal_exists(dir)? {
         return Ok(());
     }
     mutate(dir, |rows, now| {

@@ -94,7 +94,7 @@ impl Disk {
         };
         // Persist the cursor before any sidecar. A failed write leaves a gap,
         // but rollback binaries will never reuse the reserved sequence.
-        state_store::publish(&self.path, &encode(state)?)?;
+        state_store::publish(&self.path.with_extension("sqlite3"), &self.path, &encode(state)?)?;
         if let Some((terminal, events)) = wakes {
             storage::atomic(&self.pr_path(), &terminal, None)?;
             storage::atomic(&self.pr_events_path(), &events, None)?;
@@ -211,7 +211,10 @@ impl Disk {
     }
 
     fn read_completion(&self) -> io::Result<InboxState> {
-        Ok(state_store::snapshot(&self.path, MAX_BYTES, Self::decode_completion)?.unwrap_or_default())
+        Ok(state_store::snapshot(
+            &self.path.with_extension("sqlite3"), &self.path, MAX_BYTES, Self::decode_completion,
+            |old, new| new.sequence >= old.sequence && new.discarded_through >= old.discarded_through,
+        )?.unwrap_or_default())
     }
 
     fn decode_completion(bytes: &[u8]) -> io::Result<InboxState> {
@@ -524,7 +527,10 @@ impl WakeInbox {
     // merely retains a receipt until the next prune.
     pub(crate) fn queued_t3_ids(dir: &Path) -> io::Result<Vec<String>> {
         let disk = Disk::new(dir);
-        let mut state = disk.read_completion()?;
+        // Even a read-only SQLite open can create WAL sidecars. The cursor
+        // export precedes mailbox publication, so it bounds every queued ID.
+        let mut state = state_store::legacy(&disk.path, MAX_BYTES)?
+            .as_deref().map(Disk::decode_completion).transpose()?.unwrap_or_default();
         disk.read_mailbox(&mut state)?;
         Ok(state.messages.into_iter()
             .filter(|m| m.state == MessageState::Queued && m.to.starts_with("t3:"))

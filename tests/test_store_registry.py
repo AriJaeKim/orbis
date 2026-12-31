@@ -264,7 +264,22 @@ class StoreRegistry(unittest.TestCase):
             ("estop_latch", "<parent>/.<state_dir>.estop-latch", "CanonicalJson", "estop"),
             ("estop_gen", "<parent>/.<state_dir>.estop-gen", "CanonicalJson", "estop"),
             ("estop_lock", "<parent>/.<state_dir>.estop-lock", "LockOrLog", "estop"),
-            ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
+            ("execution_unknown", "execution-unknown-*.json",
+             "ProjectionReadOnly", "execution_journal"),
+            ("token_rates", "token-economics-rates.sqlite3",
+             "CanonicalSqlite", "token_economics::rates"),
+            ("usage_scan_cache", "usage-scan-cache-v2.sqlite3",
+             "CanonicalSqlite", "token_economics::ledger_scan_cache"),
+            ("ledger_scan_cache", "ledger_scan_cache.sqlite3",
+             "CanonicalSqlite", "token_economics::ledger_scan_cache"),
+            ("usage_scan_cache_export", "usage-scan-cache-v2.json",
+             "ProjectionReadOnly", "token_economics::ledger_scan_cache"),
+            ("usage_scan_cache_lock", "usage-scan-cache-v2.json.lock",
+             "LockOrLog", "token_economics::ledger_scan_cache"),
+            ("ledger_scan_cache_export", "ledger_scan_cache.json",
+             "ProjectionReadOnly", "token_economics::ledger_scan_cache"),
+            ("ledger_scan_cache_lock", "ledger_scan_cache.json.lock",
+             "LockOrLog", "token_economics::ledger_scan_cache"),
             # A blank profile has never received a keyed mutation.
             ("idempotency_receipts", "idempotency-receipts.sqlite3", "CanonicalSqlite", "idempotency_receipts"),
             ("idempotency_receipts_lock", "idempotency-receipts.lock", "LockOrLog", "idempotency_receipts"),
@@ -392,7 +407,9 @@ class StoreRegistry(unittest.TestCase):
                       "sessions/permission-ceilings/main-console.json",
                       "schedules.json.lock", "schedules.worker.lock"})
         self.assertIn(("analytics", "analytics.sqlite3", "CanonicalSqlite", "analytics_sqlite"), stores())
-        for database in ("analytics.sqlite3", "backlog.sqlite3", "index/docs.sqlite3", "prompt-turns.sqlite3"):
+        for database in ("completion-outbox.sqlite3", "execution-unknown.sqlite3",
+                         "analytics.sqlite3", "backlog.sqlite3",
+                         "index/docs.sqlite3", "prompt-turns.sqlite3"):
             paths.update(database + suffix for suffix in ("-wal", "-shm", "-journal"))
         self.assertEqual(paths, expected)
 

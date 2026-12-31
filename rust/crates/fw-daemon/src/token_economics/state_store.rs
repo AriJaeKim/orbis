@@ -12,17 +12,23 @@ use std::{io, path::Path};
 const VERSION: i64 = 1;
 pub(crate) type Result<T> = std::result::Result<T, MigrationError>;
 
+pub(crate) fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let conn = fw_core::coach_sqlite::open(path, flags)?;
+    sqlite_pool::configure_connection(&conn, MIN_BUSY_TIMEOUT, Durability::Full, VERSION)?;
+    conn.pragma_update(None, "cache_size", -sqlite_pool::SNAPSHOT_KIB)?;
+    Ok(conn)
+}
+
 pub(crate) fn transaction<T>(
     path: &Path,
     operation: impl FnOnce(&Connection, bool) -> Result<T>,
 ) -> io::Result<T> {
     fn run<T>(path: &Path, operation: impl FnOnce(&Connection, bool) -> Result<T>) -> Result<T> {
         storage::verify_parent_no_reparse(path)?;
-        let mut conn = fw_core::coach_sqlite::open(
+        let mut conn = open(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
-        sqlite_pool::configure_connection(&conn, MIN_BUSY_TIMEOUT, Durability::Full, VERSION)?;
         sqlite_pool::enable_wal(&conn, MIN_BUSY_TIMEOUT)?;
         let tx = sqlite_pool::write_transaction(&mut conn, VERSION)?;
         let fresh = verify_schema_version(&tx, VERSION)? == 0;
@@ -82,17 +88,16 @@ pub(crate) fn get(db: &Connection, id: &str, limit: usize) -> Result<Option<Vec<
 }
 
 /// A committed intent distinguishes a kill after atomic replacement from
-/// damage to the rollback copy. Only a matching replacement can roll forward.
-pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let database = path.with_extension("sqlite3");
-    transaction(&database, |db, _| {
+/// damage to the rollback copy. Other changes need owner validation.
+pub(crate) fn publish(database: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    transaction(database, |db, _| {
         db.execute(
             "INSERT OR REPLACE INTO pending VALUES ('snapshot',?1)",
             [blake3::hash(bytes).as_bytes()],
         )?;
         Ok(())
     })?;
-    transaction(&database, |db, _| {
+    transaction(database, |db, _| {
         put(db, "snapshot", bytes, false)?;
         db.execute("DELETE FROM pending", [])?;
         storage::atomic_private(path, bytes)?;
@@ -101,37 +106,39 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn snapshot<T>(
+    database: &Path,
     path: &Path,
     limit: usize,
     decode: impl Fn(&[u8]) -> io::Result<T>,
+    successor: impl Fn(&T, &T) -> bool,
 ) -> io::Result<Option<T>> {
-    let database = path.with_extension("sqlite3");
-    if !storage::regular_exists_no_follow(&database)? && !storage::regular_exists_no_follow(path)? {
+    if !storage::regular_exists_no_follow(database)? && !storage::regular_exists_no_follow(path)? {
         return Ok(None);
     }
-    transaction(&database, |db, fresh| {
+    transaction(database, |db, _| {
         let export = legacy(path, limit)?;
         let saved = get(db, "snapshot", limit)?;
-        if let Some(bytes) = export.as_deref() {
-            if fresh {
-                let value = decode(bytes)?;
-                put(db, "snapshot", bytes, true)?;
-                return Ok(Some(value));
+        if let Some(bytes) = export.as_deref()
+            && saved.as_deref() != Some(bytes)
+        {
+            let value = decode(bytes)?;
+            let matches = db
+                .prepare("SELECT 1 FROM pending WHERE id='snapshot' AND digest=?1")?
+                .exists([blake3::hash(bytes).as_bytes()])?;
+            // A rollback writer only knows JSON. Its update has no intent.
+            // The owner validates continuity against the last committed row.
+            if !matches
+                && let Some(old) = &saved
+                && !successor(&decode(old)?, &value)
+            {
+                return Err(MigrationError::VerificationFailed(
+                    "rollback snapshot mismatch",
+                ));
             }
-            if saved.as_deref() != Some(bytes) {
-                let matches = db
-                    .prepare("SELECT 1 FROM pending WHERE id='snapshot' AND digest=?1")?
-                    .exists([blake3::hash(bytes).as_bytes()])?;
-                if !matches {
-                    return Err(MigrationError::VerificationFailed(
-                        "rollback snapshot mismatch",
-                    ));
-                }
-                let value = decode(bytes)?;
-                put(db, "snapshot", bytes, false)?;
-                db.execute("DELETE FROM pending", [])?;
-                return Ok(Some(value));
-            }
+            // A shared database may already contain archived receipts.
+            put(db, "snapshot", bytes, saved.is_none() && !matches)?;
+            db.execute("DELETE FROM pending", [])?;
+            return Ok(Some(value));
         }
         let Some(bytes) = saved else { return Ok(None) };
         let value = decode(&bytes)?;

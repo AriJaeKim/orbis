@@ -406,20 +406,24 @@ impl ScanCache {
             .open(lock_name)?;
         lock.lock()?;
         match read_bounded(path) {
-            Ok(existing) => {
-                if serde_json::from_slice::<CacheHeader>(&existing)
-                    .is_ok_and(|header| header.version > u64::from(SCAN_CACHE_VERSION))
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "scan cache uses a newer schema",
-                    ));
-                }
-            }
+            Ok(existing) => Self::check_replaceable(&existing)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         write_atomic(path, &bytes)
+    }
+
+    /// Corrupt or older caches can be rebuilt. Never replace a future schema.
+    pub fn check_replaceable(existing: &[u8]) -> io::Result<()> {
+        if serde_json::from_slice::<CacheHeader>(existing)
+            .is_ok_and(|header| header.version > u64::from(SCAN_CACHE_VERSION))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "scan cache uses a newer schema",
+            ));
+        }
+        Ok(())
     }
 
     /// Saves to [`SCAN_CACHE_FILE_NAME`] in `dir`.

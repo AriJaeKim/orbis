@@ -43,7 +43,13 @@ fn run_worker(
         if rates_changed {
             rates = rate_path.as_deref()
                 .filter(|_| matches!(rate_generation, Some((FileGeneration::Present { .. }, _))))
-                .and_then(|path| rates::load(path, dir).ok());
+                .and_then(|path| match rates::load(path, dir) {
+                    Ok(table) => Some(table),
+                    Err(err) => {
+                        eprintln!("token economics rates unavailable: {err}");
+                        None
+                    }
+                });
             last_rate_generation = rate_generation;
         }
 

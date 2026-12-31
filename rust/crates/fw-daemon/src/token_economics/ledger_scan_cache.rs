@@ -27,16 +27,22 @@ fn lock(path: &Path) -> io::Result<fw_core::storage::SidecarLock> {
 }
 
 fn read(path: &Path) -> io::Result<Option<ScanCache>> {
-    state_store::snapshot(path, MAX_CACHE_BYTES as usize, |bytes| {
-        let cache = ScanCache::decode(bytes);
-        if cache.load_status() == CacheLoad::Discarded {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "invalid or newer ledger cache",
-            ));
-        }
-        Ok(cache)
-    })
+    state_store::snapshot(
+        &path.with_extension("sqlite3"),
+        path,
+        MAX_CACHE_BYTES as usize,
+        |bytes| {
+            let cache = ScanCache::decode(bytes);
+            if cache.load_status() == CacheLoad::Discarded {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "invalid or newer ledger cache",
+                ));
+            }
+            Ok(cache)
+        },
+        |_, _| true,
+    )
 }
 
 impl ScanCacheStore for LedgerStore {
@@ -47,8 +53,23 @@ impl ScanCacheStore for LedgerStore {
 
     fn save(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _lock = lock(path)?;
-        read(path)?;
-        state_store::publish(path, bytes)
+        let database = path.with_extension("sqlite3");
+        let limit = MAX_CACHE_BYTES as usize;
+        // The old file may be malformed. Check both headers independently
+        // instead of requiring a successful full load before a rebuild.
+        state_store::transaction(&database, |db, fresh| {
+            if let Some(saved) = state_store::get(db, "snapshot", limit)? {
+                ScanCache::check_replaceable(&saved)?;
+            }
+            if let Some(export) = state_store::legacy(path, limit)? {
+                ScanCache::check_replaceable(&export)?;
+                if fresh {
+                    state_store::put(db, "snapshot", &export, true)?;
+                }
+            }
+            Ok(())
+        })?;
+        state_store::publish(&database, path, bytes)
     }
 }
 
@@ -59,6 +80,29 @@ mod tests {
     use crate::storage::tests::TempDir;
     use fw_meters::LedgerFormat;
     use std::fs;
+
+    #[test]
+    fn rebuilds_bad_or_older_cache_but_never_overwrites_future_json() {
+        let dir = TempDir::new("cache-rebuild");
+        let path = dir.path().join(SCAN_CACHE_FILE_NAME);
+        install(dir.path());
+        for previous in [b"bad".as_slice(), br#"{"version":1,"files":[]}"#] {
+            fs::write(&path, previous).unwrap();
+            assert_eq!(ScanCache::load(&path).load_status(), CacheLoad::Discarded);
+            ScanCache::new().save(&path).unwrap();
+            assert!(matches!(
+                ScanCache::load(&path).load_status(),
+                CacheLoad::Loaded { .. }
+            ));
+        }
+        let newer = br#"{"version":3,"files":[]}"#;
+        fs::write(&path, newer).unwrap();
+        assert_eq!(
+            ScanCache::new().save(&path).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(fs::read(path).unwrap(), newer);
+    }
 
     #[test]
     fn ledger_scan_cache_import_resume_export_and_fence() {

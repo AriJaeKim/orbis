@@ -198,7 +198,9 @@ mod tests {
                 row[field] = json!(1);
             }
             row["owner"]["heartbeat_ms"] = json!(1);
-            std::fs::write(&path, doc.to_string()).unwrap();
+            crate::token_economics::state_store::publish(
+                &dir.path().join("execution-unknown.sqlite3"), &path, doc.to_string().as_bytes(),
+            ).unwrap();
             assert_eq!(once(state, "other", vec![], options(), sent).status, 200);
             let reopened = WakeInbox::open(dir.path()).unwrap();
             assert_eq!(reopened.pending_t3_deliveries(0).len(), 1);
@@ -246,6 +248,10 @@ mod tests {
         assert_eq!(once(state, "thread", vec![], options(), sent).status, 200);
         assert_eq!(body(&retry())["replayed"], true);
         crate::storage::remove_if_present(&dir.path().join("execution-journal.json")).unwrap();
+        // Losing only the rollback export must not forget the committed receipt.
+        assert_eq!(body(&retry())["replayed"], true);
+        crate::storage::remove_if_present(&dir.path().join("execution-journal.json")).unwrap();
+        crate::storage::remove_if_present(&dir.path().join("execution-unknown.sqlite3")).unwrap();
         assert_eq!(retry().status, 409);
     }
 

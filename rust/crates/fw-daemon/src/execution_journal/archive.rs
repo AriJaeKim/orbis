@@ -5,7 +5,7 @@ use super::*;
 use crate::token_economics::state_store::{self, get, legacy, put, transaction};
 use rusqlite::Connection;
 
-const DB: &str = "execution-unknown.sqlite3";
+pub(super) const DB: &str = "execution-unknown.sqlite3";
 
 fn decode(key: &str, bytes: &[u8]) -> io::Result<Receipt> {
     let row: Receipt = serde_json::from_slice(bytes)?;
@@ -53,6 +53,11 @@ fn import(dir: &Path, db: &Connection, fresh: bool) -> state_store::Result<()> {
 
 pub(super) fn migrate(dir: &Path) -> io::Result<()> {
     storage::verify_dir_no_reparse(dir)?;
+    if !storage::regular_exists_no_follow(&dir.join(DB))?
+        && keys(dir)?.next().transpose()?.is_none()
+    {
+        return Ok(());
+    }
     transaction(&dir.join(DB), |db, fresh| {
         if fresh {
             import(dir, db, true)?;
@@ -62,11 +67,16 @@ pub(super) fn migrate(dir: &Path) -> io::Result<()> {
 }
 
 pub(super) fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
+    let path = overflow_path(dir, key);
+    if !storage::regular_exists_no_follow(&dir.join(DB))?
+        && !storage::regular_exists_no_follow(&path)?
+    {
+        return Ok(None);
+    }
     transaction(&dir.join(DB), |db, fresh| {
         if fresh {
             import(dir, db, true)?;
         }
-        let path = overflow_path(dir, key);
         let export = legacy(&path, MAX_BYTES)?;
         if let Some(bytes) = get(db, key, MAX_BYTES)? {
             let row = decode(key, &bytes)?;
@@ -113,7 +123,7 @@ pub(super) fn settled(
     transaction(&dir.join(DB), |db, fresh| {
         import(dir, db, fresh)?;
         let mut found = Vec::new();
-        let mut stmt = db.prepare("SELECT id FROM live")?;
+        let mut stmt = db.prepare("SELECT id FROM live WHERE id <> 'snapshot'")?;
         for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let key = id?;
             let Some(bytes) = get(db, &key, MAX_BYTES)? else {

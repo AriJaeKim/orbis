@@ -397,3 +397,56 @@ fn sqlite_v09_outbox_import_and_json_only_restore() {
     assert!(complete(&inbox, "three").is_err());
     assert_eq!(fs::read(&path).unwrap(), rollback);
 }
+
+#[test]
+fn v09_successor_after_new_write_advances_sqlite_without_reusing_sequences() {
+    use crate::execution_journal::state_store_tests::original;
+    use crate::storage::tests::TempDir;
+    use std::fs;
+    let dir = TempDir::new("outbox-reupgrade");
+    let path = dir.path().join("completion-outbox.json");
+    let fixture = br#"{"version":1,"sequence":4,"events":[],"batches":[],"discarded_through":0}"#;
+    fs::write(&path, fixture).unwrap();
+    let inbox = WakeInbox::open(dir.path()).unwrap();
+    complete(&inbox, "new").unwrap();
+    drop(inbox);
+    let before = fs::read(&path).unwrap();
+    let mut old: Snapshot = serde_json::from_slice(&before).unwrap();
+    assert_eq!(old.sequence, 5);
+    old.sequence += 1;
+    old.events[0].applied_to_prompt = true;
+    let successor = serde_json::to_vec(&old).unwrap();
+    fs::write(&path, &successor).unwrap();
+    let reopened = WakeInbox::open(dir.path()).unwrap();
+    assert_eq!(reopened.latest_sequence(), 6);
+    assert!(reopened.pending_for_prompt("parent").is_empty());
+    original(&path.with_extension("sqlite3"), "snapshot", fixture, 1);
+    fs::write(&path, before).unwrap();
+    assert!(WakeInbox::open(dir.path()).is_err());
+    fs::remove_file(&path).unwrap();
+    let restored = WakeInbox::open(dir.path()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), successor);
+    complete(&restored, "next").unwrap();
+    assert_eq!(restored.latest_sequence(), 7);
+}
+
+#[test]
+fn queued_ids_never_migrate_lock_or_repair_an_export() {
+    use crate::storage::tests::TempDir;
+    use std::fs;
+    let dir = TempDir::new("outbox-read-only");
+    let path = dir.path().join("completion-outbox.json");
+    fs::write(&path, br#"{"version":1,"sequence":0,"events":[],"batches":[],"discarded_through":0}"#).unwrap();
+    assert!(WakeInbox::queued_t3_ids(dir.path()).unwrap().is_empty());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    WakeInbox::open(dir.path()).unwrap();
+    fs::remove_file(&path).unwrap();
+    let database = path.with_extension("sqlite3");
+    let before = fs::read(&database).unwrap();
+    state_store::transaction(&database, |_, _| {
+        assert!(WakeInbox::queued_t3_ids(dir.path())?.is_empty());
+        Ok(())
+    }).unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::read(database).unwrap(), before);
+}
