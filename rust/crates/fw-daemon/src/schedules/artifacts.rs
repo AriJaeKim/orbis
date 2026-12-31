@@ -67,7 +67,7 @@ pub(in crate::schedules) struct Output {
     omitted: bool,
 }
 
-const MAX_STAGED_BYTES: usize = MAX_ARTIFACT_BYTES + LIMIT + 8192;
+const MAX_STAGED_BYTES: usize = 2 * (MAX_ARTIFACT_BYTES + LIMIT) + 8192;
 
 impl Output {
     pub(super) fn new(raw: &str) -> Self {
@@ -124,7 +124,9 @@ impl Output {
             None,
         )?;
         crate::storage::atomic(file, self.inline.as_bytes(), None)?;
-        remove_staged(file);
+        if let Err(err) = remove_staged(file) {
+            eprintln!("schedule staged output remove failed ({}): {err}", file.display());
+        }
         Ok(())
     }
 }
@@ -141,13 +143,13 @@ pub(super) fn read_staged(file: &Path) -> io::Result<Option<Output>> {
     Ok(Some(output))
 }
 
-pub(in crate::schedules) fn remove_staged(file: &Path) {
+pub(in crate::schedules) fn remove_staged(file: &Path) -> io::Result<()> {
     let staged = file.with_extension("staged");
-    if crate::storage::verify_parent_no_reparse(&staged).is_ok()
-        && crate::storage::regular_exists_no_follow(&staged).unwrap_or(false)
-    {
-        let _ = crate::storage::remove_if_present(&staged);
+    crate::storage::verify_parent_no_reparse(&staged)?;
+    if crate::storage::regular_exists_no_follow(&staged)? {
+        crate::storage::remove_if_present(&staged)?;
     }
+    Ok(())
 }
 
 // Per schedule, under the schedule store lock. Reserve space before publishing.
@@ -412,5 +414,27 @@ mod tests {
         assert_eq!(count(), 0);
         attach_metadata(&file, &mut row);
         assert!(row["artifact_ref"].is_null());
+    }
+
+    #[test]
+    fn stage_handles_max_size_json_escaped_output() {
+        let dir = crate::storage::tests::temp_root("schedule-stage-escaped");
+        let file = dir.join("1.txt");
+        // Every character expands to 2 bytes when JSON-escaped (\n, \", \\).
+        let raw = "\n\"\\".repeat(MAX_ARTIFACT_BYTES / 3 + 1);
+        assert!(raw.len() > MAX_ARTIFACT_BYTES);
+        let output = Output::new(&raw);
+        assert!(output.omitted);
+        let artifact = output.artifact.as_deref().unwrap();
+        assert!(artifact.len() <= MAX_ARTIFACT_BYTES);
+        output.stage(&file).unwrap();
+        let staged = read_staged(&file).unwrap().unwrap();
+        assert_eq!(staged.original_bytes, raw.len());
+        assert_eq!(staged.inline, output.inline);
+        assert_eq!(staged.artifact, output.artifact);
+        assert_eq!(staged.omitted, output.omitted);
+        assert!(file.with_extension("staged").metadata().unwrap().len() as usize <= MAX_STAGED_BYTES);
+        remove_staged(&file).unwrap();
+        assert!(!file.with_extension("staged").exists());
     }
 }

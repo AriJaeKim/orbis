@@ -183,6 +183,7 @@ fn open_rejects_more_than_max_schedules_without_truncating() {
             version: SCHEDULES_FILE_VERSION,
             max_fence_epoch: 0,
             orphan_retries: BTreeMap::new(),
+            staged_outputs: Default::default(),
             items,
         }
     };

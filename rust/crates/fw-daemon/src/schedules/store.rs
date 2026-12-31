@@ -9,10 +9,7 @@ use super::*;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-    time::Duration,
+    collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Mutex, MutexGuard}, time::Duration,
 };
 
 mod claims;
@@ -22,12 +19,10 @@ pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {
     pub(super) version: u32,
-    #[serde(default)]
-    pub(super) max_fence_epoch: u64,
-    #[serde(deserialize_with = "schedule_output::read_items")]
-    pub(super) items: Vec<ScheduleRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) orphan_retries: BTreeMap<String, Vec<String>>,
+    #[serde(default)] pub(super) max_fence_epoch: u64,
+    #[serde(deserialize_with = "schedule_output::read_items")] pub(super) items: Vec<ScheduleRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub(super) orphan_retries: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] pub(super) staged_outputs: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -36,6 +31,7 @@ pub(super) struct ScheduleSnapshot {
     pub(super) records: BTreeMap<String, ScheduleRecord>,
     // Delegate root -> remaining thread targets. An empty list still needs a delegate scan.
     orphan_retries: BTreeMap<String, Vec<String>>,
+    pub(super) staged_outputs: BTreeSet<String>,
 }
 
 fn generate_schedule_id(
@@ -181,6 +177,7 @@ impl ScheduleStore {
             }
             snapshot.max_fence_epoch = parsed.max_fence_epoch;
             snapshot.orphan_retries = parsed.orphan_retries;
+            snapshot.staged_outputs = parsed.staged_outputs;
             let map = &mut snapshot.records;
             for mut item in parsed.items {
                 if item.category == ScheduleCategory::ModelCalibration {
@@ -293,12 +290,15 @@ impl ScheduleStore {
             items: Vec<&'a ScheduleRecord>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             orphan_retries: &'a BTreeMap<String, Vec<String>>,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            staged_outputs: &'a BTreeSet<String>,
         }
         let payload = BorrowedSchedules {
             version: SCHEDULES_FILE_VERSION,
             max_fence_epoch: snapshot.max_fence_epoch,
             items: snapshot.records.values().collect(),
             orphan_retries: &snapshot.orphan_retries,
+            staged_outputs: &snapshot.staged_outputs,
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
@@ -324,7 +324,7 @@ impl ScheduleStore {
         self.mutate_snapshot(|snapshot| f(&mut snapshot.records))
     }
 
-    fn mutate_snapshot<T>(
+    pub(super) fn mutate_snapshot<T>(
         &self,
         f: impl FnOnce(&mut ScheduleSnapshot) -> Result<(bool, T), ScheduleError>,
     ) -> Result<T, ScheduleError> {
@@ -347,6 +347,7 @@ impl ScheduleStore {
         staged.max_fence_epoch = self.fleet_epoch().unwrap_or_default();
         let (changed, result) = f(&mut staged)?;
         if changed {
+            Self::prune_staged_outputs(&mut staged);
             self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;

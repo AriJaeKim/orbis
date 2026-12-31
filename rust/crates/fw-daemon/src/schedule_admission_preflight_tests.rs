@@ -158,3 +158,60 @@ fn auto_cli_rejects_route_whose_effort_is_not_offered_by_resulting_model() {
         );
     });
 }
+
+#[test]
+fn claude_aliases_resolve_to_canonical_model_before_retired_check() {
+    let (status, mut providers) = healthy_snapshot();
+    providers["claude"]["models"] = json!([
+        { "id": "claude-opus-5-6", "sundowned": true, "enabled": true },
+        { "id": "claude-sonnet-5-6", "retired": true, "enabled": true },
+        { "id": "claude-haiku-5-5", "retired": true, "enabled": true }
+    ]);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let policy = AutoRoutePolicy::default();
+    for alias in ["opus", "OPUS", "sonnet", "haiku"] {
+        let err = admit_pin(
+            &snap,
+            "claude",
+            Some(alias),
+            None,
+            &policy,
+            None,
+            false,
+            ComputeContext::default(),
+            false,
+            None,
+            fixed_time(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "scheduled_model_retired", "alias {alias}");
+    }
+
+    providers["claude"]["models"] = json!([
+        { "id": "claude-opus-5-6", "enabled": true },
+        { "id": "claude-sonnet-5-6", "enabled": true },
+        { "id": "claude-haiku-5-5", "enabled": true }
+    ]);
+    let snap = Snapshot { status: &status, providers: &providers };
+    for alias in ["opus", "sonnet", "haiku"] {
+        assert_eq!(
+            admit_pin(
+                &snap,
+                "claude",
+                Some(alias),
+                None,
+                &policy,
+                None,
+                false,
+                ComputeContext::default(),
+                false,
+                None,
+                fixed_time(),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(alias),
+            "alias {alias}"
+        );
+    }
+}

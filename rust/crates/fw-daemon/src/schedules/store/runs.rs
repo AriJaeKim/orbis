@@ -213,8 +213,9 @@ impl ScheduleStore {
     fn discard_staged_output(&self, schedule_id: &str, occurrence_id: &str) {
         if let Some(path) = self.path.as_deref()
             && let Ok(file) = schedule_output::output_path(path, schedule_id, occurrence_id)
+            && let Err(err) = schedule_output::remove_staged(&file)
         {
-            schedule_output::remove_staged(&file);
+            eprintln!("schedule staged output remove failed ({schedule_id}/{occurrence_id}): {err}");
         }
     }
 

@@ -338,11 +338,12 @@ pub(super) fn check_cloud_pin(
         return Err("provider_disabled");
     }
     if let Some(id) = model.filter(|id| !matches!(*id, "" | "auto")) {
-        let base = if kind == ProviderKind::Antigravity {
+        let target = if kind == ProviderKind::Antigravity {
             crate::web_host_routes::agy_cli_target(id, effort).0
         } else {
             id
         };
+        let base = dispatch_eval::effort_matrix::canonical_alias(kind, target);
         if configured_model_retired(snap.providers, name, id, base)
             || discovery_model_retired(kind, id, base)
         {

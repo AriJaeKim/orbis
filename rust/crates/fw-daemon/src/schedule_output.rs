@@ -89,7 +89,8 @@ impl ScheduleStore {
                 (item.tool_calls_attempted, item.no_change),
             ));
         }
-        let publications = self.mutate_and_persist(|staged| {
+        let publications = self.mutate_snapshot(|snapshot| {
+            let staged = &mut snapshot.records;
             let mut changed = false;
             let mut publications = Vec::new();
             for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary, (tool_calls_attempted, no_change)) in
@@ -126,7 +127,10 @@ impl ScheduleStore {
                 }
             }
             if changed && let Some(path) = self.path.as_deref() && !publications.is_empty() {
-                self.stage_outputs(path, &publications);
+                self.stage_outputs(path, &publications)?;
+                for (_, occ, _) in &publications {
+                    snapshot.staged_outputs.insert(occ.clone());
+                }
             }
             Ok((changed, publications))
         })?;
