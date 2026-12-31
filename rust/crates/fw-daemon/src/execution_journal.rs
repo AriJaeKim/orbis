@@ -16,12 +16,16 @@ use std::{
     time::Duration,
 };
 
+mod archive;
 mod prune;
+#[cfg(test)]
+pub(crate) mod state_store_tests;
 #[cfg(test)]
 pub(crate) mod prune_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod worker;
+use archive::{archived, write_archived};
 use prune::overflow_path;
 
 const JOURNAL: &str = "execution-journal.json";
@@ -231,6 +235,10 @@ const LOOP_ORPHAN_GRACE_MS: i64 =
     crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
 
 pub(crate) fn reconcile(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        let _lock = lock_sidecar(&dir.join(LOCK), LOCK_WAIT, POLL)?;
+        archive::migrate(dir)?;
+    }
     if !storage::regular_exists_no_follow(&dir.join(JOURNAL))? {
         return Ok(());
     }
@@ -286,24 +294,6 @@ pub(crate) struct Ticket {
     dir: PathBuf,
     key: String,
     epoch: String,
-}
-
-fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
-    let bytes = match storage::read(&overflow_path(dir, key), MAX_BYTES) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
-    if receipt.key != key || !receipt.valid() || !inline_unknown(&receipt) {
-        return Err(storage::invalid("invalid archived execution receipt"));
-    }
-    Ok(Some(receipt))
-}
-
-/// The registered writer of `execution-unknown-*.json`.
-fn write_archived(dir: &Path, row: &Receipt) -> io::Result<()> {
-    storage::atomic(&overflow_path(dir, &row.key), &serde_json::to_vec(row)?, None)
 }
 
 fn inline_unknown(r: &Receipt) -> bool {

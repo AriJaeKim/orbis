@@ -171,6 +171,26 @@ pub struct ScanCache {
     status: CacheLoad,
 }
 
+/// The daemon supplies its WAL implementation. Standalone meters retain
+/// the v0.9 codec and need no daemon or SQLite dependency.
+pub trait ScanCacheStore: Sync {
+    fn load(&self, path: &Path) -> io::Result<Option<ScanCache>>;
+    fn save(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+}
+
+static STORE: std::sync::OnceLock<&'static dyn ScanCacheStore> = std::sync::OnceLock::new();
+
+pub fn install_scan_cache_store(store: &'static dyn ScanCacheStore) {
+    STORE.get_or_init(|| store);
+}
+
+fn store_for(path: &Path) -> Option<&'static dyn ScanCacheStore> {
+    match path.file_name()?.to_str()? {
+        SCAN_CACHE_FILE_NAME | "ledger_scan_cache.json" => STORE.get().copied(),
+        _ => None,
+    }
+}
+
 impl ScanCache {
     pub fn new() -> Self {
         Self::default()
@@ -179,6 +199,13 @@ impl ScanCache {
     /// Loads a cache file. Never fails: anything unusable yields an empty cache,
     /// which makes the next scan of every file a full scan.
     pub fn load(path: &Path) -> Self {
+        if let Some(store) = store_for(path) {
+            return match store.load(path) {
+                Ok(Some(cache)) => cache,
+                Ok(None) => Self::with_status(CacheLoad::Missing),
+                Err(_) => Self::with_status(CacheLoad::Discarded),
+            };
+        }
         let bytes = match read_bounded(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -186,11 +213,19 @@ impl ScanCache {
             }
             Err(_) => return Self::with_status(CacheLoad::Discarded),
         };
-        match serde_json::from_slice::<CacheHeader>(&bytes) {
+        Self::decode(&bytes)
+    }
+
+    /// Decode an already bounded snapshot using the same entry validation as load.
+    pub fn decode(bytes: &[u8]) -> Self {
+        if bytes.len() as u64 > MAX_CACHE_BYTES {
+            return Self::with_status(CacheLoad::Discarded);
+        }
+        match serde_json::from_slice::<CacheHeader>(bytes) {
             Ok(header) if header.version == u64::from(SCAN_CACHE_VERSION) => {}
             _ => return Self::with_status(CacheLoad::Discarded),
         }
-        let Ok(document) = serde_json::from_slice::<CacheDocument>(&bytes) else {
+        let Ok(document) = serde_json::from_slice::<CacheDocument>(bytes) else {
             return Self::with_status(CacheLoad::Discarded);
         };
         let mut cache = Self::new();
@@ -356,6 +391,9 @@ impl ScanCache {
             let keep = files.len() - files.len().div_ceil(4);
             files.truncate(keep);
         };
+        if let Some(store) = store_for(path) {
+            return store.save(path, &bytes);
+        }
         // Keep the lock on a stable sibling: rename replaces the cache inode.
         // All schema versions using an explicit shared path take this lock.
         let mut lock_name = path.as_os_str().to_owned();

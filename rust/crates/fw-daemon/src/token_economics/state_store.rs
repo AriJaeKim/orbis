@@ -1,0 +1,143 @@
+//! Versioned WAL stores for v0.9 snapshots. The original bytes and digest
+//! never change. The live copy is separately checked on every load.
+//! Owners hold their existing sidecar lock across read, change and export.
+use crate::{
+    sqlite_pool::{self, Durability, MIN_BUSY_TIMEOUT},
+    storage,
+    store_migration::{MigrationError, verify_schema_version},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use std::{io, path::Path};
+
+const VERSION: i64 = 1;
+pub(crate) type Result<T> = std::result::Result<T, MigrationError>;
+
+pub(crate) fn transaction<T>(
+    path: &Path,
+    operation: impl FnOnce(&Connection, bool) -> Result<T>,
+) -> io::Result<T> {
+    fn run<T>(path: &Path, operation: impl FnOnce(&Connection, bool) -> Result<T>) -> Result<T> {
+        storage::verify_parent_no_reparse(path)?;
+        let mut conn = fw_core::coach_sqlite::open(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        sqlite_pool::configure_connection(&conn, MIN_BUSY_TIMEOUT, Durability::Full, VERSION)?;
+        sqlite_pool::enable_wal(&conn, MIN_BUSY_TIMEOUT)?;
+        let tx = sqlite_pool::write_transaction(&mut conn, VERSION)?;
+        let fresh = verify_schema_version(&tx, VERSION)? == 0;
+        if fresh {
+            tx.execute_batch(
+                "CREATE TABLE original(id TEXT PRIMARY KEY, body BLOB NOT NULL, digest BLOB NOT NULL) STRICT;
+                 CREATE TABLE live(id TEXT PRIMARY KEY, body BLOB NOT NULL, digest BLOB NOT NULL) STRICT;
+                 CREATE TABLE pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL) STRICT;",
+            )?;
+        }
+        let value = operation(&tx, fresh)?;
+        if fresh {
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+    run(path, operation).map_err(|err| match err {
+        MigrationError::Io(err) => err,
+        other => io::Error::other(other),
+    })
+}
+
+pub(crate) fn legacy(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    match storage::read(path, limit) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn put(db: &Connection, id: &str, bytes: &[u8], import: bool) -> Result<()> {
+    let digest = blake3::hash(bytes);
+    let values = (id, bytes, digest.as_bytes());
+    if import {
+        db.execute("INSERT INTO original VALUES (?1,?2,?3)", values)?;
+    }
+    db.execute("INSERT OR REPLACE INTO live VALUES (?1,?2,?3)", values)?;
+    Ok(())
+}
+
+pub(crate) fn get(db: &Connection, id: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    let row = db
+        .query_row(
+            "SELECT CASE WHEN length(body)<=?2 THEN body END, digest FROM live WHERE id=?1",
+            (id, limit as i64),
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, [u8; 32]>(1)?)),
+        )
+        .optional()?;
+    let Some((bytes, hash)) = row else {
+        return Ok(None);
+    };
+    if blake3::hash(&bytes).as_bytes() != &hash {
+        return Err(MigrationError::VerificationFailed("state digest mismatch"));
+    }
+    Ok(Some(bytes))
+}
+
+/// A committed intent distinguishes a kill after atomic replacement from
+/// damage to the rollback copy. Only a matching replacement can roll forward.
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let database = path.with_extension("sqlite3");
+    transaction(&database, |db, _| {
+        db.execute(
+            "INSERT OR REPLACE INTO pending VALUES ('snapshot',?1)",
+            [blake3::hash(bytes).as_bytes()],
+        )?;
+        Ok(())
+    })?;
+    transaction(&database, |db, _| {
+        put(db, "snapshot", bytes, false)?;
+        db.execute("DELETE FROM pending", [])?;
+        storage::atomic_private(path, bytes)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn snapshot<T>(
+    path: &Path,
+    limit: usize,
+    decode: impl Fn(&[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let database = path.with_extension("sqlite3");
+    if !storage::regular_exists_no_follow(&database)? && !storage::regular_exists_no_follow(path)? {
+        return Ok(None);
+    }
+    transaction(&database, |db, fresh| {
+        let export = legacy(path, limit)?;
+        let saved = get(db, "snapshot", limit)?;
+        if let Some(bytes) = export.as_deref() {
+            if fresh {
+                let value = decode(bytes)?;
+                put(db, "snapshot", bytes, true)?;
+                return Ok(Some(value));
+            }
+            if saved.as_deref() != Some(bytes) {
+                let matches = db
+                    .prepare("SELECT 1 FROM pending WHERE id='snapshot' AND digest=?1")?
+                    .exists([blake3::hash(bytes).as_bytes()])?;
+                if !matches {
+                    return Err(MigrationError::VerificationFailed(
+                        "rollback snapshot mismatch",
+                    ));
+                }
+                let value = decode(bytes)?;
+                put(db, "snapshot", bytes, false)?;
+                db.execute("DELETE FROM pending", [])?;
+                return Ok(Some(value));
+            }
+        }
+        let Some(bytes) = saved else { return Ok(None) };
+        let value = decode(&bytes)?;
+        if export.is_none() {
+            storage::atomic_private(path, &bytes)?;
+        }
+        Ok(Some(value))
+    })
+}

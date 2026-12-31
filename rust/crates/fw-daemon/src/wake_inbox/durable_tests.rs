@@ -363,3 +363,37 @@ fn refresh_reuses_unchanged_sidecars_and_rechecks_coarse_stamps() {
     assert_eq!(state.events.len(), 1);
     assert_eq!(state.events[0].event.thread_id, "parent");
 }
+
+#[test]
+fn sqlite_v09_outbox_import_and_json_only_restore() {
+    use crate::execution_journal::state_store_tests::{future, original};
+    use crate::storage::tests::TempDir;
+    use std::fs;
+
+    let dir = TempDir::new("import-outbox");
+    let path = dir.path().join("completion-outbox.json");
+    let db = path.with_extension("sqlite3");
+    let fixture = br#"{"version":1,"sequence":1,"discarded_through":0,"batches":[],
+      "events":[{"event":{"sequence":1,"thread_id":"parent","kind":"delegate_completion",
+        "emitted_at":"now","payload":{"run_id":"one","parent_thread_id":"parent"}},
+        "applied_to_prompt":false,"completed_batch_runs":["one"]}]}"#;
+    fs::write(&path, fixture).unwrap();
+    let inbox = WakeInbox::open(dir.path()).unwrap();
+    assert_eq!(inbox.events_for("parent").len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), fixture);
+    complete(&inbox, "two").unwrap();
+    original(&db, "snapshot", fixture, 1);
+    let rollback = fs::read(&path).unwrap();
+    let old: Snapshot = serde_json::from_slice(&rollback).unwrap();
+    assert_eq!(old.events.len(), 2);
+    assert_eq!(old.events[1].event.payload["run_id"], "two");
+    let restored = TempDir::new("restore-outbox");
+    fs::write(restored.path().join("completion-outbox.json"), &rollback).unwrap();
+    assert_eq!(WakeInbox::open(restored.path()).unwrap().events_for("parent"), inbox.events_for("parent"));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(WakeInbox::open(dir.path()).unwrap().latest_sequence(), 2);
+    assert_eq!(fs::read(&path).unwrap(), rollback);
+    future(&db);
+    assert!(complete(&inbox, "three").is_err());
+    assert_eq!(fs::read(&path).unwrap(), rollback);
+}

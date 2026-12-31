@@ -7,11 +7,15 @@
 //! binaries ignore, so a rollback keeps reading the terminal file.
 //! Account events and the most recent batch receipt share one atomic sidecar.
 use super::*;
-use crate::storage;
+use crate::{storage, token_economics::state_store};
 use std::{
     io,
     path::{Path, PathBuf},
 };
+
+// First five slots correspond to the legacy files. The two SQLite
+// stamps also invalidate slot zero when a peer upgrades or writes the WAL.
+pub(super) type DiskStamps = [Option<storage::FileStamp>; 7];
 
 #[derive(Debug, Default)]
 pub(super) struct Disk {
@@ -90,7 +94,7 @@ impl Disk {
         };
         // Persist the cursor before any sidecar. A failed write leaves a gap,
         // but rollback binaries will never reuse the reserved sequence.
-        storage::atomic(&self.path, &encode(state)?, None)?;
+        state_store::publish(&self.path, &encode(state)?)?;
         if let Some((terminal, events)) = wakes {
             storage::atomic(&self.pr_path(), &terminal, None)?;
             storage::atomic(&self.pr_events_path(), &events, None)?;
@@ -126,13 +130,15 @@ impl Disk {
         Ok(())
     }
 
-    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 5] {
+    pub(super) fn stamps(&self) -> DiskStamps {
         [
             storage::file_stamp(&self.path),
             storage::file_stamp(&self.path.with_file_name(account::FILE)),
             storage::file_stamp(&self.pr_path()),
             storage::file_stamp(&self.pr_events_path()),
             storage::file_stamp(&self.mailbox_path()),
+            storage::file_stamp(&self.path.with_extension("sqlite3")),
+            storage::file_stamp(&self.path.with_extension("sqlite3-wal")),
         ]
     }
 }
@@ -205,70 +211,68 @@ impl Disk {
     }
 
     fn read_completion(&self) -> io::Result<InboxState> {
+        Ok(state_store::snapshot(&self.path, MAX_BYTES, Self::decode_completion)?.unwrap_or_default())
+    }
+
+    fn decode_completion(bytes: &[u8]) -> io::Result<InboxState> {
         let mut state = InboxState::default();
-        match storage::read(&self.path, MAX_BYTES) {
-            Ok(bytes) => {
-                let value = fw_core::json::parse_strict(
-                    &bytes,
-                    fw_core::json::Limits {
-                        max_bytes: MAX_BYTES,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| storage::invalid("invalid completion outbox"))?;
-                let snapshot: Snapshot = serde_json::from_value(value)?;
-                let mut previous = 0;
-                if snapshot.version != VERSION
-                    || snapshot.sequence == u64::MAX
-                    || snapshot
-                        .events
-                        .iter()
-                        .filter(|r| r.applied_to_prompt)
-                        .count()
-                        > MAX_INBOX_EVENTS
-                    || snapshot.batches.len() > MAX_TRACKED_BATCH_GROUPS
-                    || snapshot.discarded_through > snapshot.sequence
-                {
-                    return Err(storage::invalid("invalid outbox header"));
-                }
-                for row in &snapshot.events {
-                    let event = &row.event;
-                    if event.sequence <= previous
-                        || event.sequence > snapshot.sequence
-                        || crate::threads::validate_id(&event.thread_id).is_err()
-                        || row.completed_batch_runs.len() > MAX_DELEGATE_BATCH_SIZE
-                        || !matches_payload(row)
-                        || row.completed_batch_runs.iter().any(|id| {
-                            crate::threads::validate_id(id).is_err()
-                                || !state.completed_batch_runs.insert(id.clone())
-                        })
-                    {
-                        return Err(storage::invalid("invalid completion outbox entry"));
-                    }
-                    previous = event.sequence;
-                }
-                state.sequence = snapshot.sequence;
-                state.discarded_through = snapshot.discarded_through;
-                state.events = snapshot.events;
-                for (key, group) in snapshot.batches {
-                    if DelegateBatch::from_fields(Some(key.1.clone()), Some(group.size)).is_err()
-                        || !group.members.iter().any(|m| m.completion.is_some())
-                        || group.members.len() > group.size
-                        || crate::threads::validate_id(&key.0).is_err()
-                        || group
-                            .members
-                            .iter()
-                            .any(|m| crate::threads::validate_id(&m.id).is_err())
-                    {
-                        return Err(storage::invalid("invalid pending batch"));
-                    }
-                    if state.batches.insert(key, group).is_some() {
-                        return Err(storage::invalid("duplicate pending batch"));
-                    }
-                }
+        let value = fw_core::json::parse_strict(
+            bytes,
+            fw_core::json::Limits {
+                max_bytes: MAX_BYTES,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| storage::invalid("invalid completion outbox"))?;
+        let snapshot: Snapshot = serde_json::from_value(value)?;
+        let mut previous = 0;
+        if snapshot.version != VERSION
+            || snapshot.sequence == u64::MAX
+            || snapshot
+                .events
+                .iter()
+                .filter(|r| r.applied_to_prompt)
+                .count()
+                > MAX_INBOX_EVENTS
+            || snapshot.batches.len() > MAX_TRACKED_BATCH_GROUPS
+            || snapshot.discarded_through > snapshot.sequence
+        {
+            return Err(storage::invalid("invalid outbox header"));
+        }
+        for row in &snapshot.events {
+            let event = &row.event;
+            if event.sequence <= previous
+                || event.sequence > snapshot.sequence
+                || crate::threads::validate_id(&event.thread_id).is_err()
+                || row.completed_batch_runs.len() > MAX_DELEGATE_BATCH_SIZE
+                || !matches_payload(row)
+                || row.completed_batch_runs.iter().any(|id| {
+                    crate::threads::validate_id(id).is_err()
+                        || !state.completed_batch_runs.insert(id.clone())
+                })
+            {
+                return Err(storage::invalid("invalid completion outbox entry"));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            previous = event.sequence;
+        }
+        state.sequence = snapshot.sequence;
+        state.discarded_through = snapshot.discarded_through;
+        state.events = snapshot.events;
+        for (key, group) in snapshot.batches {
+            if DelegateBatch::from_fields(Some(key.1.clone()), Some(group.size)).is_err()
+                || !group.members.iter().any(|m| m.completion.is_some())
+                || group.members.len() > group.size
+                || crate::threads::validate_id(&key.0).is_err()
+                || group
+                    .members
+                    .iter()
+                    .any(|m| crate::threads::validate_id(&m.id).is_err())
+            {
+                return Err(storage::invalid("invalid pending batch"));
+            }
+            if state.batches.insert(key, group).is_some() {
+                return Err(storage::invalid("duplicate pending batch"));
+            }
         }
         Ok(state)
     }
@@ -599,7 +603,11 @@ impl WakeInbox {
         let stamps = disk.stamps();
         let cache = state.disk_stamps.as_ref()
             .filter(|(at, _)| at.elapsed() < MAX_STAMP_HINT)
-            .map(|(at, saved)| (*at, std::array::from_fn(|i| saved[i] == stamps[i])));
+            .map(|(at, saved)| {
+                let mut same = std::array::from_fn(|i| saved[i] == stamps[i]);
+                same[0] &= saved[5..] == stamps[5..];
+                (*at, same)
+            });
         let (mut staged, previous) = disk.read_changed(cache.map(|(_, same)| (&*state, same)))?;
         staged.merge_local(state)?;
         staged.disk_stamps =

@@ -30,30 +30,20 @@ fn run_worker(
             state.in_flight = true;
         }
 
-        let rate_generation = rate_path.as_deref().map(probe_generation);
+        let source = pr_dir.get();
+        let dir = source.map(|s| s.dir.as_path());
+        let rate_generation = rate_path.as_deref().map(|path| {
+            let database = dir.map(|dir| {
+                let db = dir.join(rates::DATABASE);
+                [probe_generation(&db), probe_generation(&db.with_extension("sqlite3-wal"))]
+            });
+            (probe_generation(path), database)
+        });
         let rates_changed = rate_generation != last_rate_generation;
         if rates_changed {
-            rates = rate_path
-                .as_deref()
-                .filter(|_| matches!(rate_generation, Some(FileGeneration::Present { .. })))
-                .and_then(|path| storage::read(path, MAX_RATE_BYTES).ok())
-                .and_then(|bytes| {
-                    parse_strict(
-                        &bytes,
-                        Limits {
-                            max_bytes: MAX_RATE_BYTES,
-                            max_depth: MAX_SUMMARY_DEPTH,
-                        },
-                    )
-                    .ok()
-                })
-                .map(|document| {
-                    let table_doc = document
-                        .get("document")
-                        .filter(|v| v.is_object())
-                        .unwrap_or(&document);
-                    RateTable::parse(table_doc)
-                });
+            rates = rate_path.as_deref()
+                .filter(|_| matches!(rate_generation, Some((FileGeneration::Present { .. }, _))))
+                .and_then(|path| rates::load(path, dir).ok());
             last_rate_generation = rate_generation;
         }
 
@@ -70,7 +60,6 @@ fn run_worker(
             last_generation = Some(generation);
         }
 
-        let source = pr_dir.get();
         let attribution = source.map(|source| cost_ledger::Attribution::probe(&source.dir));
         if summary_changed || attribution != last_attribution {
             let mut value = projected.clone();
