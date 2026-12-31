@@ -1,7 +1,7 @@
 //! Shared pure-Rust Okapi BM25 scorer and lightweight English stemmer.
 //!
-//! Reused across `fw-mcp` (`tool_exposure`) and `fw-hooks` (`lesson_prompt_inject`)
-//! so tool discovery and Coach lesson matching share one deterministic,
+//! Reused across `fw-mcp` (`tool_exposure`) and `fw-hooks` (`lesson_prompt_inject`,
+//! `polymath_research`) so tool discovery, Coach lesson and pack matching share one deterministic,
 //! dependency-free ranking engine.
 //!
 //! Stemmer and BM25 parameters derived from `earendil-works/pi`

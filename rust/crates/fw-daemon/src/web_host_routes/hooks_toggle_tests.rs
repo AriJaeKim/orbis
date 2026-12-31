@@ -41,7 +41,7 @@ fn hooks_toggle_allowlist_matches_registry_guard_overlays() {
     assert_eq!(guards, ALLOWED_HOOK_NAMES);
     let independent = hook_registry::HOOK_MODES
         .iter()
-        .filter(|m| m.kind == HookKind::Independent);
+        .filter(|m| !is_toggleable(m.name));
     for mode in independent {
         assert!(!is_valid_hook_name(mode.name), "{}", mode.name);
         let body = json!({"hook":mode.name,"enabled":true}).to_string();
@@ -84,7 +84,8 @@ fn hooks_toggle_registry_reports_every_mode_with_unknown_signals() {
     for mode in &report.registry {
         assert_eq!(mode.registered, None, "{}", mode.key);
         assert_eq!((mode.observed, mode.last_observed.as_deref()), (None, None));
-        assert_eq!(mode.toggleable, mode.kind == HookKind::GuardOverlay);
+        let guard = mode.kind == HookKind::GuardOverlay;
+        assert_eq!(mode.toggleable, guard || mode.key == "polymath_research");
     }
     let status = entry(&report, "usage_statusline");
     assert_eq!(
@@ -617,4 +618,31 @@ fn hooks_toggle_antigravity_file_ignores_wrappers_and_incomplete_commands() {
     fs::write(&path, doc.to_string()).unwrap();
     assert!(read_host_registrations(&[path]).unwrap()["handoff_snapshot"].contains("Stop"));
     let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn polymath_research_switch_saves_and_overrides_only_its_module() {
+    let fw = scratch("polymath");
+    let daemon = fw.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    let config = |root: bool, module: bool| {
+        let doc = json!({"enabled":root,"modules":{"polymath_research":{"enabled":module}}});
+        fs::write(fw.join(hook_registry::CANONICAL_CONFIG_FILE), doc.to_string()).unwrap();
+    };
+    let enabled = || {
+        let report = read_hooks_status_with(Some(&daemon), Some(&fw), &HookSignals::default());
+        entry(&report, "polymath_research").enabled
+    };
+    config(true, false);
+    assert_eq!(enabled(), Some(false));
+    for (on, root, shown) in [(true, true, true), (true, false, false), (false, true, false)] {
+        config(root, true);
+        let body = json!({"hook":"polymath_research","enabled":on}).to_string();
+        let reply = respond_hooks_toggle(None, body.as_bytes(), Some(&daemon), None, Utc::now());
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        assert_eq!(enabled(), Some(shown), "{on} {root}");
+        // The hook reads the same files and agrees.
+        let hook = fw_hooks::polymath_research::load_config(None, Some(&fw));
+        assert_eq!(hook.enabled, shown, "{on} {root}");
+    }
 }

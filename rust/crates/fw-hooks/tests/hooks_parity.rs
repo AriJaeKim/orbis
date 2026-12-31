@@ -278,7 +278,7 @@ fn stalled_shims_stop_without_waiting_for_stdin_eof() {
     let config = dir.path().join("hooks-config.json");
     fs::write(&config, json!({"enabled":true,"modules":{
         "guard_commands":{"enabled":true}, "lesson_prompt_inject":{"enabled":true},
-        "rag_inject":{"enabled":true}
+        "rag_inject":{"enabled":true}, "polymath_research":{"enabled":true}
     }}).to_string()).unwrap();
     let mut advisory_elapsed = Duration::ZERO;
     for (module, flag, path, expected) in [
@@ -286,6 +286,7 @@ fn stalled_shims_stop_without_waiting_for_stdin_eof() {
         ("usage_hook", "--skill-dir", dir.path(), 0),
         ("lesson_prompt_inject", "--config", config.as_path(), 0),
         ("rag_inject", "--config", config.as_path(), 0),
+        ("polymath_research", "--config", config.as_path(), 0),
     ] {
         let mut child = Command::new(shim_bin())
             .args(["--module", module, flag]).arg(path)
@@ -312,8 +313,8 @@ fn stalled_shims_stop_without_waiting_for_stdin_eof() {
             advisory_elapsed += start.elapsed();
         }
     }
-    // The two second budget plus process launch and scheduler tolerance.
-    assert!(advisory_elapsed < Duration::from_secs(4), "{advisory_elapsed:?}");
+    // The 2.5 second budget plus process launch and scheduler tolerance.
+    assert!(advisory_elapsed < Duration::from_millis(4_500), "{advisory_elapsed:?}");
 }
 
 fn make_row(

@@ -15,7 +15,7 @@
 //!   context and never blocks a prompt.
 #![forbid(unsafe_code)]
 
-mod dedup;
+pub(crate) mod dedup;
 mod replay;
 use replay::replay_events_to_live;
 pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
@@ -23,15 +23,15 @@ pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
 use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
-use crate::core_compat::storage::{abspath, lock_sidecar, read_bytes_bounded, ReadState};
-use dedup::{durable_dedup_paths, global_dedup, load_durable_dedup, save_durable_dedup};
+use crate::core_compat::storage::{abspath, read_bytes_bounded, ReadState};
+use crate::prompt_brief::{self, Brief};
+use dedup::{global_dedup, with_session_dedup, DEDUP_LOCK_FILE, DEDUP_STORE_FILE};
 use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 /// Hook module name accepted by `fw-hook-shim --module lesson_prompt_inject`.
 pub const MODULE_NAME: &str = "lesson_prompt_inject";
@@ -73,7 +73,7 @@ pub const KEYWORD_SCOPE_WEIGHT: usize = 2;
 /// Default minimum milli-BM25 score required before injecting a matched lesson (`1.500`).
 pub const DEFAULT_MIN_SCORE_MILLI: usize = 1_500;
 /// Minimum effective corpus size for BM25 IDF so 1–3 lesson stores remain discriminative.
-const MIN_IDF_CORPUS_SIZE: usize = 4;
+pub(crate) const MIN_IDF_CORPUS_SIZE: usize = 4;
 /// Maximum stdin payload bytes read from the host harness.
 pub const MAX_STDIN_BYTES: usize = 1 << 20;
 /// Maximum hooks-config / config.json file size accepted.
@@ -95,9 +95,9 @@ pub const MAX_NODES: usize = 32;
 /// Maximum Unicode scalar values retained per target node ID.
 pub const MAX_NODE_CHARS: usize = 128;
 /// Ellipsis appended when truncating the first lesson claim to fit `max_chars`.
-const SUMMARY_CUT: &str = "...";
+pub(crate) const SUMMARY_CUT: &str = "...";
 /// Single LF byte written after the compact JSON hook envelope.
-const NEWLINE_BYTES: usize = 1;
+pub(crate) const NEWLINE_BYTES: usize = 1;
 /// Default operation label when a lesson snapshot omits `op`.
 const DEFAULT_LESSON_OP: &str = "annotate";
 /// Hooks config file name checked inside `<skill_dir>` when `--config` is omitted.
@@ -105,15 +105,15 @@ pub const HOOKS_CONFIG_FILE: &str = "hooks-config.json";
 /// Fallback skill config file name checked inside `<skill_dir>`.
 pub const SKILL_CONFIG_FILE: &str = "config.json";
 /// Daemon subdirectory inside `<skill_dir>` probed for default Coach stores.
-const DAEMON_DIR: &str = "daemon";
+pub(crate) const DAEMON_DIR: &str = "daemon";
 /// Default Coach lesson store filenames probed in priority order.
 const DEFAULT_STORE_FILES: [&str; 2] = ["coach-lessons.json", "coach-lessons.jsonl"];
 /// Input keys inspected in order for prompt text.
 const PROMPT_KEYS: [&str; 2] = ["prompt", "user_prompt"];
 /// Optional host character cap key sent on the hook event.
-const HOST_CHARS_KEY: &str = "context_max_chars";
+pub(crate) const HOST_CHARS_KEY: &str = "context_max_chars";
 /// Optional host serialized-byte cap key sent on the hook event.
-const HOST_BYTES_KEY: &str = "context_max_bytes";
+pub(crate) const HOST_BYTES_KEY: &str = "context_max_bytes";
 /// Lesson states eligible for prompt injection (active L3 and legacy approved L2).
 const LIVE_STATES: [&str; 2] = ["active", "approved"];
 /// Expected schema version for daemon Coach lessons JSON snapshots.
@@ -179,7 +179,7 @@ pub struct MatchedLesson {
     pub matched_keywords: Vec<String>,
 }
 
-fn strict_limits(max_bytes: usize) -> JsonLimits {
+pub(crate) fn strict_limits(max_bytes: usize) -> JsonLimits {
     JsonLimits {
         max_bytes,
         max_depth: MAX_JSON_DEPTH,
@@ -191,7 +191,7 @@ fn strict_limits(max_bytes: usize) -> JsonLimits {
     }
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -226,7 +226,7 @@ fn to_absolute_no_collapse(path: &Path) -> Option<PathBuf> {
 
 /// Reject symlinks and Windows reparse points (including NTFS junctions) at `dir`
 /// or any existing ancestor component, without collapsing `..` via `canonicalize()`.
-fn verify_dir_no_reparse(dir: &Path) -> bool {
+pub(crate) fn verify_dir_no_reparse(dir: &Path) -> bool {
     let Some(abs) = to_absolute_no_collapse(dir) else {
         return false;
     };
@@ -289,7 +289,7 @@ fn path_root_anchor(abs: &Path) -> Option<PathBuf> {
 
 /// Validate every ancestor component of `abs` against symlinks/reparse points and return the
 /// filesystem root anchor so `read_bytes_bounded` re-checks the full path chain on every read.
-fn safe_ancestor_root(abs: &Path) -> Option<PathBuf> {
+pub(crate) fn safe_ancestor_root(abs: &Path) -> Option<PathBuf> {
     if abs.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
@@ -300,7 +300,7 @@ fn safe_ancestor_root(abs: &Path) -> Option<PathBuf> {
     path_root_anchor(abs)
 }
 
-fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
+pub(crate) fn read_json_file(path: &Path, root: Option<&Path>, max_bytes: usize) -> Option<Value> {
     let (raw, _) = read_bytes_bounded(path, root, max_bytes);
     parse_strict(&raw?, strict_limits(max_bytes)).ok()
 }
@@ -518,7 +518,7 @@ fn top_keywords(counts: BTreeMap<String, (usize, usize)>, cap: usize) -> Vec<(St
         .collect()
 }
 
-fn tokenize(text: &str) -> Vec<String> {
+pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in text.chars() {
@@ -631,150 +631,23 @@ pub fn match_lessons_filtered(
 /// Whole lesson lines only; if the very first lesson line exceeds `max_chars`, its claim is
 /// truncated with `...`. Returns `None` when no lesson fits.
 pub fn render_injection_block(matches: &[MatchedLesson], max_chars: usize) -> Option<String> {
-    render_injection_block_with_ids(matches, max_chars).map(|(block, _)| block)
+    let briefs: Vec<_> = matches.iter().map(lesson_brief).collect();
+    prompt_brief::render(&head(), &briefs, max_chars).map(|(block, _)| block)
 }
 
-fn lesson_prefix(m: &MatchedLesson) -> String {
+fn lesson_brief(m: &MatchedLesson) -> Brief {
     let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
     let category = sanitize_single_line(&m.lesson.category, MAX_CATEGORY_CHARS);
     let op = sanitize_single_line(&m.lesson.op, MAX_OP_CHARS);
-    format!("- {id} ({category}/{op}): ")
-}
-
-/// The lesson as rendered when no budget cuts it.
-fn lesson_line(m: &MatchedLesson) -> String {
-    let claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
-    format!("{}{claim}", lesson_prefix(m))
-}
-
-fn render_injection_block_with_ids(
-    matches: &[MatchedLesson],
-    max_chars: usize,
-) -> Option<(String, Vec<String>)> {
-    if matches.is_empty() {
-        return None;
-    }
-    let head = format!("{INJECTION_TITLE}\n{INJECTION_INTRO}");
-    let head_chars = head.chars().count();
-    if head_chars > max_chars {
-        return None;
-    }
-    let mut lines = vec![head];
-    let mut emitted_ids = Vec::new();
-    let mut used = head_chars;
-
-    for m in matches {
-        let id = sanitize_single_line(&m.lesson.id, MAX_ID_CHARS);
-        let mut claim = sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS);
-        if id.is_empty() || claim.is_empty() {
-            continue;
-        }
-        let prefix = lesson_prefix(m);
-        let prefix_chars = prefix.chars().count();
-        let line_overhead = 1usize.saturating_add(prefix_chars);
-        if used.saturating_add(line_overhead) >= max_chars {
-            break;
-        }
-        let room = max_chars - used - line_overhead;
-        let claim_chars = claim.chars().count();
-        if claim_chars > room {
-            if !emitted_ids.is_empty() || room <= SUMMARY_CUT.len() {
-                break;
-            }
-            let mut cut: String = claim.chars().take(room - SUMMARY_CUT.len()).collect();
-            while cut.ends_with(char::is_whitespace) {
-                cut.pop();
-            }
-            cut.push_str(SUMMARY_CUT);
-            claim = cut;
-        }
-        let line = format!("{prefix}{claim}");
-        let line_chars = line.chars().count();
-        used = used.saturating_add(1).saturating_add(line_chars);
-        lines.push(line);
-        emitted_ids.push(m.lesson.id.clone());
-    }
-
-    if emitted_ids.is_empty() {
-        None
-    } else {
-        Some((lines.join("\n"), emitted_ids))
+    Brief {
+        prefix: format!("- {id} ({category}/{op}): "),
+        body: sanitize_single_line(&m.lesson.claim, MAX_CLAIM_CHARS),
+        id: m.lesson.id.clone(),
     }
 }
 
-fn fit_injection_block_with_ids(
-    matches: &[MatchedLesson],
-    event: &Map<String, Value>,
-    cfg: &LessonInjectConfig,
-) -> Option<(String, Vec<String>, usize)> {
-    let mut max_chars = cfg.max_chars.clamp(MIN_MAX_CHARS, MAX_CHARS_CEILING);
-    if let Some(host_chars) = event
-        .get(HOST_CHARS_KEY)
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&v| v > 0)
-    {
-        max_chars = max_chars.min(host_chars);
-    }
-
-    let empty_envelope = build_hook_envelope(String::new());
-    let empty_envelope_bytes = to_python_json_compact(&empty_envelope).len();
-    let empty_quoted_bytes = to_python_json_compact(&Value::String(String::new())).len();
-    let base_output_budget = cfg
-        .output_bytes
-        .clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
-        .saturating_sub(NEWLINE_BYTES)
-        .saturating_sub(empty_envelope_bytes)
-        .saturating_add(empty_quoted_bytes);
-
-    let mut byte_budget = base_output_budget;
-    if let Some(host_bytes) = event.get(HOST_BYTES_KEY).and_then(Value::as_i64) {
-        if host_bytes <= 0 {
-            return None;
-        }
-        if let Ok(hb) = usize::try_from(host_bytes) {
-            byte_budget = byte_budget.min(hb);
-        }
-    }
-    if byte_budget <= empty_quoted_bytes {
-        return None;
-    }
-
-    let serialized_len = |text: &str| to_python_json_compact(&Value::String(text.to_owned())).len();
-
-    let initial = render_injection_block_with_ids(matches, max_chars)?;
-    if serialized_len(&initial.0) <= byte_budget {
-        return Some((initial.0, initial.1, byte_budget));
-    }
-
-    let mut best: Option<(String, Vec<String>)> = None;
-    let mut low = 1usize;
-    let mut high = initial
-        .0
-        .chars()
-        .count()
-        .saturating_sub(1)
-        .min(byte_budget.saturating_sub(empty_quoted_bytes));
-
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        match render_injection_block_with_ids(matches, mid) {
-            None => low = mid.saturating_add(1),
-            Some(candidate) => {
-                if serialized_len(&candidate.0) > byte_budget {
-                    if mid == 0 {
-                        break;
-                    }
-                    high = mid - 1;
-                } else {
-                    best = Some(candidate);
-                    low = mid.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    best.map(|(block, ids)| (block, ids, byte_budget))
+fn head() -> String {
+    format!("{INJECTION_TITLE}\n{INJECTION_INTRO}")
 }
 
 /// Load live (`active` / `approved`) Coach lessons from `cfg` in read-only, fail-closed mode.
@@ -1021,7 +894,7 @@ fn parse_nodes(obj: &Map<String, Value>) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn validate_id(raw: &str) -> Option<String> {
+pub(crate) fn validate_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_ID_CHARS
@@ -1034,7 +907,7 @@ fn validate_id(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let redacted = scrub_for_export(raw, None);
     let collapsed: String = redacted
         .chars()
@@ -1056,7 +929,7 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     prefix
 }
 
-fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
+pub(crate) fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
     for key in PROMPT_KEYS {
         if let Some(s) = event.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
@@ -1068,7 +941,7 @@ fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
     None
 }
 
-fn build_hook_envelope(additional_context: String) -> Value {
+pub(crate) fn build_hook_envelope(additional_context: String) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": HOOK_EVENT_USER_PROMPT_SUBMIT,
@@ -1107,7 +980,9 @@ pub fn evaluate_event_with_dedup(
         cfg.min_score_milli,
         seen_ids,
     );
-    let (block, emitted_ids, budget) = fit_injection_block_with_ids(&matches, obj, cfg)?;
+    let briefs: Vec<_> = matches.iter().map(lesson_brief).collect();
+    let (block, emitted_ids, budget) =
+        prompt_brief::fit(&head(), &briefs, obj, cfg.max_chars, cfg.output_bytes)?;
     if block.is_empty() || emitted_ids.is_empty() {
         return None;
     }
@@ -1120,7 +995,7 @@ pub fn evaluate_event_with_dedup(
     );
     crate::output_spill::fit_context(&mut envelope, budget)?;
     if let (Some(sid), Some(state)) = (session_id, dedup) {
-        let shown = dedup::represented(&envelope, &matches, emitted_ids);
+        let shown = prompt_brief::represented(&envelope, &briefs, emitted_ids);
         // An empty session would take a slot from one with real history.
         if !shown.is_empty() {
             state.record(sid, shown);
@@ -1149,28 +1024,12 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if session_id.is_some() {
-        if let Some(skill_dir) = cfg.skill_dir.as_deref() {
-            if let Some((root, store_path, lock_path)) = durable_dedup_paths(skill_dir) {
-                if let Ok(_lock) = lock_sidecar(
-                    &lock_path,
-                    Duration::from_millis(250),
-                    Duration::from_millis(10),
-                ) {
-                    let mut durable = load_durable_dedup(&root, &store_path);
-                    let result = evaluate_event_with_dedup(event, cfg, Some(&mut durable));
-                    if result.is_some() {
-                        save_durable_dedup(&store_path, &mut durable);
-                    }
-                    return result;
-                }
-            }
-        }
-    }
-    let mut guard = global_dedup()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    evaluate_event_with_dedup(event, cfg, Some(&mut guard))
+    with_session_dedup(
+        session_id.and(cfg.skill_dir.as_deref()),
+        (DEDUP_STORE_FILE, DEDUP_LOCK_FILE),
+        global_dedup(),
+        |dedup| evaluate_event_with_dedup(event, cfg, Some(dedup)),
+    )
 }
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to
@@ -1213,7 +1072,7 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
 mod dedup_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::dedup::{DEDUP_LOCK_FILE, DEDUP_STORE_FILE};
     use super::*;
     use std::fs;
@@ -1221,7 +1080,7 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn temp_dir(prefix: &str) -> PathBuf {
+    pub(crate) fn temp_dir(prefix: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir();
         #[cfg(target_os = "macos")]
@@ -1255,7 +1114,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    fn create_dir_redirect(link: &Path, target: &Path) {
+    pub(crate) fn create_dir_redirect(link: &Path, target: &Path) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1276,7 +1135,7 @@ mod tests {
         }
     }
 
-    fn remove_dir_redirect(link: &Path) {
+    pub(crate) fn remove_dir_redirect(link: &Path) {
         #[cfg(windows)]
         let _ = fs::remove_dir(link);
         #[cfg(unix)]

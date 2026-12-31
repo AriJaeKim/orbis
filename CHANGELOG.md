@@ -20,6 +20,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **Dispatch and quotas:** Classifier and doctor probes have time limits. Exhausted quota readings are kept, active delegates are retained, and dispatch filters models by capability. Captioned media stays off text-only routes. Restricted CLI effort levels need a fresh quota forecast. (#844, #821)
 - **Refill and claims:** Automatic burn refill runs only when live quotas allow it and reports actual admissions. Claim Git probes are fenced, refill timers are stable, delivery-ledger integrity is checked, stale CPU deltas expire, and JSON help returns the correct exit code. Pro routing offload targets are honored, and per-model burn overrides are reported. (#828, #847, #818)
 - **Auto and Coach:** Auto reports deterministic domains, and GLiClass suggestions need a probability margin. Coach lesson activation needs verified pins. Coach SQLite rows are immutable, with replay guards and matching deduplication. Coach overrides are filtered. (#825, #831, #829, #849)
+- **Polymath research hook:** The opt-in `polymath_research` hook names enabled Polymath Packs that match a prompt, once per session. It replaces the need for a scheduled Polymath loop, which stays available and off by default.
 - **Compression:** HTTP and ZIP compression use zlib-rs. Response compressors are reused. (#835, #830)
 - **Turn tracking:** Orbis rechecks the newest active turn, counts late activity and respects UTF-8 boundaries. (#826)
 

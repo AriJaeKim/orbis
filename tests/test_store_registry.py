@@ -298,6 +298,9 @@ class StoreRegistry(unittest.TestCase):
             ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
             # The daemon seam does not run hooks with oversized context.
             ("hook_outputs", "<spill-dir>/<session>/*.txt", "ExternalText", "fw_hooks::output_spill"),
+            # Written by the opt-in hook, never by the daemon.
+            ("polymath_research_dedup", "polymath-research-dedup.json", "CanonicalJson", "fw_hooks::polymath_research"),
+            ("polymath_research_dedup_lock", "polymath-research-dedup.lock", "LockOrLog", "fw_hooks::polymath_research"),
             ("secret_pending", "<secret-spool>/fw-secret-*.pending", "ExternalText", "secrets_prompt::spool"),
             ("secret_claimed", "<secret-spool>/fw-secret-*.tmp", "ExternalText", "secrets_prompt::spool"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),

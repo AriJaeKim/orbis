@@ -105,7 +105,7 @@ For noisy command output, run `fleet-watch compact-output --error-context 2 --ma
 | `usage_hook` | `--skill-dir DIR`, optionally `--compact` |
 | `usage_statusline` | `--skill-dir DIR`, optionally `--quiet`, `--wrap` or `--compact` |
 | `dispatch_gate_hook`, `auto_refill` | `--skill-dir DIR` |
-| `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` | `--config PATH` or `--skill-dir DIR` |
+| `rag_inject`, `lesson_prompt_inject`, `polymath_research`, `handoff_snapshot`, `child_checkpoint` | `--config PATH` or `--skill-dir DIR` |
 
 The [hook configuration schema](../examples/hooks/schema.json) also describes historical modules. The shim has no `auto_clear` or `auto_restore` command. Keep existing client reset and restore adapters until an equivalent is available. `handoff_snapshot` alone writes and verifies a bounded Markdown snapshot on idle `Stop` and on `PreCompact`. Enable the top-level switch and `modules.handoff_snapshot.enabled`, and set `handoff_path` under an existing `roots.references` directory. With `--skill-dir`, the shim reads `hooks-config.json` there. Skips and failures return the event's normal no-op reply, so the exit status cannot authorize a reset.
 
@@ -125,6 +125,20 @@ The last three settings need `state_root`, which holds one small state file per 
 Claude Code also sends an `auto` trigger when it compacts to recover from a context-limit error, and blocking that fails the request. The hook therefore blocks only when the transcript proves headroom. The window comes from the event's `context_window.context_window_size` when supplied, otherwise from `context_window_tokens`. When falling back to `context_window_tokens` above 200,000, the hook checks the sampled transcript row's `message.model`: known 200K models (including plain `claude-opus-4-6` and `claude-sonnet-4-6` without `[1m]`) are capped to 200,000, native 1M models or explicit `[1m]` model IDs may use up to 1,000,000 unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled (which caps every fallback window to 200,000), and unrecognized models never block. The last measured context (including `output_tokens`) plus everything written after or interleaved inside that response, counted at one token per byte, must fit in 90 percent of the window, with no later API error and no partial EOF line. In every other case compaction proceeds. `PreCompact` prints nothing on success because Claude Code would treat the output as instructions for the summary.
 
 The delta stays within `delta_max_tokens` (at most 2,500, counted at one token per byte) and is injected at most once per recorded snapshot digest. It is skipped when nothing changed, or when another session or a manual handoff has replaced the snapshot file. A manual handoff kept by `manual_handoff` is never overwritten, so no snapshot is written in that case.
+
+## Polymath research
+
+`polymath_research` replaces a scheduled Polymath loop with a check on each prompt. It is opt-in and runs on `UserPromptSubmit`. When a prompt matches enabled Polymath Packs, it adds each pack's name, domain and description as read-only advice. It does no research itself, starts no agent and edits no project files. A pack appears once per session.
+
+Set the top-level switch and `modules.polymath_research.enabled` to `true` in `hooks-config.json`, then register it with `fleet-watch hooks install --module polymath_research --skill-dir DIR`. `hooks.polymath_research` in `daemon/hooks_toggles.json` overrides the module switch, but not the top-level one. An unreadable overlay turns the hook off.
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| `limit` | `3` | 1 to 16 packs |
+| `max_chars` | `2000` | 64 to 20,000 characters |
+| top-level `limits.output_bytes` | `4096` | 256 to 32,768 bytes |
+
+The hook reads `daemon/polymath-packs.json` in the skill directory, or `polymath-packs.json` beside `hooks-config.json` if the first file is missing. It skips packs that are disabled, removed, changed since they were pinned or flagged by the content scan, even if the finding was waived. Built-in starter packs count once they are saved. If a file is missing, corrupt, oversized or redirected, the hook adds nothing and the prompt continues.
 
 ## Delegated child checkpoints
 

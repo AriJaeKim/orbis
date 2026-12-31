@@ -3,6 +3,7 @@ use fw_hooks::cli::{Mode, parse_cli};
 use fw_hooks::guards;
 use fw_hooks::handoff_snapshot;
 use fw_hooks::lesson_prompt_inject;
+use fw_hooks::polymath_research;
 use fw_hooks::rag_inject;
 use fw_hooks::usage_hook;
 use fw_hooks::usage_statusline;
@@ -14,9 +15,11 @@ use std::time::{Duration, Instant};
 
 // The host starts each advisory as a separate process, sometimes serially.
 // Partition one budget so even three stalled invocations cannot stack full waits.
+// Polymath is newer and off by default. Its own short limit comes on top.
 const ADVISORY_BUDGET_MS: u64 = 2_000;
 const RAG_MS: u64 = rag_inject::MAX_TIMEOUT_MS;
 const COACH_MS: u64 = 500;
+const POLYMATH_MS: u64 = 500;
 const USAGE_MS: u64 = ADVISORY_BUDGET_MS - RAG_MS - COACH_MS;
 const GUARD_MS: u64 = 2_000;
 
@@ -25,6 +28,7 @@ fn deadline(mode: &Mode) -> Option<(Duration, bool)> {
         Mode::UsageHook { .. } => (USAGE_MS, false),
         Mode::LessonPromptInject { .. } => (COACH_MS, false),
         Mode::RagInject { .. } => (RAG_MS, false),
+        Mode::PolymathResearch { .. } => (POLYMATH_MS, false),
         Mode::Guard(cli) => (GUARD_MS, guards::deadline::initial_timeout_policy(cli)),
         Mode::DispatchGateHook { .. } => (GUARD_MS, true),
         _ => return None,
@@ -120,6 +124,9 @@ fn main() {
         Some(Mode::LessonPromptInject { config, skill_dir }) => {
             lesson_prompt_inject::run(config.as_deref(), skill_dir.as_deref());
         }
+        Some(Mode::PolymathResearch { config, skill_dir }) => {
+            polymath_research::run(config.as_deref(), skill_dir.as_deref());
+        }
         Some(Mode::HandoffSnapshot { config, skill_dir }) => {
             handoff_snapshot::run(config.as_deref(), skill_dir.as_deref());
         }
@@ -137,6 +144,7 @@ fn main() {
                  fw-hook-shim --module auto_refill --skill-dir DIR\n  \
                  fw-hook-shim --module rag_inject [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module lesson_prompt_inject [--config PATH] [--skill-dir DIR]\n  \
+                 fw-hook-shim --module polymath_research [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module child_checkpoint [--config PATH] [--skill-dir DIR]"
             );
