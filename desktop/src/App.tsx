@@ -45,7 +45,7 @@ import { createDelegateDetailCoalescer } from "./delegateDetailCoalescer";
 import {
   LIVE_METERS_UNAVAILABLE_TEXT, LIVE_SNAPSHOT_TEXT, SOURCE_LABEL, cancelDaemonDelegate, changeDaemonThread, connectionOutcome,
   createDaemonDelegate, createDaemonThread, fetchSourcedDashboard, getDaemonDelegate, getDaemonThreadPage,
-  listDaemonDelegates, liveSourceText, metersUnavailable, sourceFromResult, startDaemonEventStream,
+  listDaemonDelegates, liveSourceText, metersUnavailable, sourceFromResult,
   type DaemonDelegateRun, type DaemonThreadPage, type DataSource, type ParsedSseEvent, type ThreadChange,
 } from "./daemonApi";
 import { DEMO_PROVIDERS, DEMO_PROVIDERS_PACING, demoSnapshot } from "./demo";
@@ -74,6 +74,8 @@ import {
 } from "./workspaceSnapshots";
 import { createDeltaBatcher, SkipWhileHidden } from "./chatViewport";
 import { DaemonEventStreamClosed } from "./daemonEvents";
+import { startDaemonEventChannelStream } from "./daemonEventChannel";
+import { LocalEstopBanner } from "./components/settings-shell/LocalEstop";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
 import { buildDelegateSwimlanes } from "./timeline/swimlanes";
 import {
@@ -428,7 +430,8 @@ export function App(
     const readRevision = pacingRevision.current;
     const [sourcedRes, provRes, pacingRes] = reachable ? await Promise.allSettled([
       fetchSourcedDashboard(api.liveView, api.dashboard).then((result) => ({
-        ...result, receivedAtMs: result.receivedAtMs ?? Date.now(),
+        ...result,
+        receivedAtMs: result.source.kind === "live" ? (result.receivedAtMs ?? Date.now()) : result.receivedAtMs,
       })),
       api.providers(), api.providersPacing(),
     ]) : [unavailable, unavailable, unavailable] as const;
@@ -446,11 +449,13 @@ export function App(
       rearmRetry();
     }
     const completedAtMs = Date.now();
-    // Failed polls retain both the displayed snapshot and its original receipt time.
+    // Only a live poll advances the cached receipt time or overwrites the saved snapshot.
     if (sourcedRes.status === "fulfilled") {
       const { snapshot, source, receivedAtMs } = sourcedRes.value;
-      setCachedSnapshotAtMs(snapshot.demo ? null : receivedAtMs);
-      if (source.kind === "live" && !snapshot.demo) {
+      if (snapshot.demo) {
+        setCachedSnapshotAtMs(null);
+      } else if (source.kind === "live" && typeof receivedAtMs === "number") {
+        setCachedSnapshotAtMs(receivedAtMs);
         saveCachedSnapshot(snapshot, receivedAtMs, getBrowserStorage());
       }
     }
@@ -667,21 +672,25 @@ export function App(
       fetchDelegate: getDaemonDelegate,
       onDelegate: (d, atSeq) => setWorkspace((prev) => applyAuthoritativeDelegate(prev, d, atSeq)),
     });
-    const handle = startDaemonEventStream({
+    const handle = startDaemonEventChannelStream({
       lastEventId: lastEventIdRef.current,
       onEvent: (parsed: ParsedSseEvent) => {
-        if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
-          lastEventIdRef.current = parsed.id;
+        if (parsed.event.type === "thread_message_delta" && !parsed.event.done) {
+          deltas.push(parsed);
+          return;
         }
-        if (parsed.event.type === "thread_message_delta" && !parsed.event.done) { deltas.push(parsed); return; }
         deltas.flush();
         if (parsed.event.type === "delegate_state_changed") {
           const eventSeq = ++delegateSeqRef.current;
           setWorkspace((prev) => applyDaemonLiveEvent(prev, parsed.event, parsed.id, eventSeq));
           delegateDetails.request(parsed.event.task_id, eventSeq);
+          if (parsed.id) lastEventIdRef.current = parsed.id;
           return;
         }
         setWorkspace((prev) => applyWorkspaceEvent(prev, parsed));
+        if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
+          lastEventIdRef.current = parsed.id;
+        }
         if (parsed.event.type === "thread_message_delta" && parsed.event.done) {
           const threadId = parsed.event.thread_id;
           if (workspaceRef.current.selectedThreadId === threadId) void requestLatest.current?.();
@@ -1254,6 +1263,7 @@ export function App(
             />
           </div>
         </nav>
+        <LocalEstopBanner connected={connStatus?.live === true} onOpenSettings={() => selectView("panels")} />
         {summaryError && (threadsOpen || prompter.open) && (
           <div role="status">
             {summaryError} <button type="button" disabled={!live} onClick={() => void retrySummaries.current?.()}>Retry thread list</button>

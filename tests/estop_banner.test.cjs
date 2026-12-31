@@ -982,3 +982,16 @@ test("409 estop_changed, 5xx, and invalid 2xx mutations lock Resume until reconc
     assert.equal(deleteCalls.length, 1, label);
   }
 });
+
+test("ESTOP banner shows host-specific copy and sticky responsive styling", async () => {
+  const routes = await loadRoutes(), dom = makeFakeDom();
+  const mounted = loadEstopRuntime().fwEstopBanner.mount({
+    document: dom.document, routes, hostLabel: "workstation-1:39180", autoRefresh: false,
+    fetch: async () => jsonRes(200, { active: true, reason: "maintenance", ...stopIdentity }),
+  });
+  await mounted.controller.refresh();
+  assert.equal(mounted.banner.hidden, false);
+  assert.match(mounted.banner.style.cssText, /position:sticky[\s\S]*flex-wrap:wrap/);
+  const text = dom.byId.get("fwEstopBannerText").textContent;
+  assert.match(text, /ESTOP active on workstation-1:39180.*Other computers are unaffected\..*Reason: maintenance/);
+});

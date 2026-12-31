@@ -31,8 +31,8 @@ export const SUGGESTED_BURN_MODE_MODELS: readonly BurnModeModelPreset[] = [
   { model: "gemini-helium", label: "Gemini Helium", defaultEnabled: false },
   { model: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", defaultEnabled: true },
   { model: "claude-opus-5-5", label: "Claude Opus 5.5", defaultEnabled: false },
-  { model: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", defaultEnabled: false },
-  { model: "gpt-5.4", label: "GPT-5.4", defaultEnabled: false },
+  { model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", defaultEnabled: false },
+  { model: "gpt-6.3-astra", label: "GPT-6.3 Astra", defaultEnabled: false },
 ] as const;
 
 export type ModelKeyErrorCode =

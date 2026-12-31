@@ -292,12 +292,13 @@
       id: BANNER_ID,
       className: "fw-estop-banner",
       hidden: true,
-      style: "display:none;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;" +
+      style: "display:none;position:sticky;top:0;z-index:9999;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;" +
         "background:var(--danger-bg, #7f1d1d);color:var(--danger-fg, #fef2f2);" +
         "border-bottom:1px solid var(--danger-border, #ef4444);font-weight:600;",
     }, [bannerText, bannerResumeBtn]);
     banner.setAttribute("role", "alert");
     banner.setAttribute("aria-live", "assertive");
+    const hostLabel = cleanText(cfg.hostLabel) || cleanText(root.location?.host) || "this daemon";
 
     const statusTag = el("span", { id: "fwEstopStatusTag", className: "tag mono", textContent: "Checking…" });
     const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading daemon ESTOP status…" });
@@ -359,8 +360,8 @@
       banner.style.display = isPaused ? "flex" : "none";
       if (isPaused) {
         const parts = [s.corrupt
-          ? "Global ESTOP active (sentinel corrupt or unreadable — fail-closed)."
-          : "Global ESTOP active — new daemon work is paused."];
+          ? "ESTOP active on " + hostLabel + " (sentinel corrupt or unreadable — fail-closed)."
+          : "ESTOP active on " + hostLabel + " — new daemon work is paused. Other computers are unaffected."];
         if (s.reason && !s.corrupt) parts.push("Reason: " + s.reason);
         if (s.unconfirmed) parts.push("(Confirming status…)");
         bannerText.textContent = parts.join(" ");

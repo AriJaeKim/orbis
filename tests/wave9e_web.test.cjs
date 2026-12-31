@@ -251,6 +251,70 @@ test("editor loads through a scoped session, previews inert text and preserves a
   for (const id of Object.keys(ids)) assert.ok(html.includes('id="' + id + '"'), id);
 });
 
+test("agent rules editor preserves dirty edits across 401 and resumes clean load after auth recovery", async () => {
+  const node = (id) => ({
+    id, value: "", textContent: "", className: "", hidden: false, disabled: false, open: true, dataset: {},
+    children: [], listeners: {},
+    classList: { add() {} },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    append(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+  });
+  const ids = {};
+  const $ = id => ids[id] ??= node(id);
+  const windowListeners = {};
+  const win = {
+    document: { getElementById: $, createElement: node },
+    addEventListener(type, fn) { windowListeners[type] = fn; },
+  };
+  let denied = true;
+  let putCalls = 0;
+  let getCalls = 0;
+  const loaded = {
+    content: "# Saved", bytes: 7, path: "SHARED_AGENT_RULES.md", sha256: "b".repeat(64),
+    harnesses: ["gemini", "codex", "claude"].map(harness => ({ harness, status: "in_sync" })),
+  };
+  const fetch = async (url, init) => {
+    const reply = (status, value) => ({ status, ok: status === 200, json: async () => value });
+    if (url === "/v1/file-policy/session") return denied ? reply(401) : reply(200, { bearer: "ok" });
+    if (init.method === "GET") { getCalls++; return reply(200, loaded); }
+    putCalls++;
+    return denied ? reply(401, {}) : reply(200, { ...loaded, ...JSON.parse(init.body), sync: { ok: true } });
+  };
+  const source = read("web/assets/agent_rules_editor.js");
+  const routes = await import("../web/assets/generated/v1-routes.js");
+  vm.runInNewContext(source.replace('import("./generated/v1-routes.js")', "routes"), { routes, window: win, fetch });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.match($("fwAgentRulesStatus").textContent, /Sign in required/);
+  assert.equal(getCalls, 0);
+
+  // Recovering auth automatically reloads when initial load hit 401 and panel is open & clean.
+  denied = false;
+  windowListeners["fw:pairing-connected"]();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(getCalls, 1);
+  assert.equal($("fwAgentRulesContent").value, "# Saved");
+
+  // Dirty edit hitting 401 on save preserves text and never auto-replays PUT on auth recovery.
+  const text = $("fwAgentRulesContent");
+  text.value = "# Dirty edit";
+  text.listeners.input();
+  denied = true;
+  await $("fwAgentRulesForm").listeners.submit({ preventDefault() {} });
+  assert.equal(text.value, "# Dirty edit");
+  assert.match($("fwAgentRulesStatus").textContent, /Session expired.*Unsaved edits are kept/);
+  assert.equal($("fwAgentRulesSave").disabled, false);
+
+  denied = false;
+  const putsBefore = putCalls;
+  windowListeners["fw:pairing-connected"]();
+  assert.equal(putCalls, putsBefore, "auth recovery must not silently replay mutating PUT");
+  assert.equal(text.value, "# Dirty edit");
+  assert.match($("fwAgentRulesStatus").textContent, /Signed in.*Save & sync/);
+});
+
 test("rules warnings meet AA on both card backgrounds", () => {
   const css = read("web/assets/styles/agent-rules-editor.css");
   const colors = [...css.matchAll(/--rules-warning: #(\w{6})/g)].map(match => match[1]);
