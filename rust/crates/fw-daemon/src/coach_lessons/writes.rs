@@ -176,6 +176,12 @@ pub fn propose_lesson_in_path(
         Some(t) => t,
         None => derive_title_from_claim(&claim),
     };
+    if [&claim, &category, &op, &title]
+        .iter()
+        .any(|text| !fw_core::coach_sqlite::lesson_text_allowed(text))
+    {
+        return Err(CoachWriteError::InvalidInput("lesson_text_policy_violation"));
+    }
     let mut nodes = Vec::with_capacity(req.nodes.len().min(MAX_NODES));
     for raw_node in req.nodes.iter().take(MAX_NODES) {
         let cleaned = sanitize_single_line(raw_node, MAX_NODE_CHARS);

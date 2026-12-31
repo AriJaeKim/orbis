@@ -198,6 +198,124 @@ fn invalid_config_never_prompts_for_read_advice_or_prompt_submission() {
     assert!(output.contains("invalid_config"));
 }
 
+#[test]
+fn registered_guard_distinguishes_load_parse_and_schema_errors_without_echoing_input() {
+    let dir = TempDir::new("guard-config-errors");
+    let cli = guards::GuardCli {
+        config: dir.path().join("hooks-config.json"),
+        module: guards::COMMANDS.into(),
+    };
+    for (body, reason) in [
+        (None, "not found"),
+        (Some("{private-value"), "JSON"),
+        (Some(r#"{"enabled":"private-value"}"#), "schema"),
+    ] {
+        if let Some(body) = body {
+            fs::write(&cli.config, body).unwrap();
+        }
+        let out = guards::run_with_reader(&cli, br#"{"toolCall":{}}"#.as_slice());
+        let reply: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(reply["decision"], "ask");
+        assert!(reply["reason"].as_str().unwrap().contains(reason));
+        assert!(!out.contains("private-value"));
+    }
+}
+
+#[test]
+fn held_stdin_respects_event_and_scanner_policy() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let dir = TempDir::new("held-policy");
+    let mut children = Vec::new();
+    for (index, (module, options, event, bloom, expected)) in [
+        ("prompt_cache_guard", json!({"strict":true}), "UserPromptSubmit", false, 0),
+        ("prompt_cache_guard", json!({"strict":false}), "PreToolUse", false, 0),
+        ("prompt_cache_guard", json!({"strict":true}), "PreToolUse", false, 2),
+        ("write_security_scan", json!({}), "PreToolUse", false, 0),
+        ("write_security_scan", json!({"on_error":"ask"}), "PreToolUse", false, 2),
+        ("write_security_scan", json!({"on_error":"allow"}), "PreToolUse", true, 2),
+    ].into_iter().enumerate() {
+        let path = dir.path().join(format!("guard-{index}.json"));
+        let mut config = json!({"enabled":true,"modules":{(module):options}});
+        config["modules"][module]["enabled"] = json!(true);
+        fs::write(&path, config.to_string()).unwrap();
+        let mut child = Command::new(shim_bin())
+            .args(["--module", module, "--config"])
+            .arg(path)
+            .env("FW_PRIVACY_REQUIRE_BLOOM", if bloom { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let input = json!({"hook_event_name":event,"nested":{"hook_event_name":"PreToolUse"}});
+        pipe.write_all(input.to_string().as_bytes()).unwrap();
+        children.push((child, pipe, expected, config, event, bloom, Instant::now()));
+    }
+    for (mut child, pipe, expected, config, event, bloom, start) in children {
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(6) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("hung on {config}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(pipe);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{config} {event} bloom={bloom}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&output.stderr).contains("deadline"), expected == 2);
+    }
+}
+
+#[test]
+fn stalled_shims_stop_without_waiting_for_stdin_eof() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("stalled-hooks");
+    let config = dir.path().join("hooks-config.json");
+    fs::write(&config, json!({"enabled":true,"modules":{
+        "guard_commands":{"enabled":true}, "lesson_prompt_inject":{"enabled":true},
+        "rag_inject":{"enabled":true}
+    }}).to_string()).unwrap();
+    let mut advisory_elapsed = Duration::ZERO;
+    for (module, flag, path, expected) in [
+        ("guard_commands", "--config", config.as_path(), 2),
+        ("usage_hook", "--skill-dir", dir.path(), 0),
+        ("lesson_prompt_inject", "--config", config.as_path(), 0),
+        ("rag_inject", "--config", config.as_path(), 0),
+    ] {
+        let mut child = Command::new(shim_bin())
+            .args(["--module", module, flag]).arg(path)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let held_open = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(6) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{module} hung on stdin");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held_open);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{module}");
+        assert!(output.stdout.is_empty());
+        if expected == 2 {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("deadline"));
+        } else {
+            assert!(start.elapsed() >= Duration::from_millis(400), "{module} skipped stdin");
+            advisory_elapsed += start.elapsed();
+        }
+    }
+    // The two second budget plus process launch and scheduler tolerance.
+    assert!(advisory_elapsed < Duration::from_secs(4), "{advisory_elapsed:?}");
+}
+
 fn make_row(
     provider: &str,
     window: &str,
@@ -648,6 +766,22 @@ fn usage_hook_skips_state_write_when_lock_held_past_deadline() {
 
     let out = uh::compute_with_opts(skill, "s-lock", now + 5.0, Duration::from_millis(80));
     assert_eq!(out, "while-locked");
+    // The shim must emit the read-only result before its one-second watchdog.
+    let mut child = Command::new(shim_bin())
+        .args(["--module", "usage_hook", "--skill-dir"])
+        .arg(skill)
+        .env("FLEET_WATCH_TEST_NOW", "2027-01-15T08:01:05Z")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn().unwrap();
+    std::io::Write::write_all(
+        &mut child.stdin.take().unwrap(),
+        br#"{"session_id":"s-lock","hook_event_name":"UserPromptSubmit"}"#,
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["additionalContext"], "while-locked");
     // Cursor on disk MUST remain completely intact!
     assert_eq!(fs::read(&seen_path).unwrap(), before_bytes);
 
