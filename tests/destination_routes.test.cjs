@@ -13,7 +13,7 @@ function shell(saved) {
   const w = dom.window;
   const $ = id => w.document.getElementById(id);
   Object.assign(w, {
-    $, state: {}, liveData: null, orbitEngine: null, prefsHydrating: true,
+    $, state: {}, minimizedMap: {}, liveData: null, orbitEngine: null, prefsHydrating: true,
     readLivePrefs: () => saved, saveLivePrefs() {}, liveFetchErr: null, liveUsingCachedSnapshot: false,
     fwDemoActive: () => false, fwAfterPaint: fn => fn(), requestAnimationFrame: fn => fn(),
     closeSettings: () => $("settingsBackdrop").classList.remove("is-open"),
@@ -132,4 +132,52 @@ test("Now and System shortcuts reach the canonical Work, Safety, Usage, Orbit an
   click("#tab-fleet [data-system-settings=engine]");
   click("#tab-fleet [data-system-settings=about]");
   assert.deepEqual(events, ["engine", "fwEngineRagEngineGroup", "about"]);
+});
+test("explicit Work routes reveal only the requested panel before focus and scroll", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  const min = dashboard("50-load-minimized-state");
+  w.eval(min.slice(min.indexOf("  function saveMinimizedState"), min.indexOf("  function markOrbitGuideSeen")));
+  Object.assign(w, { minimizedMap: { unrelated: true }, saveCustomization() {}, renderCustomizeModal() {} });
+  w.state.overviewBlocks = { unrelated: false };
+  for (const id of ["workOpenPrsList", "workCoreQueueList"]) {
+    const list = $(id), box = list.closest("[data-overview-block]");
+    const { overviewBlock: key, minId } = box.dataset;
+    const details = w.document.createElement("details");
+    list.before(details);
+    details.append(list);
+    let scrolls = 0;
+    list.scrollIntoView = () => {
+      assert.equal(w.document.activeElement, list);
+      assert.ok(details.open);
+      assert.ok(!box.matches(".overview-block-hidden,.panel-minimized,.is-minimized"));
+      scrolls++;
+    };
+    for (const direct of [false, true]) {
+      details.open = false;
+      box.classList.add("overview-block-hidden", "panel-minimized");
+      w.state.overviewBlocks[key] = false;
+      w.minimizedMap[minId] = true;
+      w.applyMinimizedState();
+      if (direct) w.switchTab(key);
+      else w.document.querySelector('[aria-controls="' + id + '"]').click();
+      assert.equal(w.state.tab, "quotas");
+      assert.equal(w.state.overviewBlocks[key], true);
+      assert.equal(box.querySelector(".fw-min-btn").getAttribute("aria-expanded"), "true");
+      assert.deepEqual(w.minimizedMap, { unrelated: true });
+      assert.equal(w.state.overviewBlocks.unrelated, false);
+    }
+    assert.equal(scrolls, 2);
+  }
+});
+test("Hide help tips leaves the About guide available", t => {
+  const { w, $, dom } = shell(null);
+  t.after(() => dom.window.close());
+  w.document.body.classList.add("fw-hide-help-tips");
+  const guide = $("openGlossaryBtn");
+  assert.ok(guide.closest("#settingsPageAbout"));
+  for (const file of ["assets/styles/unified-design-system-b.css", "assets/bundles/dashboard/21.css"]) {
+    const selector = read(file).match(/[^\n{,]*fw-hide-help-tips[^\n{,]*#openGlossaryBtn/)[0];
+    assert.equal(guide.matches(selector), false);
+  }
 });

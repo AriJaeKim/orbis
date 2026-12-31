@@ -334,7 +334,7 @@ html body [hidden],
 html body #headerGuideWrap.is-dismissed,
 html body #fwMobGuideWrap.is-dismissed,
 html body #fwSbGuideBtn[hidden],
-html body.fw-hide-help-tips #openGlossaryBtn {
+html body.fw-hide-help-tips .topbar #openGlossaryBtn {
   display: none !important;
 }
 /* Mobile 3-line threads hamburger hidden on desktop (desktop uses rail toggle) */

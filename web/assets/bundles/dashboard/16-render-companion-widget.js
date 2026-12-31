@@ -209,7 +209,7 @@
     }
     const routes = {
       now: "home", home: "home", chat: "overview", overview: "overview", chats: "overview",
-      project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas",
+      project: "quotas", timeline: "quotas", quotas: "quotas", work: "quotas", openPrs: "quotas", gateQueue: "quotas",
       orbit: "constellation", constellation: "constellation",
       system: "fleet", fleet: "fleet", safety: "fleet",
       monitor: "monitor", usage: "monitor", limits: "monitor",
@@ -236,6 +236,8 @@
       btn.classList.toggle("is-active", bt === navTabKey);
     });
     if (targetTab === "home") renderHome(liveData);
+    if (tabName === "openPrs") revealWorkTarget("workOpenPrsList");
+    if (tabName === "gateQueue") revealWorkTarget("workCoreQueueList");
     if (jumpSafety) {
       window.requestAnimationFrame(() => {
         const pools = $("fwSafetyTeamGateDetails");
@@ -305,13 +307,33 @@
     if (!pins.length) $("homeProjects").textContent = "No pinned projects";
   }
 
+  function revealWorkTarget(id) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    for (let node = target; node; node = node.parentElement) {
+      if (node.tagName === "DETAILS") node.open = true;
+      const key = node.dataset.overviewBlock;
+      if (key && state.overviewBlocks?.[key] === false) {
+        state.overviewBlocks[key] = true;
+        saveCustomization();
+        renderCustomizeModal();
+      }
+      const minId = node.dataset.minId;
+      if (minId && minimizedMap[minId]) toggleMinimizedBox(minId);
+      node.classList.remove("overview-block-hidden", "panel-minimized", "is-minimized");
+    }
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "center" });
+  }
+
   function wireDestinations() {
     $("chatNew")?.addEventListener("click", () => window.fwStartNewChat());
     document.querySelectorAll("[data-system-route]").forEach(button => {
       button.addEventListener("click", () => {
         switchTab(button.dataset.systemRoute);
         const target = button.getAttribute("aria-controls");
-        if (target) $(target)?.scrollIntoView?.({ block: "center" });
+        if (target) revealWorkTarget(target);
       });
     });
     document.querySelectorAll("[data-system-settings]").forEach(button => {
@@ -443,6 +465,7 @@
       node.scrollIntoView?.({ behavior: "smooth", block: "start" });
       return true;
     };
+    if (targetId === "openPrs" || targetId === "gateQueue") { switchTab(targetId); return true; }
     if (targetId === "chats" || targetId === "fleet" || targetId === "usage") { switchTab(targetId); return true; }
     if (targetId === "backlog") {
       switchTab("work");
