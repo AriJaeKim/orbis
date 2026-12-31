@@ -886,7 +886,6 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 - `__fwOpenSecretModal`
 - `__fwOpenSidebarWorkersTab`
 - `__fwOpenSubagentInspector`
-- `__fwOrbDragging`
 - `__fwOrbit`
 - `__fwOrbitLastTraceKind`
 - `__fwOrbitTraceTs`

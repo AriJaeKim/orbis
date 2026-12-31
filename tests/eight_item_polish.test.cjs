@@ -414,3 +414,76 @@ test("separates all layout reads before any DOM write and reuses cached dimensio
   assert.equal(h.metrics().offsetCalls, 0);
   assert.equal(h.chatsBtn.style.top, "704px");
 });
+
+for (const pressureFirst of [true, false]) {
+  test("one status slot prioritizes ESTOP and exposes every alert, pressure first = " + pressureFirst, async t => {
+    const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+    const dom = new JSDOM('<div id="fwRightPaneInbox"></div><span id="demoBrandBadge">LIVE</span>' +
+      '<div id="fwLoopsBanner"></div><div id="fwEngineLoopsStatusBanner"></div><div id="fleet-safety"></div>',
+      { url: "https://localhost", pretendToBeVisual: true, runScripts: "outside-only" });
+    const w = dom.window, doc = w.document;
+    t.after(() => w.close());
+    w.__fwEstopNoAutoInit = true;
+    let poll, drawer, reading = { memory: { level: "critical" } };
+    w.__fwOpenRightDrawer = tab => { drawer = tab; };
+    w.setInterval = fn => { poll = fn; };
+    const first = Promise.withResolvers();
+    w.fetch = async () => ({ ok: true, json: async () => { first.resolve(); return reading; } });
+    const load = name => {
+      const filename = path.join(__dirname, "../web/assets", name + ".js");
+      vm.runInContext(fs.readFileSync(filename, "utf8"), dom.getInternalVMContext(), {
+        filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+      });
+    };
+    async function startPressure() {
+      load("memory_pressure_banner");
+      await first.promise;
+      await new Promise(setImmediate);
+      await poll();
+    }
+    if (pressureFirst) await startPressure();
+    load("estop_banner");
+    const { banner, render } = w.fwEstopBanner.mount({ document: doc, autoRefresh: false });
+    if (!pressureFirst) await startPressure();
+    w.dispatchEvent(new w.Event("offline"));
+    render({ active: true, canControl: true, reason: "<script>pause</script>" });
+    assert.equal(doc.querySelectorAll(".fw-status-slot").length, 1);
+    assert.equal(banner.style.height, "36px");
+    assert.equal(banner.style.display, "flex");
+    assert.match(w.fwEstopBannerText.textContent, /^ESTOP/);
+    assert.equal(w.fwEstopBannerResumeBtn.hidden, false);
+    assert.equal(w.fwStatusMore.textContent, "+2 alerts");
+    w.fwStatusMore.click();
+    assert.equal(drawer, "inbox");
+    assert.equal(w.fwActiveAlerts.children.length, 3);
+    assert.equal(w.fwActiveAlerts.querySelector("script"), null);
+    render({ active: false });
+    assert.match(w.fwEstopBannerText.textContent, /memory is critically low/);
+    assert.equal(w.fwEstopBannerResumeBtn.hidden, true);
+    assert.ok(banner.classList.contains("is-bad"));
+    reading = { disk: { level: "warning" }, memory: { level: "critical" } };
+    await poll();
+    await poll();
+    w.fwStatusAction.click();
+    assert.match(w.fwEstopBannerText.textContent, /offline/);
+    w.dispatchEvent(new w.Event("online"));
+    assert.match(w.fwEstopBannerText.textContent, /disk space is running low/);
+    assert.ok(banner.classList.contains("is-warn"));
+    w.dispatchEvent(new w.Event("fw:live-disconnected"));
+    assert.match(w.fwEstopBannerText.textContent, /disconnected/);
+    w.dispatchEvent(new w.Event("fw:live-connected"));
+    w.fwStatusAction.click();
+    for (const node of [w.fwLoopsBanner, w.fwEngineLoopsStatusBanner]) {
+      node.textContent = "Loop paused";
+      node.className = "is-warn";
+    }
+    await Promise.resolve();
+    assert.equal(w.fwActiveAlerts.children.length, 1);
+    assert.equal(w.fwEstopBannerText.textContent, "Loop paused");
+    w.fwLoopsBanner.className = w.fwEngineLoopsStatusBanner.className = "is-ok";
+    await Promise.resolve();
+    assert.equal(banner.style.display, "none");
+    assert.equal(banner.hidden, true);
+    assert.equal(w.fwActiveAlerts.hidden, true);
+  });
+}

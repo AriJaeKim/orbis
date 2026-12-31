@@ -9,7 +9,7 @@ const read = path => fs.readFileSync(require.resolve("../" + path), "utf8");
 const dashboard = file => read("web/assets/bundles/dashboard/" + file + ".js");
 const page = () => new JSDOM(read("web/index.html"), { url: "https://localhost/" }).window.document;
 
-test("nine categories cover every catalog group once and navigate to real editors", () => {
+test("four groups cover every catalog group once and navigate to real editors", () => {
   const doc = page();
   sections.mount(doc);
   const titles = Object.values(sections.CATEGORIES).flat();
@@ -26,19 +26,21 @@ test("nine categories cover every catalog group once and navigate to real editor
     "Import & Export", "Check this computer", "Peer Nodes",
   ].sort());
   assert.deepEqual(titles.slice().sort(), catalog.sort());
-  const [category, editor] = doc.querySelectorAll("#settingsDirectory select");
-  assert.equal(category.options.length, 10);
-  const emit = (el, type) => el.dispatchEvent(new doc.defaultView.Event(type));
-  category.value = "Appearance";
-  emit(category, "change");
+  assert.deepEqual(Object.keys(sections.CATEGORIES),
+    ["General", "Appearance", "Providers & Routing", "System & Safety"]);
+  assert.deepEqual(sections.INDEX.map(item => item.title), titles);
+  assert.deepEqual([...doc.querySelectorAll("#settingsPageTabs button:not([hidden])")].map(b => b.textContent),
+    Object.keys(sections.CATEGORIES));
+  assert.equal(doc.querySelector("#settingsDirectory select"), null);
   const input = doc.getElementById("settingsSearchInput");
   input.value = "font";
-  emit(input, "input");
-  assert.equal(editor.options.length, 2);
+  input.dispatchEvent(new doc.defaultView.Event("input"));
+  const results = doc.querySelectorAll("#settingsDirectory button");
+  assert.deepEqual([...results].map(b => b.textContent), ["Font Size"]);
   let opened = 0;
   doc.getElementById("settingsTabAppearance").addEventListener("click", () => opened++);
-  editor.value = "Font Size";
-  emit(editor, "change");
+  results[0].click();
+  assert.ok(doc.getElementById("settingsDirectory").hidden);
   assert.equal(opened, 1);
   assert.equal(input.value, "");
   assert.equal(doc.getElementById("settingsFontSizeGroup").classList.contains("is-collapsed"), false);
@@ -51,7 +53,7 @@ test("all 15 late groups focus their original editor, including Routing in Fleet
   const $ = id => doc.getElementById(id);
   const late = Object.values(sections.CATEGORIES).flat().filter(title => !sections.findEditor(doc, title));
   assert.equal(late.length, 15);
-  const select = doc.querySelector('[aria-label="Open setting"]');
+  const input = $("settingsSearchInput");
   let openedSafety = 0, clicks = 0;
   $("engineJumpSafetyBtn").onclick = () => { openedSafety++; $("fleet-safety").classList.add("is-active"); };
   for (const title of late) {
@@ -80,8 +82,11 @@ test("all 15 late groups focus their original editor, including Routing in Fleet
       root.append(card);
     }
     target.onclick = () => clicks++;
-    select.value = title;
-    select.dispatchEvent(new doc.defaultView.Event("change"));
+    input.value = title;
+    input.dispatchEvent(new doc.defaultView.Event("input"));
+    const result = [...doc.querySelectorAll("#settingsDirectory button")].find(b => b.textContent === title);
+    assert.ok(result, title);
+    result.click();
     assert.equal(doc.activeElement, target, title);
     target.click();
   }
@@ -230,4 +235,33 @@ test("concurrent edits, rejected writes and wrong acknowledgments need a fresh r
   context.setMaxUsageEnabled(true);
   assert.equal(writes.length, 2);
   assert.match($("settingsMaxUsageNote").textContent, /on this browser only$/);
+});
+
+test("legacy Settings deep links expose their full group and clearing a search preserves it", async t => {
+  const doc = page(), w = doc.defaultView;
+  t.after(() => w.close());
+  sections.mount(doc);
+  const $ = id => doc.getElementById(id);
+  const source = dashboard("47-handle-overview-block-toggle-click");
+  const switchPage = vm.runInNewContext(source.slice(source.indexOf("const SETTINGS_PAGES ="),
+    source.indexOf("let settingsOpenId")) + "switchSettingsPage", { document: doc, state: {}, $ });
+  vm.runInNewContext(read("web/assets/bundles/settings-search.js"), { document: doc, MutationObserver: w.MutationObserver });
+  for (const [alias, expected] of [["orbit", ["appearance", "orbit"]], ["about", ["engine", "about"]],
+    ["appearance", ["appearance", "orbit"]], ["general", ["general"]]]) {
+    switchPage(alias);
+    await Promise.resolve();
+    assert.deepEqual([...doc.querySelectorAll(".settings-page.is-active")].map(p => p.dataset.settingsPagePanel), expected);
+    const visible = doc.querySelectorAll("#settingsPageTabs [aria-selected=true]:not([hidden])");
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].dataset.settingsPage, expected[0]);
+  }
+  const input = $("settingsSearchInput");
+  input.value = "Font Size";
+  input.dispatchEvent(new w.Event("input"));
+  assert.ok($("settingsPageGeneral").classList.contains("is-search-hidden"));
+  assert.ok(!$("settingsPageAppearance").classList.contains("is-search-hidden"));
+  input.value = "";
+  input.dispatchEvent(new w.Event("input"));
+  assert.ok($("settingsPageGeneral").classList.contains("is-active"));
+  assert.equal(doc.querySelector(".is-search-hidden"), null);
 });

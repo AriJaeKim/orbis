@@ -24,98 +24,51 @@
   // providers, pairing and other groups mount asynchronously.
   const CATEGORIES = Object.freeze({
     "General": [
-      "App & Connection",
-      "Customizability Prompt",
-      "Experience Presets",
-      "Guide & Help",
-      "Main Console",
-      "OSS reuse",
-      "Pick a project folder & start",
-      "Quick Jump & Live Commands",
+      "App & Connection", "Customizability Prompt",
+      "Experience Presets", "Guide & Help",
+      "Main Console", "OSS reuse",
+      "Pick a project folder & start", "Quick Jump & Live Commands",
       "Reply defaults",
     ],
     "Appearance": [
-      "Backgrounds & Local Wallpaper",
-      "Built-in SVG Avatars (Zero External URLs)",
-      "Custom Color Pickers",
-      "Drawer Swipes",
-      "Font Size",
-      "Interface Style",
-      "Live Background & Wallpaper",
-      "Menu Size",
-      "Opt-In Companion Widget",
-      "Orbis Display & Nodes",
-      "Orbis Ring Order",
-      "Overview Blocks",
-      "Overview Compute & Provider Cards",
-      "Reset Layout (Per Page)",
-      "Saved Themes",
-      "Theme Presets",
-      "Theme Studio",
-      "Vibe a Theme",
+      "Backgrounds & Local Wallpaper", "Built-in SVG Avatars (Zero External URLs)",
+      "Custom Color Pickers", "Drawer Swipes",
+      "Font Size", "Interface Style",
+      "Live Background & Wallpaper", "Menu Size",
+      "Opt-In Companion Widget", "Orbis Display & Nodes",
+      "Orbis Ring Order", "Overview Blocks",
+      "Overview Compute & Provider Cards", "Reset Layout (Per Page)",
+      "Saved Themes", "Theme Presets",
+      "Theme Studio", "Vibe a Theme",
     ],
-    "Providers": [
-      "Custom Harnesses",
-      "Model Drift",
-      "Model catalog & runtime checks",
-      "Per-Provider Granularity",
-      "Provider & Compute Blocks",
-      "Providers & Models",
-      "Saved Model Preference",
-      "Subscription Optimization",
-      "Universal Providers (+ Add Any Provider)",
-      "Quick Connect",
-    ],
-    "Routing": [
-      "Auto Mode Policy & Routing Matrix",
-      "Auto Task Delegation",
-      "Engine Limits & Refill",
-      "Model + Effort Routing",
-      "Multi-Project Elastic Pools",
-      "Pro Operator Envelope",
+    "Providers & Routing": [
+      "Custom Harnesses", "Model Drift",
+      "Model catalog & runtime checks", "Per-Provider Granularity",
+      "Provider & Compute Blocks", "Providers & Models",
+      "Saved Model Preference", "Subscription Optimization",
+      "Universal Providers (+ Add Any Provider)", "Quick Connect",
+      "Auto Mode Policy & Routing Matrix", "Auto Task Delegation",
+      "Engine Limits & Refill", "Model + Effort Routing",
+      "Multi-Project Elastic Pools", "Pro Operator Envelope",
       "Pro Routing Rules",
     ],
-    "Agents": [
-      "Automation Blueprints",
-      "Context Lifecycle & Clear/Restore",
-      "Improvement & 24/7 Autopilot Loops",
-      "Polymath Packs",
-      "Prompt Budget",
-      "Schedule Incidents",
-      "Thread Mailbox",
-      "Turn Events",
-    ],
-    "Safety & Hooks": [
-      "FW Review Process",
-      "File Visibility & Access",
-      "Hook Timers & Custom Scripts",
-      "Login & Remote Access",
-      "Safety & Hooks",
-      "Write Scan Waivers",
-    ],
-    "Integrations": [
-      "Account Watch",
-      "Connect a page to Orbis",
-      "Connected browsers and phones",
-      "Import & Export",
-      "MCP Servers",
-      "PR Watch & CI Logs",
-      "T3 Code",
-    ],
-    "Devices": [
-      "Check this computer",
-      "Peer Nodes",
-      "Phone Settings",
-    ],
-    "System": [
-      "Diagnostics & Reset",
-      "Install / Connect Your Own Core",
-      "License & Build",
-      "Live Subsystem JSON Inspector",
-      "Local Engine Core (Bundled or Custom Daemon)",
-      "RAG Engine Type",
-      "Restart Daemon",
-      "User Cores",
+    "System & Safety": [
+      "Automation Blueprints", "Context Lifecycle & Clear/Restore",
+      "Improvement & 24/7 Autopilot Loops", "Polymath Packs",
+      "Prompt Budget", "Schedule Incidents",
+      "Thread Mailbox", "Turn Events",
+      "FW Review Process", "File Visibility & Access",
+      "Hook Timers & Custom Scripts", "Login & Remote Access",
+      "Safety & Hooks", "Write Scan Waivers",
+      "Account Watch", "Connect a page to Orbis",
+      "Connected browsers and phones", "Import & Export",
+      "MCP Servers", "PR Watch & CI Logs",
+      "T3 Code", "Check this computer",
+      "Peer Nodes", "Phone Settings",
+      "Diagnostics & Reset", "Install / Connect Your Own Core",
+      "License & Build", "Live Subsystem JSON Inspector",
+      "Local Engine Core (Bundled or Custom Daemon)", "RAG Engine Type",
+      "Restart Daemon", "User Cores",
     ],
   });
 
@@ -135,57 +88,72 @@
     return Array.from(labels).find(el => normalize(el.textContent).startsWith(normalize(title)));
   }
 
+  const INDEX = Object.freeze(Object.entries(CATEGORIES).flatMap(([group, titles]) =>
+    titles.map(title => Object.freeze({ group, title }))));
+
+  // Retain the original panels (and their grid/persistence IDs) on six-tab hosts.
+  // An old deep link to Orbit or About still selects the corresponding pair.
+  function groupTabs(doc) {
+    const tabs = doc.getElementById("settingsPageTabs");
+    if (!tabs) return;
+    const byId = id => doc.getElementById("settingsTab" + id);
+    if (byId("Providers")) byId("Providers").textContent = "Providers & Routing";
+    if (byId("Engine")) byId("Engine").textContent = "System & Safety";
+    for (const [main, alias] of [["Appearance", "Orbit"], ["Engine", "About"]]) {
+      const tab = byId(main), old = byId(alias);
+      const first = doc.getElementById("settingsPage" + main);
+      const second = doc.getElementById("settingsPage" + alias);
+      if (!tab || !old || !first || !second) continue;
+      old.hidden = true;
+      old.style.display = "none";
+      tab.setAttribute("aria-controls", first.id + " " + second.id);
+      second.setAttribute("aria-labelledby", tab.id);
+      const sync = () => {
+        const selected = tab.getAttribute("aria-selected") === "true" || old.getAttribute("aria-selected") === "true";
+        for (const node of [tab, first, second]) node.classList.toggle("is-active", selected);
+        if (tab.getAttribute("aria-selected") !== String(selected)) tab.setAttribute("aria-selected", String(selected));
+      };
+      sync();
+      if (doc.defaultView?.MutationObserver) {
+        new doc.defaultView.MutationObserver(sync).observe(tabs, {
+          subtree: true, attributes: true, attributeFilter: ["aria-selected"],
+        });
+      }
+    }
+  }
+
   function mountDirectory(doc, reveal) {
+    groupTabs(doc);
     const search = doc.getElementById("settingsSearchInput");
     const bar = doc.getElementById("settingsSearchBar");
-    if (!bar || !search || doc.getElementById("settingsDirectory")) return;
-    const nav = doc.createElement("nav");
-    nav.id = "settingsDirectory";
-    nav.className = "settings-search-bar";
-    nav.setAttribute("aria-label", "Settings directory");
-    const field = (label) => {
-      const select = doc.createElement("select");
-      select.className = "settings-search-input";
-      select.setAttribute("aria-label", label);
-      nav.append(select);
-      return select;
-    };
-    const category = field("Settings category");
-    const editor = field("Open setting");
+    const win = doc.defaultView;
+    const matches = doc.createElement("div");
+    matches.id = "settingsDirectory";
+    matches.setAttribute("aria-label", "Matching settings");
+    matches.setAttribute("role", "group");
+    matches.hidden = true;
+    matches.style.maxHeight = "25vh";
+    matches.style.overflowY = "auto";
     const note = doc.createElement("div");
     note.className = "setting-desc";
     note.setAttribute("role", "status");
-    bar.after(nav, note);
-    const option = (text, value = text) => new doc.defaultView.Option(text, value);
-    category.append(option("All categories", ""), ...Object.keys(CATEGORIES).map(key => option(key)));
 
-    function filter() {
-      const query = search.value.trim().toLowerCase();
-      const matches = Object.entries(CATEGORIES).flatMap(([key, titles]) =>
-        category.value && category.value !== key ? [] :
-          titles.filter(title => (key + " " + title).toLowerCase().includes(query)));
-      editor.replaceChildren(option(matches.length ? "Open setting (" + matches.length + ")" : "No matching titles", ""),
-        ...matches.map(title => option(title)));
-      editor.disabled = !matches.length;
-      note.textContent = "";
-    }
-    category.addEventListener("change", filter);
-    search.addEventListener("input", filter);
-    filter();
-
-    editor.addEventListener("change", () => {
-      const title = editor.value;
-      if (!title) return;
+    function openEditor(title, openSheet = false) {
+      if (openSheet) {
+        if (typeof win?.fwOpenSettings === "function") win.fwOpenSettings();
+        else doc.getElementById("openSettingsBtn")?.click();
+      }
       const target = findEditor(doc, title);
-      editor.value = "";
       if (!target) {
         note.textContent = title === "Connect a page to Orbis"
           ? "Choose Connect on the requesting page to open its approval prompt."
           : title + " is unavailable in this session.";
-        return;
+        return false;
       }
-      search.value = "";
-      search.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+      if (search) {
+        search.value = "";
+        search.dispatchEvent(new win.Event("input", { bubbles: true }));
+      }
       if (target.closest("#fleet-safety")) {
         doc.getElementById("engineJumpSafetyBtn")?.click();
         target.closest(".pro-only")?.classList.add("work-expanded");
@@ -205,7 +173,32 @@
       };
       if (doc.defaultView.requestAnimationFrame) doc.defaultView.requestAnimationFrame(focus);
       else focus();
-    });
+      return true;
+    }
+
+    // The existing settings-search bundle filters actual cards, including late
+    // mounts. Also offer direct jumps by catalog name, group and off-sheet alias.
+    if (bar && search && !doc.getElementById(matches.id)) {
+      bar.after(matches, note);
+      function filter() {
+        note.textContent = "";
+        const query = search.value.trim().toLowerCase();
+        const hits = query ? INDEX.filter(({ group, title }) =>
+          (group + " " + title).toLowerCase().includes(query)) : [];
+        matches.hidden = !hits.length;
+        matches.replaceChildren(...hits.map(({ title }) => {
+          const button = doc.createElement("button");
+          button.type = "button";
+          button.className = "mini-btn";
+          button.textContent = title;
+          button.addEventListener("click", () => openEditor(title));
+          return button;
+        }));
+      }
+      search.addEventListener("input", filter);
+      filter();
+    }
+    return openEditor;
   }
 
   const STATE_KEY = "fw.settingsSections.v2";
@@ -461,7 +454,7 @@
     }
 
     enhanceAll();
-    mountDirectory(doc, reveal);
+    const openEditor = mountDirectory(doc, reveal);
     if (typeof win.MutationObserver === "function") {
       let raf = 0;
       new win.MutationObserver(() => {
@@ -475,13 +468,14 @@
         }).observe(settingsSheet, { attributes: true, attributeFilter: ["class"] });
       }
     }
-    return { reveal, setCollapsed, groups };
+    return { reveal, openEditor, setCollapsed, groups };
   }
 
   let mounted = null;
   return {
     CATEGORIES,
-    findEditor,
+    INDEX,
+    openEditor(title) { return mounted?.openEditor(title, true) ?? false; },    findEditor,
     STATE_KEY,
     LEGACY_COLLAPSED_KEY,
     slugifyTitle,

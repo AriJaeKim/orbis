@@ -138,3 +138,58 @@ test("saving Personal RAG on enables a disabled personal collection, best effort
   const broken = await run(async () => { throw new Error("boom"); }, async () => ({ ok: false }));
   assert.ok(broken.messages.includes("Personal RAG settings saved."));
 });
+
+test("palette resolves every setting at open time and runs legacy routes, drawer and density commands", async t => {
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const dom = new JSDOM('<button aria-controls="fwCmdPalette" id="cmd"></button>' +
+    '<span id="demoBrandBadge"></span><button id="liveRefreshBtn"></button>' +
+    '<button id="openGlossaryBtn"></button><div id="settingsSheetBody">' +
+    '<div class="setting-group"><div class="setting-group-label">Font Size</div></div></div>',
+    { runScripts: "outside-only", url: "https://localhost" });
+  const w = dom.window;
+  t.after(() => w.close());
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  const load = file => w.eval(require("node:fs").readFileSync(require.resolve("../web/assets/" + file + ".js"), "utf8"));
+  const calls = [];
+  w.switchTab = tab => calls.push(tab);
+  w.__fwOpenRightDrawer = tab => calls.push(tab);
+  w.fwOpenJsonInspector = () => calls.push("json");
+  w.fwOpenSettings = () => calls.push("settings");
+  w.openGlossaryBtn.onclick = () => calls.push("guide");
+  load("slash_score");
+  load("command_palette");
+  load("settings_sections");
+  load("settings_persistence_bridge");
+  w.localStorage.setItem("fw.settings.density", JSON.stringify("compact"));
+  w.document.dispatchEvent(new w.Event("DOMContentLoaded"));
+  await Promise.resolve();
+  assert.equal(w.document.documentElement.dataset.fwDensity, "compact");
+  const press = (key, opts) => w.document.dispatchEvent(new w.KeyboardEvent("keydown", { key, bubbles: true, ...opts }));
+  function search(query) {
+    if (w.fwCmdPalette.hidden) press("k", { metaKey: true });
+    w.fwCmdInput.value = query;
+    w.fwCmdInput.dispatchEvent(new w.Event("input"));
+    return [...w.fwCmdList.querySelectorAll("button")];
+  }
+  let refreshes = 0;
+  w.liveRefreshBtn.onclick = () => refreshes++;
+  w.demoBrandBadge.click();
+  w.demoBrandBadge.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter" }));
+  assert.equal(refreshes, 2);
+  w.cmd.click();
+  assert.equal(w.fwCmdPalette.hidden, false);
+  assert.deepEqual(search("").slice(0, 4).map(b => b.firstChild.textContent),
+    ["Go to Now", "Go to Chat", "Go to Work", "Go to System"]);
+  const titles = Object.values(w.fwSettingsSections.CATEGORIES).flat();
+  assert.deepEqual(search("Settings → ").map(b => b.firstChild.textContent).filter(x => x.startsWith("Settings → ")),
+    titles.map(title => "Settings → " + title));
+  for (const query of ["home", "chats", "quotas", "monitor", "fleet", "constellation",
+    "Open Orbit Map", "Open Inbox", "Inspect JSON", "Open Guide", "Toggle Density", "Font Size"]) {
+    search(query)[0].click();
+  }
+  assert.deepEqual(calls, ["home", "chats", "work", "monitor", "fleet", "constellation",
+    "constellation", "inbox", "json", "guide", "settings"]);
+  assert.equal(w.document.activeElement.textContent, "Font Size");
+  assert.equal(w.document.documentElement.dataset.fwDensity, "comfortable");
+  assert.equal(JSON.parse(w.localStorage.getItem("fw.settings.density")), "comfortable");
+});
