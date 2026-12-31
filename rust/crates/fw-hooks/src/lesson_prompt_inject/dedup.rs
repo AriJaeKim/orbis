@@ -12,10 +12,11 @@ use crate::core_compat::json::{parse_strict, to_python_json_compact};
 use crate::core_compat::storage::{
     abspath, atomic_write_bytes, lock_sidecar, read_bytes_bounded, ReadState,
 };
+use crate::turn_budget::{Budget, Source};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Maximum tracked sessions in the bounded session deduplication LRU.
@@ -184,33 +185,71 @@ fn save_durable_dedup(store_path: &Path, dedup: &mut SessionDedup) {
     }
 }
 
-pub(super) fn global_dedup() -> &'static Mutex<SessionDedup> {
-    static DEDUP: OnceLock<Mutex<SessionDedup>> = OnceLock::new();
-    DEDUP.get_or_init(|| Mutex::new(SessionDedup::new()))
-}
-
-/// Run `evaluate` with the sessions stored under `skill_dir`, and save them when it returns
-/// output. Without a directory or its lock, `fallback` holds the sessions of this process.
-pub(crate) fn with_session_dedup(
-    skill_dir: Option<&Path>,
-    files: (&str, &str),
-    fallback: &Mutex<SessionDedup>,
-    evaluate: impl FnOnce(&mut SessionDedup) -> Option<Value>,
-) -> Option<Value> {
-    if let Some((root, store, lock)) = skill_dir.and_then(|dir| durable_dedup_paths(dir, files)) {
-        if let Ok(_lock) =
-            lock_sidecar(&lock, Duration::from_millis(250), Duration::from_millis(10))
+pub(crate) fn reset(skill: &Path, sid: &str) {
+    for files in [
+        (DEDUP_STORE_FILE, DEDUP_LOCK_FILE),
+        crate::polymath_research::DEDUP_FILES,
+    ] {
+        if !skill.join(DAEMON_DIR).join(files.0).is_file() {
+            continue;
+        }
+        let Some((root, store, lock)) = durable_dedup_paths(skill, files) else {
+            continue;
+        };
+        if let Ok(_lock) = lock_sidecar(&lock, Duration::from_millis(100), Duration::from_millis(5))
         {
-            let mut durable = load_durable_dedup(&root, &store);
-            let result = evaluate(&mut durable);
-            if result.is_some() {
-                save_durable_dedup(&store, &mut durable);
+            let mut state = load_durable_dedup(&root, &store);
+            if state.seen_set(sid).is_some() {
+                state.clear_session(sid);
+                save_durable_dedup(&store, &mut state);
             }
-            return result;
         }
     }
-    let mut guard = fallback
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    evaluate(&mut guard)
+}
+
+/// Stage changes in memory under the module lock. Only commit IDs represented
+/// in the final, successfully flushed reply. No prompt text is saved.
+pub(crate) fn deliver(
+    skill: &Path,
+    source: Source,
+    event: &mut Value,
+    wire: crate::event::Wire,
+    mut stdout: impl Write,
+    evaluate: impl FnOnce(&Value, &mut SessionDedup, usize) -> Option<Value>,
+) -> Option<()> {
+    let files = if source == Source::Lesson {
+        (DEDUP_STORE_FILE, DEDUP_LOCK_FILE)
+    } else {
+        crate::polymath_research::DEDUP_FILES
+    };
+    let sid = crate::turn_budget::session(event);
+    let durable = if sid.is_some() {
+        let (root, store, lock) = durable_dedup_paths(skill, files)?;
+        let guard =
+            lock_sidecar(&lock, Duration::from_millis(100), Duration::from_millis(5)).ok()?;
+        Some((root, store, guard))
+    } else {
+        None
+    };
+    let mut state = durable
+        .as_ref()
+        .map(|(root, store, _)| load_durable_dedup(root, store))
+        .unwrap_or_default();
+    let budget = Budget::open(skill, event, source)?;
+    if budget.duplicate(event) {
+        let _ = stdout.write_all(b"{}\n");
+        return None;
+    }
+    if budget.limit() < super::MIN_OUTPUT_BYTES {
+        return None;
+    }
+    event["session_id"] = json!(sid);
+    let envelope = evaluate(event, &mut state, budget.limit())?;
+    let line = format!("{}\n", to_python_json_compact(&wire.reply(envelope)));
+    if budget.write(stdout, &line) {
+        if let Some((_, store, _guard)) = durable {
+            save_durable_dedup(&store, &mut state);
+        }
+    }
+    Some(())
 }

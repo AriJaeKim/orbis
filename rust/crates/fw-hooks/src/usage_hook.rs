@@ -4,13 +4,15 @@
 //! the 350 ms lock budget, the hook still computes any context read-only and skips writing
 //! `hook_seen.json` so the lock holder's cursor stays intact.
 
+mod delivery;
 use crate::core_compat::json::{
     finite_number, parse_strict, strict_u64, to_python_json, to_python_json_compact, JsonLimits,
     NonFinitePolicy,
 };
 use crate::core_compat::pacing::parse_iso_timestamp;
-use crate::core_compat::storage::{abspath, atomic_write_bytes, lock_sidecar};
+use crate::core_compat::storage::{abspath, lock_sidecar};
 use crate::inject::{self, InjectConfig};
+use delivery::{critical, Output};
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 use std::fs::{self, File};
@@ -95,15 +97,13 @@ pub(crate) fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
     if sessions.len() >= MAX_SESSIONS {
         let mut entries: Vec<_> = std::mem::take(sessions).into_iter().collect();
         entries.select_nth_unstable_by(MAX_SESSIONS - 1, |(ka, a), (kb, b)| {
-            seen(b).partial_cmp(&seen(a)).unwrap().then_with(|| ka.cmp(kb))
+            seen(b)
+                .partial_cmp(&seen(a))
+                .unwrap()
+                .then_with(|| ka.cmp(kb))
         });
         sessions.extend(entries.into_iter().take(MAX_SESSIONS - 1));
     }
-}
-
-fn save_json(path: &Path, obj: &Value) {
-    let encoded = to_python_json_compact(obj);
-    let _ = atomic_write_bytes(path, encoded.as_bytes(), false, 4, 20);
 }
 
 fn file_size(path: &Path) -> u64 {
@@ -226,10 +226,19 @@ pub fn threshold_lines(raw: &[Vec<u8>]) -> Vec<String> {
         let kind = doc.get("kind");
         let is_pace_or_meter = matches!(kind.and_then(Value::as_str), Some("pace" | "meter"));
         let kind_is_none = kind.is_none() || kind == Some(&Value::Null);
-        if is_pace_or_meter || (kind_is_none && line.starts_with("USAGE PACE ")) {
+        if (is_pace_or_meter || (kind_is_none && line.starts_with("USAGE PACE ")))
+            && !critical(line)
+        {
             continue;
         }
-        out.push(line.to_owned());
+        if let Some(tag) = kind
+            .and_then(Value::as_str)
+            .filter(|k| critical(k) && !critical(line))
+        {
+            out.push(format!("{tag}: {line}"));
+        } else {
+            out.push(line.to_owned());
+        }
     }
     out
 }
@@ -242,26 +251,6 @@ fn status_age(st: &Map<String, Value>, now: f64) -> (Option<f64>, Option<String>
         return (None, None);
     };
     (Some(now - ts), Some(hhmm))
-}
-
-fn py_str_or(value: Option<&Value>, default: &str) -> String {
-    match value {
-        None | Some(Value::Null) => default.to_owned(),
-        Some(Value::Bool(false)) => default.to_owned(),
-        Some(Value::Bool(true)) => "True".to_owned(),
-        Some(Value::String(s)) if s.is_empty() => default.to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => {
-            if n.as_f64() == Some(0.0) {
-                default.to_owned()
-            } else {
-                n.as_str().to_owned()
-            }
-        }
-        Some(Value::Array(a)) if a.is_empty() => default.to_owned(),
-        Some(Value::Object(o)) if o.is_empty() => default.to_owned(),
-        Some(other) => other.to_string(),
-    }
 }
 
 pub(crate) fn now_unix() -> f64 {
@@ -291,21 +280,16 @@ where
 
 /// [`compute`] with the session's injection settings (see [`crate::inject`]).
 pub fn compute_cfg(skill: &Path, sid: &str, cfg: &InjectConfig) -> String {
-    compute_cfg_refresh(skill, sid, cfg, false)
+    compute_with_config(
+        skill,
+        sid,
+        || crate::contract_now().unwrap_or_else(now_unix),
+        LOCK_WAIT,
+        cfg,
+    )
 }
 
-fn compute_cfg_refresh(skill: &Path, sid: &str, cfg: &InjectConfig, force_refresh: bool) -> String {
-    if let Some(now) = crate::contract_now() {
-        return compute_with_config_inner(skill, sid, || now, LOCK_WAIT, cfg, force_refresh);
-    }
-    compute_with_config_inner(skill, sid, now_unix, LOCK_WAIT, cfg, force_refresh)
-}
-
-/// Core of every `compute*` entry point. With compaction off the returned text is the Python
-/// hook's text (the byte cap is applied later, in [`run_io_cfg`]); with it on, lines are
-/// compacted and, with dedup on, lines already injected into this session within the dedup
-/// window are dropped. The dedup state rides in this session's `hook_seen.json` entry, under
-/// the same sidecar lock, so it is written only when the cursor is.
+/// Read-only preview. A preview must never consume the delivery cursor.
 pub fn compute_with_config<F>(
     skill: &Path,
     sid: &str,
@@ -316,7 +300,34 @@ pub fn compute_with_config<F>(
 where
     F: FnMut() -> f64,
 {
-    compute_with_config_inner(skill, sid, clock, lock_wait, cfg, false)
+    let key = crate::turn_budget::session(&json!({"session_id":sid})).unwrap_or_else(|| "?".into());
+    compute_with_config_inner(skill, &key, clock, lock_wait, cfg, Mode::Preview)
+}
+
+enum Mode<'a> {
+    Preview,
+    Reserve { start: bool },
+    Deliver(Output<'a>),
+}
+
+/// Optional shims can arrive before usage. Inspect the same pending safety
+/// messages without taking the cursor lock (RAG may already hold it).
+pub(crate) fn reservation(skill: &Path, sid: &str, start: bool) -> usize {
+    let text = compute_with_config_inner(
+        skill,
+        sid,
+        || crate::contract_now().unwrap_or_else(now_unix),
+        Duration::ZERO,
+        &InjectConfig::default(),
+        Mode::Reserve { start },
+    );
+    // The standard, spaced JSON reply is the largest supported envelope.
+    let event = if start {
+        "SessionStart"
+    } else {
+        "UserPromptSubmit"
+    };
+    delivery::encode(crate::event::Wire::Standard, event, false, &text).len()
 }
 
 fn compute_with_config_inner<F>(
@@ -325,31 +336,47 @@ fn compute_with_config_inner<F>(
     mut clock: F,
     lock_wait: Duration,
     cfg: &InjectConfig,
-    force_refresh: bool,
+    mode: Mode<'_>,
 ) -> String
 where
     F: FnMut() -> f64,
 {
+    let reserve = matches!(mode, Mode::Reserve { .. });
+    let force_refresh = match &mode {
+        Mode::Deliver(o) => o.event["hook_event_name"] == "SessionStart",
+        Mode::Reserve { start } => *start,
+        Mode::Preview => false,
+    } || sid == "?";
     let skill_abs = abspath(skill);
     let d = skill_abs.join("daemon");
-    if !d.is_dir() {
+    if !reserve && !d.is_dir() {
         let _ = fs::create_dir_all(&d);
     }
     let install = std::cell::LazyCell::new(|| load_json(&d.join("install.json")));
 
     let ev = d.join("events.jsonl");
     let ev1 = d.join("events.1.jsonl");
-    let seen_path = d.join("hook_seen.json");
+    let dir = fw_core::storage::open_verified_dir(&skill_abs)
+        .and_then(|root| root.open_subdir("daemon"))
+        .ok();
     let lock_path = d.join("hook_seen.lock");
 
     // Blueprint Trap 5: acquire sidecar lock up to lock_wait; if lock cannot be acquired,
     // proceed read-only and skip writing hook_seen.json so the cursor stays intact.
-    let lock_guard = lock_sidecar(&lock_path, lock_wait, LOCK_POLL).ok();
+    let lock_guard = dir
+        .as_ref()
+        .filter(|_| !reserve)
+        .and_then(|_| lock_sidecar(&lock_path, lock_wait, LOCK_POLL).ok());
     let lock_acquired = lock_guard.is_some();
     let now = clock();
 
-    let mut seen = load_json(&seen_path);
-    let mut sess = match seen.remove("sessions") {
+    let mut seen = dir
+        .as_ref()
+        .and_then(|dir| dir.bounded_read("hook_seen.json", MAX_STDIN_BYTES).ok())
+        .and_then(|bytes| parse_strict(&bytes, strict_limits()).ok())
+        .filter(|v| v["v"] == 1)
+        .unwrap_or_default();
+    let mut sess = match seen.get_mut("sessions").map(Value::take) {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
@@ -359,6 +386,7 @@ where
     };
     let st = load_json(&d.join("status.json"));
     let mut out: Vec<String> = Vec::new();
+    let mut alerts = Vec::new();
 
     let (age, at) = if !st.is_empty() {
         status_age(&st, now)
@@ -378,10 +406,23 @@ where
     let off: u64;
 
     // RAG can create a session before the usage hook records its first cursor.
-    let first_look = existing_me.as_ref().is_none_or(|me| !me.contains_key("off"));
+    let first_look = existing_me.as_ref().is_none_or(|me| {
+        me.get("off").and_then(strict_u64).is_none()
+            || me.get("id").and_then(Value::as_str).is_none()
+            || number(me.get("seen"), Some(0.0)).is_none_or(|t| t > now)
+    });
+    // An unreadable cursor may have hidden pending safety events. Recover
+    // those from the bounded tail without replaying historical routine events.
+    if first_look {
+        alerts.extend(
+            threshold_lines(&read_from(&ev, 0).0)
+                .into_iter()
+                .filter(|line| critical(line)),
+        );
+    }
     if let Some(prev) = existing_me {
         me = prev;
-        let saved_off = me.get("off").and_then(strict_u64);
+        let saved_off = me.get("off").and_then(strict_u64).filter(|_| !first_look);
         let mut raw: Vec<Vec<u8>> = Vec::new();
         let mut skipped = false;
         if let Some(o) = saved_off {
@@ -407,7 +448,10 @@ where
         } else {
             off = end_offset(&ev);
         }
-        let lines = threshold_lines(&raw);
+        let (urgent, lines): (Vec<_>, Vec<_>) = threshold_lines(&raw)
+            .into_iter()
+            .partition(|line| critical(line));
+        alerts.extend(urgent);
         let extra = lines.len().saturating_sub(MAX_LINES);
         if extra > 0 || (skipped && !lines.is_empty()) {
             let label = if extra > 0 {
@@ -426,13 +470,32 @@ where
         me = Map::new();
         off = end_offset(&ev);
     }
-    if first_look || (force_refresh && cfg.compact && cfg.dedup) {
-        if let Some(pl) = st.get("pace_line").and_then(Value::as_str) {
-            if !pl.is_empty() {
-                let prefix = if stale { "last known (stale): " } else { "" };
-                out.push(format!("{prefix}{pl}"));
+    let old_alert = me.get("alert").cloned();
+    let refresh = first_look || force_refresh;
+    let mut nominal = None;
+    if first_look {
+        for key in ["err", "warned", inject::STATE_KEY] {
+            me.remove(key);
+        }
+    }
+    if let Some((pace, escalated)) = delivery::pace(&st, stale) {
+        if escalated {
+            let hash = inject::line_hash(&pace);
+            if refresh || me.get("alert").and_then(Value::as_str) != Some(&hash) {
+                alerts.push(pace);
+            }
+            me.insert("alert".into(), Value::String(hash));
+        } else {
+            me.remove("alert");
+            if refresh {
+                nominal = Some(pace);
             }
         }
+    } else {
+        me.remove("alert");
+    }
+    alerts.dedup();
+    if refresh {
         if let Some(Value::Object(up)) = st.get("update") {
             if up.get("available") == Some(&Value::Bool(true)) {
                 if let Some(msg) = up.get("message").and_then(Value::as_str) {
@@ -447,20 +510,35 @@ where
         }
     }
 
-    let err = if !stale {
+    let err = if !stale
+        || st
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(critical)
+    {
         st.get("error").and_then(Value::as_str).map(str::to_owned)
     } else {
         None
     };
     let prev_err = me.get("err").and_then(Value::as_str).map(str::to_owned);
     if let Some(ref e) = err {
-        if !e.is_empty() && prev_err.as_deref() != Some(e.as_str()) {
-            out.push(format!("usage daemon error: {e}"));
+        if !e.is_empty() && (force_refresh || prev_err.as_deref() != Some(e.as_str())) {
+            let line = format!("usage daemon error: {e}");
+            if critical(e) {
+                alerts.push(line);
+            } else {
+                out.push(line);
+            }
         }
     }
 
+    if reserve {
+        alerts.extend(nominal);
+        return alerts.join("\n");
+    }
+
     let warned = number(me.get("warned"), Some(0.0));
-    if stale && warned.is_none_or(|w| w > now || now - w >= WARN_EVERY_S) {
+    if stale && (force_refresh || warned.is_none_or(|w| w > now || now - w >= WARN_EVERY_S)) {
         let last = at
             .map(|hhmm| format!("last update {hhmm}"))
             .unwrap_or_else(|| "no status.json yet".to_owned());
@@ -474,10 +552,7 @@ where
 
     // RAG history is independent of the usage compaction and dedup switches.
     let rag_refreshed = force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some();
-    let refreshed = force_refresh
-        && cfg.compact
-        && cfg.dedup
-        && me.remove(inject::STATE_KEY).is_some();
+    let refreshed = force_refresh && me.remove(inject::STATE_KEY).is_some();
     let mut inject_state: Option<Value> = None;
     let emitted: Vec<String> = if cfg.compact {
         let lines = inject::compact_lines(&out);
@@ -499,6 +574,8 @@ where
     let prev_id = me.get("id").and_then(Value::as_str);
     let last_seen = number(me.get("seen"), Some(0.0));
     let dirty = sess.len() >= MAX_SESSIONS
+        || nominal.is_some()
+        || old_alert.as_ref() != me.get("alert")
         || rag_refreshed
         || refreshed
         || !out.is_empty()
@@ -507,7 +584,15 @@ where
         || prev_err != err
         || last_seen.is_none_or(|ls| ls > now || now - ls >= SEEN_REFRESH_S);
 
-    if dirty && lock_acquired {
+    let other = emitted.join("\n");
+    let delivered = match mode {
+        Mode::Deliver(mut o) => o.deliver(skill, cfg, &alerts, nominal.as_deref(), &other),
+        _ => false,
+    };
+    if let Some(pace) = nominal {
+        alerts.push(pace);
+    }
+    if dirty && lock_acquired && delivered && sid != "?" {
         me.insert(
             "err".to_owned(),
             err.map(Value::String).unwrap_or(Value::Null),
@@ -524,11 +609,15 @@ where
         let mut root = Map::new();
         root.insert("v".to_owned(), json!(1));
         root.insert("sessions".to_owned(), Value::Object(sess));
-        save_json(&seen_path, &Value::Object(root));
+        let bytes = to_python_json_compact(&Value::Object(root));
+        if let Some(dir) = dir.filter(|_| bytes.len() <= MAX_STDIN_BYTES) {
+            let _ = dir.atomic_replace("hook_seen.json", bytes.as_bytes());
+        }
     }
     drop(lock_guard);
 
-    emitted.join("\n")
+    alerts.extend(emitted);
+    alerts.join("\n")
 }
 
 /// Hook entry with settings from `<skill>/config.json` (compaction off unless configured).
@@ -537,63 +626,69 @@ pub fn run_io(skill: &Path, stdin: impl Read, stdout: impl Write) {
     run_io_cfg(skill, stdin, stdout, &cfg);
 }
 
-/// Hook entry with explicit injection settings. The context text is capped at
-/// `cfg.max_bytes`; with compaction on the envelope uses compact JSON separators.
-pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &InjectConfig) {
+/// Configured caps apply to ordinary text. Safety and the nominal usage line
+/// have first claim on the shared wire allowance.
+pub fn run_io_cfg(skill: &Path, stdin: impl Read, stdout: impl Write, cfg: &InjectConfig) {
+    run_io_with_clock(
+        skill,
+        stdin,
+        stdout,
+        cfg,
+        || crate::contract_now().unwrap_or_else(now_unix),
+        LOCK_WAIT,
+    );
+}
+
+/// Same delivery path with a deterministic clock and sidecar deadline.
+pub fn run_io_with_clock(
+    skill: &Path,
+    stdin: impl Read,
+    mut stdout: impl Write,
+    cfg: &InjectConfig,
+    clock: impl FnMut() -> f64,
+    lock_wait: Duration,
+) {
     let mut raw = Vec::new();
-    let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let (wire, data) = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
-        match parse_strict(&raw, strict_limits()) {
-            Ok(value @ Value::Object(_)) => match crate::event::decode(value) {
-                Some((wire, Value::Object(map))) => (wire, map),
-                _ => return,
-            },
-            _ => Default::default(),
-        }
-    } else {
-        Default::default()
-    };
-    let event = py_str_or(data.get("hook_event_name"), "UserPromptSubmit");
-    let sid = py_str_or(data.get("session_id"), "?");
-    // SessionStart also fires after compaction, with the same session id.
-    // An anonymous event cannot establish continuity with a previous caller.
-    let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
-    let raw_text = compute_cfg_refresh(skill, &sid, cfg, force_refresh);
-    if event == "SessionStart" {
-        let conversation = data
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&sid);
-        inject::forget_prompt(skill, crate::rag_inject::MODULE_NAME, conversation, None);
-    }
-    if !EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+    if stdin
+        .take(MAX_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
         return;
     }
-    let spill_cfg = crate::output_spill::HookSpillConfig::load(Some(skill));
-    let spilled = crate::output_spill::spill_if_oversized(
-        &raw_text,
-        Some(&sid),
-        "usage_hook",
-        &spill_cfg,
-        Some(skill),
-    );
-    let text = inject::cap_utf8(&spilled, cfg.max_bytes);
-    if !text.is_empty() {
-        let mut inner = Map::new();
-        inner.insert("hookEventName".to_owned(), Value::String(event));
-        inner.insert("additionalContext".to_owned(), Value::String(text));
-        let mut outer = Map::new();
-        outer.insert("hookSpecificOutput".to_owned(), Value::Object(inner));
-        let envelope = wire.reply(Value::Object(outer));
-        let line = if cfg.compact {
-            to_python_json_compact(&envelope)
-        } else {
-            to_python_json(&envelope)
+    let (wire, data) = if raw.iter().any(|b| !b.is_ascii_whitespace()) {
+        let Some(decoded) = parse_strict(&raw, strict_limits())
+            .ok()
+            .and_then(crate::event::decode)
+        else {
+            return;
         };
-        let _ = stdout.write_all(line.as_bytes());
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
+        decoded
+    } else {
+        (crate::event::Wire::Standard, json!({}))
+    };
+    let event = data["hook_event_name"]
+        .as_str()
+        .unwrap_or("UserPromptSubmit");
+    if !EVENTS_WITH_CONTEXT.contains(&event) {
+        return;
     }
+    let sid = crate::turn_budget::session(&data).unwrap_or_else(|| "?".into());
+    if event == "SessionStart" && sid != "?" {
+        crate::lesson_prompt_inject::dedup::reset(skill, &sid);
+    }
+    compute_with_config_inner(
+        skill,
+        &sid,
+        clock,
+        lock_wait,
+        cfg,
+        Mode::Deliver(Output {
+            event: &data,
+            wire,
+            writer: &mut stdout,
+        }),
+    );
 }
 
 pub fn run(skill: &Path) {

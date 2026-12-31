@@ -20,12 +20,9 @@ mod replay;
 use replay::replay_events_to_live;
 pub use dedup::{SessionDedup, MAX_DEDUP_SESSIONS};
 
-use crate::core_compat::json::{
-    parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
-};
+use crate::core_compat::json::{parse_strict, JsonLimits, NonFinitePolicy};
 use crate::core_compat::storage::{abspath, read_bytes_bounded, ReadState};
 use crate::prompt_brief::{self, Brief};
-use dedup::{global_dedup, with_session_dedup, DEDUP_LOCK_FILE, DEDUP_STORE_FILE};
 use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
@@ -1004,32 +1001,9 @@ pub fn evaluate_event_with_dedup(
     Some(envelope)
 }
 
-/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
-///
-/// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
-/// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`
-/// durably across one-shot CLI invocations when `skill_dir` is configured.
+/// Preview without persisting delivery. Only run_io can confirm the host received it.
 pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
-    // Short-circuit before touching the filesystem or creating a sidecar lock.
-    if !cfg.enabled {
-        return None;
-    }
-    let obj = event.as_object()?;
-    if obj.get("hook_event_name").and_then(Value::as_str) != Some(HOOK_EVENT_USER_PROMPT_SUBMIT) {
-        return None;
-    }
-    let _prompt = extract_prompt(obj)?;
-    let session_id = obj
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    with_session_dedup(
-        session_id.and(cfg.skill_dir.as_deref()),
-        (DEDUP_STORE_FILE, DEDUP_LOCK_FILE),
-        global_dedup(),
-        |dedup| evaluate_event_with_dedup(event, cfg, Some(dedup)),
-    )
+    evaluate_event_with_dedup(event, cfg, None)
 }
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to
@@ -1038,25 +1012,34 @@ pub fn run_io(
     config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     stdin: impl Read,
-    mut stdout: impl Write,
+    stdout: impl Write,
 ) {
-    let cfg = load_config(config_path, skill_dir);
+    let mut cfg = load_config(config_path, skill_dir);
     if !cfg.enabled {
         return;
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
+    let Some((wire, mut event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
+        .ok()
+        .and_then(crate::event::decode)
+    else {
         return;
     };
-    let skill = cfg.skill_dir.as_deref();
-    let evaluate = || evaluate_event(&event, &cfg);
-    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
-        let encoded = to_python_json_compact(&wire.reply(envelope));
-        let _ = stdout.write_all(encoded.as_bytes());
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
-    }
+    let Some(skill) = cfg.skill_dir.clone() else {
+        return;
+    };
+    let _ = dedup::deliver(
+        &skill,
+        crate::turn_budget::Source::Lesson,
+        &mut event,
+        wire,
+        stdout,
+        |event, state, limit| {
+            cfg.output_bytes = cfg.output_bytes.min(limit);
+            evaluate_event_with_dedup(event, &cfg, Some(state))
+        },
+    );
 }
 
 /// Binary entry point. Advisory `UserPromptSubmit` hook: always fails closed and exits 0.

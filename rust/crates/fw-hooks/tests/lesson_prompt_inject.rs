@@ -183,13 +183,28 @@ fn antigravity_prompt_claims_are_independent_across_injectors_and_conversations(
     let mut other = prompt.clone();
     other["conversationId"] = json!("another-conversation");
     for module in ["lesson_prompt_inject", "rag_inject", "polymath_research"] {
-        // No configured lessons or local API. The initial lookup yields no
-        // matches, and only a repeated call short-circuits with an empty object.
-        assert!(invoke(module, &prompt).is_empty());
-        assert!(invoke(module, &other).is_empty());
+        // A lookup without context is not a delivery, even on a retry.
         for event in [&prompt, &other] {
-            let repeated: Value = serde_json::from_slice(&invoke(module, event)).unwrap();
-            assert_eq!(repeated, json!({}));
+            assert!(invoke(module, event).is_empty());
+            assert!(invoke(module, event).is_empty());
         }
+    }
+    let daemon = skill.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::write(
+        daemon.join("coach-lessons.json"),
+        json!({"schema_version":1, "available":true, "lessons":[{
+            "id":"L000001", "claim":"Fix the failing unit test and run targeted checks",
+            "category":"engineering", "op":"add_check_step", "state":"active", "tier":"L3",
+            "proposer_pinned":true, "verifier_pinned":true, "nodes":["clippy-gate"]
+        }]}).to_string(),
+    ).unwrap();
+    for event in [&prompt, &other] {
+        let delivered = invoke("lesson_prompt_inject", event);
+        assert!(String::from_utf8(delivered).unwrap().contains("L000001"));
+        assert_eq!(invoke("lesson_prompt_inject", event), b"{}
+");
+        assert!(invoke("rag_inject", event).is_empty());
+        assert!(invoke("polymath_research", event).is_empty());
     }
 }

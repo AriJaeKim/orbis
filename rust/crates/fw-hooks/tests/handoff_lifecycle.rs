@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 const LIMIT: u64 = 150_000;
 const NOW: &str = "2026-12-22T12:00:00Z";
 const MAX_SNAPSHOT_BYTES: usize = 4_096;
-const MAX_DELTA_BYTES: usize = 2_500;
+const MAX_DELTA_BYTES: usize = fw_hooks::inject::TURN_ONE_HOOK_BUDGET_BYTES;
 
 struct Host(PathBuf);
 
@@ -505,7 +505,10 @@ fn compact_restore_emits_only_changes_within_the_budget() {
     let rows: Vec<_> = ids.iter().map(|id| (id.as_str(), "in_flight")).collect();
     host.dispatches(&rows);
     let large = start("compact").expect("large delta");
-    assert!(large.len() > MAX_DELTA_BYTES / 2 && large.len() <= MAX_DELTA_BYTES);
+    assert!(
+        large.contains("pr-10") && large.len() <= MAX_DELTA_BYTES,
+        "{large}"
+    );
 
     // Deleting a configured ledger reports unavailable rather than finished work.
     host.dispatches(&[("pr-1", "in_flight")]);

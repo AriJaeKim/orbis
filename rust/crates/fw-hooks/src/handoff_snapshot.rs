@@ -1663,11 +1663,15 @@ pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
         }
     }
     let _ = io::stderr().write_all(reply.stderr.as_bytes());
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(wire.line(reply.stdout).as_bytes());
-    let _ = out.flush();
-    if reply.code != 0 {
-        std::process::exit(reply.code);
+    let code = reply.code;
+    reply.send(
+        wire,
+        &event,
+        skill_dir.or_else(|| config_path.and_then(Path::parent)),
+        io::stdout().lock(),
+    );
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 

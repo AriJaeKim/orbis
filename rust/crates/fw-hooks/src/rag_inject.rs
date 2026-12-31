@@ -518,20 +518,16 @@ pub fn load_local_api(skill_dir: &Path) -> Option<LocalApiEndpoint> {
 /// Fails open (returns `None`) on disabled config, wrong hook event, trivial/short prompt,
 /// missing/non-loopback `local-api.json`, offline daemon, timeout, or empty hit set.
 pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
-    prepare_event(event, cfg, &session::repo_scope(event)).map(|p| p.envelope)
+    prepare_event(event, cfg).map(|p| p.envelope)
 }
 
-struct Prepared<'a> {
+struct Prepared {
     envelope: Value,
-    history: Option<session::History<'a>>,
+    history: Option<session::History>,
     lines: Vec<String>,
 }
 
-fn prepare_event<'a>(
-    event: &'a Value,
-    cfg: &RagInjectConfig,
-    scope: &'a str,
-) -> Option<Prepared<'a>> {
+fn prepare_event(event: &Value, cfg: &RagInjectConfig) -> Option<Prepared> {
     if !cfg.enabled {
         return None;
     }
@@ -553,7 +549,8 @@ fn prepare_event<'a>(
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS));
     let mut lines = query_lines(&endpoint, &query, cfg, timeout)?;
     let session_id = obj.get("session_id").and_then(Value::as_str);
-    let history = session::History::open(skill_dir, session_id, scope, cfg.dedup_ttl);
+    let history =
+        session::History::open(skill_dir, crate::turn_budget::session(event), cfg.dedup_ttl);
     if let Some(state) = &history {
         state.filter(&mut lines);
     }

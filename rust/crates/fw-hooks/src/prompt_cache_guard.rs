@@ -25,9 +25,9 @@ const AGENT_DIRS: &[&str] = &[".agents", ".gemini", ".claude", ".cursor"];
 const SCOPED_FILES: &[&str] = &["SKILL.md", "hooks.json", "mcp_config.json"];
 const DRIVE_PREFIX_BYTES: usize = "C:".len();
 const EDIT_HINT: &str = "Editing prompt rules mid-session can invalidate the cached prefix. Defer the edit until a session boundary if possible.";
-const IDLE_HINT: &str = "Prompt cache may be cold after this idle gap. Compact the large context before continuing and keep the prompt prefix stable.";
-const MISSES_HINT: &str = "Two consecutive large prompts had zero cache reads. Check for changing instructions or a changing prompt prefix.";
-const INVALIDATION_HINT: &str = "Cache reads dropped from a large prefix to zero. Check for an expired or invalidated prompt prefix.";
+const IDLE_HINT: &str = "Compact idle context. Keep the prefix stable.";
+const MISSES_HINT: &str = "Two consecutive prompts had zero cache reads.";
+const INVALIDATION_HINT: &str = "Check for an expired or invalidated cache prefix.";
 
 fn strip_drive_prefix(path: &str) -> &str {
     match path.as_bytes() {

@@ -14,13 +14,13 @@
 
 mod packs;
 
-use crate::core_compat::json::{parse_strict, to_python_json_compact};
+use crate::core_compat::json::parse_strict;
 use crate::core_compat::storage::{ReadState, abspath, read_bytes_bounded};
 use crate::lesson_prompt_inject::{
     DEFAULT_MAX_CHARS, DEFAULT_OUTPUT_BYTES, HOOK_EVENT_USER_PROMPT_SUBMIT, MAX_CHARS_CEILING,
     MAX_CONFIG_BYTES, MAX_OUTPUT_BYTES, MAX_STDIN_BYTES, MIN_MAX_CHARS, MIN_OUTPUT_BYTES,
     build_hook_envelope,
-    dedup::{SessionDedup, with_session_dedup},
+    dedup::{self, SessionDedup},
     extract_prompt, read_json_file, safe_ancestor_root, sanitize_single_line, strict_limits,
     verify_dir_no_reparse,
 };
@@ -31,7 +31,6 @@ use packs::{Pack, PackStore};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
 /// Hook module name accepted by `fw-hook-shim --module polymath_research`.
 pub const MODULE_NAME: &str = "polymath_research";
@@ -50,7 +49,7 @@ const MAX_DESCRIPTION_CHARS: usize = 512;
 const HOOKS_CONFIG_FILE: &str = "hooks-config.json";
 const MAX_TOGGLES_BYTES: usize = 64 * 1024;
 const TOGGLES_SCHEMA_VERSION: u8 = 1;
-const DEDUP_FILES: (&str, &str) = (
+pub(crate) const DEDUP_FILES: (&str, &str) = (
     "polymath-research-dedup.json",
     "polymath-research-dedup.lock",
 );
@@ -230,9 +229,19 @@ fn session_id(event: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Evaluate one `UserPromptSubmit` event. Each pack is shown in full once per session.
+/// Preview without recording delivery.
 pub fn evaluate_event(event: &Value, cfg: &PolymathConfig) -> Option<Value> {
-    static FALLBACK: Mutex<SessionDedup> = Mutex::new(SessionDedup::new());
+    let (store, prompt) = candidates(event, cfg)?;
+    evaluate_matches(
+        event,
+        cfg,
+        &store,
+        &store.rank(&prompt),
+        &mut SessionDedup::new(),
+    )
+}
+
+fn candidates(event: &Value, cfg: &PolymathConfig) -> Option<(PackStore, String)> {
     if !cfg.enabled || event["hook_event_name"] != HOOK_EVENT_USER_PROMPT_SUBMIT {
         return None;
     }
@@ -242,17 +251,7 @@ pub fn evaluate_event(event: &Value, cfg: &PolymathConfig) -> Option<Value> {
     }
     let skill_dir = cfg.skill_dir.as_deref()?;
     let store = PackStore::load(skill_dir)?;
-    // Nothing is locked or created for a prompt that no enabled pack matches.
-    let ranked = store.rank(&prompt);
-    if ranked.is_empty() {
-        return None;
-    }
-    with_session_dedup(
-        session_id(event).map(|_| skill_dir),
-        DEDUP_FILES,
-        &FALLBACK,
-        |dedup| evaluate_matches(event, cfg, &store, &ranked, dedup),
-    )
+    Some((store, prompt))
 }
 
 /// Testable I/O entry point: reads the hook event from `stdin` and writes at most one compact
@@ -261,28 +260,41 @@ pub fn run_io(
     config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     stdin: impl Read,
-    mut stdout: impl Write,
+    stdout: impl Write,
 ) {
-    let cfg = load_config(config_path, skill_dir);
+    let mut cfg = load_config(config_path, skill_dir);
     if !cfg.enabled {
         return;
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
+    let Some((wire, mut event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
         .ok()
         .and_then(crate::event::decode)
     else {
         return;
     };
-    let skill = cfg.skill_dir.as_deref();
-    let evaluate = || evaluate_event(&event, &cfg);
-    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
-        let encoded = to_python_json_compact(&wire.reply(envelope));
-        let _ = stdout.write_all(encoded.as_bytes());
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
+    let Some((store, prompt)) = candidates(&event, &cfg) else {
+        return;
+    };
+    let ranked = store.rank(&prompt);
+    if ranked.is_empty() {
+        return;
     }
+    let Some(skill) = cfg.skill_dir.clone() else {
+        return;
+    };
+    let _ = dedup::deliver(
+        &skill,
+        crate::turn_budget::Source::Pack,
+        &mut event,
+        wire,
+        stdout,
+        |event, state, limit| {
+            cfg.output_bytes = cfg.output_bytes.min(limit);
+            evaluate_matches(event, &cfg, &store, &ranked, state)
+        },
+    );
 }
 
 /// Binary entry point. It always exits 0 and never blocks a prompt.

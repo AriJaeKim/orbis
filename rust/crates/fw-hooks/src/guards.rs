@@ -774,5 +774,15 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
         Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
         Err(_) => ask(&cli.module),
     };
-    wire.line(with_warning(output, warning))
+    let line = wire.line(with_warning(output, warning));
+    if cli.module == prompt_cache_guard::MODULE_NAME
+        && event["hook_event_name"] == "UserPromptSubmit"
+        && line.len() > crate::turn_budget::GUARD_BYTES
+    {
+        return wire.line(advisory(
+            "UserPromptSubmit",
+            "Check cache misses. Compact idle context and keep the prompt prefix stable.",
+        ));
+    }
+    line
 }

@@ -560,6 +560,33 @@ fn guards_paths_branches_and_validation_preserved() {
 // 3. usage_hook parity + Trap 5 lock skip
 // =========================================================================
 
+fn single_cursor(daemon: &std::path::Path) -> String {
+    let doc: Value =
+        serde_json::from_slice(&fs::read(daemon.join("hook_seen.json")).unwrap()).unwrap();
+    let sessions = doc["sessions"].as_object().unwrap();
+    assert_eq!(sessions.len(), 1);
+    sessions.keys().next().unwrap().to_owned()
+}
+
+fn delivered_usage(skill: &std::path::Path, sid: &str, now: f64, wait: Duration) -> String {
+    let mut out = Vec::new();
+    uh::run_io_with_clock(
+        skill,
+        json!({"session_id":sid}).to_string().as_bytes(),
+        &mut out,
+        &fw_hooks::inject::InjectConfig::default(),
+        || now,
+        wait,
+    );
+    if out.is_empty() {
+        return String::new();
+    }
+    serde_json::from_slice::<Value>(&out).unwrap()["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
 #[test]
 fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
     let dir = TempDir::new("uh");
@@ -595,7 +622,7 @@ fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
     let now = parse_iso_timestamp("2027-01-15T08:01:00Z", false, true)
         .unwrap()
         .0;
-    let first = uh::compute_with_opts(skill, "sess-1", now, Duration::from_secs(1));
+    let first = delivered_usage(skill, "sess-1", now, Duration::from_secs(1));
     assert!(first.contains("USAGE PACE | 5h 12% | wk 30%"), "{first}");
     assert!(
         first.contains("USAGE UPDATE | v2.0 ready (tell the user; apply only after they say yes, with: custom-update)"),
@@ -622,7 +649,7 @@ fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
     existing.extend_from_slice(&appended);
     fs::write(&ev_path, &existing).unwrap();
 
-    let second = uh::compute_with_opts(skill, "sess-1", now + 10.0, Duration::from_secs(1));
+    let second = delivered_usage(skill, "sess-1", now + 10.0, Duration::from_secs(1));
     let lines: Vec<&str> = second.lines().collect();
     assert_eq!(lines.len(), 6, "{second}");
     assert!(lines[0].starts_with("(2 more usage events not shown; see "));
@@ -633,7 +660,7 @@ fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
 
     // Subsequent call with no new events emits empty string.
     assert_eq!(
-        uh::compute_with_opts(skill, "sess-1", now + 20.0, Duration::from_secs(1)),
+        delivered_usage(skill, "sess-1", now + 20.0, Duration::from_secs(1)),
         ""
     );
 
@@ -648,12 +675,13 @@ fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
     )
     .unwrap();
 
-    let rotated = uh::compute_with_opts(skill, "sess-1", now + 30.0, Duration::from_secs(1));
+    let rotated = delivered_usage(skill, "sess-1", now + 30.0, Duration::from_secs(1));
     assert_eq!(rotated, "from-rotated-old\nfrom-new-file");
 
     // 7-day pruning removes stale session while keeping active one.
-    uh::compute_with_opts(skill, "sess-stale", now + 30.0, Duration::from_secs(1));
-    uh::compute_with_opts(
+    let active = single_cursor(&daemon);
+    delivered_usage(skill, "sess-stale", now + 30.0, Duration::from_secs(1));
+    delivered_usage(
         skill,
         "sess-1",
         now + 30.0 + uh::KEEP_S + 10.0,
@@ -661,8 +689,8 @@ fn usage_hook_first_look_events_crlf_rotation_cap_tail_prune_and_framing() {
     );
     let seen_doc: Value =
         serde_json::from_str(&fs::read_to_string(daemon.join("hook_seen.json")).unwrap()).unwrap();
-    assert!(seen_doc["sessions"].get("sess-stale").is_none());
-    assert!(seen_doc["sessions"].get("sess-1").is_some());
+    assert_eq!(seen_doc["sessions"].as_object().unwrap().len(), 1);
+    assert!(seen_doc["sessions"].get(active).is_some());
 }
 
 #[test]
@@ -687,11 +715,11 @@ fn usage_hook_256k_tail_truncation_and_error_and_stale_rate_limit() {
     let ev_path = daemon.join("events.jsonl");
     fs::write(&ev_path, b"{\"kind\":\"pace\",\"line\":\"seed\"}\n").unwrap();
 
-    let first = uh::compute_with_opts(skill, "s-tail", now, Duration::from_secs(1));
+    let first = delivered_usage(skill, "s-tail", now, Duration::from_secs(1));
     assert_eq!(first, "usage daemon error: no reading since the reset");
     // Same error not repeated.
     assert_eq!(
-        uh::compute_with_opts(skill, "s-tail", now + 5.0, Duration::from_secs(1)),
+        delivered_usage(skill, "s-tail", now + 5.0, Duration::from_secs(1)),
         ""
     );
 
@@ -704,7 +732,7 @@ fn usage_hook_256k_tail_truncation_and_error_and_stale_rate_limit() {
     big.extend_from_slice(b"{\"kind\":\"callout\",\"line\":\"tail-event\"}\n");
     fs::write(&ev_path, &big).unwrap();
 
-    let tail_out = uh::compute_with_opts(skill, "s-tail", now + 10.0, Duration::from_secs(1));
+    let tail_out = delivered_usage(skill, "s-tail", now + 10.0, Duration::from_secs(1));
     let lines: Vec<&str> = tail_out.lines().collect();
     assert_eq!(lines.len(), 2, "{tail_out}");
     assert!(lines[0].starts_with("(older usage events not shown; see "));
@@ -712,13 +740,13 @@ fn usage_hook_256k_tail_truncation_and_error_and_stale_rate_limit() {
 
     // Stale warning fires once, suppressed within WARN_EVERY_S, fires again after WARN_EVERY_S.
     let stale_now = now + 700.0;
-    let warn1 = uh::compute_with_opts(skill, "s-tail", stale_now, Duration::from_secs(1));
+    let warn1 = delivered_usage(skill, "s-tail", stale_now, Duration::from_secs(1));
     assert!(warn1.contains("usage daemon is not running (last update 08:00)"));
     assert_eq!(
-        uh::compute_with_opts(skill, "s-tail", stale_now + 100.0, Duration::from_secs(1)),
+        delivered_usage(skill, "s-tail", stale_now + 100.0, Duration::from_secs(1)),
         ""
     );
-    let warn2 = uh::compute_with_opts(
+    let warn2 = delivered_usage(
         skill,
         "s-tail",
         stale_now + uh::WARN_EVERY_S,
@@ -749,7 +777,7 @@ fn usage_hook_skips_state_write_when_lock_held_past_deadline() {
     .unwrap();
 
     // Seed cursor cleanly.
-    let _ = uh::compute_with_opts(skill, "s-lock", now, Duration::from_millis(200));
+    let _ = delivered_usage(skill, "s-lock", now, Duration::from_millis(200));
     let seen_path = daemon.join("hook_seen.json");
     let before_bytes = fs::read(&seen_path).unwrap();
 
@@ -765,7 +793,7 @@ fn usage_hook_skips_state_write_when_lock_held_past_deadline() {
     )
     .expect("acquire test lock");
 
-    let out = uh::compute_with_opts(skill, "s-lock", now + 5.0, Duration::from_millis(80));
+    let out = delivered_usage(skill, "s-lock", now + 5.0, Duration::from_millis(80));
     assert_eq!(out, "while-locked");
     // The shim must emit the read-only result before its one-second watchdog.
     let mut child = Command::new(shim_bin())
@@ -788,7 +816,7 @@ fn usage_hook_skips_state_write_when_lock_held_past_deadline() {
 
     drop(held);
     // Once unlocked, cursor advances cleanly.
-    let out2 = uh::compute_with_opts(skill, "s-lock", now + 10.0, Duration::from_millis(200));
+    let out2 = delivered_usage(skill, "s-lock", now + 10.0, Duration::from_millis(200));
     assert_eq!(out2, "while-locked");
     assert_ne!(fs::read(&seen_path).unwrap(), before_bytes);
 }
@@ -1768,13 +1796,15 @@ fn usage_hook_corrupt_float_offset_and_naive_local_timestamp() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
+    delivered_usage(skill, "s1", now_s, Duration::from_secs(1));
+    let key = single_cursor(&daemon);
     // Float `off: 0.0` is NOT a strict integer: treated as unknown -> skips to end_offset!
     fs::write(
         daemon.join("hook_seen.json"),
-        format!(r#"{{"v":1,"sessions":{{"s1":{{"off":0.0,"id":"{cur_id}","seen":{now_s}}}}}}}"#),
+        format!(r#"{{"v":1,"sessions":{{"{key}":{{"off":0.0,"id":"{cur_id}","seen":{now_s}}}}}}}"#),
     )
     .unwrap();
-    let out = uh::compute_with_opts(skill, "s1", now_s + 1.0, Duration::from_millis(200));
+    let out = delivered_usage(skill, "s1", now_s + 1.0, Duration::from_millis(200));
     assert_eq!(out, "");
 }
 
@@ -2580,6 +2610,8 @@ fn usage_hook_captures_now_inside_sidecar_lock() {
     let daemon = skill.join("daemon");
     fs::create_dir_all(&daemon).unwrap();
 
+    delivered_usage(skill, "s-race", NOW, Duration::from_secs(1));
+    let key = single_cursor(&daemon);
     // Hold hook_seen.lock while spawning a waiter that uses compute_with_clock.
     let lock_path = daemon.join("hook_seen.lock");
     let held = lock_sidecar(
@@ -2615,7 +2647,7 @@ fn usage_hook_captures_now_inside_sidecar_lock() {
         serde_json::to_string(&json!({
             "v": 1,
             "sessions": {
-                "s-race": {"off": 0, "id": "", "err": null, "seen": NOW, "warned": NOW}
+                (key): {"off": 0, "id": "", "err": null, "seen": NOW, "warned": NOW}
             }
         }))
         .unwrap(),

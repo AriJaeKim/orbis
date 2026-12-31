@@ -39,8 +39,6 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
         state.record(written);
     }
     state.data.insert(NUDGED_AT.into(), json!(ctx.now));
-    // Without a stored timestamp every later tool call would nudge again.
-    state.save().ok()?;
     let mut text = format!(
         "Context is at {tokens} tokens, {}% of the {limit}-token clear threshold. \
          Finish the current step cleanly, then stop at a safe point. Do not start new large work.",
@@ -49,7 +47,9 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     if let Some(written) = written {
         text.push_str(&format!(" Snapshot saved to {}.", written.path.display()));
     }
-    Some(Reply::context(event_name(ctx.event), &text))
+    let mut reply = Reply::context(event_name(ctx.event), &text);
+    reply.pending = Some(state);
+    Some(reply)
 }
 
 /// Prefer a count the host supplies; otherwise read the session transcript.
