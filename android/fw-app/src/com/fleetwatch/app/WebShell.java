@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.zip.GZIPInputStream;
 
 /**
  * Decides which dashboard files the app may load from its own package.
@@ -123,10 +124,12 @@ final class WebShell {
     }
 
     static final class Manifest {
+        final String bundleHash;
         final String indexSha256;
         final Map<String, String> assets;
 
-        private Manifest(String indexSha256, Map<String, String> assets) {
+        private Manifest(String bundleHash, String indexSha256, Map<String, String> assets) {
+            this.bundleHash = bundleHash;
             this.indexSha256 = indexSha256;
             this.assets = assets;
         }
@@ -157,7 +160,10 @@ final class WebShell {
             if (!actual.equals(root.get("bundle_hash"))) {
                 throw new SecurityException("Web manifest hash mismatch");
             }
-            return new Manifest(index, assets);
+            if (root.containsKey("api_version") && !Long.valueOf(1).equals(root.get("api_version"))) {
+                throw new SecurityException("Unsupported dashboard API");
+            }
+            return new Manifest(actual, index, Collections.unmodifiableMap(assets));
         }
 
         private static String hex(Object value, int length) {
@@ -243,7 +249,7 @@ final class WebShell {
         String hash = local.assets.get(path);
         if (hash == null || !hash.equals(active.manifest.assets.get(path))) return null;
         if (query != null && !query.equals("v=" + hash)) return null;
-        String mimeType = MIME_TYPES.get(path.substring(path.lastIndexOf('.') + 1));
+        String mimeType = mimeType(path);
         if (mimeType == null) return null;
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Cache-Control", query != null ? VERSIONED_CACHE : "no-cache");
@@ -344,6 +350,10 @@ final class WebShell {
 
     /** One request without redirects or caches. A redirect is a status other than 200. */
     static Reply http(String method, String url, Map<String, String> headers) throws IOException {
+        return http(method, url, headers, MAX_MANIFEST_BYTES);
+    }
+
+    static Reply http(String method, String url, Map<String, String> headers, int limit) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         try {
             connection.setRequestMethod(method);
@@ -357,8 +367,10 @@ final class WebShell {
             int status = connection.getResponseCode();
             byte[] body = new byte[0];
             if ("GET".equals(method) && status == HttpURLConnection.HTTP_OK) {
-                try (InputStream in = connection.getInputStream()) {
-                    body = readBounded(in);
+                try (InputStream raw = connection.getInputStream();
+                     InputStream in = "gzip".equalsIgnoreCase(connection.getContentEncoding())
+                             ? new GZIPInputStream(raw) : raw) {
+                    body = readBounded(in, limit);
                 }
             }
             return new Reply(status, new HashMap<>(connection.getHeaderFields()), body);
@@ -368,13 +380,24 @@ final class WebShell {
     }
 
     private static byte[] readBounded(InputStream in) throws IOException {
+        return readBounded(in, MAX_MANIFEST_BYTES);
+    }
+
+    static byte[] readBounded(InputStream in, int limit) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         for (int count = in.read(buffer); count >= 0; count = in.read(buffer)) {
-            if (out.size() + count > MAX_MANIFEST_BYTES) throw new IOException("Web manifest is too large");
+            if (out.size() + count > limit) {
+                throw new IOException(limit == MAX_MANIFEST_BYTES
+                        ? "Web manifest is too large" : "Web shell file is too large");
+            }
             out.write(buffer, 0, count);
         }
         return out.toByteArray();
+    }
+
+    static String mimeType(String path) {
+        return MIME_TYPES.get(path.substring(path.lastIndexOf('.') + 1));
     }
 
     private static boolean isAssetPath(String path) {
