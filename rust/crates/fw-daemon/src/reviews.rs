@@ -14,6 +14,9 @@ use crate::{
     ports::review_diff::{ReviewDiff, WorktreeError},
 };
 
+pub(crate) mod distill;
+use distill::ReviewFindingRecord;
+
 pub(crate) trait ReviewSource {
     fn review_diff(&self, input: &ReviewRequest) -> Result<ReviewDiff, WorktreeError>;
 }
@@ -56,6 +59,7 @@ pub(crate) struct ReviewReceipt {
 #[derive(Debug, Default)]
 struct ReceiptStore {
     by_id: HashMap<String, ReviewReceipt>,
+    revise_findings: HashMap<String, Vec<ReviewFindingRecord>>,
     insertion_order: VecDeque<String>,
 }
 
@@ -167,6 +171,7 @@ impl ReviewReceipts {
         if receipts.by_id.len() == self.capacity {
             let oldest = receipts.insertion_order.pop_front().expect("store is full");
             receipts.by_id.remove(&oldest);
+            receipts.revise_findings.remove(&oldest);
         }
         receipts.insertion_order.push_back(review_id.clone());
         receipts.by_id.insert(review_id, receipt.clone());

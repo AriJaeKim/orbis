@@ -5,9 +5,11 @@ use super::validation::{
 };
 use super::*;
 use fw_core::json::{Limits, parse_strict};
+use fw_core::lesson_dedup::{find_duplicate, shares_node};
+use fw_core::simhash::simhash64;
 use fw_http_proto::{Head, Response, SCHEMA_VERSION, error, json_response};
 use serde::{Deserialize, Serialize};
-use serde_json::Map;
+use serde_json::{Map, Value};
 use std::path::Path;
 
 /// Request payload for `POST /v1/coach/lessons/propose`.
@@ -180,7 +182,9 @@ pub fn propose_lesson_in_path(
         .iter()
         .any(|text| !fw_core::coach_sqlite::lesson_text_allowed(text))
     {
-        return Err(CoachWriteError::InvalidInput("lesson_text_policy_violation"));
+        return Err(CoachWriteError::InvalidInput(
+            "lesson_text_policy_violation",
+        ));
     }
     let mut nodes = Vec::with_capacity(req.nodes.len().min(MAX_NODES));
     for raw_node in req.nodes.iter().take(MAX_NODES) {
@@ -200,20 +204,33 @@ pub fn propose_lesson_in_path(
         if store.records.len() >= MAX_STORED_LESSONS {
             return Err(CoachWriteError::StoreLimitReached);
         }
-        let dedup_claim = normalize_dedup_key(&claim);
-        let matches_claim = |cat: &str, text: &str| {
-            cat.eq_ignore_ascii_case(&category) && normalize_dedup_key(text) == dedup_claim
-        };
-        // A pending owner decision may appear only in pending_l2. It reserves
-        // both the normalized claim and the ID under the same writer lock.
-        if store.records.iter().any(|r| {
-            !matches!(r.state.as_str(), "rejected" | "retired" | "rolled_back")
-                && matches_claim(&r.category, &r.claim)
-        }) || store
-            .pending_l2
-            .iter()
-            .any(|r| matches_claim(&r.category, &r.claim))
-        {
+        let cand_hash = simhash64(&claim);
+        // Backfill only in-scope records, under the same lock as ID allocation.
+        // A refused proposal never writes even these metadata changes.
+        let records = store.records.iter_mut().filter_map(|r| {
+            let same = r.category.eq_ignore_ascii_case(&category);
+            if matches!(r.state.as_str(), "rejected" | "retired" | "rolled_back")
+                || !(same || shares_node(&nodes, &r.nodes))
+            {
+                return None;
+            }
+            let hash = r
+                .extra
+                .get("simhash64")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    let hash = simhash64(&r.claim);
+                    r.extra.insert("simhash64".into(), hash.into());
+                    hash
+                });
+            Some((r.id.as_str(), r.claim.as_str(), hash, same))
+        });
+        let pending = store.pending_l2.iter().filter_map(|r| {
+            let same = r.category.eq_ignore_ascii_case(&category);
+            (same || shares_node(&nodes, &r.nodes))
+                .then(|| (r.id.as_str(), r.claim.as_str(), simhash64(&r.claim), same))
+        });
+        if find_duplicate(&claim, cand_hash, records.chain(pending)).is_some() {
             return Err(CoachWriteError::DuplicateLesson);
         }
 
@@ -234,7 +251,7 @@ pub fn propose_lesson_in_path(
             proposer: Some(proposer.clone()),
             verifier: None,
             op: Some(op),
-            extra: Map::new(),
+            extra: Map::from_iter([("simhash64".into(), cand_hash.into())]),
         };
         let view = record.to_view();
         let audit_entry = serde_json::json!({
@@ -343,15 +360,6 @@ fn validate_actor(raw: &str, err_code: &'static str) -> Result<String, CoachWrit
         return Err(CoachWriteError::InvalidInput(err_code));
     }
     Ok(trimmed.to_owned())
-}
-
-fn normalize_dedup_key(claim: &str) -> String {
-    let stripped = super::validation::strip_invisible(claim);
-    stripped
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 fn next_lesson_id(

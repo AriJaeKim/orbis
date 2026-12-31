@@ -353,7 +353,13 @@ fn concurrent_lock_retry_waits_cleanly_and_serializes_writes() {
                 &p_clone,
                 &ProposeLessonRequest {
                     proposer: format!("worker_{idx}"),
-                    claim: format!("Concurrent lesson claim number {idx}"),
+                    claim: [
+                        "Verify worktree identity before staging",
+                        "Check generated schemas for drift",
+                        "Retain audit evidence on retries",
+                        "Bound log output when classifying failures",
+                    ][idx]
+                        .into(),
                     category: "concurrency".to_owned(),
                     title: None,
                     op: None,
@@ -628,8 +634,7 @@ fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflict
         assert_eq!(dup, Err(CoachWriteError::DuplicateLesson), "variant={variant:?}");
     }
 
-    // Meaningful operators and punctuation are preserved so distinct claims do NOT collide.
-    for claim in ["Allow x > 5", "Allow x < 5", "Use C++", "Use C#"] {
+    let propose = |claim: &str| {
         propose_lesson_in_path(
             &path,
             &ProposeLessonRequest {
@@ -643,8 +648,15 @@ fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflict
                 expected_seq: None,
             },
         )
-        .unwrap_or_else(|e| panic!("distinct claim {claim:?} collided: {e:?}"));
+    };
+    // Short language labels remain distinct even inside the SimHash threshold.
+    for claim in ["Allow x > 5", "Allow x < 5", "Use C++", "Use C#"] {
+        propose(claim).unwrap_or_else(|e| panic!("distinct claim {claim:?} collided: {e:?}"));
     }
+    use fw_core::simhash::{SIMHASH_NEAR_DUP_MAX_BITS, hamming_distance, simhash64};
+    let bits = hamming_distance(simhash64("Use C++"), simhash64("Use C#"));
+    assert!((1..=SIMHASH_NEAR_DUP_MAX_BITS).contains(&bits));
+    assert_eq!(propose(" use  C# "), Err(CoachWriteError::DuplicateLesson));
 
     // Conflicting pending_l2 entry with same id as lessons entry fails closed on write.
     let conflict_path = root.join("conflict.json");

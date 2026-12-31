@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+mod dedup;
 mod http;
 mod http_writes;
 mod snapshot;

@@ -28,6 +28,7 @@ pub mod headless_doctor;
 pub mod host_guards;
 pub mod jira_adf;
 pub mod json;
+pub mod lesson_dedup;
 #[cfg(feature = "signing")]
 pub mod license;
 pub mod managed_policy;
@@ -67,6 +68,7 @@ pub mod secrets;
 pub mod shared_checkout_guard;
 #[cfg(feature = "signing")]
 pub mod signing;
+pub mod simhash;
 pub mod skill_dir;
 pub mod skills_guard;
 pub mod skills_validator;

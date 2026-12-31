@@ -14,6 +14,8 @@ use super::{
 };
 use crate::strict_json::redact_secrets;
 use crate::tools::{BadArguments, ToolOutput};
+use fw_core::lesson_dedup::{claims_match, find_duplicate, shares_node};
+use fw_core::simhash::{hamming_distance, simhash64};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -232,9 +234,7 @@ fn near_duplicates(
         return Vec::new();
     };
     let target_set: HashSet<String> = lesson_keyword_counts(target).into_keys().collect();
-    if target_set.is_empty() {
-        return Vec::new();
-    }
+    let target_hash = simhash64(&target.claim);
     let mut scored: Vec<(f64, &Lesson)> = Vec::new();
     for (lid, lesson) in lessons {
         if lid == target_id
@@ -246,11 +246,16 @@ fn near_duplicates(
         let other_set: HashSet<String> = lesson_keyword_counts(lesson).into_keys().collect();
         let inter = target_set.intersection(&other_set).count();
         let union = target_set.union(&other_set).count();
-        if union == 0 {
+        let hash = simhash64(&lesson.claim);
+        let near = claims_match(&target.claim, &lesson.claim, target_hash, hash);
+        let sim = if near {
+            1.0 - f64::from(hamming_distance(target_hash, hash)) / 64.0
+        } else if union != 0 {
+            (inter as f64) / (union as f64)
+        } else {
             continue;
-        }
-        let sim = (inter as f64) / (union as f64);
-        if sim >= cfg.lesson_match.near_duplicate_similarity {
+        };
+        if near || sim >= cfg.lesson_match.near_duplicate_similarity {
             let rounded = (sim * SCORE_ROUND_FACTOR).round() / SCORE_ROUND_FACTOR;
             scored.push((rounded, lesson));
         }
@@ -388,10 +393,41 @@ pub(super) fn handle_propose(
         }
     }
 
+    let key = dedup_key(claim);
+    let duplicate = |lessons: &BTreeMap<String, Lesson>, ignore: &HashSet<String>| {
+        let hash = simhash64(claim);
+        let scoped = lessons.values().filter_map(|l| {
+            let same = l.category == category;
+            if ignore.contains(&l.id)
+                || !DUPLICATE_TARGETS.contains(&l.state.as_str())
+                || !(same || shares_node(&node_ids, &l.node_ids))
+            {
+                return None;
+            }
+            // Preserve MCP's Unicode case-folded exact key as well.
+            if same && l.key == key {
+                return Some((l.id.as_str(), claim, hash, same));
+            }
+            Some((l.id.as_str(), l.claim.as_str(), simhash64(&l.claim), same))
+        });
+        find_duplicate(claim, hash, scoped).map(str::to_owned)
+    };
     if check_only {
         let clauses = claim_clauses(claim);
         let ambiguous = ambiguous_clause_indices(&clauses);
         let mut issues = Map::new();
+        let store = match load_store(cfg) {
+            Ok(store) => store,
+            Err(e) => return Ok(refused_output(e)),
+        };
+        let ignore = supersedes
+            .map(|id| supersede_chain(&store.lessons, id))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Some(id) = duplicate(&store.lessons, &ignore) {
+            issues.insert("duplicate_lesson".into(), json!(id));
+        }
         if !ambiguous.is_empty() {
             issues.insert(
                 "claim_support".into(),
@@ -496,23 +532,13 @@ pub(super) fn handle_propose(
         }
     }
 
-    // Duplicate check against active/held keys.
-    let key = dedup_key(claim);
-    for (existing_id, lesson) in &store.lessons {
-        if ignore_ids.contains(existing_id) {
-            continue;
-        }
-        if !DUPLICATE_TARGETS.contains(&lesson.state.as_str()) {
-            continue;
-        }
-        if lesson.category == category && lesson.key == key {
-            let mut extra = Map::new();
-            extra.insert("existing".into(), json!(existing_id));
-            return Ok(refused_with_extra(
-                format!("duplicate of {existing_id}"),
-                extra,
-            ));
-        }
+    if let Some(existing_id) = duplicate(&store.lessons, &ignore_ids) {
+        let mut extra = Map::new();
+        extra.insert("existing".into(), json!(existing_id));
+        return Ok(refused_with_extra(
+            format!("duplicate of {existing_id}"),
+            extra,
+        ));
     }
 
     // Validate link targets exist.
@@ -584,4 +610,60 @@ pub(super) fn handle_propose(
         payload: Value::Object(out),
         is_error: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn near_duplicate_preview_and_refusal_leave_the_store_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "lesson-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("config.json"),
+            json!({"workflow_rules":{"coach":{
+                "mode":"on", "mcp_tools_enabled":true
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = super::super::config::load_coach_config(&root).unwrap();
+        let mut args = json!({
+            "claim":"Check generated schema changes before publishing release artifacts",
+            "category":"engineering","op":"add_check_step","node_ids":["repo"],
+            "evidence":[{"kind":"pr_sha","ref":"abcdef1"}],
+            "wake_token":"a".repeat(64),"check_only":true
+        });
+        let run = |v: &Value| {
+            handle_propose(&cfg, v.as_object().unwrap(), Some("CI"), 100.0)
+                .unwrap()
+                .payload
+        };
+        assert_eq!(run(&args)["ready"], true);
+        assert!(!cfg.store_path.parent().unwrap().exists());
+        args["check_only"] = json!(false);
+        let first = run(&args);
+        assert_eq!(first["ok"], true, "{first}");
+        let before = fs::read(&cfg.store_path).unwrap();
+        args["claim"] = json!(format!("{}.", args["claim"].as_str().unwrap()));
+        args["check_only"] = json!(true);
+        let preview = run(&args);
+        assert_eq!(preview["ready"], false);
+        assert_eq!(preview["issues"]["duplicate_lesson"], first["id"]);
+        args["check_only"] = json!(false);
+        let duplicate = run(&args);
+        assert_eq!(duplicate["ok"], false);
+        assert_eq!(duplicate["existing"], first["id"]);
+        assert_eq!(fs::read(&cfg.store_path).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

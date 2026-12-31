@@ -441,7 +441,7 @@ fn concurrent_propose_uses_oslock_without_lost_events_or_id_collisions() {
                     &mut srv,
                     PROPOSE_TOOL,
                     json!({
-                        "claim": format!("Concurrent worker {worker} step {i} runs clippy cleanly."),
+                        "claim": format!("claim-{}", worker * 4 + i),
                         "category": "engineering",
                         "op": "annotate",
                         "node_ids": ["rust-gate"],

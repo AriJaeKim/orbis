@@ -69,7 +69,18 @@ pub(super) fn non_empty_note(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+/// Portable repo-relative file names for distilled evidence.
+pub(crate) fn valid_lesson_path(path: &str) -> bool {
+    path.chars().count() <= 160
+        && !path.contains("..")
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part.trim() == part)
+}
+
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let stripped = strip_invisible(raw);
     let redacted = redact_text(&stripped);
     let collapsed = redacted

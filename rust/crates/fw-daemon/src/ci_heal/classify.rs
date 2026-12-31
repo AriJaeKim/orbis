@@ -102,6 +102,10 @@ pub struct Classification {
     pub sanitized_excerpt: Vec<String>,
 }
 
+pub(super) fn has_fixed_summary(c: &Classification) -> bool {
+    RULES.iter().any(|r| r.class == c.class && r.id == c.matched_rule && r.summary == c.summary)
+}
+
 struct Rule {
     class: FailureClass,
     id: &'static str,
