@@ -12,6 +12,7 @@ Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --lo
 A missing override is an error. Without an override or a build the suite skips locally but fails under ``CI``.
 """
 
+from html.parser import HTMLParser
 import http.client
 import http.server
 import json
@@ -102,20 +103,29 @@ def inline_classic_scripts(html):
     return out
 
 
-def external_classic_script_srcs(html):
-    out = []
-    for match in re.finditer(r"<script\b([^>]*)>[\s\S]*?</script>", html, re.I):
-        attrs = match.group(1)
-        if re.search(r"""type\s*=\s*["']?(?!text/javascript|application/javascript)""", attrs, re.I):
-            continue  # JSON-LD, import maps, module scripts and other non-classic payloads
-        src_match = re.search(r"""\bsrc\s*=\s*["']([^"']+)["']""", attrs, re.I)
-        if not src_match:
-            continue
-        src = src_match.group(1).strip()
+class _ExternalClassicScriptParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.srcs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "script":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        script_type = attr_map.get("type", "").lower()
+        if script_type and script_type not in ("text/javascript", "application/javascript"):
+            return  # JSON-LD, import maps, module scripts and other non-classic payloads
+        src = attr_map.get("src", "")
         if not src or src.startswith(("http://", "https://", "//")):
-            continue
-        out.append(src if src.startswith("/") else "/" + src.lstrip("./"))
-    return out
+            return
+        self.srcs.append(src if src.startswith("/") else "/" + src.lstrip("./"))
+
+
+def external_classic_script_srcs(html):
+    parser = _ExternalClassicScriptParser()
+    parser.feed(html)
+    parser.close()
+    return parser.srcs
 
 
 class DaemonLookupTest(unittest.TestCase):
