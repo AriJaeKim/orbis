@@ -532,35 +532,37 @@ pub fn scrub_secrets_only_cow(text: &str) -> Cow<'_, str> {
     out
 }
 
+/// Scrub personal home paths without re-running credential rules.
+pub fn scrub_home_paths_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed(text);
+    scrub_home_paths_inner(&mut out, scan_signals(text.as_bytes()), home);
+    out
+}
+fn scrub_home_paths_inner(out: &mut Cow<'_, str>, sig: u16, home: Option<&str>) {
+    if let Some(h) = home.map(|s| s.trim_end_matches(['\\', '/'])).filter(|h| h.len() >= MIN_HOME_LEN)
+        && (!h.contains(['\\', '/']) || (sig & SIG_PATH_SEP) != 0)
+    {
+        if (sig & SIG_NON_ASCII) == 0 && h.is_ascii() {
+            replace_ascii_home_cow(out, h);
+        } else if let Ok(re) = RegexBuilder::new(
+            &h.split(['\\', '/']).map(regex::escape).collect::<Vec<_>>().join(r"[\\/]+"),
+        ).case_insensitive(true).build() {
+            apply_regex(out, &re, "%USERPROFILE%");
+        }
+    }
+    if may_match_win_home(out, sig) {
+        apply_regex(out, &WIN_HOME, "%USERPROFILE%");
+    }
+    if may_match_unix_home(out, sig) {
+        apply_regex(out, &UNIX_HOME, "$1$2~");
+    }
+}
+
 pub fn scrub_for_export_cow<'a>(text: &'a str, home: Option<&str>) -> Cow<'a, str> {
     let mut out = normalized::scrub(text);
     let sig = scan_signals(out.as_bytes());
     scrub_secret_rules(&mut out, sig);
-    if let Some(h) = home
-        .map(|s| s.trim_end_matches(['\\', '/']))
-        .filter(|h| h.len() >= MIN_HOME_LEN)
-    {
-        let needs_sep = h.contains(['\\', '/']);
-        if !needs_sep || (sig & SIG_PATH_SEP) != 0 {
-            if (sig & SIG_NON_ASCII) == 0 && h.is_ascii() {
-                replace_ascii_home_cow(&mut out, h);
-            } else {
-                let parts = h.split(['\\', '/']).map(regex::escape).collect::<Vec<_>>();
-                if let Ok(re) = RegexBuilder::new(&parts.join(r"[\\/]+"))
-                    .case_insensitive(true)
-                    .build()
-                {
-                    apply_regex(&mut out, &re, "%USERPROFILE%");
-                }
-            }
-        }
-    }
-    if may_match_win_home(&out, sig) {
-        apply_regex(&mut out, &WIN_HOME, "%USERPROFILE%");
-    }
-    if may_match_unix_home(&out, sig) {
-        apply_regex(&mut out, &UNIX_HOME, "$1$2~");
-    }
+    scrub_home_paths_inner(&mut out, sig, home);
     out
 }
 

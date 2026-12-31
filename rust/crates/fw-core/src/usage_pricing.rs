@@ -270,17 +270,30 @@ impl ModelRate {
         Some(())
     }
 
-    fn tier(&self, usage: &Usage<'_>) -> &Speeds {
+    /// Resolves the prompt-size tier for `usage`, returning `None` when a tiered
+    /// model is given combined multi-call or unknown-call-count totals above the
+    /// lowest threshold (cross-call tier assignment is ambiguous).
+    fn resolve_tier(&self, usage: &Usage<'_>) -> Option<&Speeds> {
+        let Some((&first_threshold, _)) = self.tiers.first_key_value() else {
+            return Some(&self.base);
+        };
         let prompt = u128::from(usage.uncached_input)
             + u128::from(usage.cached_input)
             + u128::from(usage.cache_write);
-        let calls = u128::from(usage.model_calls.max(1));
-        self.tiers
-            .iter()
-            .rev()
-            .find(|(threshold, _)| prompt > u128::from(**threshold) * calls)
-            .map(|(_, tier)| tier)
-            .unwrap_or(&self.base)
+        if prompt <= u128::from(first_threshold) {
+            return Some(&self.base);
+        }
+        if usage.model_calls == 1 {
+            return Some(
+                self.tiers
+                    .iter()
+                    .rev()
+                    .find(|(threshold, _)| prompt > u128::from(**threshold))
+                    .map(|(_, tier)| tier)
+                    .unwrap_or(&self.base),
+            );
+        }
+        None
     }
 
     fn effective_rates(&self, tier: &Speeds, speed: Speed) -> Rates {
@@ -375,7 +388,7 @@ impl RateTable {
         overrides: Option<&Overrides>,
     ) -> Option<CacheWarmingPrices> {
         let rate = self.model_rate(usage, overrides)?;
-        let rates = rate.effective_rates(rate.tier(usage), usage.speed);
+        let rates = rate.effective_rates(rate.resolve_tier(usage)?, usage.speed);
         Some(CacheWarmingPrices {
             input_usd_per_token: Some(rates.input),
             cache_read_usd_per_token: rates.quoted_cache.read.then_some(rates.read),
@@ -510,7 +523,11 @@ pub fn price_usage(
     let Some(rate) = table.model_rate(usage, overrides) else {
         return reported.map(|cost| unsplit(cost, 0.0));
     };
-    let tier = rate.tier(usage);
+    let Some(tier) = rate.resolve_tier(usage) else {
+        // Never invent tier-dependent splits, speed premiums, or savings when
+        // combined totals could span multiple prompt-size tiers.
+        return reported.map(|cost| unsplit(cost, 0.0));
+    };
     let rates = rate.effective_rates(tier, usage.speed);
     let savings = usage.cached_input as f64 * (rates.input - rates.read);
     let categories = CategoryCost::calculate(usage, rates);
@@ -565,14 +582,65 @@ pub fn cache_hit_pct(cached_input: u64, total_input: u64) -> Option<f64> {
     (total_input > 0).then(|| cached_input.min(total_input) as f64 / total_input as f64 * 100.0)
 }
 
+/// Price a slice of individual requests at each call's own prompt-size tier before
+/// aggregating cost, category breakdown, speed premium, and cache savings.
+/// Returns `None` if `calls` is empty or any call cannot be unambiguously priced.
+pub fn price_calls(
+    table: &RateTable,
+    calls: &[Usage<'_>],
+    overrides: Option<&Overrides>,
+) -> Option<PricedUsage> {
+    if calls.is_empty() {
+        return None;
+    }
+    let mut cost_usd = 0.0;
+    let mut speed_premium_usd = 0.0;
+    let mut cache_savings_usd = 0.0;
+    let mut categories = CategoryCost {
+        input: 0.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+        output: 0.0,
+    };
+    let mut all_split = true;
+    let mut any_reported = false;
+    for call in calls {
+        let priced = price_usage(table, call, overrides)?;
+        cost_usd += priced.cost_usd;
+        speed_premium_usd += priced.speed_premium_usd;
+        cache_savings_usd += priced.cache_savings_usd;
+        any_reported |= priced.source == CostSource::ProviderReported;
+        if let Some(cat) = priced.categories {
+            categories.input += cat.input;
+            categories.cache_read += cat.cache_read;
+            categories.cache_write += cat.cache_write;
+            categories.output += cat.output;
+        } else {
+            all_split = false;
+        }
+    }
+    Some(PricedUsage {
+        cost_usd,
+        source: if any_reported {
+            CostSource::ProviderReported
+        } else {
+            CostSource::ModelPriced
+        },
+        categories: all_split.then_some(categories),
+        speed_premium_usd,
+        cache_savings_usd,
+    })
+}
+
 /// What the cache writes in `usage` cost above plain input. None without a quoted
-/// write rate, so an unknown premium is never reported as free.
+/// write rate or when prompt-tier selection is ambiguous, so an unknown premium is
+/// never reported as free.
 pub fn cache_write_premium_usd(table: &RateTable, usage: &Usage<'_>) -> Option<f64> {
     if usage.cache_write == 0 {
         return Some(0.0);
     }
     let rate = table.model_rate(usage, None)?;
-    let rates = rate.effective_rates(rate.tier(usage), usage.speed);
+    let rates = rate.effective_rates(rate.resolve_tier(usage)?, usage.speed);
     let hour = usage.cache_write_1h.min(usage.cache_write);
     let short = usage.cache_write - hour;
     if (short > 0 && !rates.quoted_cache.write) || (hour > 0 && !rates.quoted_cache.hour) {

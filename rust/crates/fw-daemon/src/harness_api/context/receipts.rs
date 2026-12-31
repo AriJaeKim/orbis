@@ -10,6 +10,8 @@ const RETENTION_HOURS: i64 = 24;
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_LINES: usize = 8;
 const MAX_RESULT_BYTES: usize = 3500;
+/// Wall-clock interrupt budget for in-memory `/receipt` FTS5 searches.
+const RECEIPT_SEARCH_DEADLINE_MS: u64 = 250;
 
 pub(super) fn is_output(m: &ThreadMessage) -> bool {
     m.role == "assistant"
@@ -87,7 +89,27 @@ pub(super) fn receipt(m: &ThreadMessage, now: DateTime<Utc>) -> String {
 /// Index only the selected output, after whole-block redaction (including multiline secrets).
 /// Line numbers refer to the redacted view. Never send raw FTS syntax to SQLite.
 fn search(text: &str, sql: &str, arg: &str) -> rusqlite::Result<Vec<Value>> {
+    search_with_deadline(
+        text,
+        sql,
+        arg,
+        std::time::Instant::now() + std::time::Duration::from_millis(RECEIPT_SEARCH_DEADLINE_MS),
+    )
+}
+
+fn search_with_deadline(
+    text: &str,
+    sql: &str,
+    arg: &str,
+    deadline: std::time::Instant,
+) -> rusqlite::Result<Vec<Value>> {
     let mut db = Connection::open_in_memory()?;
+    crate::rag_sqlite::reset_deadline(&mut db, deadline).ok_or_else(|| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            Some("receipt search deadline exceeded".to_owned()),
+        )
+    })?;
     db.execute_batch("PRAGMA temp_store=MEMORY; CREATE VIRTUAL TABLE lines USING fts5(body)")?;
     let tx = db.transaction()?;
     {
@@ -163,4 +185,26 @@ pub(super) fn lookup(
         pinned: true,
         ..ChatMessage::assistant(result.to_string())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_with_expired_deadline_fails_interrupted() {
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let err = search_with_deadline(
+            "hello world",
+            "SELECT rowid, body FROM lines WHERE lines MATCH ?1 ORDER BY rowid",
+            "\"hello\"",
+            expired,
+        )
+        .expect_err("expired deadline must abort receipt search");
+        assert!(matches!(
+            err,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if inner.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+    }
 }

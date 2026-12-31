@@ -51,6 +51,8 @@ const MIN_FTS_TERM_LEN: usize = 2;
 const MIN_PREFIX_TERM_LEN: usize = 3;
 /// Maximum FTS5 query clauses combined in a single `MATCH` expression.
 const MAX_FTS_CLAUSES: usize = 12;
+/// Maximum `::`-delimited segments accepted in a single qualified FTS5 selector.
+const MAX_QUALIFIED_FTS_SEGMENTS: usize = 8;
 /// Maximum high-specificity FTS5 clauses attempted in the fast-path pass.
 const MAX_SPECIFIC_FTS_CLAUSES: usize = 6;
 /// Minimum character length for a plain single-word token to be treated as high-specificity.
@@ -87,8 +89,9 @@ const MIN_SYMBOL_TOKENS_EST: u64 = 8;
 const FTS_ONLY_DEFAULT_TOKENS_EST: u64 = 24;
 const DEFAULT_FILE_FALLBACK_TOKENS_EST: u64 = 100;
 
-const MIN_POSITIVE_SCORE: f64 = 0.01;
 const DEFAULT_HIT_SCORE: f64 = 1.0;
+/// Positive scores below this threshold keep full f64 precision through top-k sorting.
+const SUB_MILLI_SCORE_PRESERVE_THRESHOLD: f64 = 1e-3;
 const EXACT_NAME_SCORE_BONUS: f64 = 1.5;
 const TEST_PATH_WEIGHT: f64 = 0.85;
 const LOG_PATH_WEIGHT: f64 = 0.8;
@@ -864,13 +867,18 @@ fn round_score(val: f64) -> f64 {
     if !val.is_finite() {
         return DEFAULT_HIT_SCORE;
     }
+    if val > 0.0 && val < SUB_MILLI_SCORE_PRESERVE_THRESHOLD {
+        return val;
+    }
     let scale = SCORE_ROUND_BASE.powi(SCORE_ROUND_DECIMALS);
     let rounded = (val * scale).round() / scale;
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 fn like_escape(term: &str) -> String {
-    let lower = term.to_lowercase();
+    // SQLite's built-in LOWER() folds ASCII only; match that here so non-ASCII
+    // uppercase characters are not lowercased into a pattern SQLite can never match.
+    let lower = term.to_ascii_lowercase();
     let mut out = String::with_capacity(lower.len() + 4);
     for ch in lower.chars() {
         match ch {
@@ -940,11 +948,18 @@ pub(crate) fn sanitize_fts_clause(term: &str) -> Option<String> {
     }
     // Never quote `::`-qualified symbol paths as a single adjacent phrase; emit an FTS5
     // AND conjunction across path/module/symbol segments so cross-column matches succeed.
+    // Cap segment fan-out so pathological selectors cannot expand unbounded MATCH clauses.
     if term.contains("::") {
-        let parts: Vec<String> = term
-            .split("::")
-            .filter_map(sanitize_fts_segment)
-            .collect();
+        let mut parts: Vec<String> = Vec::with_capacity(MAX_QUALIFIED_FTS_SEGMENTS);
+        for seg in term.split("::") {
+            let Some(sanitized) = sanitize_fts_segment(seg) else {
+                continue;
+            };
+            if parts.len() >= MAX_QUALIFIED_FTS_SEGMENTS {
+                return None;
+            }
+            parts.push(sanitized);
+        }
         return match parts.len() {
             0 => None,
             1 => parts.into_iter().next(),
@@ -1258,6 +1273,26 @@ fn excerpt(expr: &str, include: bool) -> String {
         format!("SUBSTR({expr}, 1, {})", crate::rag_admin::MAX_INDEX_EXCERPT_CHARS)
     } else {
         "''".to_owned()
+    }
+}
+
+fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::OperationInterrupted
+    ) || crate::dynamic_rag::cancel::cancelled()
+}
+
+// Optional indexes may have incompatible schemas. Only interruption aborts the probe.
+fn optional_fts<T>(result: rusqlite::Result<T>) -> Option<Option<T>> {
+    if crate::dynamic_rag::cancel::cancelled() {
+        return None;
+    }
+    match result {
+        Ok(value) => Some(Some(value)),
+        Err(err) if is_sqlite_interrupted(&err) => None,
+        Err(_) => Some(None),
     }
 }
 
@@ -1644,21 +1679,30 @@ fn probe_one_db(
                     Ok(added)
                 };
 
-                if let Some(ref spec_q) = specific_fts_q
-                    && let Ok(added) = run_fts(spec_q)
-                {
-                    fts_succeeded = true;
-                    if added > 0 {
-                        sym_hits_found = true;
+                if let Some(ref spec_q) = specific_fts_q {
+                    match run_fts(spec_q) {
+                        Ok(added) => {
+                            fts_succeeded = true;
+                            if added > 0 {
+                                sym_hits_found = true;
+                            }
+                        }
+                        Err(ref err) if is_sqlite_interrupted(err) => return None,
+                        Err(_) => {}
                     }
                 }
                 if (!sym_hits_found || specific_fts_q.is_none())
                     && let Some(ref full_q) = full_fts_q
-                    && let Ok(added) = run_fts(full_q)
                 {
-                    fts_succeeded = true;
-                    if added > 0 {
-                        sym_hits_found = true;
+                    match run_fts(full_q) {
+                        Ok(added) => {
+                            fts_succeeded = true;
+                            if added > 0 {
+                                sym_hits_found = true;
+                            }
+                        }
+                        Err(ref err) if is_sqlite_interrupted(err) => return None,
+                        Err(_) => {}
                     }
                 }
                 // If FTS5 exists and query had no valid FTS tokens (e.g. `%other%`),
@@ -1817,8 +1861,8 @@ fn probe_one_db(
                  FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {scope} {order} LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
-            if let Ok(mut stmt) = conn.prepare_cached(&sql)
-                && let Ok(rows) = stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
+            if let Some(mut stmt) = optional_fts(conn.prepare_cached(&sql))?
+                && let Some(rows) = optional_fts(stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1827,9 +1871,12 @@ fn probe_one_db(
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
                     ))
-                })
+                }))?
             {
-                for (r_src, r_path, r_kind, rank_opt, symbol, snippet) in rows.flatten() {
+                for row in rows {
+                    let Some((r_src, r_path, r_kind, rank_opt, symbol, snippet)) = optional_fts(row)? else {
+                        continue;
+                    };
                     if r_path.is_empty() {
                         continue;
                     }
@@ -1865,7 +1912,7 @@ fn probe_one_db(
 
     if include_docs && tables.contains("fw_doc_fts")
         && let Some(query) = full_fts_q.as_deref()
-        && let Ok(rows) = documents::search(&conn, query, project_id, top_k, excerpts)
+        && let Some(rows) = optional_fts(documents::search(&conn, query, project_id, top_k, excerpts))?
     {
         hits.extend(rows);
     }
@@ -1957,8 +2004,13 @@ fn probe_one_db(
                                 .max(blen_u64 / CHARS_PER_TOKEN_EST)
                                 .max(lines.saturating_mul(TOKENS_PER_LINE_EST))
                         };
-                        let score = rank_opt
-                            .map_or(DEFAULT_HIT_SCORE, |bm| (-bm).max(MIN_POSITIVE_SCORE));
+                        let score = rank_opt.map_or(DEFAULT_HIT_SCORE, |bm| {
+                            if bm.is_finite() {
+                                (-bm).max(0.0)
+                            } else {
+                                DEFAULT_HIT_SCORE
+                            }
+                        });
                         upsert_hit(
                             &mut hits,
                             &mut seen,
@@ -1983,21 +2035,30 @@ fn probe_one_db(
                     Ok(added)
                 };
 
-                if let Some(ref spec_q) = specific_fts_q
-                    && let Ok(added) = run_chunks_fts(spec_q)
-                {
-                    chunks_fts_succeeded = true;
-                    if added > 0 {
-                        chunk_hits_found = true;
+                if let Some(ref spec_q) = specific_fts_q {
+                    match run_chunks_fts(spec_q) {
+                        Ok(added) => {
+                            chunks_fts_succeeded = true;
+                            if added > 0 {
+                                chunk_hits_found = true;
+                            }
+                        }
+                        Err(ref err) if is_sqlite_interrupted(err) => return None,
+                        Err(_) => {}
                     }
                 }
                 if !chunk_hits_found
                     && let Some(ref full_q) = full_fts_q
-                    && let Ok(added) = run_chunks_fts(full_q)
                 {
-                    chunks_fts_succeeded = true;
-                    if added > 0 {
-                        chunk_hits_found = true;
+                    match run_chunks_fts(full_q) {
+                        Ok(added) => {
+                            chunks_fts_succeeded = true;
+                            if added > 0 {
+                                chunk_hits_found = true;
+                            }
+                        }
+                        Err(ref err) if is_sqlite_interrupted(err) => return None,
+                        Err(_) => {}
                     }
                 }
                 if full_fts_q.is_none() {
@@ -2963,5 +3024,70 @@ pub(crate) mod tests {
         assert!(escaped.hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_fts_clause_caps_qualified_segments() {
+        let within_cap = (0..MAX_QUALIFIED_FTS_SEGMENTS)
+            .map(|i| format!("seg{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        let clause = sanitize_fts_clause(&within_cap).expect("within cap should pass");
+        assert_eq!(clause.matches(" AND ").count(), MAX_QUALIFIED_FTS_SEGMENTS - 1);
+
+        let over_cap = (0..=MAX_QUALIFIED_FTS_SEGMENTS)
+            .map(|i| format!("seg{i}"))
+            .collect::<Vec<_>>()
+            .join("::");
+        assert!(sanitize_fts_clause(&over_cap).is_none());
+
+        // Pathological 256-byte selector with dozens of segments must be rejected cleanly.
+        let flood = (0..64).map(|_| "aa").collect::<Vec<_>>().join("::");
+        assert!(sanitize_fts_clause(&flood).is_none());
+
+        // Empty segments do not count toward the limit.
+        let sparse = "alpha::::beta::::gamma";
+        assert_eq!(
+            sanitize_fts_clause(sparse).as_deref(),
+            Some("(\"alpha\" AND \"beta\" AND \"gamma\")")
+        );
+    }
+
+    #[test]
+    fn like_escape_folds_ascii_only_matching_sqlite_lower() {
+        // ASCII uppercase folds to lowercase while non-ASCII uppercase stays intact.
+        assert_eq!(like_escape("Foo_Bar%Baz\\Qux"), "foo\\_bar\\%baz\\\\qux");
+        assert_eq!(like_escape("Über"), "Über");
+    }
+
+    #[test]
+    fn optional_fts_aborts_on_sqlite_interrupt_but_allows_schema_fallback() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(matches!(optional_fts(conn.prepare("SELECT * FROM missing")), Some(None)));
+        conn.progress_handler(1, Some(|| true)).unwrap();
+        let result = conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0));
+        assert_eq!(optional_fts(result), None);
+    }
+
+    #[test]
+    fn is_sqlite_interrupted_detects_operation_interrupted() {
+        let interrupted = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        );
+        assert!(is_sqlite_interrupted(&interrupted));
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(!is_sqlite_interrupted(&busy));
+    }
+
+    #[test]
+    fn round_score_preserves_sub_milli_precision() {
+        assert_eq!(round_score(1e-6), 1e-6);
+        assert_eq!(round_score(2e-6), 2e-6);
+        assert!(round_score(2e-6) > round_score(1e-6));
+        assert_eq!(round_score(0.12345), 0.1235);
     }
 }

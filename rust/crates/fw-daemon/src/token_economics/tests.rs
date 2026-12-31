@@ -414,3 +414,112 @@ fn hit_rate_matches_the_turn_meter_formula() {
     let projected = project_fixture(&summary_fixture()).unwrap();
     assert_eq!(projected["cache_hit_pct"].as_f64(), cache_hit_pct(60, 100));
 }
+
+#[test]
+fn suppresses_ambiguous_tiered_buckets_and_prices_per_call_splits() {
+    let rates = RateTable::parse(&json!({
+        "example/tiered-1": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "cache_creation_input_token_cost": 1.25e-6,
+            "cache_creation_input_token_cost_above_1hr": 2e-6,
+            "input_cost_per_token_above_100k_tokens": 2e-6,
+            "output_cost_per_token_above_100k_tokens": 4e-6,
+            "cache_creation_input_token_cost_above_100k_tokens": 2.5e-6,
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 4e-6
+        }
+    }));
+
+    // Missing modelCalls on an unpriced tiered bucket with records=2 must stay unknown.
+    let mut ambiguous = summary_fixture();
+    let bucket = &mut ambiguous["buckets"][0];
+    bucket["model"] = json!("example/tiered-1");
+    bucket["costSource"] = json!("unpriced");
+    bucket["costUsd"] = Value::Null;
+    bucket["records"] = json!(2);
+    bucket["totals"] = json!({
+        "uncachedInputTokens": 180_000,
+        "cachedInputTokens": 0,
+        "cacheCreationTokens": 20_000,
+        "outputTokens": 0,
+        "reasoningTokens": 0
+    });
+    let proj = project(&serde_json::to_vec(&ambiguous).unwrap(), Some(&rates)).unwrap();
+    assert_eq!(proj["cost_complete"], false);
+    assert!(proj["total_cost_usd"].is_null());
+    assert!(proj["net_cache_savings_usd"].is_null());
+
+    // Previously reported tiered bucket preserves reported total while suppressing
+    // ambiguous write premium (so net_cache_savings_usd is null).
+    ambiguous["buckets"][0]["costSource"] = json!("providerReported");
+    ambiguous["buckets"][0]["costUsd"] = json!(0.40);
+    ambiguous["buckets"][0]["cacheSavingsUsd"] = json!(0.05);
+    let proj = project(&serde_json::to_vec(&ambiguous).unwrap(), Some(&rates)).unwrap();
+    assert_eq!(proj["total_cost_usd"], 0.40);
+    assert!(proj["net_cache_savings_usd"].is_null());
+
+    // Explicit per-call splits price 50k (base) + 150k (high) = $0.35.
+    let mut split = summary_fixture();
+    let bucket = &mut split["buckets"][0];
+    bucket["model"] = json!("example/tiered-1");
+    bucket["costSource"] = json!("unpriced");
+    bucket["costUsd"] = Value::Null;
+    bucket["totals"] = json!({
+        "uncachedInputTokens": 200_000,
+        "cachedInputTokens": 0,
+        "cacheCreationTokens": 0,
+        "outputTokens": 0,
+        "reasoningTokens": 0
+    });
+    bucket["calls"] = json!([
+        { "uncachedInputTokens": 50_000 },
+        { "uncachedInputTokens": 150_000 }
+    ]);
+    let proj = project(&serde_json::to_vec(&split).unwrap(), Some(&rates)).unwrap();
+    assert_eq!(proj["total_cost_usd"], 0.35);
+
+    // 100k twice stays in base tier = $0.20.
+    split["buckets"][0]["calls"] = json!([
+        { "uncachedInputTokens": 100_000 },
+        { "uncachedInputTokens": 100_000 }
+    ]);
+    let proj = project(&serde_json::to_vec(&split).unwrap(), Some(&rates)).unwrap();
+    assert_eq!(proj["total_cost_usd"], 0.20);
+}
+
+#[test]
+fn inconsistent_calls_never_fall_back_to_bucket_pricing() {
+    let rates = RateTable::parse(&json!({"example/model-1.2": {
+        "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+        "cache_read_input_token_cost": 0.5e-6, "cache_creation_input_token_cost": 1.25e-6
+    }}));
+    let mut value = summary_fixture()["buckets"][0].clone();
+    value["costUsd"] = Value::Null;
+    value["costSource"] = json!("unpriced");
+    value["calls"] = json!([value["totals"]]);
+    let mut valid: Bucket = serde_json::from_value(value.clone()).unwrap();
+    valid.fill_missing_cost(&rates);
+    assert!(valid.cost_usd.is_some());
+    for field in ["uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens",
+                  "cacheCreation1hTokens", "outputTokens", "reasoningTokens", "modelCalls"] {
+        let mut bad = value.clone();
+        if field == "modelCalls" {
+            bad[field] = json!(2);
+        } else {
+            bad["calls"][0][field] = json!(1);
+        }
+        let mut bucket: Bucket = serde_json::from_value(bad).unwrap();
+        bucket.fill_missing_cost(&rates);
+        bucket.fill_write_premium(Some(&rates));
+        assert!(bucket.cost_usd.is_none() && bucket.write_premium_usd.is_none(), "{field}");
+    }
+}
+
+#[test]
+fn validated_calls_without_writes_keep_savings_without_rates() {
+    let mut summary = summary_fixture();
+    let bucket = &mut summary["buckets"][0];
+    bucket["totals"]["cacheCreationTokens"] = json!(0);
+    bucket["calls"] = json!([bucket["totals"]]);
+    assert_eq!(project_fixture(&summary).unwrap()["net_cache_savings_usd"], 3.0);
+}
