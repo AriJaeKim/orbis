@@ -520,12 +520,8 @@ fn write_channel_notices_at(
         .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
     let bytes = serde_json::to_vec_pretty(notices)
         .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
-    atomic(
-        &state_dir.join(UPDATER_CHANNEL_NOTICES_FILE_NAME),
-        &bytes,
-        None,
-    )
-    .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))
+    fw_core::daemon_fs::atomic_private(&state_dir.join(UPDATER_CHANNEL_NOTICES_FILE_NAME), &bytes)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))
 }
 
 fn effective_rollback_sha(state: &PersistedUpdaterState) -> Option<String> {

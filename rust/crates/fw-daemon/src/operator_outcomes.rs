@@ -10,7 +10,7 @@
 //! Prompts, keys, credentials, pairing codes, and raw error bodies are never written.
 #![forbid(unsafe_code)]
 
-use crate::{estop, storage};
+use crate::{audit_text::clean_text, storage};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fw_core::storage::VerifiedDir;
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,7 @@ fn bound_utf8(text: String, max_bytes: usize) -> String {
 }
 
 fn sanitize_bounded(value: &str, max_bytes: usize) -> Option<String> {
-    estop::clean_text(value.to_owned()).map(|s| bound_utf8(s, max_bytes))
+    clean_text(value.to_owned()).map(|s| bound_utf8(s, max_bytes))
 }
 
 fn is_safe_opaque_id(raw: &str) -> bool {

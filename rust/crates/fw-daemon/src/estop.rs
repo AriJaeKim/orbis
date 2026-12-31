@@ -3,7 +3,7 @@
 //! gastownhall/gastown (estop.go, MIT). See NOTICE.
 #![forbid(unsafe_code)]
 
-use crate::storage;
+use crate::{audit_text::clean_text, storage};
 use chrono::{DateTime, Utc};
 use fw_contract::operations::EstopStatus;
 use fw_core::storage::VerifiedDir;
@@ -259,17 +259,6 @@ fn check(dir: &Path, prepared: Option<&PauseSlot>) -> io::Result<bool> {
             Ok(true)
         }
     }
-}
-
-pub(crate) fn clean_text(mut value: String) -> Option<String> {
-    value.retain(|c| {
-        !matches!(
-            c,
-            '\0'..='\x1f' | '\x7f' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        )
-    });
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(crate) fn status(dir: &Path) -> EstopStatus {
