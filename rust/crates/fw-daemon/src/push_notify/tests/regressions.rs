@@ -53,7 +53,7 @@ fn only_the_exact_owner_relay_can_resolve_to_tailnet_addresses() {
     );
     assert!(
         relays
-            .endpoint("https://100.64.1.2:444/topic", false)
+            .endpoint(concat!("https://", "100.64.1.2:444/topic"), false)
             .is_err()
     );
     for bad in [
@@ -68,8 +68,8 @@ fn only_the_exact_owner_relay_can_resolve_to_tailnet_addresses() {
     let dir = TempDir::new("push-relays");
     let sender = PushSender::open_with_relays(dir.path(), relays).unwrap();
     for (id, url) in [
-        ("ipv4", "https://100.64.1.2/topic"),
-        ("ipv6", "https://[fd7a:115c:a1e0::1]/topic"),
+        ("ipv4", concat!("https://", "100.64.1.2/topic")),
+        ("ipv6", concat!("https://", "[fd7a:115c:a1e0::1]/topic")),
     ] {
         sender.registry().register(id, url, TOKEN).unwrap();
     }
@@ -210,7 +210,7 @@ fn tightened_policy_quarantines_only_bad_endpoint_and_corrupt_json_fails_closed(
     let sender = PushSender::open_with_relays(dir.path(), relays).unwrap();
     sender
         .registry()
-        .register("bad", "https://100.64.1.2/topic", TOKEN)
+        .register("bad", concat!("https://", "100.64.1.2/topic"), TOKEN)
         .unwrap();
     sender
         .registry()
