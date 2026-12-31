@@ -514,5 +514,50 @@ fn channel_policy_isolates_dev_cache_and_hides_ineligible_cached_notice() {
     assert_eq!(stable.status().unwrap().latest_version.as_deref(), Some("1.9.0"));
     assert_eq!(dev.status().unwrap().latest_version.as_deref(), Some("2.0.0-rc.1"));
 
+    // updater-state.json must deserialize cleanly into a strict v1-only struct (rollback safety).
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictV1UpdaterState {
+        #[allow(dead_code)]
+        schema_version: u8,
+        latest_version: Option<String>,
+        #[allow(dead_code)]
+        last_checked_at: Option<String>,
+        #[allow(dead_code)]
+        rollback_sha: Option<String>,
+        #[allow(dead_code)]
+        release_url: Option<String>,
+    }
+    let state_bytes = fs::read(stable.state_path()).unwrap();
+    let v1: StrictV1UpdaterState = serde_json::from_slice(&state_bytes)
+        .expect("updater-state.json must remain strictly v1-compatible");
+    assert_eq!(v1.latest_version.as_deref(), Some("1.9.0"));
+    assert!(stable.channel_notices_path().is_file());
+
+    // remove() and restore() must filter ineligible cached notices for the active channel.
+    let rc_only_root = temp_root("fw-repo-updater-remove-restore-filter");
+    let rc_only_state = rc_only_root.join("state");
+    fs::create_dir_all(&rc_only_state).unwrap();
+    fs::write(
+        rc_only_state.join(UPDATER_STATE_FILE_NAME),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "latest_version": "2.0.0-rc.1",
+            "last_checked_at": "2026-12-09T12:00:00Z",
+            "release_url": "https://github.com/AriJaeKim/orbis/releases/tag/v2.0.0-rc.1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stable_rc = RepoUpdater::with_transport(&rc_only_state, CountingTransport::ok_release("v1.9.0"))
+        .with_repo_and_version(DEFAULT_UPDATER_REPO, "1.0.0");
+    let removed = stable_rc.remove(None, at_now()).unwrap();
+    assert!(removed.latest_version.is_none(), "remove() must hide ineligible RC notice");
+    assert!(removed.last_checked_at.is_none());
+    let restored = stable_rc.restore().unwrap();
+    assert!(restored.latest_version.is_none(), "restore() must hide ineligible RC notice");
+    assert!(restored.last_checked_at.is_none());
+
+    let _ = fs::remove_dir_all(rc_only_root);
     let _ = fs::remove_dir_all(root);
 }

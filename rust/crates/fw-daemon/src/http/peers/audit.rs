@@ -72,12 +72,14 @@ pub(super) struct PeerAuditCtx<'a> {
     pub(super) corr: &'a str,
 }
 
-pub(super) fn record_failed(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_outcome(
     ctx: PeerAuditCtx<'_>,
     action: &str,
     target: &str,
     outcome: &str,
-    error_code: &str,
+    committed: bool,
+    error_code: Option<&str>,
     reason: Option<&str>,
     refresh_error: Option<&str>,
 ) {
@@ -90,10 +92,31 @@ pub(super) fn record_failed(
             target,
             ctx.corr,
             outcome,
-            false,
-            Some(error_code),
+            committed,
+            error_code,
             reason,
             refresh_error,
         ),
+    );
+}
+
+pub(super) fn record_failed(
+    ctx: PeerAuditCtx<'_>,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    error_code: &str,
+    reason: Option<&str>,
+    refresh_error: Option<&str>,
+) {
+    record_outcome(
+        ctx,
+        action,
+        target,
+        outcome,
+        false,
+        Some(error_code),
+        reason,
+        refresh_error,
     );
 }

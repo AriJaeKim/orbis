@@ -17,6 +17,21 @@ use std::path::Path;
 
 const MAX_REQUEST: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_NEXT_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn take_fail_next_refresh() -> bool {
+    FAIL_NEXT_REFRESH.replace(false)
+}
+
+#[cfg(not(test))]
+fn take_fail_next_refresh() -> bool {
+    false
+}
+
 pub(super) fn respond(
     head: &Head<'_>,
     toggles: Option<&ToggleStore>,
@@ -56,6 +71,7 @@ fn audit_identity(
     outcome: &str,
     committed: bool,
     err_code: Option<&str>,
+    reason: Option<&str>,
     refresh_error: Option<&str>,
 ) -> Option<&'static str> {
     crate::operator_outcomes::record_or_warn(
@@ -69,7 +85,7 @@ fn audit_identity(
             outcome,
             committed,
             err_code,
-            refresh_error,
+            reason,
             refresh_error,
         ),
     )
@@ -143,11 +159,11 @@ fn host(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<Re
         let ctx = IdentityAuditCtx { root, now_utc, action, target: &id, corr: &corr };
         return match HostKeyStore::load_or_create(root, &id, now) {
             Ok(key) => {
-                let audit_error = audit_identity(ctx, "ok", true, None, None);
+                let audit_error = audit_identity(ctx, "ok", true, None, None, None);
                 Ok(identity(key.public_view(), audit_error))
             }
             Err(cause) => {
-                let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None);
+                let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None, None);
                 Err(key_error(cause))
             }
         };
@@ -167,33 +183,30 @@ fn host(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<Re
             .map(|(key, _)| key.public_view()),
         HostKeyAction::Discard => {
             if let Err(cause) = HostKeyStore::discard_staged_rotation(root, &id) {
-                let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None);
+                let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None, None);
                 return Err(key_error(cause));
+            }
+            if take_fail_next_refresh() {
+                return Ok(committed_refresh_failed(ctx, "view_refresh_failed", "identity"));
             }
             return match HostKeyStore::load_public_view(root) {
                 Ok(Some(view)) => {
-                    let audit_error = audit_identity(ctx, "ok", true, None, None);
+                    let audit_error = audit_identity(ctx, "ok", true, None, None, None);
                     Ok(identity(view, audit_error))
                 }
-                Ok(None) => {
-                    let _ = audit_identity(ctx, "partial", true, None, Some("view_refresh_failed"));
-                    Err(error(503, "peer_identity_unavailable"))
-                }
-                Err(cause) => {
-                    let _ = audit_identity(ctx, "partial", true, None, Some("view_refresh_failed"));
-                    Err(key_error(cause))
-                }
+                Ok(None) => Ok(committed_refresh_failed(ctx, "view_refresh_failed", "identity")),
+                Err(cause) => Ok(committed_refresh_failed(ctx, key_error_code(&cause), "identity")),
             };
         }
         HostKeyAction::Init => return Err(error(400, "invalid_request")),
     };
     match outcome {
         Ok(view) => {
-            let audit_error = audit_identity(ctx, "ok", true, None, None);
+            let audit_error = audit_identity(ctx, "ok", true, None, None, None);
             Ok(identity(view, audit_error))
         }
         Err(cause) => {
-            let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None);
+            let _ = audit_identity(ctx, "error", false, Some(key_error_code(&cause)), None, None);
             Err(key_error(cause))
         }
     }
@@ -207,24 +220,49 @@ fn identity(view: HostIdentityView, audit_error: Option<&'static str>) -> Respon
     json_response(200, &body)
 }
 
+fn committed_refresh_failed(
+    ctx: IdentityAuditCtx<'_>,
+    refresh_error: &'static str,
+    field: &'static str,
+) -> Response {
+    let audit_error = audit_identity(
+        ctx,
+        "partial",
+        true,
+        None,
+        Some("view_refresh_failed"),
+        Some(refresh_error),
+    );
+    let mut body = json!({
+        "schema_version": SCHEMA_VERSION,
+        field: Value::Null,
+        "committed": true,
+        "refresh_error": refresh_error,
+    });
+    if let Some(code) = audit_error {
+        body["audit_error"] = json!(code);
+    }
+    json_response(200, &body)
+}
+
 fn public_key(hex: &str) -> Result<[u8; 32], Response> {
     decode_hex_exact(hex).map_err(|_| error(400, "invalid_public_key"))
 }
 
 fn finish_trust_mutation(ctx: IdentityAuditCtx<'_>) -> Result<Response, Response> {
+    if take_fail_next_refresh() {
+        return Ok(committed_refresh_failed(ctx, "view_refresh_failed", "trusted_peers"));
+    }
     match PeerTrustStore::snapshot(ctx.root) {
         Ok(trust) => {
-            let audit_error = audit_identity(ctx, "ok", true, None, None);
+            let audit_error = audit_identity(ctx, "ok", true, None, None, None);
             let mut body = json!({"schema_version":SCHEMA_VERSION,"trusted_peers":trust.peers});
             if let Some(code) = audit_error {
                 body["audit_error"] = json!(code);
             }
             Ok(json_response(200, &body))
         }
-        Err(cause) => {
-            let _ = audit_identity(ctx, "partial", true, None, Some("view_refresh_failed"));
-            Err(trust_error(cause))
-        }
+        Err(cause) => Ok(committed_refresh_failed(ctx, trust_error_code(&cause), "trusted_peers")),
     }
 }
 
@@ -236,12 +274,12 @@ fn pin(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<Res
     let key = match public_key(&input.public_key_hex) {
         Ok(k) => k,
         Err(resp) => {
-            let _ = audit_identity(ctx, "error", false, Some("invalid_public_key"), None);
+            let _ = audit_identity(ctx, "error", false, Some("invalid_public_key"), None, None);
             return Err(resp);
         }
     };
     if let Err(cause) = PeerTrustStore::pin_peer(root, &id, input.label, key, input.key_id, now) {
-        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None);
+        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None, None);
         return Err(trust_error(cause));
     }
     finish_trust_mutation(ctx)
@@ -255,7 +293,7 @@ fn rotate(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<
     let key = match public_key(&input.new_public_key_hex) {
         Ok(k) => k,
         Err(resp) => {
-            let _ = audit_identity(ctx, "error", false, Some("invalid_public_key"), None);
+            let _ = audit_identity(ctx, "error", false, Some("invalid_public_key"), None, None);
             return Err(resp);
         }
     };
@@ -267,7 +305,7 @@ fn rotate(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<
         input.overlap_secs.unwrap_or(DEFAULT_ROTATION_OVERLAP_SECS),
         now,
     ) {
-        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None);
+        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None, None);
         return Err(trust_error(cause));
     }
     finish_trust_mutation(ctx)
@@ -283,7 +321,7 @@ fn revoke(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<
         None => PeerTrustStore::revoke_peer(root, &id, now).map(drop),
     };
     if let Err(cause) = result {
-        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None);
+        let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None, None);
         return Err(trust_error(cause));
     }
     finish_trust_mutation(ctx)

@@ -1,9 +1,20 @@
 impl WorkloadBalancer {
+    #[cfg(test)]
     pub(crate) fn set_sync_role(&self, peer: Option<&str>, role: PeerRole) -> Result<(), Code> {
+        self.set_sync_role_staged(peer, role).map_err(|(_, code)| code)
+    }
+
+    /// Like [`Self::set_sync_role`], returning `(committed, code)` so callers can
+    /// distinguish pre-commit failures from post-commit `publish()` failures.
+    pub(crate) fn set_sync_role_staged(
+        &self,
+        peer: Option<&str>,
+        role: PeerRole,
+    ) -> Result<(), (bool, Code)> {
         if let Some(name) = peer {
-            let links = self.sync_links().ok_or("peer_store_unavailable")?;
+            let links = self.sync_links().ok_or((false, "peer_store_unavailable"))?;
             if !links.contains_key(name) {
-                return Err("unknown_peer");
+                return Err((false, "unknown_peer"));
             }
         }
         let sync = &self.config_sync;
@@ -20,14 +31,22 @@ impl WorkloadBalancer {
                     ..Live::default()
                 };
             },
-        )?;
-        sync.publish(None).map(drop)
+        )
+        .map_err(|code| (false, code))?;
+        sync.publish(None).map(drop).map_err(|code| (true, code))
     }
 
+    #[cfg(test)]
     pub(crate) fn forget_sync_peer(&self, name: &str) -> Result<(), Code> {
+        self.forget_sync_peer_outcome(name).map(drop)
+    }
+
+    /// Remove `name`'s persisted role, returning `Ok(true)` only when an entry
+    /// was actually deleted and written to disk.
+    pub(crate) fn forget_sync_peer_outcome(&self, name: &str) -> Result<bool, Code> {
         let sync = &self.config_sync;
         if sync.read()?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let removed = std::cell::Cell::new(None);
         sync.change_with_live(
@@ -47,7 +66,7 @@ impl WorkloadBalancer {
                 live.epoch = live.epoch.wrapping_add(1);
             },
         )?;
-        Ok(())
+        Ok(removed.get().is_some())
     }
 
     /// Run one cycle now. The outcome is reported by [`Self::config_sync_view`].

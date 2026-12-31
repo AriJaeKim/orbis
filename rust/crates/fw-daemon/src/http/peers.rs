@@ -118,6 +118,7 @@ enum Change {
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
     let mut role_error = None;
+    let mut publish_error = None;
     let corr = crate::operator_outcomes::new_correlation_id();
     let now = Utc::now();
     let ctx = audit::PeerAuditCtx { state_dir: b.state_dir(), now, corr: &corr };
@@ -160,7 +161,11 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
         Change::Unlink { node_id } => {
             // Clear the role first. A damaged role file must not stop the owner from
             // revoking access, so that failure is reported with the result.
-            role_error = b.forget_sync_peer(&node_id).err();
+            let (role_removed, role_err) = match b.forget_sync_peer_outcome(&node_id) {
+                Ok(removed) => (removed, None),
+                Err(code) => (false, Some(code)),
+            };
+            role_error = role_err;
             match b.unlink(&node_id) {
                 Ok(revoked) => {
                     let (outcome, reason) = if role_error.is_some() { ("partial", Some("role_cleanup_failed")) } else { ("ok", None) };
@@ -168,19 +173,31 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
                     Some(revoked)
                 }
                 Err(resp) => {
-                    let outcome = if role_error.is_some() { "partial" } else { "error" };
-                    audit::record_failed(ctx, "peer.unlink", &node_id, outcome, audit::response_error_code(&resp), role_error.map(|_| "role_cleanup_failed"), role_error);
+                    let err_code = audit::response_error_code(&resp);
+                    if role_removed {
+                        audit::record_outcome(ctx, "peer.unlink", &node_id, "partial", true, Some(err_code), Some("unlink_failed"), None);
+                    } else {
+                        audit::record_failed(ctx, "peer.unlink", &node_id, "error", err_code, role_error.map(|_| "role_cleanup_failed"), role_error);
+                    }
                     return Err(resp);
                 }
             }
         }
         Change::SetRole { node_id, role } => {
             let target = node_id.clone().unwrap_or_else(|| "local".to_owned());
-            if let Err(code) = b.set_sync_role(node_id.as_deref(), role) {
-                audit::record_failed(ctx, "peer.set_role", &target, "error", code, None, None);
-                return Err(sync_error(code));
+            match b.set_sync_role_staged(node_id.as_deref(), role) {
+                Ok(()) => {
+                    pending_audit = Some(audit::PendingPeerAudit::new("peer.set_role", target, "ok", Some(audit::role_label(role)), None));
+                }
+                Err((true, code)) => {
+                    publish_error = Some(code);
+                    pending_audit = Some(audit::PendingPeerAudit::new("peer.set_role", target, "partial", Some("publish_failed"), Some(code)));
+                }
+                Err((false, code)) => {
+                    audit::record_failed(ctx, "peer.set_role", &target, "error", code, None, None);
+                    return Err(sync_error(code));
+                }
             }
-            pending_audit = Some(audit::PendingPeerAudit::new("peer.set_role", target, "ok", Some(audit::role_label(role)), None));
             None
         }
         Change::Reconcile { node_id, project } => return reconciliation::initiate(b, &node_id, &project),
@@ -188,7 +205,7 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
     };
     let mut peers = b.views();
     let mut config_sync = b.config_sync_view(&mut peers);
-    if let Some(code) = role_error {
+    if let Some(code) = role_error.or(publish_error) {
         config_sync["status"] = json!("stale");
         config_sync["error"] = json!(code);
     }

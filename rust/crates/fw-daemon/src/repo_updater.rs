@@ -67,8 +67,12 @@ pub const GITHUB_HTML_URL_PREFIX: &str = "https://github.com/";
 
 /// Tombstone file written inside `<state_dir>` when the user removes the updater.
 pub const UPDATER_TOMBSTONE_FILE_NAME: &str = "updater-removed.json";
-/// Persisted check metadata file inside `<state_dir>`.
+/// Persisted check metadata file inside `<state_dir>` (strict v1 schema for rollback safety).
 pub const UPDATER_STATE_FILE_NAME: &str = "updater-state.json";
+/// Persisted per-channel release notice cache inside `<state_dir>`, stored
+/// separately from [`UPDATER_STATE_FILE_NAME`] so base v1 builds with
+/// `deny_unknown_fields` remain rollback-compatible.
+pub const UPDATER_CHANNEL_NOTICES_FILE_NAME: &str = "updater-channel-notices.json";
 /// Pending binary swap journal written by [`crate::updater`] inside the install dir.
 const UPDATER_PENDING_JOURNAL_FILE_NAME: &str = ".fw-update-pending.json";
 const UPDATER_PENDING_JOURNAL_LIMIT_BYTES: usize = 512;
@@ -81,6 +85,8 @@ pub const MAX_UPDATER_BODY_BYTES: usize = 1024;
 pub const MAX_TOMBSTONE_FILE_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `<state_dir>/updater-state.json` file size (16 KiB).
 pub const MAX_UPDATER_STATE_FILE_BYTES: usize = 16 * 1024;
+/// Upper bound on persisted `<state_dir>/updater-channel-notices.json` file size (16 KiB).
+pub const MAX_UPDATER_CHANNEL_NOTICES_FILE_BYTES: usize = 16 * 1024;
 /// Upper bound on GitHub Releases API response bodies (512 KiB).
 pub const MAX_GITHUB_RESPONSE_BYTES: usize = 512 * 1024;
 /// Extra trailing bytes reserved for curl's `\n%{http_code}` trailer.
@@ -135,7 +141,28 @@ struct CachedChannelNotice {
     release_url: Option<String>,
 }
 
+/// Persisted per-channel release notice cache stored at `<state_dir>/updater-channel-notices.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedChannelNotices {
+    schema_version: u8,
+    #[serde(default)]
+    notices: BTreeMap<String, CachedChannelNotice>,
+}
+
+impl Default for PersistedChannelNotices {
+    fn default() -> Self {
+        Self {
+            schema_version: UPDATER_STATE_SCHEMA_VERSION,
+            notices: BTreeMap::new(),
+        }
+    }
+}
+
 /// Persisted release-check metadata stored at `<state_dir>/updater-state.json`.
+///
+/// Kept strictly compatible with schema v1 (`deny_unknown_fields`) so older
+/// binaries can roll back without failing to deserialize this file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedUpdaterState {
@@ -148,8 +175,6 @@ struct PersistedUpdaterState {
     rollback_sha: Option<String>,
     #[serde(default)]
     release_url: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    channel_notices: BTreeMap<String, CachedChannelNotice>,
 }
 
 impl Default for PersistedUpdaterState {
@@ -160,7 +185,6 @@ impl Default for PersistedUpdaterState {
             last_checked_at: None,
             rollback_sha: None,
             release_url: None,
-            channel_notices: BTreeMap::new(),
         }
     }
 }

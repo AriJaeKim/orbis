@@ -379,6 +379,60 @@ try {
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("EXPAND_SZ_OK", proc.stdout)
 
+    def test_add_dir_to_user_path_expands_for_dedup_and_tolerates_malformed_entries(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        funcs = self._extract_path_functions()
+        self.assertIn("SendMessageTimeout", funcs)
+        self.assertIn("WM_SETTINGCHANGE", funcs)
+        self.assertIn('"Environment"', funcs)
+        self.assertIn("Publish-EnvironmentChange", funcs)
+        cmd = (
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop';\n"
+            + funcs
+            + "\n"
+            + r"""
+$subKey = 'Software\OrbisTest-' + [Guid]::NewGuid().ToString('N')
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey)
+try {
+    $seed = '%USERPROFILE%\.local\bin;C:\a|b;"C:\Foo\Bin";C:\'
+    $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $key.Dispose()
+
+    $expanded = Join-Path $env:USERPROFILE '.local\bin'
+    if (Add-DirToUserPath -TargetDir $expanded -RegistrySubKey $subKey -SkipSessionUpdate) {
+        throw "expanded path duplicated raw %USERPROFILE% entry: $expanded"
+    }
+    if (Add-DirToUserPath -TargetDir '%USERPROFILE%/.local/bin/' -RegistrySubKey $subKey -SkipSessionUpdate) {
+        throw 'raw %USERPROFILE% variant duplicated'
+    }
+    if (-not (Add-DirToUserPath -TargetDir 'C:\NewOrbis\bin' -RegistrySubKey $subKey -SkipSessionUpdate)) {
+        throw 'malformed PATH entry aborted valid append'
+    }
+    $check = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $false)
+    $kind = $check.GetValueKind('Path')
+    $raw = $check.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $check.Dispose()
+    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "kind changed to $kind" }
+    if ($raw -notlike '*%USERPROFILE%\.local\bin*') { throw "raw env var lost: $raw" }
+    if ($raw -notlike '*C:\a|b*') { throw "malformed entry lost: $raw" }
+    if ($raw -notlike '*C:\NewOrbis\bin*') { throw "new dir missing: $raw" }
+    Write-Output 'DEDUP_AND_MALFORMED_OK'
+} finally {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false)
+}
+"""
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("DEDUP_AND_MALFORMED_OK", proc.stdout)
+
     def test_semicolon_and_unset_userprofile_fail_closed(self) -> None:
         ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
         self.assertIsNotNone(ps_bin)

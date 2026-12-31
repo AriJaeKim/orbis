@@ -71,21 +71,12 @@ function Test-EnvTruthy {
 }
 
 function Enable-Tls12 {
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch {
-        # Ignore on runtimes where ServicePointManager is not used
-    }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 }
 
 function Get-HostArch {
-    $arch = $env:PROCESSOR_ARCHITEW6432
-    if ([string]::IsNullOrWhiteSpace($arch)) {
-        $arch = $env:PROCESSOR_ARCHITECTURE
-    }
-    if ([string]::IsNullOrWhiteSpace($arch)) {
-        return "unknown"
-    }
+    $arch = if ([string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) { $env:PROCESSOR_ARCHITECTURE } else { $env:PROCESSOR_ARCHITEW6432 }
+    if ([string]::IsNullOrWhiteSpace($arch)) { return "unknown" }
     return $arch.Trim().ToUpperInvariant()
 }
 
@@ -184,39 +175,46 @@ function Invoke-DownloadFile {
 
 function Assert-SafePathEntry {
     param([string]$PathValue)
-    if ([string]::IsNullOrWhiteSpace($PathValue)) {
-        throw "InstallDir cannot be empty or whitespace."
-    }
-    if ($PathValue.Contains(';')) {
-        throw "InstallDir '$PathValue' must not contain ';'."
-    }
-    if ($PathValue -match '[\x00-\x1F\x7F]') {
-        throw "InstallDir must not contain control characters."
-    }
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "InstallDir cannot be empty or whitespace." }
+    if ($PathValue.Contains(';')) { throw "InstallDir '$PathValue' must not contain ';'." }
+    if ($PathValue -match '[\x00-\x1F\x7F]') { throw "InstallDir must not contain control characters." }
 }
 
 function Normalize-PathEntry {
     param([string]$Entry)
     $value = $Entry.Trim()
-    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
-        $value = $value.Substring(1, $value.Length - 2).Trim()
-    }
-    if ([string]::IsNullOrWhiteSpace($value)) {
-        return ""
-    }
+    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) { $value = $value.Substring(1, $value.Length - 2).Trim() }
+    if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+    try { $value = [Environment]::ExpandEnvironmentVariables($value) } catch {}
     $value = $value.Replace('/', '\')
-    if ([System.IO.Path]::IsPathRooted($value) -and -not $value.Contains('%')) {
-        try {
-            $value = [System.IO.Path]::GetFullPath($value)
-        } catch {
-            # Keep slash-normalized string when path syntax cannot be resolved
-        }
-    }
-    $root = [System.IO.Path]::GetPathRoot($value)
-    if (-not [string]::IsNullOrEmpty($root) -and $value.TrimEnd('\') -eq $root.TrimEnd('\')) {
-        return ($root.TrimEnd('\') + '\').ToLowerInvariant()
+    try {
+        if ([System.IO.Path]::IsPathRooted($value) -and -not $value.Contains('%')) { $value = [System.IO.Path]::GetFullPath($value) }
+        $root = [System.IO.Path]::GetPathRoot($value)
+        if (-not [string]::IsNullOrEmpty($root) -and $value.TrimEnd('\') -eq $root.TrimEnd('\')) { return ($root.TrimEnd('\') + '\').ToLowerInvariant() }
+    } catch {
+        # Keep trimmed slash-normalized string when path syntax is invalid (e.g. C:\a|b)
     }
     return $value.TrimEnd('\').ToLowerInvariant()
+}
+
+function Publish-EnvironmentChange {
+    $HWND_BROADCAST = [IntPtr]0xffff; $WM_SETTINGCHANGE = [uint32]0x001A
+    $SMTO_ABORTIFHUNG = [uint32]0x0002; $ENV_BROADCAST_TIMEOUT_MS = [uint32]5000
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'Orbis.NativeEnvBroadcast').Type) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Orbis { public static class NativeEnvBroadcast {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+} }
+'@
+        }
+        $result = [UIntPtr]::Zero
+        $sent = [Orbis.NativeEnvBroadcast]::SendMessageTimeout($HWND_BROADCAST, $WM_SETTINGCHANGE, [UIntPtr]::Zero, "Environment", $SMTO_ABORTIFHUNG, $ENV_BROADCAST_TIMEOUT_MS, [ref]$result)
+        if ($sent -eq [IntPtr]::Zero) { Write-Warning "Broadcast of WM_SETTINGCHANGE (Environment) did not complete; open a new terminal to pick up PATH changes." }
+    } catch { Write-Warning "Failed to broadcast WM_SETTINGCHANGE (Environment): $_" }
 }
 
 function Add-DirToUserPath {
@@ -259,6 +257,10 @@ function Add-DirToUserPath {
         $key.SetValue("Path", $newUserPath, $valueKind)
     } finally {
         $key.Dispose()
+    }
+
+    if ($RegistrySubKey -eq "Environment") {
+        Publish-EnvironmentChange
     }
 
     if (-not $SkipSessionUpdate) {
