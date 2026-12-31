@@ -2,6 +2,8 @@
 
 use super::*;
 
+const DEMO_MARKER: &[u8] = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+
 pub(super) fn clear_web_ui_index_cache(cfg: &WebHostConfig) {
     let mut guard = cfg
         .index_cache
@@ -24,6 +26,8 @@ fn cached_index(
         && entry.demo_mode == cfg.demo_mode
         && entry.path == path
         && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
+        // Compaction can make the cached body smaller than the marked source.
+        && (!cfg.demo_mode || len.saturating_add(DEMO_MARKER.len() as u64) <= cfg.max_web_ui_bytes as u64)
         && entry.mtime == mtime
         && entry.len == len
         && AssetStamp::all_current(&entry.asset_stamps)
@@ -142,7 +146,7 @@ fn prepare_web_ui_index(
         let Some(start) = raw.windows(5).position(|w| w.eq_ignore_ascii_case(b"<html")) else {
             return Err(error(500, "web_ui_missing_html"));
         };
-        let marker = br#" data-fw-demo-mode="true" data-fw-demo-daemon="true""#;
+        let marker = DEMO_MARKER;
         if raw.len().saturating_add(marker.len()) > max_bytes {
             return Err(error(503, "web_ui_too_large"));
         }
