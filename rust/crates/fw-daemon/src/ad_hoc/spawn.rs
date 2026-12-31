@@ -416,7 +416,7 @@ impl AdHocStore {
                     let stage = dynamic_rag.unwrap_or_default();
                     let mut prompt = worker_req.prompt.clone();
                     append_workspace_grounding(&mut prompt, worker_req.project.as_deref());
-                    let rag_result = stage.execute(&rag_input, &prompt);
+                    let rag_result = stage.execute_turn_until(&rag_input, &prompt, &worker_req.history, &|| false);
                     let raw=std::mem::replace(&mut worker_req.prompt,rag_result.prompt);
                     if let Some(store)=packet_store {
                         crate::web_host_routes::routine::assemble(

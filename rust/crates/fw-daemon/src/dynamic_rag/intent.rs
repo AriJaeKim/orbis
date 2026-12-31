@@ -242,7 +242,7 @@ fn contains_any(haystack_lower: &str, phrases: &[&str]) -> bool {
     phrases.iter().any(|p| contains_phrase(haystack_lower, p))
 }
 
-fn has_camel_or_pascal_token(prompt: &str) -> bool {
+pub(super) fn has_camel_or_pascal_token(prompt: &str) -> bool {
     prompt.split(|c: char| !c.is_alphanumeric()).any(|tok| {
         tok.len() >= 4
             && tok.chars().any(char::is_lowercase)

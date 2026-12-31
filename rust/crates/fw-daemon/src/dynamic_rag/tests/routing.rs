@@ -129,7 +129,7 @@ fn general_chat_with_repo_doc_or_conceptual_cues_retains_retrieval() {
         ("Check other files", None, &[][..], RagEngineKind::Hybrid),
         ("Find example_handler", None, &[][..], RagEngineKind::Hybrid),
         (
-            "Tell me a story",
+            "Explain this repository",
             Some("fleet-watch"),
             &[][..],
             RagEngineKind::Hybrid,

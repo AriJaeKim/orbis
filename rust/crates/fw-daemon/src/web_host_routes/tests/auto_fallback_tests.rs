@@ -318,6 +318,7 @@ fn post_api_prompt_attaches_redacted_bounded_rag_trace_to_response_trace_and_his
     let submit = |provider: &str, model: &str, id: &str| {
         let payload = serde_json::to_vec(&json!({
             "prompt": "Explain the architecture spec for web_host_routes.rs",
+            "history": [{"role":"assistant", "content":"Which spec?"}],
             "provider": provider,
             "model": model,
             "mode": "engineer",

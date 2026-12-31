@@ -45,7 +45,7 @@ pub(super) fn skips_auto_rag(
         .filter(|word| !HEALTH_ROUTES.contains(&word.trim_end_matches(['.', ',', ';', ':'])))
         .collect::<Vec<_>>()
         .join(" ");
-    if has_workspace_cue(&text) {
+    if has_workspace_cue(&text) || links.iter().any(|link| crate::dynamic_rag::is_repo_link(link)) {
         return false;
     }
     let lower = text.to_ascii_lowercase();
@@ -106,6 +106,7 @@ mod tests {
             "Implement https://example.com/spec",
             "Is https://example.com/a used in src/main.rs?",
             "Summarize https://github.com/example/ACME/pull/1",
+            "https://github.com/example/other/pull/42",
             "Read http://127.0.0.1:8080/status",
             "Read http://localhost:8080/status and https://example.com/a",
         ] {

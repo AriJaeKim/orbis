@@ -14,6 +14,7 @@ const NONCE_HEX_LEN: usize = 32;
 // Mark each data line as indented code. The trace parser trims indentation
 // before reading "- [source/kind]" citations.
 const DATA_MARK: &str = "    ";
+const MAX_POINTER_BYTES: usize = 512;
 const LINE_BREAKS: [char; 7] = ['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}'];
 pub(super) const TAIL_OVERHEAD: usize = RAG_TAIL_MARKER_BEGIN.len()
     + RAG_TAIL_MARKER_END.len()
@@ -92,12 +93,18 @@ pub(super) fn format_hits_for_tail(
     metadata_only: bool,
     max_bytes: usize,
 ) -> (String, usize, Vec<String>) {
+    if hits.is_empty() {
+        return (String::new(), 0, Vec::new());
+    }
     let body_cap = max_bytes
         .min(MAX_RAG_INJECT_BYTES)
         .saturating_sub(TAIL_OVERHEAD);
     let hit_limit = max_hits.max(1);
     let mut out = String::new();
     out.push_str(&format!("engine={}\n", engine.as_str()));
+    if metadata_only {
+        out.push_str("Read exact lines at these locations on demand.\n");
+    }
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
     let mut count = 0usize;
@@ -107,7 +114,16 @@ pub(super) fn format_hits_for_tail(
             break;
         }
         let src = sanitize_single_line(&hit.source);
-        let loc = sanitize_single_line(&hit.path_or_id);
+        let mut loc = sanitize_single_line(&hit.path_or_id);
+        // Keep both the directory prefix and any trailing line range visible.
+        if metadata_only && loc.len() > MAX_POINTER_BYTES {
+            let half = (MAX_POINTER_BYTES - '…'.len_utf8()) / 2;
+            let mut start = loc.len() - half;
+            while !loc.is_char_boundary(start) {
+                start += 1;
+            }
+            loc = format!("{}…{}", truncate_utf8_bytes(&loc, half), &loc[start..]);
+        }
         let kind = sanitize_single_line(&hit.kind);
         let snippet_raw = if metadata_only {
             String::new()
@@ -138,6 +154,10 @@ pub(super) fn format_hits_for_tail(
         let body = out.trim_end();
         if body.len() + body.matches('\n').count() * DATA_MARK.len() > body_cap {
             out.truncate(start);
+            if metadata_only {
+                // An oversized pointer must not hide later, usable locations.
+                continue;
+            }
             break;
         }
         count += 1;

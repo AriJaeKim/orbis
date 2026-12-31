@@ -39,6 +39,8 @@ pub(super) struct AdmittedLimits {
 fn left_out((mut record, _): RagTrace, reason: &str, prompt: &str) -> RagTrace {
     record.rag_reason = reason.to_owned();
     record.rag_status = crate::dynamic_rag::RagStageStatus::Skipped.as_str().to_owned();
+    // A rejected first-turn pointer may itself contain the excluded text.
+    record.rag_sources.clear();
     record.injected_bytes = 0;
     record.retrieval_receipt.injected_count = 0;
     let payload = build_rag_trace_payload(&record, prompt.len(), prompt);
@@ -73,8 +75,8 @@ impl AdmittedLimits {
 impl Retrieval {
     /// Append bounded context to the tail of `prompt`, or return it unchanged. Stop
     /// ends the wait: this runs on the prompt worker, which owns the interrupt flag.
-    pub(super) fn run(&self, prompt: &str) -> (String, RagTrace) {
-        let result = self.stage.execute_until(
+    pub(super) fn run(&self, prompt: &str, history: &[ChatMessage]) -> (String, RagTrace) {
+        let result = self.stage.execute_turn_until(
             &RagRouteInput {
                 prompt: &self.raw_prompt,
                 category: Some(&self.category),
@@ -86,6 +88,7 @@ impl Retrieval {
                 has_inline_file_context: self.has_inline_file_context,
             },
             prompt,
+            history,
             &thread_prompt_interrupted,
         );
         let payload = build_rag_trace_payload(&result.trace, prompt.len(), &result.prompt);
@@ -100,7 +103,7 @@ impl Retrieval {
         policy: &mut Option<AutoRoutePolicy>,
         limits: &AdmittedLimits,
     ) -> RagTrace {
-        let (prompt, trace) = self.run(&resolved.prompt);
+        let (prompt, trace) = self.run(&resolved.prompt, &resolved.history);
         if thread_prompt_interrupted() {
             return left_out(trace, "prompt_interrupted", &resolved.prompt);
         }
