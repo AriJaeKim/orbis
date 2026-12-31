@@ -3,7 +3,7 @@ use super::error::{
     NativeHarnessError, extract_http_error_summary, sanitize_error, sanitize_error_text,
 };
 use super::payload::{
-    ChatRole, NativeChatRequest, build_chat_completions_payload, validate_chat_request,
+    NativeChatRequest, build_chat_completions_payload, validate_chat_request,
 };
 use super::response::{NativeChatResponse, parse_chat_completions_response};
 use super::secrets::{EnvSecretProvider, SecretProvider};
@@ -139,15 +139,19 @@ impl NativeHarnessRunner {
         let window = format!(
             "{:x}",
             Sha256::digest(
-                json!([id, request.target.base_url(), request.target.model()]).to_string()
+                json!([
+                    id,
+                    request.target.base_url(),
+                    request.target.model(),
+                    request.target.api_key_env(),
+                ])
+                .to_string()
             )
         );
         let receipt = self.transport.prefix_receipt(&window)?;
-        let count = request
-            .messages
-            .iter()
-            .take_while(|m| m.role == ChatRole::System)
-            .count();
+        // Use the compiled wire boundary, including any provider content blocks.
+        let messages = payload["messages"].as_array()?;
+        let count = messages.iter().take_while(|m| m["role"] == "system").count();
         let (digest, system, tools, frame, is_delta) = {
             let payload_tools: &[Value] = payload
                 .get("tools")
@@ -157,7 +161,6 @@ impl NativeHarnessRunner {
             if count + payload_tools.len() > 1024 {
                 return None;
             }
-            let messages = payload["messages"].as_array()?;
             let system_messages = messages.get(..count)?;
             let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
             let tools: Vec<_> = payload_tools.iter().map(fingerprint).collect();

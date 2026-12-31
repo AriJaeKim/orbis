@@ -20,6 +20,7 @@ use std::{
 };
 
 mod payload_and_usage;
+mod prefix_cache;
 mod redaction_and_errors;
 mod target_and_origin_validation;
 mod transport_and_framing;
