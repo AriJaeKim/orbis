@@ -328,6 +328,7 @@ mod cli_command_spec;
 mod cli_prompt_effort;
 pub(crate) use cli_command_spec::*;
 
+pub(crate) use crate::cli_paths::*;
 mod cli_resolve;
 pub(crate) use cli_resolve::*;
 

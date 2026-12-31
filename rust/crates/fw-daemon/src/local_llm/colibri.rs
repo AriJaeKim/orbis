@@ -80,7 +80,7 @@ impl Profile {
     }
 
     pub(super) fn command(&self) -> Result<Command, ApiError> {
-        let home = crate::web_host_routes::default_fw_dir().ok_or(ApiError(
+        let home = crate::cli_paths::default_fw_dir().ok_or(ApiError(
             409,
             "colibri_unavailable",
             UNAVAILABLE,
@@ -89,7 +89,7 @@ impl Profile {
     }
 
     fn command_in(&self, home: &Path, path: Option<&std::ffi::OsStr>) -> Result<Command, ApiError> {
-        use crate::web_host_routes::{ResolvedCliTarget, resolve_cli_target};
+        use crate::cli_paths::{ResolvedCliTarget, resolve_cli_target};
         let unavailable = || ApiError(409, "colibri_unavailable", UNAVAILABLE);
         if self.manager != home.join(MANAGER) {
             return Err(unavailable());
