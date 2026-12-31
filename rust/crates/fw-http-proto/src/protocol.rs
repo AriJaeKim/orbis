@@ -108,6 +108,15 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Upgrade the canonical close field after the server has reserved capacity.
+/// This is only for a serialized header block, never a response body.
+pub fn enable_keep_alive(headers: &mut Vec<u8>) -> Option<()> {
+    const CLOSE: &[u8] = b"\r\nConnection: close\r\n";
+    let at = headers.windows(CLOSE.len()).position(|line| line == CLOSE)?;
+    headers.splice(at..at + CLOSE.len(), b"\r\nConnection: keep-alive\r\n".iter().copied());
+    Some(())
+}
+
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -123,9 +132,34 @@ impl Response {
                 .starts_with("text/event-stream")
         })
     }
-    /// Serialize as an HTTP/1.1 response. Every non-SSE connection always emits
-    /// `Connection: close` so reverse proxies (such as Tailscale) never pool stale
-    /// keep-alive sockets against the single-request loopback server.
+    /// A reusable reply must end at exactly one unambiguous byte boundary.
+    pub fn permits_reuse(&self, head_request: bool, body_len: usize) -> bool {
+        if !(200..400).contains(&self.status) || self.is_sse()
+            || self.header("transfer-encoding").is_some() || self.header("upgrade").is_some()
+        {
+            return false;
+        }
+        let mut lengths = self.headers.iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        let length = match lengths.next() {
+            Some((_, value)) => {
+                if lengths.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                let Ok(n) = value.parse::<usize>() else { return false };
+                Some(n)
+            }
+            None => None,
+        };
+        if head_request || matches!(self.status, 204 | 304) {
+            body_len == 0
+        } else {
+            length == Some(body_len)
+        }
+    }
+
+    /// Default to close. Only a dispatcher that owns an idle slot can
+    /// opt in after applying all per-request headers and checking framing.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "HTTP/1.1 {} {}\r\n",
@@ -151,5 +185,31 @@ impl Response {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&self.body);
         out
+    }
+}
+
+#[test]
+fn persistence_requires_complete_non_streaming_replies() {
+    let mut reply = Response {
+        status: 200,
+        headers: vec![("Content-Length", "5".into())],
+        body: Vec::new(),
+    };
+    assert!(reply.permits_reuse(false, 5));
+    assert!(reply.permits_reuse(true, 0));
+    assert!(!reply.permits_reuse(false, 4));
+    for header in [
+        ("Content-Length", "5"),
+        ("Transfer-Encoding", "chunked"),
+        ("Content-Type", "text/event-stream"),
+        ("Upgrade", "websocket"),
+    ] {
+        reply.headers.push((header.0, header.1.into()));
+        assert!(!reply.permits_reuse(false, 5));
+        reply.headers.pop();
+    }
+    for code in [101, 400, 404, 500, 503] {
+        reply.status = code;
+        assert!(!reply.permits_reuse(false, 5));
     }
 }

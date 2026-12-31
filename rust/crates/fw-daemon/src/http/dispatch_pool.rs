@@ -24,6 +24,7 @@ pub(super) struct TestConfig {
     fail_next_spawn: AtomicBool,
     fail_next_wake: AtomicBool,
     header_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
     before_estop_reserve: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -35,11 +36,20 @@ pub(super) struct Request {
     pub(super) conn_slot: ActiveSlotGuard,
 }
 
-type Job = (Request, Arc<TcpStream>);
+struct Selected {
+    request: Request,
+    estop: bool,
+    reuse: bool,
+    probe: Option<Response>,
+}
+
+type Job = (Request, Arc<TcpStream>, Option<mpsc::Sender<Parked>>);
 
 struct Handlers {
     ordinary: mpsc::SyncSender<Job>,
     estop: mpsc::SyncSender<Job>,
+    parked: Arc<AtomicUsize>,
+    wake: Arc<ParkWake>,
 }
 
 pub(super) struct Socket {
@@ -94,6 +104,7 @@ pub(crate) struct Dispatch {
     _on_config_change: Arc<ConfigListener>,
     capacity: Arc<Capacity>,
     acceptor: Option<JoinHandle<io::Result<()>>>,
+    wake: Arc<ParkWake>,
 }
 
 impl Dispatch {
@@ -112,6 +123,10 @@ impl Dispatch {
     }
 
     pub(crate) fn check(&mut self) -> io::Result<()> {
+        if self.server.shutdown.load(Ordering::Acquire) {
+            // An accept error also shuts down the listener before it joins readers.
+            self.wake.signal();
+        }
         if self.acceptor.as_ref().is_some_and(JoinHandle::is_finished) {
             return self
                 .acceptor
@@ -127,6 +142,7 @@ impl Dispatch {
 impl Drop for Dispatch {
     fn drop(&mut self) {
         self.capacity.shutdown(&self.server);
+        self.wake.signal();
         if let Some(handle) = self.acceptor.take() {
             let _ = handle.join();
         }
@@ -208,19 +224,24 @@ impl LoopbackServer {
         }
         let capacity = Arc::new(Capacity::default());
         let available = capacity.clone();
+        let wake = Arc::new(ParkWake::new()?);
+        let reader_wake = wake.clone();
         let acceptor = thread::Builder::new()
             .name("fw-http-accept".into())
             .spawn(move || {
                 let (ordinary, rx) = mpsc::sync_channel(PENDING_REQUESTS);
                 let (estop, stops) = mpsc::sync_channel(0);
-                let tx = Handlers { ordinary, estop };
+                let parked = Arc::new(AtomicUsize::new(0));
+                let tx = Handlers { ordinary, estop, parked: parked.clone(), wake: reader_wake };
                 let rx = Mutex::new(rx);
                 let worker = |recv: &dyn Fn() -> Result<Job, mpsc::RecvError>| {
                     server.install_interrupt();
-                    while let Ok((request, _interrupt)) = recv() {
+                    while let Ok((request, _interrupt, resume)) = recv() {
                         if server.shutdown.load(Ordering::Acquire) {
-                            break;
+                            // Disconnect queued readers before the listener joins them.
+                            continue;
                         }
+                        let is_head = request.raw.starts_with(b"HEAD ");
                         let serve = || {
                             let view = current.load_full();
                             server.serve_request(
@@ -232,7 +253,16 @@ impl LoopbackServer {
                                 verifier.clone(),
                             );
                         };
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve)).is_err() {
+                        let run = || {
+                            if let Some(resume) = resume {
+                                if let Some(reply) = with_reuse(&parked, &server.shutdown, is_head, serve) {
+                                    let _ = resume.send(reply);
+                                }
+                            } else {
+                                serve();
+                            }
+                        };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
                             let _ = writeln!(
                                 io::stderr(),
                                 "HTTP handler panicked; continuing with next request"
@@ -264,6 +294,7 @@ impl LoopbackServer {
             _on_config_change: on_config_change,
             capacity,
             acceptor: Some(acceptor),
+            wake,
         })
     }
 
@@ -288,28 +319,57 @@ impl LoopbackServer {
             .name("fw-http-head".into())
             .spawn_scoped(scope, move || {
                 let _reserve = reserve;
-                let Some((request, estop)) = self.read_head(socket, tls) else {
-                    return;
-                };
-                if estop {
-                    // Only one stop can hold the permit. Rendezvous even if the worker
-                    // is just returning to recv(), without queuing a second stop.
-                    let _ = tx.estop.send((request, interrupt));
-                } else if let Err(mpsc::TrySendError::Full((mut request, _))) =
-                    tx.ordinary.try_send((request, interrupt))
-                {
-                    reject_from_head(
-                        &mut request.stream,
-                        &error_with_retry_after(
-                            503,
-                            "handlers_busy",
-                            "HTTP handlers and queue are full; retry shortly.",
-                            1,
-                        ),
-                    );
+                let peer = socket.peer;
+                let secure = tls.is_some();
+                let Some((mut stream, mut slot)) = self.open_stream(socket, tls) else { return };
+                while !self.shutdown.load(Ordering::Acquire) {
+                    let Some(selected) = self.select_request(stream, peer, secure, slot) else { break };
+                    let Some((parked, connection)) = self.dispatch_one(selected, tx, &interrupt) else {
+                        break;
+                    };
+                    let idle = Duration::from_secs(KEEP_ALIVE_IDLE_TIMEOUT_SECS);
+                    #[cfg(test)]
+                    let idle = self.dispatch_test.idle_timeout.unwrap_or(idle);
+                    let Some(next) = parked.wait(&interrupt, secure, idle, &tx.wake) else { break };
+                    stream = next;
+                    slot = Some(connection);
                 }
             })?;
         Ok(())
+    }
+
+    fn dispatch_one(
+        &self, selected: Selected, tx: &Handlers, interrupt: &Arc<TcpStream>,
+    ) -> Option<(Parked, ActiveSlotGuard)> {
+        let Selected { mut request, estop, reuse, probe } = selected;
+        if estop {
+            // Only one stop can hold the permit. Never park the reserved slot.
+            let _ = tx.estop.send((request, interrupt.clone(), None));
+            return None;
+        }
+        if let Some(response) = probe {
+            let is_head = request.raw.starts_with(b"HEAD ");
+            let parked = with_reuse(&tx.parked, &self.shutdown, is_head, || {
+                write_response(&mut request.stream, response);
+            })?;
+            return Some((parked, request.conn_slot));
+        }
+        let (resume, wait) = if reuse {
+            let (send, recv) = mpsc::channel();
+            (Some(send), Some((recv, request.conn_slot.share_connection())))
+        } else {
+            (None, None)
+        };
+        if let Err(mpsc::TrySendError::Full((mut request, _, _))) =
+            tx.ordinary.try_send((request, interrupt.clone(), resume))
+        {
+            reject_from_head(&mut request.stream, &error_with_retry_after(
+                503, "handlers_busy", "HTTP handlers and queue are full; retry shortly.", 1,
+            ));
+            return None;
+        }
+        let (recv, slot) = wait?;
+        Some((recv.recv().ok()?, slot))
     }
 
     pub(super) fn listeners(&self) -> impl Iterator<Item = Option<&crate::tls::Listener>> {
@@ -349,12 +409,25 @@ impl LoopbackServer {
         socket: Socket,
         tls: Option<&crate::tls::Listener>,
     ) -> Option<(Request, bool)> {
-        let Socket { stream, peer, slot } = socket;
+        let peer = socket.peer;
+        let (stream, slot) = self.open_stream(socket, tls)?;
+        let mut selected = self.select_request(stream, peer, tls.is_some(), slot)?;
+        if let Some(response) = selected.probe {
+            write_response(&mut selected.request.stream, response);
+            return None;
+        }
+        Some((selected.request, selected.estop))
+    }
+
+    fn open_stream(
+        &self, socket: Socket, tls: Option<&crate::tls::Listener>,
+    ) -> Option<(crate::tls::HttpStream, Option<ActiveSlotGuard>)> {
+        let Socket { stream, slot, .. } = socket;
         stream.set_nonblocking(false).ok()?;
         #[cfg(not(windows))]
         stream.set_read_timeout(Some(IO_DEADLINE)).ok()?;
         stream.set_write_timeout(Some(IO_DEADLINE)).ok()?;
-        let mut stream = if let Some(tls) = tls {
+        let stream = if let Some(tls) = tls {
             #[cfg(test)]
             let handshake_timeout = self.dispatch_test.header_timeout.unwrap_or(IO_DEADLINE);
             #[cfg(not(test))]
@@ -364,6 +437,13 @@ impl LoopbackServer {
         } else {
             crate::tls::HttpStream::plain_with_shutdown(stream, &self.shutdown)
         };
+        Some((stream, slot))
+    }
+
+    fn select_request(
+        &self, mut stream: crate::tls::HttpStream, peer: SocketAddr, secure: bool,
+        slot: Option<ActiveSlotGuard>,
+    ) -> Option<Selected> {
         let timeout = if slot.is_some() {
             IO_DEADLINE
         } else {
@@ -381,7 +461,21 @@ impl LoopbackServer {
         };
         // Neither route requires credentials or allows a body. Use the normal parser
         // and preflight even for the overflow exception, before any auth DB I/O.
-        let parsed = parse_head(&raw).ok();
+        let (parsed, persistence) = match parse_head_with_persistence(&raw) {
+            Ok((head, policy)) => (Some(head), policy),
+            Err(_) => (None, Persistence::Close),
+        };
+        // Existing versioned API clients may read to EOF. Legacy and static
+        // routes use HTTP/1.1 persistence by default. Probes remain unqueued.
+        let reuse = parsed.as_ref().is_some_and(|head| {
+            let eligible = match persistence {
+                Persistence::Close => false,
+                Persistence::KeepAlive => true,
+                Persistence::Default => !head.path.starts_with("/v1/") && head.path != "/healthz",
+            };
+            eligible && head.path != "/v1/estop" && !head.accept.as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        });
         if let Some(head) = &parsed
             && matches!(head.method, "GET" | "HEAD")
             && matches!(
@@ -408,6 +502,12 @@ impl LoopbackServer {
             encode_api_json(head, &mut response);
             if head.method == "HEAD" {
                 response.body.clear();
+            }
+            if reuse && let Some(conn_slot) = slot {
+                return Some(Selected {
+                    request: Request { stream, peer, secure, raw, conn_slot },
+                    estop: false, reuse, probe: Some(response),
+                });
             }
             write_response(&mut stream, response);
             return None;
@@ -440,7 +540,10 @@ impl LoopbackServer {
             reject_connection_limit(&mut stream);
             return None;
         };
-        Some((Request { stream, peer, secure: tls.is_some(), raw, conn_slot }, reserved))
+        Some(Selected {
+            request: Request { stream, peer, secure, raw, conn_slot },
+            estop: reserved, reuse, probe: None,
+        })
     }
 }
 
@@ -547,5 +650,151 @@ mod config_tests {
             server.report_handler_panic();
         }
         assert!(store.load().unwrap().auto_clear);
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::*;
+    use super::stream_io::socket_test::*;
+
+    fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {
+        let server = Arc::new(server);
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let dispatch = server.start_dispatch(&snap, None, None, None).unwrap();
+        (server, dispatch)
+    }
+
+    #[test]
+    fn sequential_and_pipelined_requests_refresh_the_view_and_reset_headers() {
+        let dir = crate::storage::tests::TempDir::new("persistent-static");
+        let index = dir.path().join("index.html");
+        std::fs::write(&index, "<html>static</html>").unwrap();
+        let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap().with_web_ui_index_path(index));
+        let mut client = connect(server.local_addr().unwrap());
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        assert!(reply(&mut client, 200, true).contains("static"));
+        dispatch.publish(&json!({"beat":42}));
+        client.write_all(format!("{GET}{}", GET.replace("keep-alive", "close")).as_bytes()).unwrap();
+        assert!(reply(&mut client, 200, true).contains("\"beat\":42"));
+        reply(&mut client, 200, false);
+        closed(&mut client);
+    }
+
+    #[test]
+    fn idle_deadline_expires_and_releases_the_connection() {
+        assert_eq!(KEEP_ALIVE_IDLE_TIMEOUT_SECS, 15);
+        let mut server = LoopbackServer::bind(0, None).unwrap();
+        server.dispatch_test.idle_timeout = Some(Duration::from_millis(120));
+        let (server, dispatch) = start(server);
+        let mut client = connect(server.local_addr().unwrap());
+        let start = Instant::now();
+        client.write_all(GET.as_bytes()).unwrap();
+        reply(&mut client, 200, true);
+        closed(&mut client);
+        assert!((Duration::from_millis(120)..BOUND).contains(&start.elapsed()));
+        drop(dispatch);
+        assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn parked_limit_overflow_and_shutdown_release_all_slots() {
+        let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap());
+        let open = |reuse| {
+            let mut client = connect(server.local_addr().unwrap());
+            client.write_all(GET.as_bytes()).unwrap();
+            reply(&mut client, 200, reuse);
+            client
+        };
+        let mut sockets: Vec<_> = (0..24).map(|_| open(true)).collect();
+        assert_eq!(server.active_connections(), 24);
+        closed(&mut open(false));
+        let mut first = sockets.pop().unwrap();
+        first.write_all(GET.replace("keep-alive", "close").as_bytes()).unwrap();
+        reply(&mut first, 200, false);
+        closed(&mut first);
+        sockets.push(open(true));
+        let stop = Instant::now();
+        drop(dispatch);
+        for client in &mut sockets { closed(client); }
+        assert_eq!(server.active_connections(), 0);
+        assert!(stop.elapsed() <= BOUND, "{:?}", stop.elapsed());
+    }
+
+    #[test]
+    fn one_tls_handshake_reuses_body_and_buffered_request_boundaries() {
+        let id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = id.cert.der().clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let listener = crate::tls::Listener::bind(
+            0, vec![cert],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(id.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let addr = listener.socket.local_addr().unwrap();
+        let dir = crate::storage::tests::TempDir::new("keep-alive-tls");
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut server = LoopbackServer::bind(0, Some(BearerToken::new(token).unwrap()))
+            .unwrap().with_toggle_store(ToggleStore::new(dir.path()));
+        server.tls = Some(listener);
+        let (tx, rx) = mpsc::channel();
+        server.dispatch_test.accepted = Some(tx);
+        let (server, dispatch) = start(server);
+        let config = crate::tls::Mode::default().client(roots).unwrap();
+        let conn = rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+        let mut client = rustls::StreamOwned::new(conn, connect(addr));
+        let auth = format!("Authorization: Bearer {token}\r\n");
+        let get = GET.replace("Host:", &format!("{auth}Host:"));
+        client.write_all(get.as_bytes()).unwrap();
+        client.flush().unwrap();
+        reply(&mut client, 200, true);
+        let body = r#"{"auto_clear":false}"#;
+        let post = format!(
+            "POST /v1/toggles HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: keep-alive\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}{get}", body.len(),
+        );
+        client.write_all(post.as_bytes()).unwrap();
+        client.flush().unwrap();
+        reply(&mut client, 200, true);
+        reply(&mut client, 200, true);
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(!client.conn.is_handshaking());
+        // Authorization must be checked from scratch on every turn.
+        client.write_all(GET.as_bytes()).unwrap();
+        client.flush().unwrap();
+        reply(&mut client, 401, false);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        drop(dispatch);
+        assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn malformed_or_failed_followup_closes_without_dispatching_trailing_bytes() {
+        let (server, _dispatch) = start(LoopbackServer::bind(0, None).unwrap());
+        for request in [
+            GET.replace("1.1", "1.0").replace("Connection: keep-alive\r\n", ""),
+            GET.replace("keep-alive", "close, keep-alive"),
+            GET.replace("keep-alive", "Upgrade\r\nUpgrade: websocket"),
+        ] {
+            let mut client = connect(server.local_addr().unwrap());
+            client.write_all(request.as_bytes()).unwrap();
+            reply(&mut client, 200, false);
+            closed(&mut client);
+        }
+        for (path, extra, status) in [
+            ("/v1/status", "Transfer-Encoding: chunked\r\n", 400),
+            ("/v1/status", "Content-Length: 1\r\n", 413),
+            ("/v1/status", "Content-Length: 0\r\nContent-Length: 0\r\n", 400),
+            ("/v1/no-such-endpoint", "", 404),
+            ("/v1/threads", "", 503),
+        ] {
+            let mut client = connect(server.local_addr().unwrap());
+            client.write_all(GET.as_bytes()).unwrap();
+            reply(&mut client, 200, true);
+            let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{extra}\r\n{GET}");
+            client.write_all(raw.as_bytes()).unwrap();
+            reply(&mut client, status, false);
+            closed(&mut client);
+        }
     }
 }

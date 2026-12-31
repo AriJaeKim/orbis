@@ -443,21 +443,129 @@ pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: 
     write_parts(stream, response, &body);
 }
 
+const MAX_PARKED: usize = 24;
+pub(super) const KEEP_ALIVE_IDLE_TIMEOUT_SECS: u64 = 15;
+
+pub(super) struct Parked {
+    stream: crate::tls::HttpStream,
+    _permit: ActiveSlotGuard,
+    since: Instant,
+}
+
+impl Parked {
+    /// The listener tracks the interrupt handle throughout the parked wait.
+    pub(super) fn wait(
+        mut self, interrupt: &std::net::TcpStream, secure: bool, timeout: Duration,
+        wake: &ParkWake,
+    ) -> Option<crate::tls::HttpStream> {
+        self.stream.response_headers.clear();
+        let mut byte = [0];
+        // rustls may already hold the next request in its decrypted buffer.
+        // Check once, before sleeping on the underlying socket.
+        if secure {
+            self.stream.set_nonblocking(true).ok()?;
+            let ready = self.stream.peek(&mut byte);
+            self.stream.set_nonblocking(false).ok()?;
+            match ready {
+                Ok(0) => return None,
+                Ok(_) => return Some(self.stream),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+        }
+        let remaining = timeout.checked_sub(self.since.elapsed())?;
+        if !wake.readable(interrupt, remaining) || self.since.elapsed() >= timeout {
+            let _ = self.stream.shutdown(Shutdown::Write);
+            return None;
+        }
+        Some(self.stream)
+    }
+}
+
+#[cfg(windows)]
+pub(super) use fw_core::windows_host::SocketWake as ParkWake;
+
+#[cfg(not(windows))]
+pub(super) struct ParkWake;
+
+#[cfg(not(windows))]
+impl ParkWake {
+    pub(super) fn new() -> io::Result<Self> { Ok(Self) }
+
+    pub(super) fn signal(&self) {
+        // The listener already shuts down each interrupt socket on Unix.
+    }
+
+    fn readable(&self, socket: &std::net::TcpStream, timeout: Duration) -> bool {
+        socket.set_read_timeout(Some(timeout)).is_ok()
+            && matches!(socket.peek(&mut [0]), Ok(1))
+            && socket.set_read_timeout(None).is_ok()
+    }
+}
+
+// Only the synchronous response writer can give the stream back to its
+// reader. Detached workers and streams never inherit this per-job context.
+struct Reuse {
+    parked: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    head: bool,
+    completed: Option<Parked>,
+}
+
+thread_local! {
+    static REUSE: std::cell::Cell<Option<Reuse>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_reuse(
+    parked: &Arc<AtomicUsize>, shutdown: &Arc<AtomicBool>, head: bool, serve: impl FnOnce(),
+) -> Option<Parked> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { REUSE.take(); }
+    }
+    let _reset = Reset;
+    REUSE.set(Some(Reuse {
+        parked: parked.clone(), shutdown: shutdown.clone(), head, completed: None,
+    }));
+    serve();
+    REUSE.take()?.completed
+}
+
 /// Keep the body out of the header buffer, including when CORS adds headers.
 pub(super) fn write_parts(stream: &mut crate::tls::HttpStream, response: Response, body: &[u8]) {
     fw_core::trace_context::response_status(response.status);
     debug_assert!(response.body.is_empty());
-    let headers = api_sunset::wire_bytes(&response, &stream.response_headers);
-    if cfg!(windows) && body.len() >= 64 * 1024 {
-        // Winsock can leave an in-flight blocking send waiting for the entire
-        // write timeout after the acceptor shuts down its duplicate handle.
-        // Retry only unconsumed bytes so the next send observes shutdown.
-        let _ = write_interruptible(stream, &headers, body);
-    } else if stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE)).is_ok() {
-        if stream.write_all(&headers).is_ok() {
-            let _ = stream.write_all(body);
+    let mut headers = api_sunset::wire_bytes(&response, &stream.response_headers);
+    let reuse = REUSE.take().and_then(|context| {
+        if context.shutdown.load(Ordering::Acquire) || !response.permits_reuse(context.head, body.len()) {
+            return None;
         }
-        let _ = stream.flush();
+        let permit = try_acquire_slot(&context.parked, MAX_PARKED)?;
+        // Leave a disposable handle with the caller. The original retains
+        // the shutdown-aware transport, TLS record sequence and buffered data.
+        let spare = stream.try_clone().ok()?;
+        enable_keep_alive(&mut headers)?;
+        Some((context, permit, spare))
+    });
+    let mut send = || -> io::Result<()> {
+        if cfg!(windows) && body.len() >= 64 * 1024 {
+            // Winsock can leave a blocking send waiting for its full timeout.
+            write_interruptible(stream, &headers, body)?;
+            stream.set_nonblocking(false)?;
+        } else {
+            stream.set_write_timeout(Some(RESPONSE_WRITE_DEADLINE))?;
+            stream.write_all(&headers)?;
+            stream.write_all(body)?;
+            stream.flush()?;
+        }
+        Ok(())
+    };
+    if send().is_ok() && let Some((mut context, permit, spare)) = reuse {
+        context.completed = Some(Parked {
+            stream: std::mem::replace(stream, spare), _permit: permit, since: Instant::now(),
+        });
+        REUSE.set(Some(context));
+        return;
     }
     let _ = stream.shutdown(Shutdown::Write);
 }
@@ -546,5 +654,65 @@ mod tests {
         let mut reply = String::new();
         std::io::Read::read_to_string(&mut client, &mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 503") && reply.contains("Retry-After: 1\r\n"), "{reply}");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod socket_test {
+    use super::*;
+    use std::net::TcpStream;
+
+    pub(in crate::http) const BOUND: Duration = Duration::from_secs(2);
+    pub(in crate::http) const GET: &str = "GET /v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+
+    pub(in crate::http) fn connect(addr: SocketAddr) -> TcpStream {
+        let socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(BOUND)).unwrap();
+        socket
+    }
+
+    pub(in crate::http) fn reply(client: &mut impl Read, status: u16, reuse: bool) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(HEAD_END) {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            bytes.push(byte[0]);
+            assert!(bytes.len() < MAX_REQUEST_BYTES);
+        }
+        let headers = String::from_utf8(bytes).unwrap();
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status} ")), "{headers}");
+        let connection = if reuse { "keep-alive" } else { "close" };
+        assert!(headers.contains(&format!("\r\nConnection: {connection}\r\n")), "{headers}");
+        assert_eq!(headers.to_lowercase().matches("\r\nconnection:").count(), 1);
+        let length = headers.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap();
+        let mut body = vec![0; length.parse().unwrap()];
+        client.read_exact(&mut body).unwrap();
+        String::from_utf8(body).unwrap()
+    }
+
+    pub(in crate::http) fn closed(client: &mut TcpStream) {
+        match client.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected EOF, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_or_error_cannot_promise_reuse() {
+        for (status, shutdown) in [(200, true), (400, false), (500, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = connect(listener.local_addr().unwrap());
+            let mut stream = listener.accept().unwrap().0.into();
+            let parked = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(shutdown));
+            let result = with_reuse(&parked, &stop, false, || {
+                write_response(&mut stream, json_response(status, &json!({})));
+            });
+            assert!(result.is_none());
+            reply(&mut client, status, false);
+            closed(&mut client);
+            assert_eq!(parked.load(Ordering::Acquire), 0);
+        }
     }
 }
