@@ -45,13 +45,18 @@ fn every_authoritative_class_refused_before_io_even_with_a_derived_filename() {
         for path in [&canonical, &derived] {
             for code in [BAD, ErrorCode::DatabaseCorrupt, ErrorCode::DatabaseBusy] {
                 assert!(matches!(
-                    quarantine_corrupt_store(path, StoreClass::Authoritative(kind), code),
+                    quarantine_corrupt_store(
+                        dir.path(),
+                        path,
+                        StoreClass::Authoritative(kind),
+                        code
+                    ),
                     Err(QuarantineRefused::AuthoritativeStore)
                 ));
             }
         }
         assert!(matches!(
-            quarantine_corrupt_store(&canonical, RAG, BAD),
+            quarantine_corrupt_store(dir.path(), &canonical, RAG, BAD),
             Err(QuarantineRefused::UnknownPath)
         ));
         assert_eq!(contents(dir.path()), before);
@@ -73,7 +78,7 @@ fn only_sqlite_corruption_can_trigger_a_move() {
         ErrorCode::SystemIoFailure,
     ] {
         assert!(matches!(
-            quarantine_corrupt_store(&path, RAG, code),
+            quarantine_corrupt_store(dir.path(), &path, RAG, code),
             Err(QuarantineRefused::NotCorrupt)
         ));
     }
@@ -90,7 +95,7 @@ fn stale_error_cannot_move_a_repaired_database() {
         .unwrap();
     let bytes = fs::read(&path).unwrap();
     assert!(matches!(
-        quarantine_corrupt_store(&path, RAG, BAD),
+        quarantine_corrupt_store(dir.path(), &path, RAG, BAD),
         Err(QuarantineRefused::NotCorrupt)
     ));
     assert_eq!(fs::read(path).unwrap(), bytes);
@@ -101,7 +106,7 @@ fn snapshot_contains_exact_files_and_private_sha256_receipt() {
     let dir = TempDir::new("snapshot");
     let path = damage(dir.path(), NAME);
     let before = contents(dir.path());
-    let snapshot = quarantine_corrupt_store(&path, RAG, BAD).unwrap();
+    let snapshot = quarantine_corrupt_store(dir.path(), &path, RAG, BAD).unwrap();
     let mut files = contents(&snapshot);
     let receipt: serde_json::Value =
         serde_json::from_slice(&files.remove(std::ffi::OsStr::new(RECEIPT)).unwrap()).unwrap();
@@ -131,6 +136,7 @@ fn retention_is_per_store_and_evicts_the_oldest_even_on_same_clock_tick() {
     let dir = TempDir::new("retention");
     let other = damage(dir.path(), "analytics-cache.sqlite3");
     let retained = quarantine_corrupt_store(
+        dir.path(),
         &other,
         StoreClass::Rebuildable(RebuildableStore::AnalyticsCache),
         BAD,
@@ -140,7 +146,7 @@ fn retention_is_per_store_and_evicts_the_oldest_even_on_same_clock_tick() {
     for n in 0..7 {
         let path = damage(dir.path(), NAME);
         fs::write(&path, format!("damaged database number {n}")).unwrap();
-        paths.push(quarantine_corrupt_store(&path, RAG, BAD).unwrap());
+        paths.push(quarantine_corrupt_store(dir.path(), &path, RAG, BAD).unwrap());
     }
     assert!(retained.join("analytics-cache.sqlite3").is_file());
     assert_eq!(fs::read_dir(paths[0].parent().unwrap()).unwrap().count(), 5);
@@ -160,7 +166,7 @@ fn unsafe_sidecar_refused_before_moving_any_file() {
     .unwrap();
     let before = contents(dir.path());
     assert!(matches!(
-        quarantine_corrupt_store(&path, RAG, BAD),
+        quarantine_corrupt_store(dir.path(), &path, RAG, BAD),
         Err(QuarantineRefused::Io(_))
     ));
     assert_eq!(contents(dir.path()), before);
@@ -180,7 +186,7 @@ fn locked_shm_rolls_back_the_wal_move_and_never_publishes_partial_files() {
         .open(dir.path().join("symbols.sqlite3-shm"))
         .unwrap();
     assert!(matches!(
-        quarantine_corrupt_store(&path, RAG, BAD),
+        quarantine_corrupt_store(dir.path(), &path, RAG, BAD),
         Err(QuarantineRefused::Io(_))
     ));
     for (name, bytes) in before {
@@ -206,6 +212,79 @@ fn corrupt_schema_page_is_confirmed_even_with_valid_sqlite_magic() {
     // Page 1 starts with the 100-byte database header followed by the schema b-tree.
     bytes[100] = 0xff;
     fs::write(&path, &bytes).unwrap();
-    let snapshot = quarantine_corrupt_store(&path, RAG, ErrorCode::DatabaseCorrupt).unwrap();
+    let snapshot =
+        quarantine_corrupt_store(dir.path(), &path, RAG, ErrorCode::DatabaseCorrupt).unwrap();
     assert_eq!(fs::read(snapshot.join(NAME)).unwrap(), bytes);
+}
+
+#[test]
+fn matching_filename_outside_the_owned_root_is_not_authority() {
+    let root = TempDir::new("owned");
+    let outside = TempDir::new("other");
+    let path = damage(outside.path(), NAME);
+    let before = contents(outside.path());
+    assert!(matches!(
+        quarantine_corrupt_store(root.path(), &path, RAG, BAD),
+        Err(QuarantineRefused::OutsideOwnedRoot)
+    ));
+    assert_eq!(contents(outside.path()), before);
+}
+
+#[test]
+fn newer_sqlite_read_version_is_never_corruption() {
+    let dir = TempDir::new("newer");
+    let path = dir.path().join(NAME);
+    let mut header = [0; 100];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[19] = 3;
+    fs::write(&path, header).unwrap();
+    for reason in [BAD, ErrorCode::DatabaseCorrupt] {
+        assert!(matches!(
+            quarantine_corrupt_store(dir.path(), &path, RAG, reason),
+            Err(QuarantineRefused::NewerFormat)
+        ));
+    }
+    assert_eq!(fs::read(&path).unwrap(), header);
+    assert!(!dir.path().join(RECONCILE).exists());
+}
+
+#[test]
+fn replacement_of_main_or_wal_after_confirmation_cancels_publication() {
+    for file in [NAME, "symbols.sqlite3-wal"] {
+        let dir = TempDir::new("changed");
+        let path = damage(dir.path(), NAME);
+        let recovery = Recovery::begin(dir.path(), &path, RAG, Some(BAD)).unwrap();
+        let target = dir.path().join(file);
+        let old = dir.path().join("old");
+        fs::rename(&target, &old).unwrap();
+        fs::copy(&old, &target).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(fs::metadata(old).unwrap().modified().unwrap())
+            .unwrap();
+        assert!(matches!(
+            recovery.publish(),
+            Err(QuarantineRefused::NotCorrupt)
+        ));
+        assert!(path.exists());
+        assert!(dir.path().join("symbols.sqlite3-wal").exists());
+        assert!(!dir.path().join(RECONCILE).exists());
+    }
+}
+
+#[test]
+fn sweep_removes_stale_staging_files_but_preserves_unknown_contents() {
+    let dir = TempDir::new("pending");
+    let store = dir.path().join("quarantine").join(NAME);
+    let stale = store.join(format!(".pending-{}", storage::nonce().unwrap()));
+    fs::create_dir_all(&stale).unwrap();
+    damage(&stale, NAME);
+    let other = store.join(format!(".pending-{}", storage::nonce().unwrap()));
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("keep"), b"unknown").unwrap();
+    quarantine_corrupt_store(dir.path(), &damage(dir.path(), NAME), RAG, BAD).unwrap();
+    assert!(!stale.exists());
+    assert_eq!(fs::read(other.join("keep")).unwrap(), b"unknown");
 }

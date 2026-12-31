@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-mod recovery;
+pub(crate) mod recovery;
 
 const MAX_IDLE: usize = 4;
 type Pool = Mutex<VecDeque<Reader>>;
@@ -127,10 +127,6 @@ pub(crate) fn release_fixture(path: &Path) {
 }
 
 pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
-    checkout_once(path, deadline, true)
-}
-
-fn checkout_once(path: &Path, deadline: Instant, can_recover: bool) -> Option<Lease> {
     if Instant::now() >= deadline || crate::dynamic_rag::cancel::cancelled() {
         return None;
     }
@@ -143,18 +139,17 @@ fn checkout_once(path: &Path, deadline: Instant, can_recover: bool) -> Option<Le
             r
         }
         None => {
-            if can_recover && matches!(before, Some(Stamp(_, Some(_)))) {
-                recovery::check_wal_header(path, deadline)?;
+            // SQLite may reset shared memory before reporting a bad header on
+            // Windows. POSIX must never close a raw fd while SQLite holds locks.
+            #[cfg(windows)]
+            if matches!(before, Some(Stamp(_, Some(_))))
+                && crate::store_quarantine::RebuildableStore::RagIndex.accepts(path)
+                && crate::store_quarantine::invalid_header(path).ok()?
+            {
+                return None;
             }
             Reader {
-                conn: match open_readonly_sqlite(path, deadline) {
-                    Some(conn) => conn,
-                    None if can_recover => {
-                        recovery::failed_open(path, deadline)?;
-                        return checkout_once(path, deadline, false);
-                    }
-                    None => return None,
-                },
+                conn: open_readonly_sqlite(path, deadline)?,
                 path: path.to_owned(),
                 stamp: before,
                 profile,
@@ -166,20 +161,10 @@ fn checkout_once(path: &Path, deadline: Instant, can_recover: bool) -> Option<Le
     };
     // data_version is comparable only on the same connection. It catches
     // same-length WAL rewrites even on filesystems with coarse timestamps.
-    let version = match reader
+    let version = reader
         .conn
         .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-    {
-        Ok(version) => version,
-        Err(error) => {
-            drop(reader);
-            if !can_recover {
-                return None;
-            }
-            recovery::rebuild(path, deadline, error.sqlite_error_code()?)?;
-            return checkout_once(path, deadline, false);
-        }
-    };
+        .ok()?;
     if version != reader.version {
         reader.version = version;
         reader.generation = NEXT.fetch_add(1, Ordering::Relaxed);

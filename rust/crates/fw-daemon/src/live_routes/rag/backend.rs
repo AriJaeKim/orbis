@@ -7,6 +7,27 @@ impl LocalRagBackend {
         )
     }
 
+    // Only profile discovery supplies independently configured index roots.
+    pub(crate) fn for_profile(index: PathBuf, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        let owned_root = roots
+            .into_iter()
+            .find(|root| root.join("symbols.sqlite3") == index);
+        Self {
+            owned_root,
+            ..Self::new(index)
+        }
+    }
+
+    fn retry_recovered<T>(&self, mut read: impl FnMut() -> Option<T>) -> Option<T> {
+        read().or_else(|| {
+            crate::rag_sqlite::reader::recovery::rebuild(
+                self.owned_root.as_deref()?,
+                &self.index_path,
+            )?;
+            read()
+        })
+    }
+
     #[must_use]
     pub fn with_prober_and_ttl(
         index_path: impl Into<PathBuf>,
@@ -15,6 +36,7 @@ impl LocalRagBackend {
     ) -> Self {
         Self {
             index_path: index_path.into(),
+            owned_root: None,
             prober,
             ttl,
             state: Arc::new(Mutex::new(RagStatsCacheState::default())),
@@ -37,6 +59,13 @@ impl LocalRagBackend {
         verify_parent_no_reparse(&self.index_path).ok()?;
         match regular_exists_no_follow(&self.index_path) {
             Ok(true) => Some(self.index_path.as_path()),
+            Ok(false) => {
+                crate::rag_sqlite::reader::recovery::rebuild(
+                    self.owned_root.as_deref()?,
+                    &self.index_path,
+                )?;
+                Some(&self.index_path)
+            }
             _ => None,
         }
     }
@@ -143,30 +172,36 @@ impl LocalRagBackend {
             return RagProbeReport::unavailable(terms.to_vec());
         };
         use crate::rag_sqlite::read_cache::{Key, Mode};
-        let key = Key {
-            index: path,
-            docs: docs_path.as_deref(),
-            terms: &bounded_terms,
-            limit: RAG_PROBE_TOP_K,
-            project,
-            mode: if include_docs {
-                Mode::Probe
-            } else {
-                Mode::Symbols
-            },
-        };
-        let raw = self.search_cache.get_or_query(key, || match project {
-            Some(id) => crate::rag_sqlite::query(
-                path,
-                docs_path.as_deref(),
-                &bounded_terms,
-                RAG_PROBE_TOP_K,
-                Some(id),
-                false,
-                include_docs,
-            ),
-            None if !include_docs => prober.query_symbols(path, &bounded_terms, RAG_PROBE_TOP_K),
-            None => prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K),
+        let raw = self.retry_recovered(|| {
+            let key = Key {
+                index: path,
+                docs: docs_path.as_deref(),
+                terms: &bounded_terms,
+                limit: RAG_PROBE_TOP_K,
+                project,
+                mode: if include_docs {
+                    Mode::Probe
+                } else {
+                    Mode::Symbols
+                },
+            };
+            self.search_cache.get_or_query(key, || match project {
+                Some(id) => crate::rag_sqlite::query(
+                    path,
+                    docs_path.as_deref(),
+                    &bounded_terms,
+                    RAG_PROBE_TOP_K,
+                    Some(id),
+                    false,
+                    include_docs,
+                ),
+                None if !include_docs => {
+                    prober.query_symbols(path, &bounded_terms, RAG_PROBE_TOP_K)
+                }
+                None => {
+                    prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K)
+                }
+            })
         });
         let Some(raw_hits) = raw else {
             return RagProbeReport::unavailable(terms.to_vec());
@@ -283,8 +318,10 @@ impl RagBackend for LocalRagBackend {
         limit: usize,
     ) -> Option<Vec<RawRagProbeHit>> {
         let (path, docs_path) = self.search_paths(true)?;
-        self.search_cache
-            .query(path, docs_path.as_deref(), terms, limit, project_id)
+        self.retry_recovered(|| {
+            self.search_cache
+                .query(path, docs_path.as_deref(), terms, limit, project_id)
+        })
     }
 
     fn sync_path(&self) -> Option<&Path> {

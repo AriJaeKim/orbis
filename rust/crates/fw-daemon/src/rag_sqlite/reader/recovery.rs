@@ -5,53 +5,72 @@ use crate::{
     storage,
     store_quarantine::{self, RebuildableStore::RagIndex, StoreClass},
 };
-use rusqlite::ErrorCode;
 use std::fs;
 
-pub(super) fn check_wal_header(path: &Path, deadline: Instant) -> Option<()> {
-    if RagIndex.accepts(path) && store_quarantine::invalid_header(path).ok()? {
-        rebuild(path, deadline, ErrorCode::NotADatabase)?;
-    }
-    Some(())
+/// Only the profile-owned backend retries a failed read. Plain probes never
+/// acquire write authority from a path. An interrupted publication can resume
+/// when there is a private snapshot and no live database or sidecars.
+pub(crate) fn rebuild(root: &Path, path: &Path) -> Option<()> {
+    rebuild_with(root, path, initialize)
 }
 
-pub(super) fn failed_open(path: &Path, deadline: Instant) -> Option<()> {
-    // The shared read-only opener returns Option. Obtain a typed SQLite error
-    // before considering recovery, never infer corruption from None.
-    if !RagIndex.accepts(path) || Instant::now() >= deadline || !validate_sidecars_no_reparse(path)
-    {
-        return None;
-    }
-    rebuild(path, deadline, store_quarantine::corruption(path)?)
-}
-
-pub(super) fn rebuild(path: &Path, deadline: Instant, code: ErrorCode) -> Option<()> {
-    if !matches!(code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        || !RagIndex.accepts(path)
-        || Instant::now() >= deadline
+fn rebuild_with(
+    root: &Path,
+    path: &Path,
+    build: impl FnOnce(&Path) -> rusqlite::Result<()>,
+) -> Option<()> {
+    if !path.ends_with("symbols.sqlite3")
+        || store_quarantine::owned_parent(root, path, StoreClass::Rebuildable(RagIndex)).is_err()
         || crate::dynamic_rag::cancel::cancelled()
+        || !validate_sidecars_no_reparse(path)
     {
         return None;
     }
     drop(take_idle(path));
-    let snapshot =
-        store_quarantine::quarantine_corrupt_store(path, StoreClass::Rebuildable(RagIndex), code)
+    let reason = if storage::regular_exists_no_follow(path).ok()? {
+        Some(store_quarantine::corruption(path)?)
+    } else {
+        None
+    };
+    let recovery =
+        store_quarantine::Recovery::begin(root, path, StoreClass::Rebuildable(RagIndex), reason)
             .ok()?;
-    // Build privately, close (checkpointing WAL), then publish without replacing
-    // a file another process may have created while the index was absent.
-    let fresh = snapshot.join("fresh.sqlite3");
-    storage::atomic_private(&fresh, &[]).ok()?;
-    let result = initialize(&fresh).ok().and_then(|()| {
+    let stage = recovery
+        .store
+        .join(format!(".fresh-{}", storage::nonce().ok()?));
+    storage::private_dir(&stage, false).ok()?;
+    let fresh = stage.join("fresh.sqlite3");
+    let result = (|| {
+        storage::atomic_private(&fresh, &[]).ok()?;
+        build(&fresh).ok()?;
+        // Validate after closing the writer. A failed checkpoint must never
+        // produce an empty main file whose schema lives only in the WAL.
+        let db = fw_core::coach_sqlite::open(&fresh, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0)).ok()?;
+        if check != "ok" || !db.table_exists(None, "symbols_fts").ok()? {
+            return None;
+        }
+        db.close().ok()?;
+        let wal = stage.join("fresh.sqlite3-wal");
+        if storage::regular_exists_no_follow(&wal).ok()? && fs::metadata(wal).ok()?.len() > 0 {
+            return None;
+        }
+        recovery.publish().ok()?;
         for suffix in SQLITE_SIDECAR_SUFFIXES {
-            let mut sidecar = path.as_os_str().to_owned();
-            sidecar.push(suffix);
-            if storage::regular_exists_no_follow(Path::new(&sidecar)).ok()? {
+            if storage::regular_exists_no_follow(
+                &path.with_file_name(format!("symbols.sqlite3{suffix}")),
+            )
+            .ok()?
+            {
                 return None;
             }
         }
         store_quarantine::move_exclusive(&fresh, path).ok()
-    });
-    let _ = fs::remove_file(fresh);
+    })();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = storage::remove_if_present(&stage.join(format!("fresh.sqlite3{suffix}")));
+    }
+    let _ = fs::remove_dir(stage);
     result
 }
 
@@ -103,6 +122,11 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         fs::write(dir.path().join("symbols.sqlite3-wal"), b"old wal").unwrap();
         fs::write(dir.path().join("symbols.sqlite3-shm"), b"old shm").unwrap();
+        let backend =
+            crate::live_routes::LocalRagBackend::for_profile(path.clone(), [dir.path().to_owned()]);
+        use crate::live_routes::RagBackend;
+        assert!(backend.probe_symbols_only(&["example".into()]).available);
+        assert!(dir.path().join(store_quarantine::RECONCILE).is_file());
         let mut lease = checkout(&path, Instant::now() + Duration::from_secs(5)).unwrap();
         let db = &lease.reader().conn;
         let status: String = db
@@ -122,6 +146,9 @@ mod tests {
             fs::read(snapshot.join("symbols.sqlite3-wal")).unwrap(),
             b"old wal"
         );
+        // SQLite itself may initialize shared memory during the POSIX probe.
+        assert!(snapshot.join("symbols.sqlite3-shm").is_file());
+        #[cfg(windows)]
         assert_eq!(
             fs::read(snapshot.join("symbols.sqlite3-shm")).unwrap(),
             b"old shm"
@@ -138,6 +165,7 @@ mod tests {
         .unwrap();
         let policy = crate::dynamic_rag::RagPolicyStore::new(dir.path());
         crate::rag_indexer::reindex(&path, &policy, Some(dir.path())).unwrap();
+        assert!(!dir.path().join(store_quarantine::RECONCILE).exists());
         let db = open_readonly_sqlite(&path, Instant::now() + Duration::from_secs(1)).unwrap();
         assert_eq!(
             db.query_row(
@@ -158,6 +186,7 @@ mod tests {
         db.execute_batch("CREATE TABLE keep(x); INSERT INTO keep VALUES(42); BEGIN EXCLUSIVE")
             .unwrap();
         assert!(checkout(&path, Instant::now() + Duration::from_millis(100)).is_none());
+        assert!(rebuild(dir.path(), &path).is_none());
         assert!(!dir.path().join("quarantine").exists());
         db.execute_batch("ROLLBACK").unwrap();
         let mut lease = checkout(&path, Instant::now() + Duration::from_secs(1)).unwrap();
@@ -182,5 +211,115 @@ mod tests {
         assert!(checkout(&path, Instant::now() + Duration::from_secs(1)).is_none());
         assert!(!dir.path().join("quarantine").exists());
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_build_keeps_live_files_and_cleans_private_sidecars() {
+        let dir = TempDir::new("build-error");
+        let path = dir.path().join("symbols.sqlite3");
+        fs::write(&path, b"damaged SQLite header").unwrap();
+        let result = rebuild_with(dir.path(), &path, |fresh| {
+            for name in ["fresh.sqlite3-wal", "fresh.sqlite3-shm"] {
+                fs::write(fresh.with_file_name(name), b"partial").unwrap();
+            }
+            Err(rusqlite::Error::InvalidQuery)
+        });
+        assert!(result.is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged SQLite header");
+        assert!(!dir.path().join(store_quarantine::RECONCILE).exists());
+        assert_eq!(
+            fs::read_dir(dir.path().join("quarantine/symbols.sqlite3"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn unowned_probe_cannot_rebuild_even_with_the_exact_name() {
+        use crate::live_routes::{LocalRagBackend, RagBackend};
+        let dir = TempDir::new("unowned");
+        let path = dir.path().join("symbols.sqlite3");
+        fs::write(&path, b"keep this database").unwrap();
+        assert!(
+            !LocalRagBackend::new(&path)
+                .probe_symbols_only(&["example".into()])
+                .available
+        );
+        assert_eq!(fs::read(path).unwrap(), b"keep this database");
+        assert!(!dir.path().join("quarantine").exists());
+    }
+
+    #[test]
+    fn startup_recognizes_a_published_snapshot_without_a_live_file() {
+        use crate::live_routes::{LocalRagBackend, RagBackend};
+        let dir = TempDir::new("resume");
+        let root = dir.path().join("index");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("symbols.sqlite3");
+        fs::write(&path, b"bad index header").unwrap();
+        let snapshot = store_quarantine::quarantine_corrupt_store(
+            &root,
+            &path,
+            StoreClass::Rebuildable(RagIndex),
+            rusqlite::ErrorCode::NotADatabase,
+        )
+        .unwrap();
+        assert!(!path.exists());
+        let detected =
+            crate::runtime::paths::detect_local_rag_index(None, dir.path(), dir.path()).unwrap();
+        assert_eq!(detected, path);
+        assert_eq!(
+            LocalRagBackend::for_profile(detected, [root.clone()]).sync_path(),
+            Some(path.as_path())
+        );
+        assert!(
+            Connection::open(&path)
+                .unwrap()
+                .table_exists(None, "symbols_fts")
+                .unwrap()
+        );
+        assert!(root.join(store_quarantine::RECONCILE).exists());
+        assert_eq!(
+            fs::read(snapshot.join("symbols.sqlite3")).unwrap(),
+            b"bad index header"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_old_snapshot_does_not_abort_rebuild() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = TempDir::new("eviction");
+        let path = dir.path().join("symbols.sqlite3");
+        let mut first = None;
+        for _ in 0..5 {
+            fs::write(&path, b"damaged database").unwrap();
+            let snapshot = store_quarantine::quarantine_corrupt_store(
+                dir.path(),
+                &path,
+                StoreClass::Rebuildable(RagIndex),
+                rusqlite::ErrorCode::NotADatabase,
+            )
+            .unwrap();
+            first.get_or_insert(snapshot);
+        }
+        let oldest = first.unwrap().join("symbols.sqlite3");
+        let _pin = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&oldest)
+            .unwrap();
+        fs::write(&path, b"last damaged database").unwrap();
+        rebuild(dir.path(), &path).unwrap();
+        assert!(oldest.exists());
+        assert!(
+            Connection::open(&path)
+                .unwrap()
+                .table_exists(None, "symbols_fts")
+                .unwrap()
+        );
+        assert!(dir.path().join(store_quarantine::RECONCILE).exists());
     }
 }

@@ -1,5 +1,11 @@
 //! Recovery for derived SQLite files only. Never infer permission to move a store
 //! from an SQLite error alone.
+//! A symbol snapshot may contain manual repo registrations and unprocessed
+//! purge queues. Persist .needs_full_reconcile before moving anything. Sync
+//! rescans sources and checks managed vectors and documents before clearing
+//! it. Unresolved manual labels require re-registration and leave it pending.
+//! SQLite secure_delete does not erase snapshots, WALs or shared memory.
+//! Retention unlinks private copies best-effort, without secure erasure.
 #![deny(unsafe_code)]
 
 use crate::storage;
@@ -64,6 +70,8 @@ impl RebuildableStore {
 pub enum QuarantineRefused {
     AuthoritativeStore,
     UnknownPath,
+    OutsideOwnedRoot,
+    NewerFormat,
     NotCorrupt,
     Io(io::Error),
 }
@@ -74,30 +82,29 @@ impl From<io::Error> for QuarantineRefused {
     }
 }
 
-/// SQLite may initialize -shm even for a read-only connection. Check its
-/// 16-byte file signature first so a bad header leaves both sidecars intact.
-/// Zero bytes is a valid empty database. I/O failures are not corruption.
-pub(crate) fn invalid_header(path: &Path) -> io::Result<bool> {
+pub(crate) const RECONCILE: &str = ".needs_full_reconcile";
+
+/// On Windows, SQLite can overwrite a bad header's shared memory even on a
+/// read-only open. Never use this raw handle on the POSIX reader path.
+pub(crate) fn invalid_header(path: &Path) -> Result<bool, QuarantineRefused> {
     use std::io::Read;
     let mut file = storage::open_local_mirror(path)?;
-    let len = file.metadata()?.len().min(16) as usize;
-    if len == 0 {
-        return Ok(false);
-    }
-    let mut header = [0; 16];
+    let mut header = [0; 100];
+    let len = file.metadata()?.len().min(100) as usize;
     file.read_exact(&mut header[..len])?;
-    if &header == b"SQLite format 3\0" {
+    if header.starts_with(b"SQLite format 3\0") {
+        if header[19] > 2 {
+            return Err(QuarantineRefused::NewerFormat);
+        }
         return Ok(false);
     }
-    // An active SQLite byte-range lock on Windows precludes recovery.
     #[cfg(windows)]
     file.try_lock().map_err(io::Error::from)?;
-    Ok(true)
+    Ok(len != 0)
 }
 
-/// Force SQLite to read the header and parse the schema without running any
-/// application SQL. A transient failure is never evidence of corruption.
 pub(crate) fn corruption(path: &Path) -> Option<ErrorCode> {
+    #[cfg(windows)]
     if invalid_header(path).ok()? {
         return Some(ErrorCode::NotADatabase);
     }
@@ -113,57 +120,205 @@ pub(crate) fn corruption(path: &Path) -> Option<ErrorCode> {
         .filter(|code| matches!(code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
 }
 
-/// Publish one complete, private snapshot. Callers must close the failing
-/// connection first. No filesystem access at all for authoritative stores.
-pub fn quarantine_corrupt_store(
-    path: &Path,
+pub(crate) fn owned_parent<'a>(
+    root: &Path,
+    path: &'a Path,
     class: StoreClass,
-    reason: ErrorCode,
-) -> Result<PathBuf, QuarantineRefused> {
+) -> Result<&'a Path, QuarantineRefused> {
     let StoreClass::Rebuildable(kind) = class else {
         return Err(QuarantineRefused::AuthoritativeStore);
     };
     if !kind.accepts(path) {
         return Err(QuarantineRefused::UnknownPath);
     }
-    let label = match reason {
-        ErrorCode::DatabaseCorrupt => "SQLITE_CORRUPT",
-        ErrorCode::NotADatabase => "SQLITE_NOTADB",
-        _ => return Err(QuarantineRefused::NotCorrupt),
-    };
-    storage::verify_local_path(path, true)?;
     let parent = path.parent().ok_or(QuarantineRefused::UnknownPath)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(QuarantineRefused::UnknownPath)?;
-    if storage::regular_exists_no_follow(&parent.join(format!("{name}-journal")))? {
-        return Err(QuarantineRefused::NotCorrupt);
+    for dir in [root, parent] {
+        storage::verify_local_path(dir, true)?;
+        storage::verify_dir_no_reparse(dir)?;
     }
-    let files = checked_files(parent, name)?;
-    if corruption(path) != Some(reason) {
-        return Err(QuarantineRefused::NotCorrupt);
+    if !parent.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Err(QuarantineRefused::OutsideOwnedRoot);
     }
-    // Recheck after serialization: a competing recovery may already have replaced it.
-    let root = parent.join("quarantine");
-    storage::private_dir(&root, true)?;
-    let _lock = storage::lock(&root.join(".recovery.lock"))?
-        .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-    if corruption(path) != Some(reason) || checked_files(parent, name)? != files {
-        return Err(QuarantineRefused::NotCorrupt);
-    }
-    let store = root.join(name);
-    storage::private_dir(&store, true)?;
-    publish_snapshot(&store, path, name, label, &files).map_err(Into::into)
+    Ok(parent)
 }
 
-fn checked_files(parent: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
+/// The profile selects the root independently of the candidate file name.
+/// Keep the same lock from diagnosis through publication of the replacement.
+pub(crate) struct Recovery<'a> {
+    _lock: storage::FileLock,
+    pub(crate) store: PathBuf,
+    path: &'a Path,
+    files: Vec<Source>,
+    label: Option<&'static str>,
+}
+
+impl<'a> Recovery<'a> {
+    pub(crate) fn begin(
+        root: &Path,
+        path: &'a Path,
+        class: StoreClass,
+        reason: Option<ErrorCode>,
+    ) -> Result<Self, QuarantineRefused> {
+        let parent = owned_parent(root, path, class)?;
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let label = match reason {
+            Some(ErrorCode::DatabaseCorrupt) => Some("SQLITE_CORRUPT"),
+            Some(ErrorCode::NotADatabase) => Some("SQLITE_NOTADB"),
+            Some(_) => return Err(QuarantineRefused::NotCorrupt),
+            None => None,
+        };
+        let quarantine = parent.join("quarantine");
+        let store = quarantine.join(name);
+        if label.is_none() && !has_snapshot(path)? {
+            return Err(QuarantineRefused::NotCorrupt);
+        }
+        // Refuse unsafe links before creating any directories, then recheck
+        // the same file identities once competing recoveries are excluded.
+        let files = checked_files(parent, name)?;
+        storage::private_dir(&quarantine, true)?;
+        let lock = storage::lock(&quarantine.join(".recovery.lock"))?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+        if storage::regular_exists_no_follow(path)? != label.is_some() {
+            return Err(QuarantineRefused::NotCorrupt);
+        }
+        if checked_files(parent, name)? != files {
+            return Err(QuarantineRefused::NotCorrupt);
+        }
+        if label.is_some() {
+            let detected = if invalid_header(path)? {
+                Some(ErrorCode::NotADatabase)
+            } else {
+                corruption(path)
+            };
+            if detected != reason {
+                return Err(QuarantineRefused::NotCorrupt);
+            }
+        } else if !files.is_empty() || !has_snapshot(path)? {
+            return Err(QuarantineRefused::NotCorrupt);
+        }
+        storage::private_dir(&store, true)?;
+        Ok(Self {
+            _lock: lock,
+            store,
+            path,
+            files,
+            label,
+        })
+    }
+
+    pub(crate) fn publish(&self) -> Result<Option<PathBuf>, QuarantineRefused> {
+        let parent = self.path.parent().unwrap();
+        let name = self.path.file_name().unwrap().to_str().unwrap();
+        if checked_files(parent, name)? != self.files {
+            return Err(QuarantineRefused::NotCorrupt);
+        }
+        if name == "symbols.sqlite3" {
+            storage::atomic_private(&parent.join(RECONCILE), b"1\n")?;
+        }
+        let Some(label) = self.label else {
+            return Ok(None);
+        };
+        Ok(Some(publish_snapshot(
+            &self.store,
+            self.path,
+            name,
+            label,
+            &self.files,
+        )?))
+    }
+}
+
+pub(crate) fn has_snapshot(path: &Path) -> io::Result<bool> {
+    if !path.ends_with("symbols.sqlite3") {
+        return Ok(false);
+    }
+    let store = path.with_file_name("quarantine").join("symbols.sqlite3");
+    storage::verify_dir_no_reparse(&store)?;
+    if !store.is_dir() {
+        return Ok(false);
+    }
+    if !snapshots(&store, "symbols.sqlite3")?.is_empty() {
+        return Ok(true);
+    }
+    // A crash between the last file rename and the directory rename can
+    // leave the only copy staged. Keep it for diagnosis and resume the build.
+    if storage::regular_exists_no_follow(&path.with_file_name(RECONCILE))? {
+        for item in fs::read_dir(store)? {
+            let item = item?;
+            if is_pending(&item)
+                && item.file_type()?.is_dir()
+                && storage::verify_dir_no_reparse(&item.path()).is_ok()
+                && storage::regular_exists_no_follow(&item.path().join("symbols.sqlite3"))?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Callers must supply the independently selected derived-store root and
+/// close the failing connection first. Authoritative classes never touch disk.
+pub fn quarantine_corrupt_store(
+    root: &Path,
+    path: &Path,
+    class: StoreClass,
+    reason: ErrorCode,
+) -> Result<PathBuf, QuarantineRefused> {
+    Recovery::begin(root, path, class, Some(reason))?
+        .publish()?
+        .ok_or(QuarantineRefused::NotCorrupt)
+}
+
+#[derive(PartialEq)]
+struct Source {
+    path: PathBuf,
+    #[cfg(not(unix))]
+    id: crate::tokens::FileIdentity,
+    #[cfg(unix)]
+    id: (u64, u64),
+    len: u64,
+    modified: SystemTime,
+}
+
+impl Source {
+    fn read(path: PathBuf) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (meta, id) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(storage::invalid("unsafe quarantine source"));
+            }
+            let id = (meta.dev(), meta.ino());
+            (meta, id)
+        };
+        #[cfg(not(unix))]
+        let (meta, id) = {
+            let file = storage::open_local_mirror(&path)?;
+            let meta = file.metadata()?;
+            let id = crate::tokens::file_identity(&file, &meta)
+                .ok_or_else(|| storage::invalid("missing file identity"))?;
+            (meta, id)
+        };
+        Ok(Self {
+            path,
+            id,
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+}
+
+fn checked_files(parent: &Path, name: &str) -> io::Result<Vec<Source>> {
+    if storage::regular_exists_no_follow(&parent.join(format!("{name}-journal")))? {
+        return Err(storage::invalid("rollback journal present"));
+    }
     let mut files = Vec::new();
     for suffix in ["-wal", "-shm", ""] {
         let src = parent.join(format!("{name}{suffix}"));
-        if suffix.is_empty() || storage::regular_exists_no_follow(&src)? {
-            storage::open_local_mirror(&src)?;
-            files.push(src);
+        if storage::regular_exists_no_follow(&src)? {
+            files.push(Source::read(src)?);
         }
     }
     Ok(files)
@@ -174,7 +329,7 @@ fn publish_snapshot(
     path: &Path,
     name: &str,
     label: &str,
-    files: &[PathBuf],
+    files: &[Source],
 ) -> io::Result<PathBuf> {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,10 +347,19 @@ fn publish_snapshot(
     let mut publish = || -> io::Result<()> {
         // Move the main file last, so a failed sidecar rename never exposes a
         // missing database with a stale WAL. Each rename stays on this volume.
-        for src in files {
+        for (i, source) in files.iter().enumerate() {
+            if checked_files(path.parent().unwrap(), name)? != files[i..] {
+                return Err(storage::invalid("store changed during quarantine"));
+            }
+            let src = &source.path;
             let dst = stage.join(src.file_name().unwrap());
             move_exclusive(src, &dst)?;
             moved.push((src, dst.clone()));
+            let mut actual = Source::read(dst.clone())?;
+            actual.path = src.clone();
+            if &actual != source {
+                return Err(storage::invalid("moved file identity changed"));
+            }
             let mut file = storage::open_local_mirror(&dst)?;
             #[cfg(unix)]
             {
@@ -214,6 +378,9 @@ fn publish_snapshot(
                 storage::atomic_private(&stage.join(RECEIPT), receipt.to_string().as_bytes())?;
             }
         }
+        if !checked_files(path.parent().unwrap(), name)?.is_empty() {
+            return Err(storage::invalid("live files reappeared"));
+        }
         move_exclusive(&stage, &snapshot)
     };
     if let Err(error) = publish() {
@@ -227,14 +394,44 @@ fn publish_snapshot(
     }
     snapshots.push((key, snapshot.clone()));
     for (_, old) in snapshots.iter().take(snapshots.len().saturating_sub(KEEP)) {
-        // Never recursively remove unknown contents of a quarantine directory.
-        for suffix in ["-wal", "-shm", ""] {
-            storage::remove_if_present(&old.join(format!("{name}{suffix}")))?;
+        if let Err(err) = remove_snapshot(old, name) {
+            eprintln!("event=quarantine_eviction_failed error={err}");
         }
-        fs::remove_file(old.join(RECEIPT))?;
-        fs::remove_dir(old)?;
+    }
+    if let Err(err) = sweep_pending(store, name) {
+        eprintln!("event=quarantine_sweep_failed error={err}");
     }
     Ok(snapshot)
+}
+
+// Never follow redirects or recursively delete unrecognised contents.
+fn remove_snapshot(dir: &Path, name: &str) -> io::Result<()> {
+    storage::verify_dir_no_reparse(dir)?;
+    for suffix in ["-wal", "-shm", ""] {
+        storage::remove_if_present(&dir.join(format!("{name}{suffix}")))?;
+    }
+    storage::remove_if_present(&dir.join(RECEIPT))?;
+    fs::remove_dir(dir)
+}
+
+fn is_pending(item: &fs::DirEntry) -> bool {
+    item.file_name()
+        .to_str()
+        .and_then(|k| k.strip_prefix(".pending-"))
+        .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn sweep_pending(store: &Path, name: &str) -> io::Result<()> {
+    // The per-store recovery lock excludes any live publisher.
+    for item in fs::read_dir(store)? {
+        let item = item?;
+        if is_pending(&item)
+            && let Err(err) = remove_snapshot(&item.path(), name)
+        {
+            eprintln!("event=quarantine_pending_cleanup_failed error={err}");
+        }
+    }
+    Ok(())
 }
 
 fn snapshots(store: &Path, name: &str) -> io::Result<Vec<(u128, PathBuf)>> {

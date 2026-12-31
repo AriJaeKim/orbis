@@ -272,7 +272,9 @@ where
         mailbox_live = Some(live_services.clone());
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {
-                Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
+                let roots = [dir, skill_dir.as_path(), fw_dir.as_path()].map(|p| p.join("index"));
+                let backend = LocalRagBackend::for_profile(rag_index, roots);
+                Arc::new(backend) as Arc<dyn crate::live_routes::RagBackend>
             });
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));

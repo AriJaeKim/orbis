@@ -608,3 +608,54 @@ fn unregistered_repo_cleanup_retries_after_docs_database_failure() {
     assert_eq!(count(&symbols, "rag_pending_doc_purge"), 0);
     assert_rows(&fx, 0);
 }
+
+#[cfg(test)]
+mod rag_sqlite_recovery {
+    use super::*;
+
+    #[test]
+    fn missing_document_inventory_does_not_clear_the_marker_or_drop_vectors() {
+        let fx = AutoFixture::new("missing-docs");
+        let vectors = fx.fw_dir.join("index/vectors");
+        put_for_test(&vectors, None, "docs", "model", "unknown", &VECTOR);
+        let marker = fx.path.with_file_name(crate::store_quarantine::RECONCILE);
+        fs::create_dir_all(fx.path.with_file_name("quarantine")).unwrap();
+        fs::write(&marker, b"1\n").unwrap();
+        assert!(fx.sync().is_err());
+        assert!(marker.exists());
+        let db = Connection::open(vectors.join("docs.vectors.sqlite3")).unwrap();
+        assert_eq!(count(&db, "vectors"), 1);
+    }
+
+    #[test]
+    fn reconciliation_retries_unmapped_docs_and_prunes_orphan_vectors() {
+        let fx = indexed();
+        let vectors = fx.fw_dir.join("index/vectors");
+        for domain in ["symbols", "docs"] {
+            put_for_test(&vectors, None, domain, "model", "orphan", &VECTOR);
+        }
+        let marker = fx.path.with_file_name(crate::store_quarantine::RECONCILE);
+        fs::create_dir_all(fx.path.with_file_name("quarantine")).unwrap();
+        fs::write(&marker, b"1\n").unwrap();
+        let docs = Connection::open(fx.path.with_file_name("docs.sqlite3")).unwrap();
+        docs.execute("UPDATE chunks SET root='manual'", []).unwrap();
+        assert!(fx.sync().is_err());
+        assert!(marker.exists());
+        docs.execute("UPDATE chunks SET root='demo'", []).unwrap();
+        fx.sync().unwrap();
+        assert!(!marker.exists());
+        assert_rows(&fx, 1);
+        for domain in ["symbols", "docs"] {
+            let db = Connection::open(vectors.join(format!("{domain}.vectors.sqlite3"))).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM vectors WHERE digest='orphan'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0
+            );
+        }
+    }
+}
