@@ -1,0 +1,6 @@
+
+  .fw-hold-pressing { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+    outline: 2px solid transparent; outline-offset: 2px; animation: fwHoldProgress var(--fw-hold-ms, 450ms) linear forwards; }
+  @keyframes fwHoldProgress { from { outline-color: transparent; transform: scale(1); } to { outline-color: var(--accent, #a855f7); transform: scale(0.97); } }
+  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { opacity: .55; transform: scale(.96); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .fw-hold-pressing { animation: none; outline-color: var(--accent, #a855f7); } .fw-hold-fired { animation: none; } }

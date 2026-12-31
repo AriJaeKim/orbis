@@ -1,0 +1,25 @@
+
+#orchProjectCreate.is-on, #composerProjectCreate.is-on {
+  border-color: var(--ok-line, rgba(52, 211, 153, 0.5)) !important;
+  background: var(--ok-soft, rgba(16, 185, 129, 0.14)) !important;
+  color: var(--ok, #6ee7b7) !important;
+}
+.fw-pc-created-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin: 6px 0;
+  border-radius: 10px;
+  border: 1px solid var(--ok-line, rgba(52, 211, 153, 0.42));
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--ink, #f1f5f9);
+  font-size: 12px;
+}
+.fw-pc-created-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--ink-2, #cbd5e1);
+}

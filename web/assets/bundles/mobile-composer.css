@@ -1,0 +1,35 @@
+
+/* (b) Tools popovers: opaque dark-glass scrim so chat text never bleeds through the buttons.
+   ID selectors outrank the translucent [data-fw-surface] glass rules. */
+#orchToolsMenu.orch-t3-quick-bar,
+#composerToolsMenu.fw-ov-tools-menu {
+  background: rgba(14, 14, 22, 0.94) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(140%)) !important;
+  isolation: isolate;
+}
+/* (d) Keep + / Tools on the left and push Model | Mic | Send flush right,
+   even when the model picker is absent (it used to carry the only auto margin). */
+.orch-compose-card #orchToolsPillBtn { margin-right: auto !important; }
+.orch-compose-card #orchTargetBtn { margin-left: 0 !important; }
+.orch-compose-card #orchVoiceBtn,
+.orch-compose-card #orchStopInlineBtn,
+.orch-compose-card #orchSend { flex: 0 0 auto; }
+@media (max-width: 1023px) {
+  /* (c) Provider / Model picker visible and tappable in the phone composer.
+     The old hide rule keyed off a data-fw-mode attribute nothing sets, so it hid the picker in every mode. */
+  html:root body #orchTargetBtn.orch-pill-target {
+    display: inline-flex !important;
+    pointer-events: auto !important;
+    visibility: visible !important;
+    min-width: 0 !important;
+    max-width: 112px !important;
+    flex: 0 1 auto !important;
+  }
+  html:root body #promptComposer #composerTargetWrap.composer-target-wrap {
+    display: inline-flex !important;
+    pointer-events: auto !important;
+    min-width: 0 !important;
+    flex: 0 1 auto !important;
+  }
+}

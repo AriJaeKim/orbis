@@ -1,0 +1,28 @@
+
+#sideChat {
+  position:absolute; inset:8px 8px 8px auto; width:320px; z-index:8;
+  box-sizing:border-box; padding:14px; border-radius:16px; font-size:14px;
+  color:var(--menu-text); background:var(--menu-fill); box-shadow:var(--menu-shadow);
+  border:1px solid var(--line-strong);
+  -webkit-backdrop-filter:var(--menu-blur); backdrop-filter:var(--menu-blur);
+}
+#sideChat:not([hidden]) { display:flex; flex-direction:column; gap:8px }
+#sideChat:not([hidden]) ~ #orchStream { margin-inline-end:336px }
+#sideChat :is(header,footer,label,nav) { display:flex; align-items:center; gap:6px }
+#sideChat :is(header,footer) { justify-content:space-between }
+#sideNotes { overflow:auto; flex:1; overscroll-behavior:contain }
+#sideNotes article { border-top:1px solid var(--line-strong); padding:10px 0 }
+#sideNotes p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 8px }
+#sideNotes span { padding:4px 8px; border-radius:20px; background:var(--menu-selected); margin-right:auto; font-size:12px }
+#sideNotes [data-state="Failed"] { outline:1px solid currentColor }
+#sideChat :is(button,textarea) { color:inherit; background:var(--menu-field); border:1px solid var(--line-strong); border-radius:10px; padding:7px; font:inherit }
+#sideChat button { cursor:pointer; min-width:36px }
+#sideChat button:disabled { opacity:.55; cursor:default }
+#sideChat textarea { width:100%; box-sizing:border-box; resize:vertical; max-height:25vh }
+#sideChat :focus-visible { outline:2px solid var(--menu-ring); outline-offset:-2px }
+@media (max-width: 800px) {
+  #sideChat { inset:auto 0 0; width:100%; height:min(100%,65dvh); border-radius:16px 16px 0 0 }
+  #sideChat:not([hidden]) ~ #orchStream { margin-inline-end:0 }
+  #sideChat button, #sideChat label { min-height:44px !important; min-width:44px !important; flex-shrink:0 !important }
+  #sideChat textarea { font-size:16px }
+}
