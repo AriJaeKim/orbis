@@ -572,7 +572,7 @@ fn frozen_context_reserved_before_native_thread_history() {
     let frozen =
         crate::frozen_context::Store::new(crate::project_rules::Source(dir, Default::default()));
     let service = HarnessService::from_config(config_for("http://127.0.0.1:1234", IO_TIMEOUT))
-        .with_frozen_context(frozen);
+        .with_frozen_context(frozen.clone());
     let prepare = |budget| {
         let body = json!({"target":"bonsai","model":DEFAULT_BONSAI_MODEL,"prompt":"question",
             "system":"caller","thread_id":"thr_frozen","max_context_bytes":budget});
@@ -592,5 +592,19 @@ fn frozen_context_reserved_before_native_thread_history() {
         bounded,
         vec![full[0].clone(), ChatMessage::user("question")]
     );
+    assert_eq!(prepare(minimum - 1).err().unwrap().status, 400);
+
+    // An exact-fit daemon profile excludes caller text, while the transport
+    // still reserves every byte of it before admitting any thread history.
+    let thread = sessions.get_thread("thr_frozen").unwrap();
+    let report = crate::prompt_budget_report::budget(Some(&frozen), Some(&thread));
+    let bytes = report["total_bytes"].as_u64().unwrap() as usize;
+    let tokens = report["total_estimated_tokens"].as_u64().unwrap() as u32;
+    assert_eq!(bytes + "caller".len(), full[0].content.len());
+    sessions.set_context_policy(crate::context_policy::ContextPolicy {
+        budget_profile: Some(crate::context_policy::BudgetProfile::Custom { bytes, tokens }),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(prepare(minimum).ok().unwrap().request.messages, bounded);
     assert_eq!(prepare(minimum - 1).err().unwrap().status, 400);
 }

@@ -55,7 +55,7 @@ pub fn estimate_tokens(text: &str, class: ContentClass) -> u32 {
     let non_ascii_bytes = text.bytes().filter(|b| !b.is_ascii()).count();
     let ascii_bytes = text.len().saturating_sub(non_ascii_bytes);
     // Non-ASCII UTF-8 averages ~2.1 bytes/token across modern BPE tokenizers.
-    let non_ascii_tokens = (non_ascii_bytes as f64) / 2.1;
+    let non_ascii_tokens = (non_ascii_bytes as f64) / UTF8_BYTES_PER_TOKEN;
     let ascii_divisor = match class {
         ContentClass::Prose => 4.0,
         ContentClass::JsonSchema => 2.9,
@@ -70,6 +70,18 @@ pub fn estimate_tokens(text: &str, class: ContentClass) -> u32 {
     } else {
         (total as u32).max(1)
     }
+}
+
+const UTF8_BYTES_PER_TOKEN: f64 = 2.1;
+
+/// Conservative mixed-text estimate when a transport exposes only the byte count.
+pub fn opaque_tokens(bytes: usize) -> u32 {
+    (bytes as f64 / UTF8_BYTES_PER_TOKEN).ceil() as u32
+}
+
+/// Maximum byte reservation guaranteed to fit even for entirely non-ASCII text.
+pub fn opaque_capacity(tokens: u32) -> usize {
+    (f64::from(tokens) * UTF8_BYTES_PER_TOKEN).floor() as usize
 }
 
 /// Compute a domain-separated SHA-256 digest over a compiled band label and its exact rendered text.

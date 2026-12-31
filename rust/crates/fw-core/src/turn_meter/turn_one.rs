@@ -1,19 +1,21 @@
 //! Matched first-turn observations. Only the caller can verify that the off
 //! run disabled all injections and used the same task, model and harness.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Counters {
     pub tokens: Option<u64>,
     pub bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchedTurn {
     pub verified_off: Counters,
     pub baseline: Counters,
     pub candidate: Counters,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Reduction {
     pub token_ratio: f64,
     pub byte_ratio: f64,

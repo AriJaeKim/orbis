@@ -2,7 +2,7 @@
 //! Supplemental bytes only. Never truncate a task or part of a mandatory section.
 use crate::context_policy::TurnBudget;
 use crate::{dynamic_rag::RagPolicyStore, personal_rag, project_rules::Source};
-use fw_core::prompt_compiler::canonical::{ContentClass, canonical_json_string, estimate_tokens};
+use fw_core::prompt_compiler::canonical::{ContentClass, canonical_json_string, estimate_tokens, opaque_capacity, opaque_tokens};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -46,6 +46,7 @@ pub(crate) fn visible(dir: &Path, path: &Path) -> bool {
 pub(crate) struct SplitPacket {
     pub(crate) stable_header: String,
     pub(crate) volatile_tail: String,
+    pub(crate) history_capacity: usize,
 }
 
 impl SplitPacket {
@@ -124,6 +125,10 @@ impl Packet {
         }
     }
 
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub(crate) fn bounded(mut self, limit: usize) -> Self {
         self.limit = self.limit.min(limit);
         self
@@ -152,6 +157,9 @@ impl Packet {
             .and_then(|n| n.checked_sub(estimate_tokens(&stable_prefix, ContentClass::JsonSchema)))
             .ok_or("protected_context_too_large")?;
 
+        let tokens = tokens.checked_sub(opaque_tokens(extra_bytes))
+            .ok_or("protected_context_too_large")?;
+
         // Admit whole items only. Estimate the combined tail so rounding
         // and UTF-8 accounting match the budget report.
         let mut volatile_turn = String::new();
@@ -175,6 +183,7 @@ impl Packet {
         }
         Ok(SplitPacket {
             stable_header: stable_prefix,
+            history_capacity: opaque_capacity(tokens - estimate_tokens(&volatile_turn, ContentClass::Mixed)),
             volatile_tail: volatile_turn,
         })
     }
@@ -347,6 +356,8 @@ mod tests {
             .build_split("rules", 0, &[("task", "🦀"), ("quota", "ok")])
             .unwrap();
         assert_eq!(tail.volatile_tail, "ok");
+        assert_eq!(packet.build("rules", 2, &[("optional", "x")]).unwrap(), header);
+        assert_eq!(packet.build("rules", 3, &[]), Err("protected_context_too_large"));
         packet.limit = header.len() + 5;
         assert_eq!(packet.build("rules", 0, &[("task", "a")]).unwrap(), header);
         assert!(packet.build("rules", 1, &[]).is_err());

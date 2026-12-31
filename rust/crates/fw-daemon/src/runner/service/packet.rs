@@ -88,8 +88,9 @@ impl SessionService {
         // recent turns. Older turns and optional memories yield to the latest
         // requested result. A task must never silently lose a receipt lookup.
         let history_bytes = if text_envelope_bytes.is_none() && !history.is_empty() {
-            let reserved = packet.build(&rules, 2, &[]).map_err(invalid)?.len() + rules.len() + 2;
-            let room = limit.saturating_sub(reserved);
+            let base = packet.build_split(&rules, 2, &[]).map_err(invalid)?;
+            let reserved = base.stable_header.len() + base.volatile_tail.len() + rules.len() + 2;
+            let room = packet.limit().saturating_sub(reserved).min(base.history_capacity);
             let grounded = recorded_task(prompt, history, room).map_err(invalid)?;
             let added = grounded.len() - prompt.len();
             *prompt = grounded;
@@ -146,6 +147,31 @@ pub(crate) fn assemble_delegate_prompt(rules: &str, task: &str, supplement: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_delegate_packet_trims_old_history_before_admission() {
+        use crate::context_policy::{BudgetProfile, ContextPolicy};
+        use crate::native_harness::ChatMessage;
+        use crate::threads::{NewThread, ThreadStore};
+        let dir = crate::storage::tests::temp_root("delegate-budget");
+        let threads = ThreadStore::open(&dir).unwrap();
+        let thread = threads.create_thread(NewThread {
+            id: None, title: "budget".into(), provider: "claude".into(),
+            model: "m".into(), project_id: None,
+        }, chrono::Utc::now()).unwrap();
+        threads.set_context_policy(ContextPolicy {
+            budget_profile: Some(BudgetProfile::Custom { bytes: 1024, tokens: 4096 }),
+            ..Default::default()
+        }).unwrap();
+        let mut service = SessionService::without_runner(threads);
+        service.project_rules = Some(crate::project_rules::Source(dir, Default::default()));
+        let mut task = "task".to_owned();
+        let history = [ChatMessage::user("old".repeat(500)), ChatMessage::assistant("receipt")];
+        service.packet_with_history(&thread.id, None, None, &mut task, None, &history,
+            Audience::Delegate.bytes()).unwrap();
+        assert!(task.contains("receipt") && task.contains("task"));
+        assert!(!task.contains("oldold") && task.len() <= 1024 + 4);
+    }
 
     fn shared_prefix(a: &str, b: &str) -> usize {
         a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
