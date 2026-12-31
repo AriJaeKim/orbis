@@ -301,6 +301,11 @@ fn archived(dir: &Path, key: &str) -> io::Result<Option<Receipt>> {
     Ok(Some(receipt))
 }
 
+/// The registered writer of `execution-unknown-*.json`.
+fn write_archived(dir: &Path, row: &Receipt) -> io::Result<()> {
+    storage::atomic(&overflow_path(dir, &row.key), &serde_json::to_vec(row)?, None)
+}
+
 fn inline_unknown(r: &Receipt) -> bool {
     r.phase == Phase::OutcomeUnknown && !r.delegate && r.peer.is_none() && r.worker.is_none()
 }

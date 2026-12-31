@@ -54,3 +54,55 @@ test("input cannot forge a token or leak HTML", () => {
   assert.equal(render("\u0000T0\u0000 `a`"), 'T0 <code class="fw-md-code">a</code>');
   assert.equal(render('[<b>](https://e.com/"onclick=*x*)'), link("https://e.com/&quot;onclick=*x*", "&lt;b&gt;"));
 });
+
+// Every tag must be well formed: no markup, quote or token inside an attribute value.
+const attributes = html => {
+  assert.doesNotMatch(html, /\u0000/);
+  const found = [];
+  const rest = html.replace(/<\/?[a-z][a-z0-9-]*((?: [a-z0-9-]+(?:="[^"<>]*")?)*)>/g, (_, attrs) => {
+    for (const [, name] of attrs.matchAll(/ ([a-z0-9-]+)(?:="[^"]*")?/g)) found.push(name);
+    return "";
+  });
+  assert.doesNotMatch(rest, /[<>"]/, html);
+  return found;
+};
+const code = text => `<code class="fw-md-code">${text}</code>`;
+const image = alt => `<span class="fw-md-media"><img class="fw-md-img" src="data:image/png;base64,AAAA" alt="${alt}" loading="lazy" referrerpolicy="no-referrer"></span>`;
+
+test("an image inside a link target cannot inject an attribute", () => {
+  const input = "[text](https://x![b](C:/a/onmouseover=alert(1)//.png))";
+  assert.equal(render(input), "[text](https://x[image: b]//.png))");
+  assert.doesNotMatch(render(input), /onmouseover=/);
+  // The path stays inside one quoted attribute when the host does render private images.
+  window.fwThreadMedia = { canRender: url => url.startsWith("C:/") };
+  try {
+    for (const text of [input, "[text](https://x![b](C:/a/onmouseover=alert`1`//.png))",
+      "[text](https://x![b](C:/a/onmouseover=...//.png))", "[text](file://x![b](C:/a/onmouseover=1//.png))"]) {
+      const html = render(text);
+      assert.doesNotMatch(html, /<a |fw-md-file-chip/);
+      assert.ok(!attributes(html).includes("onmouseover"), html);
+    }
+  } finally {
+    delete window.fwThreadMedia;
+  }
+});
+
+test("an image inside a link target leaves no broken anchor", () => {
+  const html = render("[x](https://example.org/![z](data:image/png;base64,AAAA))");
+  assert.equal(html, `[x](https://example.org/${image("z")})`);
+  attributes(html);
+});
+
+test("code never expands inside an href, title, source or alt", () => {
+  assert.equal(render("[x](https://e.com/`a`)"), `[x](https://e.com/${code("a")})`);
+  assert.equal(render("[x](file:///`a`)"), `[x](file:///${code("a")})`);
+  assert.equal(render("![x](https://e.com/`a`.png)"), `![x](https://e.com/${code("a")}.png)`);
+  assert.equal(render("![`a`](data:image/png;base64,AAAA)"), image("a"));
+  assert.equal(render("![`\" onerror=x`](data:image/png;base64,AAAA)"), image("&quot; onerror=x"));
+});
+
+test("an image in a link label still renders", () => {
+  const html = render("[![`z`](data:image/png;base64,AAAA) *y*](https://e.com)");
+  assert.equal(html, link("https://e.com", `${image("z")} <em>y</em>`));
+  attributes(html);
+});

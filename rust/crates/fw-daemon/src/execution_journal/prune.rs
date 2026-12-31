@@ -45,11 +45,7 @@ pub(super) fn make_room(dir: &Path, rows: &mut Vec<Receipt>) -> io::Result<bool>
         return Ok(false);
     };
     let row = rows.swap_remove(index);
-    storage::atomic(
-        &overflow_path(dir, &row.key),
-        &serde_json::to_vec(&row)?,
-        None,
-    )?;
+    write_archived(dir, &row)?;
     Ok(true)
 }
 

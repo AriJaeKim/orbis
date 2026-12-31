@@ -34,32 +34,41 @@
   function renderInline(raw) {
     // Finished markup waits here so that no later pass can read a URL, an
     // attribute or code as Markdown. NUL marks a token, so input may not hold one.
+    // Each token also keeps its plain text. Attributes may only use that, never the markup.
     const tokens = [];
-    const stash = (html) => "\u0000T" + (tokens.push(html) - 1) + "\u0000";
-    const restore = (text) => text.replace(/\u0000T(\d+)\u0000/g, (_, i) => restore(tokens[Number(i)]));
+    const stash = (html, plain) => "\u0000T" + (tokens.push({ html, plain }) - 1) + "\u0000";
+    const expand = (text, form) => text.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)][form]);
+    // Single pass: a label is restored before it is stashed, so stashed markup holds no token.
+    const restore = (text) => expand(text, "html");
+    const plainText = (text) => expand(text, "plain");
+    const hasToken = (text) => text.includes("\u0000");
     const emphasis = (text) => text
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
     let s = escHtml(raw).replace(/\u0000/g, "")
-      .replace(/`([^`\n]+)`/g, (_, code) => stash('<code class="fw-md-code">' + code + '</code>'));
+      .replace(/`([^`\n]+)`/g, (_, code) => stash('<code class="fw-md-code">' + code + '</code>', code));
     // Safe markdown images: allow only /api/uploads/..., https://, and raster data:image/
-    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (whole, rawAlt, url) => {
+      if (hasToken(url)) return whole;
+      const alt = plainText(rawAlt);
       const unescUrl = url.replace(/&amp;/g, "&");
       const canPrivate = window.fwThreadMedia?.canRender?.(unescUrl);
       const safeData = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(unescUrl);
       const ok = canPrivate || safeData || (typeof window.__fwIsSafeMediaUrl === "function" && window.__fwIsSafeMediaUrl(unescUrl));
-      if (!ok) return alt ? stash('[image: ' + alt + ']') : '';
+      if (!ok) return alt ? stash('[image: ' + alt + ']', alt) : '';
       if (!safeData) {
-        return stash('<fw-local-image data-path="' + escHtml(unescUrl) + '">' + alt + '</fw-local-image>');
+        return stash('<fw-local-image data-path="' + escHtml(unescUrl) + '">' + alt + '</fw-local-image>', alt);
       }
-      return stash('<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>');
+      return stash('<span class="fw-md-media"><img class="fw-md-img" src="' + escHtml(unescUrl) + '" alt="' + alt + '" loading="lazy" referrerpolicy="no-referrer"></span>', alt);
     });
     // Markdown links: orbis-thread:// chips, file:// pills, and https links
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (whole, label, href) => {
+      // A code span or image inside the target is markup, so this is not a link.
+      if (hasToken(href)) return whole;
       if (window.fwThreadMedia?.isT3Attachment?.(href)) {
-        return stash('<fw-local-image data-path="' + escHtml(href) + '">' + label + '</fw-local-image>');
+        return stash('<fw-local-image data-path="' + escHtml(href) + '">' + restore(label) + '</fw-local-image>', plainText(label));
       }
-      const link = (tag, attrs) => stash('<' + tag + ' ' + attrs + '>' + emphasis(label) + '</' + tag + '>');
+      const link = (tag, attrs) => stash('<' + tag + ' ' + attrs + '>' + restore(emphasis(label)) + '</' + tag + '>', plainText(label));
       const threadMatch = /^orbis-thread:\/\/([A-Za-z0-9][A-Za-z0-9._:-]{0,95})$/.exec(href);
       if (threadMatch) {
         const tid = threadMatch[1];
@@ -81,7 +90,9 @@
       const tid = rawTid.replace(/[.,;:!?]+$/, "");
       const trail = rawTid.slice(tid.length);
       if (!tid) return whole;
-      return stash('<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) + '" title="Open thread ' + escHtml(tid) + '">thread:' + escHtml(tid) + '</button>') + trail;
+      const chip = '<button type="button" class="fw-md-thread-chip" data-fw-thread-id="' + escHtml(tid) +
+        '" title="Open thread ' + escHtml(tid) + '">thread:' + escHtml(tid) + '</button>';
+      return stash(chip, "thread:" + tid) + trail;
     });
     return restore(emphasis(s));
   }

@@ -2,7 +2,7 @@
 use super::super::*;
 use super::{StubRag, StubServiceProber, TOKEN, auth_hdr, http_get};
 use crate::http::{BearerToken, Response, Snapshot, route_with_live_services};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -16,13 +16,28 @@ use std::time::{Duration, Instant};
 const LIMIT: Duration = Duration::from_secs(10);
 
 fn send(live: &LiveServices, status: &Value, target: &str, headers: &str) -> Response {
+    send_at(live, status, target, headers, Utc::now())
+}
+
+fn send_at(
+    live: &LiveServices,
+    status: &Value,
+    target: &str,
+    headers: &str,
+    now: DateTime<Utc>,
+) -> Response {
     route_with_live_services(
         &http_get(target, &format!("{}{headers}", auth_hdr())),
         &Snapshot { status, providers: &json!({"claude": {"weekly_pct": 25}}) },
         Some(live),
         Some(&BearerToken::new(TOKEN).unwrap()),
-        Utc::now(),
+        now,
     )
+}
+
+/// The last day of a month, when Colab's daily target moves fastest.
+fn month_end() -> DateTime<Utc> {
+    "2026-12-31T09:51:53Z".parse().unwrap()
 }
 
 fn parse(response: &Response) -> Value {
@@ -139,28 +154,83 @@ impl HardwareProbeBackend for DriftingHost {
 fn an_unchanged_fleet_answers_the_full_view_with_304_after_a_rebuild() {
     let live = stub().with_hardware_prober(Arc::new(DriftingHost::default()));
     let status = json!({"ok": true});
-    let first = send(&live, &status, "/v1/live", "");
+    let later = month_end() + TimeDelta::seconds(5);
+    let first = send_at(&live, &status, "/v1/live", "", month_end());
     let tag = first.header("ETag").unwrap().to_owned();
     let conditional = format!("Accept-Encoding: gzip\r\nIf-None-Match: {tag}\r\n");
     live.invalidate_live_cache();
-    let rebuilt = parse(&send(&live, &status, "/v1/live", ""));
+    let rebuilt = parse(&send_at(&live, &status, "/v1/live", "", later));
     let original = parse(&first);
-    for volatile in ["generated_at", "hardware"] {
+    for volatile in ["generated_at", "hardware", "colab"] {
         assert_ne!(
             rebuilt[volatile], original[volatile],
             "{volatile} must differ here"
         );
     }
-    let same = send(&live, &status, "/v1/live", &conditional);
+    let same = send_at(&live, &status, "/v1/live", &conditional, later);
     assert_eq!((same.status, same.body.len()), (304, 0));
     assert_eq!(
         live.snapshot_cache_stats().1,
         2,
         "the snapshot really was rebuilt"
     );
-    let changed = send(&live, &json!({"ok": false}), "/v1/live", &conditional);
+    let changed = send_at(&live, &json!({"ok": false}), "/v1/live", &conditional, later);
     assert_eq!(changed.status, 200);
     assert_ne!(changed.header("ETag"), Some(tag.as_str()));
+    // The pacing figures are refreshed once `days_remaining` moves.
+    live.invalidate_live_cache();
+    let much_later = later + TimeDelta::minutes(15);
+    let refreshed = send_at(&live, &status, "/v1/live", &conditional, much_later);
+    assert_eq!(refreshed.status, 200);
+}
+
+/// Reports the given CPU and RAM load.
+struct LoadedHost(Mutex<(f64, f64)>);
+
+impl HardwareProbeBackend for LoadedHost {
+    fn probe_hardware(&self) -> HardwareReport {
+        let (cpu, ram) = *self.0.lock().unwrap();
+        let mut report = HardwareReport {
+            cpu_pct: Some(cpu),
+            ..Default::default()
+        };
+        report.ram.used_pct = Some(ram);
+        report
+    }
+}
+
+#[test]
+fn a_load_gauge_crossing_an_alert_threshold_is_never_a_304() {
+    let host = Arc::new(LoadedHost(Mutex::new((0.0, 0.0))));
+    let live = stub().with_hardware_prober(host.clone());
+    let status = json!({"ok": true});
+    let revalidate = |before: (f64, f64), after: (f64, f64)| {
+        *host.0.lock().unwrap() = before;
+        live.invalidate_live_cache();
+        let first = send_at(&live, &status, "/v1/live", "", month_end());
+        let tag = first.header("ETag").unwrap().to_owned();
+        *host.0.lock().unwrap() = after;
+        live.invalidate_live_cache();
+        let conditional = format!("If-None-Match: {tag}\r\n");
+        let next = send_at(&live, &status, "/v1/live", &conditional, month_end());
+        assert_eq!(next.status == 304, next.header("ETag") == Some(tag.as_str()));
+        next.status
+    };
+    for (below, above) in [
+        (94.0, 96.0),
+        (94.9, 95.0),
+        (89.9, 90.0),
+        (89.4, 89.5),
+        (84.0, 86.0),
+        (79.9, 80.0),
+        (77.0, 78.0),
+    ] {
+        for (from, to) in [(below, above), (above, below)] {
+            assert_eq!(revalidate((from, 20.0), (to, 20.0)), 200, "CPU {from} to {to}");
+            assert_eq!(revalidate((20.0, from), (20.0, to)), 200, "RAM {from} to {to}");
+        }
+    }
+    assert_eq!(revalidate((91.0, 81.0), (94.0, 84.0)), 304, "jitter inside a band");
 }
 
 #[test]

@@ -13,6 +13,21 @@ const DURATION_READINGS: [&str; 3] = ["age_s", "elapsed_s", "uptime_s"];
 const DURATION_STEP_SECS: f64 = 60.0;
 /// Load gauges count in coarse steps. Their exact figures jitter on every probe.
 const LOAD_STEP_PCT: f64 = 10.0;
+/// Where the dashboard changes a load gauge's tone. One view rounds RAM before comparing it with
+/// 90, hence 89.5. Crossing any of these must change the tag, or a 304 would hide the alert.
+const LOAD_ALERT_PCT: [f64; 6] = [78.0, 80.0, 85.0, 89.5, 90.0, 95.0];
+/// Colab pacing figures that move with the clock alone. Near the end of a month the daily target
+/// changes several times a second. `days_remaining` stays and moves every 0.01 day, so a retained
+/// copy is at most 15 minutes behind. Spend, balance, pace level and the dispatch decision stay too.
+const COLAB_CLOCK_READINGS: [&str; 7] = [
+    "month_elapsed_pct",
+    "day_elapsed_pct",
+    "gap_pts",
+    "daily_target_cu",
+    "daily_used_cu",
+    "daily_used_pct",
+    "recommended_action",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
@@ -193,11 +208,18 @@ fn stable_content(payload: &Map<String, Value>) -> Value {
             "/ram/commit_pct",
         ] {
             if let Some(value) = hardware.pointer_mut(gauge) {
-                coarsen(value, LOAD_STEP_PCT);
+                coarsen_load(value);
             }
         }
     }
     let mut content = Value::Object(content);
+    for pacing in ["/colab", "/providers/colab"] {
+        if let Some(pacing) = content.pointer_mut(pacing).and_then(Value::as_object_mut)
+            && pacing.get("days_remaining").is_some_and(Value::is_number)
+        {
+            pacing.retain(|name, _| !COLAB_CLOCK_READINGS.contains(&name.as_str()));
+        }
+    }
     drop_volatile(&mut content);
     content
 }
@@ -223,6 +245,15 @@ fn drop_volatile(value: &mut Value) {
 fn coarsen(value: &mut Value, step: f64) {
     if let Some(reading) = value.as_f64() {
         *value = json!((reading / step).floor());
+    }
+}
+
+/// The coarse step and alert band of a load gauge, read to one decimal as the dashboard does.
+fn coarsen_load(value: &mut Value) {
+    if let Some(reading) = value.as_f64() {
+        let reading = (reading * 10.0).round() / 10.0;
+        let band = LOAD_ALERT_PCT.iter().filter(|edge| reading >= **edge).count();
+        *value = json!([(reading / LOAD_STEP_PCT).floor(), band]);
     }
 }
 
