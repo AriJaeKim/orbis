@@ -69,9 +69,11 @@ impl LoopbackServer {
             worktree_activity: Arc::default(),
             active_connections: Arc::new(AtomicUsize::new(0)),
             max_active_connections: MAX_ACTIVE_CONNECTIONS,
+            active_estops: Arc::default(),
             active_web_prompts: Arc::new(AtomicUsize::new(0)),
             active_local_llm: Arc::default(),
-            active_peer_dispatches: Arc::new(AtomicUsize::new(0)),
+            active_peer_dispatches: Arc::default(),
+            active_peer_polls: Arc::default(),
             active_backlog_claims: Arc::default(),
             active_script_runs: Arc::new(AtomicUsize::new(0)),
             active_trace_sse: Arc::new(AtomicUsize::new(0)),
@@ -81,14 +83,15 @@ impl LoopbackServer {
             active_preview_ops: Arc::new(AtomicUsize::new(0)),
         })
     }
-    /// Set the maximum concurrently active HTTP connections before shedding non-health traffic.
+    /// Set the total HTTP connection limit. Above one, a slot is reserved for
+    /// authenticated local emergency stops. Health probes retain bounded overflow.
     pub fn with_max_active_connections(mut self, max: usize) -> Self {
         self.max_active_connections = max.max(1);
         self
     }
     /// Current number of active HTTP connections (including open SSE and async worker sockets).
     pub fn active_connections(&self) -> usize {
-        self.active_connections.load(Ordering::Acquire)
+        self.active_connections.load(Ordering::Acquire) + self.active_estops.load(Ordering::Acquire)
     }
     /// Set the runtime environment reported by `/v1/health` and `/v1/status`.
     pub fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {

@@ -87,7 +87,7 @@ impl LoopbackServer {
         for tls in self.listeners() {
             if let Some(socket) = self.accept(tls)? {
                 accepted = true;
-                if let Some(request) = self.read_head(socket, tls) {
+                if let Some((request, _)) = self.read_head(socket, tls) {
                     self.serve_request(
                         request,
                         snap,

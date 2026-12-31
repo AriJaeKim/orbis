@@ -31,6 +31,13 @@ pub(super) struct Request {
     pub(super) conn_slot: ActiveSlotGuard,
 }
 
+type Job = (Request, Arc<TcpStream>);
+
+struct Handlers {
+    ordinary: mpsc::SyncSender<Job>,
+    estop: mpsc::SyncSender<Job>,
+}
+
 pub(super) struct Socket {
     stream: TcpStream,
     peer: SocketAddr,
@@ -198,46 +205,51 @@ impl LoopbackServer {
         let acceptor = thread::Builder::new()
             .name("fw-http-accept".into())
             .spawn(move || {
-                let (tx, rx) = mpsc::sync_channel::<(Request, Arc<TcpStream>)>(PENDING_REQUESTS);
-                let rx = Mutex::new(rx);
+                let (ordinary, rx) = mpsc::sync_channel(PENDING_REQUESTS);
+                let (estop, stops) = mpsc::sync_channel(0);
+                let tx = Handlers { ordinary, estop };
+                let (rx, stops) = (Mutex::new(rx), Mutex::new(stops));
+                let worker = |rx: &Mutex<mpsc::Receiver<Job>>| {
+                    server.install_interrupt();
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((request, _interrupt)) = job else {
+                            break;
+                        };
+                        if server.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let serve = || {
+                            let view = current.load_full();
+                            server.serve_request(
+                                request,
+                                view.as_ref(),
+                                sessions.as_deref(),
+                                sessions.clone(),
+                                worktrees.as_deref(),
+                                verifier.clone(),
+                            );
+                        };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve)).is_err() {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "HTTP handler panicked; continuing with next request"
+                            );
+                            server.report_handler_panic();
+                        }
+                    }
+                };
                 thread::scope(|scope| {
                     let worker_count = DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
                         .min(server.max_active_connections.max(1));
+                    let run = &worker;
+                    thread::Builder::new()
+                        .name("fw-http-estop".into())
+                        .spawn_scoped(scope, move || run(&stops))?;
                     for _ in 0..worker_count {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
-                            .spawn_scoped(scope, || {
-                                server.install_interrupt();
-                                loop {
-                                    let job = rx.lock().unwrap().recv();
-                                    let Ok((request, _interrupt)) = job else {
-                                        break;
-                                    };
-                                    if server.shutdown.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    let serve = || {
-                                        let view = current.load_full();
-                                        server.serve_request(
-                                            request,
-                                            view.as_ref(),
-                                            sessions.as_deref(),
-                                            sessions.clone(),
-                                            worktrees.as_deref(),
-                                            verifier.clone(),
-                                        );
-                                    };
-                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve))
-                                        .is_err()
-                                    {
-                                        let _ = writeln!(
-                                            io::stderr(),
-                                            "HTTP handler panicked; continuing with next request"
-                                        );
-                                        server.report_handler_panic();
-                                    }
-                                }
-                            })?;
+                            .spawn_scoped(scope, || worker(&rx))?;
                     }
                     server.accept_loop(tx)
                 })
@@ -250,7 +262,7 @@ impl LoopbackServer {
         })
     }
 
-    fn accept_loop(&self, tx: mpsc::SyncSender<(Request, Arc<TcpStream>)>) -> io::Result<()> {
+    fn accept_loop(&self, tx: Handlers) -> io::Result<()> {
         // A stalled TLS negotiation must not spend the plaintext probe reserve.
         let reserves = [(); 2].map(|_| Arc::new(AtomicUsize::new(0)));
         // Keep only weak references so closing a response is never delayed.
@@ -262,7 +274,7 @@ impl LoopbackServer {
                 while !self.shutdown.load(Ordering::Acquire) {
                     let mut accepted = false;
                     for (tls, overflow) in self.listeners().zip(&reserves) {
-                        if self.active_connections() >= self.max_active_connections
+                        if self.active_connections.load(Ordering::Acquire) >= self.ordinary_limit()
                             && overflow.load(Ordering::Acquire) >= OVERFLOW_READERS
                         {
                             continue;
@@ -309,7 +321,7 @@ impl LoopbackServer {
     fn spawn_reader<'scope>(
         &'scope self,
         scope: &'scope thread::Scope<'scope, '_>,
-        tx: &'scope mpsc::SyncSender<(Request, Arc<TcpStream>)>,
+        tx: &'scope Handlers,
         socket: Socket,
         tls: Option<&'scope crate::tls::Listener>,
         interrupt: Arc<TcpStream>,
@@ -327,9 +339,15 @@ impl LoopbackServer {
             .name("fw-http-head".into())
             .spawn_scoped(scope, move || {
                 let _reserve = reserve;
-                if let Some(request) = self.read_head(socket, tls)
-                    && let Err(mpsc::TrySendError::Full((mut request, _))) =
-                        tx.try_send((request, interrupt))
+                let Some((request, estop)) = self.read_head(socket, tls) else {
+                    return;
+                };
+                if estop {
+                    // Only one stop can hold the permit. Rendezvous even if the worker
+                    // is just returning to recv(), without queuing a second stop.
+                    let _ = tx.estop.send((request, interrupt));
+                } else if let Err(mpsc::TrySendError::Full((mut request, _))) =
+                    tx.ordinary.try_send((request, interrupt))
                 {
                     reject_from_head(
                         &mut request.stream,
@@ -349,13 +367,17 @@ impl LoopbackServer {
         std::iter::once(None).chain(self.tls.as_ref().map(Some))
     }
 
+    fn ordinary_limit(&self) -> usize {
+        self.max_active_connections.saturating_sub(1).max(1)
+    }
+
     pub(super) fn accept(&self, tls: Option<&crate::tls::Listener>) -> io::Result<Option<Socket>> {
         let listener = tls.map_or(&self.listener, |t| &t.socket);
         match listener.accept() {
             Ok((stream, peer)) if peer.ip().is_loopback() => Ok(Some(Socket {
                 stream,
                 peer,
-                slot: try_acquire_slot(&self.active_connections, self.max_active_connections),
+                slot: try_acquire_slot(&self.active_connections, self.ordinary_limit()),
             })),
             Ok(_) => Ok(None),
             Err(e)
@@ -377,7 +399,7 @@ impl LoopbackServer {
         &self,
         socket: Socket,
         tls: Option<&crate::tls::Listener>,
-    ) -> Option<Request> {
+    ) -> Option<(Request, bool)> {
         let Socket { stream, peer, slot } = socket;
         stream.set_nonblocking(false).ok()?;
         stream.set_read_timeout(Some(IO_DEADLINE)).ok()?;
@@ -394,17 +416,24 @@ impl LoopbackServer {
         };
         #[cfg(test)]
         let timeout = self.dispatch_test.header_timeout.unwrap_or(timeout);
-        let raw = read_request_head(&mut stream, Instant::now() + timeout);
+        let Ok(raw) = read_request_head(&mut stream, Instant::now() + timeout) else {
+            if slot.is_none() {
+                reject_connection_limit(&mut stream);
+            } else {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            return None;
+        };
         // Neither route requires credentials or allows a body. Use the normal parser
         // and preflight even for the overflow exception, before any auth DB I/O.
-        if let Ok(raw) = &raw
-            && let Ok(head) = parse_head(raw)
+        let parsed = parse_head(&raw).ok();
+        if let Some(head) = &parsed
             && matches!(head.method, "GET" | "HEAD")
             && matches!(
                 resource(head.path),
                 Some(Resource::Health | Resource::Healthz)
             )
-            && let Ok(res) = preflight_head(&head, self.token.as_ref(), false, false, false, false)
+            && let Ok(res) = preflight_head(head, self.token.as_ref(), false, false, false, false)
         {
             let mut response = if res == Resource::Healthz {
                 respond_healthz(head.query, self.environment)
@@ -421,28 +450,37 @@ impl LoopbackServer {
             } else {
                 json_response(200, &live_health_value(self.environment, &self.web_host))
             };
-            encode_api_json(&head, &mut response);
+            encode_api_json(head, &mut response);
             if head.method == "HEAD" {
                 response.body.clear();
             }
             write_response(&mut stream, response);
             return None;
         }
+        // Only a local bearer (including admin:estop) may use the reserve.
+        // The worker repeats normal request authentication before reading the body.
+        let estop = parsed.as_ref().is_some_and(|head| {
+            head.method == "POST"
+                && head.path == "/v1/estop"
+                && head.query.is_none()
+                && !self.web_host.demo_mode
+                && !peer_verify::is_remote_or_forwarded(peer.ip().is_loopback(), head, &raw)
+                && matches!(
+                    preflight_head(head, self.token.as_ref(), false, false, false, false),
+                    Ok(Resource::Estop)
+                )
+        });
+        let slot = if estop && self.max_active_connections > 1 {
+            drop(slot);
+            try_acquire_slot(&self.active_estops, 1)
+        } else {
+            slot
+        };
         let Some(conn_slot) = slot else {
             reject_connection_limit(&mut stream);
             return None;
         };
-        let Ok(raw) = raw else {
-            let _ = stream.shutdown(Shutdown::Both);
-            return None;
-        };
-        Some(Request {
-            stream,
-            peer,
-            secure: tls.is_some(),
-            raw,
-            conn_slot,
-        })
+        Some((Request { stream, peer, secure: tls.is_some(), raw, conn_slot }, estop))
     }
 }
 

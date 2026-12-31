@@ -7,6 +7,7 @@ use crate::{
 use std::fs;
 
 mod body_deadline;
+mod estop_reserve;
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -156,7 +157,7 @@ impl ColabController for Blocked {
 
 #[test]
 fn health_bypasses_all_blocked_ordinary_handlers() {
-    with_blocked_handlers(false, |addr, _release| probes(addr));
+    with_blocked_handlers(false, |server, _release| probes(server.local_addr().unwrap()));
 }
 
 #[test]
@@ -168,7 +169,8 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
 fn queued_posts_get_a_fresh_body_deadline() {
-    with_blocked_handlers(false, |addr, release| {
+    with_blocked_handlers(false, |server, release| {
+        let addr = server.local_addr().unwrap();
         // One overflow response proves all queue slots are occupied, regardless
         // of the order in which the header threads ran.
         thread::scope(|scope| {
@@ -197,18 +199,20 @@ fn queued_posts_get_a_fresh_body_deadline() {
     });
 }
 
-fn with_blocked_handlers(panic_once: bool, check: impl FnOnce(SocketAddr, mpsc::Sender<()>)) {
+fn with_blocked_handlers(panic_once: bool, check: impl FnOnce(&LoopbackServer, mpsc::Sender<()>)) {
     let (entered, arrivals) = mpsc::channel();
     let (release_tx, wait) = mpsc::channel();
-    let (server, _dispatch) = start(
-        LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
-            .unwrap()
-            .with_colab_controller(Arc::new(Blocked {
-                panic_once: AtomicBool::new(panic_once),
-                entered,
-                release: Mutex::new(wait),
-            })),
-    );
+    let dir = crate::storage::tests::TempDir::new("blocked-pool");
+    let mut server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
+        .unwrap()
+        .with_toggle_store(ToggleStore::new(dir.path()))
+        .with_colab_controller(Arc::new(Blocked {
+            panic_once: AtomicBool::new(panic_once),
+            entered,
+            release: Mutex::new(wait),
+        }));
+    server.dispatch_test.header_timeout = Some(WAIT);
+    let (server, dispatch) = start(server);
     let addr = server.local_addr().unwrap();
     let release = release_tx;
     let status = format!(
@@ -227,12 +231,14 @@ fn with_blocked_handlers(panic_once: bool, check: impl FnOnce(SocketAddr, mpsc::
         server.active_connections(),
         DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
     );
-    check(addr, release);
+    check(&server, release);
     for mut client in clients {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     }
+    drop(dispatch);
+    assert_eq!(server.active_connections(), 0);
 }
 
 #[test]
@@ -294,7 +300,7 @@ fn incomplete_headers_cannot_starve_health_or_bypass_preflight() {
     let token = BearerToken::new(&"a".repeat(32)).unwrap();
     let mut server = LoopbackServer::bind(0, Some(token))
         .unwrap()
-        .with_max_active_connections(PARTIAL_CONNECTIONS);
+        .with_max_active_connections(PARTIAL_CONNECTIONS + 1);
     // Keep the partial headers in flight through all probes and rejection checks.
     server.dispatch_test.header_timeout = Some(WAIT);
     let (server, dispatch) = start(server);

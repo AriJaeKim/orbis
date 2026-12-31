@@ -628,10 +628,11 @@ impl LoopbackServer {
                 self.serve_backlog_claim(&mut stream, conn_slot, std::mem::take(&mut *raw), token, verified);
                 return;
             }
-            if (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
-                || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards))
-                || matches!(res, Resource::Delegate(id) if id.contains(':') && self.token.is_some() && sessions.is_some()) {
-                self.serve_peer_change(&mut stream, conn_slot, std::mem::take(&mut *raw));
+            let peer_poll = matches!(res, Resource::Delegate(id) if id.contains(':'))
+                && matches!(head.method, "GET" | "HEAD") && self.token.is_some() && sessions.is_some();
+            if peer_poll || (res == Resource::Peers && head.method == "POST" && (head.query.is_none() || peers::local_transfer(&head)))
+                || (res == Resource::BacklogLease && self.toggles.as_ref().is_some_and(crate::backlog::forwards)) {
+                self.serve_peer_change(&mut stream, conn_slot, std::mem::take(&mut *raw), peer_poll);
                 return;
             }
             if res == Resource::Onboarding(crate::http::onboarding::OnboardingRoute::Verify) {
