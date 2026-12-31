@@ -2,10 +2,10 @@
 //!
 //! Supports two mutually exclusive modes:
 //! - Command-wrap mode (`-- <cmd...>`): captures combined stdout+stderr into an exclusive
-//!   or temporary raw log file, compacts the output for display, and preserves the child's
-//!   exact exit code (`2` bad args, `1` log error, `127` spawn error, or child exit code).
+//!   or temporary raw log file, compacts the output for display, and reports the original
+//!   child exit code in the payload. Process failures exit `5`.
 //! - Filter mode (`--stdin` or `--input PATH`): reads text from stdin or a file and emits
-//!   compacted output (or `--json` accounting) with exit code `0` (`1` on I/O error).
+//!   compacted output (or `--json` accounting) with exit code `0` (`5` on I/O error).
 
 #![forbid(unsafe_code)]
 
@@ -35,7 +35,7 @@ pub const DEFAULT_WRAP_MAX_BYTES: usize = DEFAULT_WRAP_TOKEN_BUDGET * MIN_BYTES_
 pub const DEFAULT_FILTER_MAX_BYTES: usize = DEFAULT_MAX_BYTES;
 pub const DEFAULT_TAIL_LINES: usize = 8;
 pub const MAX_TAIL_LINES: usize = 100;
-pub const EXIT_SPAWN_FAILED: i32 = 127;
+pub const SPAWN_FAILURE_STATUS: i32 = 127;
 
 static TEMP_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -195,7 +195,7 @@ fn run_with_io(
     stdin_override: Option<&[u8]>,
     out: Option<&mut dyn Write>,
 ) -> CliOutput {
-    let json_hint = has_json_flag(args);
+    let json_hint = has_json_flag(&args[..args.iter().position(|s| s == "--").unwrap_or(args.len())]);
     let mut as_json = false;
     let mut log_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
@@ -350,7 +350,7 @@ fn run_wrap_mode(
         Ok(pair) => pair,
         Err(err) => {
             return error_out(
-                EXIT_ERROR,
+                crate::output::io_exit(&err),
                 "log_create_failed",
                 &format!("cannot create raw log: {err}"),
                 as_json,
@@ -363,7 +363,7 @@ fn run_wrap_mode(
         Ok(f) => f,
         Err(err) => {
             return error_out(
-                EXIT_ERROR,
+                crate::output::io_exit(&err),
                 "log_create_failed",
                 &format!("cannot create raw log: {err}"),
                 as_json,
@@ -410,12 +410,12 @@ fn run_child(
         Ok(s) => s,
         Err(err) => {
             return error_out(
-                EXIT_SPAWN_FAILED,
+                crate::output::io_exit(&err),
                 "spawn_failed",
-                &format!("cannot launch command (exit code: {EXIT_SPAWN_FAILED}): {err}"),
+                &format!("cannot launch command (exit code: {SPAWN_FAILURE_STATUS}): {err}"),
                 as_json,
                 Some(abs_log),
-                Some(EXIT_SPAWN_FAILED),
+                Some(SPAWN_FAILURE_STATUS),
             );
         }
     };
@@ -424,13 +424,8 @@ fn run_child(
     let raw_bytes = match fs::read(abs_log) {
         Ok(b) => b,
         Err(err) => {
-            let exit_code = if child_code == 0 {
-                EXIT_ERROR
-            } else {
-                child_code
-            };
             return error_out(
-                exit_code,
+                EXIT_ERROR,
                 "log_read_failed",
                 &format!("cannot summarize raw log (child exit code: {child_code}): {err}"),
                 as_json,
@@ -454,7 +449,7 @@ fn run_child(
         let val = serde_json::to_value(&envelope).unwrap_or_else(|_| json!({ "ok": false }));
         let text = json_strict::to_pretty_sorted_ascii_json(&val).unwrap_or_default();
         CliOutput {
-            exit_code: child_code,
+            exit_code: if child_code == 0 { EXIT_OK } else { EXIT_ERROR },
             stdout: ensure_trailing_newline(text),
             stderr: String::new(),
         }
@@ -466,7 +461,7 @@ fn run_child(
         );
         out.push_str(&display_text(compacted, config));
         CliOutput {
-            exit_code: child_code,
+            exit_code: if child_code == 0 { EXIT_OK } else { EXIT_ERROR },
             stdout: out,
             stderr: String::new(),
         }
@@ -493,7 +488,7 @@ fn run_filter_mode(
         Ok(b) => b,
         Err(err) => {
             return error_out(
-                EXIT_ERROR,
+                crate::output::io_exit(&err),
                 "input_read_failed",
                 &format!("cannot read input: {err}"),
                 as_json,

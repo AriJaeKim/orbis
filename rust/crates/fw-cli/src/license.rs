@@ -87,7 +87,7 @@ fn grace_outcome(reason: &str) -> LicenseOutcome {
     });
     let text_output = format!("License: read_only_grace ({reason})");
     LicenseOutcome {
-        exit_code: 1,
+        exit_code: crate::EXIT_REFUSED,
         json_output,
         text_output,
     }
@@ -261,19 +261,19 @@ mod tests {
         // Expired at exact expiry instant
         let expired_now = parse_zoned_iso("2027-01-01T00:00:00Z").unwrap();
         let exp = verify_license(&lic_path, &pub_path, installed_update_key(&dir), expired_now);
-        assert_eq!(exp.exit_code, 1);
+        assert_eq!(exp.exit_code, crate::EXIT_REFUSED);
         assert_eq!(exp.json_output["reason"], "license_expired");
 
         // Key reuse with updater key fails closed
         let same_key = run_license(&lic_path, &pub_path, &pub_path, valid_now);
-        assert_eq!(same_key.exit_code, 1);
+        assert_eq!(same_key.exit_code, crate::EXIT_REFUSED);
         assert_eq!(same_key.json_output["reason"], "license_key_is_update_key");
 
         // Tampered seat count fails signature verification
         payload.insert("seats".to_owned(), json!(50));
         std::fs::write(&lic_path, serde_json::to_vec(&Value::Object(payload)).unwrap()).unwrap();
         let tampered = verify_license(&lic_path, &pub_path, installed_update_key(&dir), valid_now);
-        assert_eq!(tampered.exit_code, 1);
+        assert_eq!(tampered.exit_code, crate::EXIT_REFUSED);
         assert_eq!(tampered.json_output["reason"], "license_bad_signature");
 
         let _ = std::fs::remove_dir_all(&dir);

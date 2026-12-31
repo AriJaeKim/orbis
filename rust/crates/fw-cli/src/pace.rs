@@ -489,7 +489,7 @@ fn fail_closed_pace(error_code: &str, now_iso: &str) -> PaceOutcome {
         "lines": [],
     });
     PaceOutcome {
-        exit_code: 1,
+        exit_code: crate::EXIT_RUNTIME,
         json_output: val,
         text_output: format!("Pace unavailable ({error_code})"),
     }

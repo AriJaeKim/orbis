@@ -26,7 +26,7 @@ use crate::json_strict::{self, strict_i64};
 use crate::path_safety::{self, ReadErrorKind};
 use crate::{
     default_skill_dir, ensure_trailing_newline, has_json_flag, invalid_args, ok_out, take_value,
-    CliOutput, BINARY_NAME, CLI_SCHEMA_VERSION, EXIT_ERROR, EXIT_OK, PKG_VERSION,
+    CliOutput, BINARY_NAME, CLI_SCHEMA_VERSION, EXIT_INVALID_ARGS, EXIT_OK, PKG_VERSION,
 };
 
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
@@ -673,7 +673,7 @@ fn finish_verification(action: &str, result: Result<Value, Refusal>, as_json: bo
                 "error": { "code": r.code, "message": crate::redact::scrub(&r.message, None) },
             });
             let text = format!("{BINARY_NAME}: update refused ({}): {}", r.code, r.message);
-            emit(EXIT_ERROR, &value, text, as_json)
+            emit(EXIT_INVALID_ARGS, &value, text, as_json)
         }
     }
 }
@@ -780,7 +780,7 @@ mod tests {
         // This build ships a root without keys, so it trusts no metadata by itself.
         let opts = tuf_repo("tuf-options");
         let output = run(&["--verify-tuf", opts.dir.to_str().unwrap(), "--json"]);
-        assert_eq!(output.exit_code, EXIT_ERROR);
+        assert_eq!(output.exit_code, EXIT_INVALID_ARGS);
         assert!(output.stdout.contains("tuf_invalid"), "{}", output.stdout);
         std::fs::remove_dir_all(&opts.dir).unwrap();
     }

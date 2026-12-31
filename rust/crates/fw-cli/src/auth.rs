@@ -71,7 +71,7 @@ fn confirm_init(verifier: &dyn OwnerVerifier) -> io::Result<String> {
         origin: DASHBOARD_ORIGIN,
         challenge: auth_store::random()?,
     };
-    Err(io::Error::other(match verifier.confirm(&request) {
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, match verifier.confirm(&request) {
         Err(ConfirmError::Denied) => CONFIRM_DENIED,
         Err(ConfirmError::Unavailable) | Ok(_) => CONFIRM_UNAVAILABLE,
     }))
@@ -131,6 +131,9 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
             ..ok_out(text)
         },
         Ok(text) => ok_out(text),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => CliOutput {
+            exit_code: crate::EXIT_REFUSED, ..invalid_args(&e.to_string(), false)
+        },
         Err(e) => invalid_args(&e.to_string(), false),
     }
 }

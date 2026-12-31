@@ -205,7 +205,7 @@ pub fn run_watch(
         let (doc, text) = build_frame(&dir, now, frame);
         let mut chunk = String::new();
         if opts.json {
-            chunk.push_str(&compact::json_line(&doc));
+            chunk.push_str(&compact::json_line(&crate::output::envelope("watch", EXIT_OK, doc, "")));
             chunk.push('\n');
         } else {
             if clear {

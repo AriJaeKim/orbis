@@ -523,7 +523,7 @@ fn finalize_export(tmp_path: &Path, output_path: &Path) -> Result<(), String> {
 fn fail_closed_diagnostics(message: &str) -> DiagnosticsOutcome {
     let scrubbed = redact::scrub(message, None);
     DiagnosticsOutcome {
-        exit_code: 1,
+        exit_code: crate::EXIT_RUNTIME,
         json_output: json!({
             "ok": false,
             "schema": DIAGNOSTICS_SCHEMA,
@@ -560,7 +560,7 @@ pub fn run_diagnostics(
     let validated_export = match export_path {
         Some(p) => match validate_export_path(p, &safe_root) {
             Ok(valid) => Some(valid),
-            Err(msg) => return fail_closed_diagnostics(&msg),
+            Err(msg) => return DiagnosticsOutcome { exit_code: crate::EXIT_REFUSED, ..fail_closed_diagnostics(&msg) },
         },
         None => None,
     };
@@ -1001,7 +1001,7 @@ mod tests {
         let out = DiagTestDir::new("snapshot-out");
         // The quote would break a path pasted into the SQL text.
         let target = out.path.join("it's a copy.sqlite");
-        assert_eq!(diagnose(&td, Some(&target)).exit_code, 1);
+        assert_eq!(diagnose(&td, Some(&target)).exit_code, crate::EXIT_RUNTIME);
         assert!(!target.exists());
 
         let writer = seed_db(&td.path.join(TRACE_DB), 50);

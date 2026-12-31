@@ -1332,7 +1332,7 @@ pub fn run_doctor(inputs: &DoctorInputs) -> DoctorOutcome {
     });
     let text_output = crate::doctor_format::format_doctor_text(outcome, &checks, &capabilities);
     DoctorOutcome {
-        exit_code: if ok { crate::EXIT_OK } else { crate::EXIT_ERROR },
+        exit_code: crate::output::doctor_exit(&checks, ok),
         json_output: doc,
         text_output,
     }
@@ -1497,7 +1497,7 @@ pub fn run_plan(inputs: &DoctorInputs) -> DoctorOutcome {
     }
     lines.push(format!("  input_hash {digest}"));
     DoctorOutcome {
-        exit_code: if plannable { crate::EXIT_OK } else { crate::EXIT_ERROR },
+        exit_code: if plannable { crate::EXIT_OK } else { crate::EXIT_INVALID_ARGS },
         json_output: doc,
         text_output: lines.join("\n"),
     }
@@ -1827,7 +1827,7 @@ fn build_soak_outcome(checks: Vec<Check>, metrics: Value, observed_at: &str) -> 
         ));
     }
     DoctorOutcome {
-        exit_code: if ok { crate::EXIT_OK } else { crate::EXIT_ERROR },
+        exit_code: crate::output::doctor_exit(&checks, ok),
         json_output: doc,
         text_output: lines.join("\n"),
     }
@@ -1963,7 +1963,7 @@ mod tests {
             selected: None,
         };
         let out = run_soak_check(&inputs);
-        assert_eq!(out.exit_code, crate::EXIT_ERROR);
+        assert_eq!(out.exit_code, crate::EXIT_TRANSPORT);
         assert_eq!(out.json_output["schema"], SOAK_CHECK_SCHEMA);
         assert_eq!(out.json_output["ok"], false);
         assert_eq!(out.json_output["outcome"], "blocked");

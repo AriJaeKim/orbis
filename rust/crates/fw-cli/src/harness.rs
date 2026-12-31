@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::{
     default_skill_dir, has_json_flag, invalid_args, json_strict, ok_out, path_safety, redact,
-    take_value, CliOutput, BINARY_NAME, CLI_SCHEMA_VERSION, EXIT_ERROR,
+    take_value, CliOutput, BINARY_NAME, CLI_SCHEMA_VERSION, EXIT_RUNTIME, EXIT_REFUSED, EXIT_TRANSPORT,
 };
 
 const HELP: &str = "Usage:\n  fleet-watch harness status [--json] [--skill-dir DIR] [--endpoint URL]\n  fleet-watch harness prompt (--prompt TEXT | --prompt-stdin) [--model MODEL] [--json] [--skill-dir DIR] [--endpoint URL]\n\n--prompt-stdin reads the prompt as UTF-8 from stdin (keeps it out of argv); exactly one of --prompt or --prompt-stdin is required.\nUse the daemon HTTP listener and bearer from daemon/local-api.json.\n--endpoint accepts an HTTP loopback origin on the port published by that daemon.";
@@ -189,14 +189,14 @@ pub(crate) fn credentials(dir: &Path, port_override: Option<u16>) -> Result<(u16
             "daemon HTTP is unconfigured; enable daemon_http and restart the daemon",
         ))?;
     if port_override.is_some_and(|override_port| override_port != port) {
-        return Err(Failure::Config(
+        return Err(Failure::Credential(
             "--endpoint must use the port published in daemon/local-api.json",
         ));
     }
     let token = record["token"]
         .as_str()
         .filter(|token| valid_token(token))
-        .ok_or(Failure::Config(
+        .ok_or(Failure::Credential(
             "invalid bearer credential in daemon/local-api.json; restart the daemon",
         ))?;
     Ok((port, token.to_owned()))
@@ -209,13 +209,25 @@ pub(crate) enum Failure {
     Response,
     Unconfigured,
     Http(u16),
-    Rejected,
+    Rejected(i32),
+    Credential(&'static str),
 }
 
 impl Failure {
+    pub(crate) fn exit_code(&self) -> i32 {
+        match self {
+            Self::Config(_) | Self::Unreachable | Self::Transport | Self::Unconfigured => EXIT_TRANSPORT,
+            Self::Credential(_) => EXIT_REFUSED,
+            Self::Http(status) => crate::output::http_exit(*status),
+            Self::Rejected(code) => *code,
+            Self::Response => EXIT_RUNTIME,
+        }
+    }
+
     pub(crate) fn output(self, as_json: bool) -> CliOutput {
+        let exit_code = self.exit_code();
         let (code, message, status) = match self {
-            Self::Config(message) => ("daemon_unconfigured", message.into(), None),
+            Self::Config(message) | Self::Credential(message) => ("daemon_unconfigured", message.into(), None),
             Self::Unreachable => (
                 "daemon_unreachable",
                 "cannot connect to the daemon HTTP listener".into(),
@@ -248,7 +260,7 @@ impl Failure {
                 };
                 ("daemon_http_error", message, Some(status))
             }
-            Self::Rejected => (
+            Self::Rejected(_) => (
                 "harness_failed",
                 "daemon reported a harness failure".into(),
                 None,
@@ -272,7 +284,7 @@ impl Failure {
             (String::new(), format!("{BINARY_NAME}: {message}\n"))
         };
         CliOutput {
-            exit_code: EXIT_ERROR,
+            exit_code,
             stdout,
             stderr,
         }
@@ -453,7 +465,7 @@ fn read_more(
 // Harness support is explicit. The pre-harness status response only contains the watcher snapshot.
 fn status_result(response: &Value) -> Result<(Value, String), Failure> {
     if response["ok"] == false || !response["error"].is_null() {
-        return Err(Failure::Rejected);
+        return Err(Failure::Rejected(crate::output::refusal_exit(200, response)));
     }
     let Some(harness) = response.get("harness") else {
         return Err(Failure::Unconfigured);
@@ -470,7 +482,7 @@ fn status_result(response: &Value) -> Result<(Value, String), Failure> {
 
 fn prompt_result(response: &Value, token: &str) -> Result<(Value, String), Failure> {
     if response["ok"] == false || !response["error"].is_null() {
-        return Err(Failure::Rejected);
+        return Err(Failure::Rejected(crate::output::refusal_exit(200, response)));
     }
     if response["ok"] != true {
         return Err(Failure::Response);

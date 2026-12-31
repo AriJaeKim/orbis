@@ -36,7 +36,7 @@ fn install_refuses_worktree_skill_dir_and_doctor_is_wired() {
     assert!(!base.join(".codex").exists(), "refusal writes nothing");
     let out = cli().args(["hooks", "doctor", "--host-home"]).arg(&base).arg("--skill-dir").arg(&skill).output().unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(1), "worktree skill dir fails the doctor");
+    assert_eq!(out.status.code(), Some(5), "worktree skill dir fails the doctor");
     assert_eq!(report["skill_dir_worktree"], base.join("lane-wt").display().to_string());
     let _ = fs::remove_dir_all(&base);
 }

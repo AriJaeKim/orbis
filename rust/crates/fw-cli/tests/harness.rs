@@ -172,7 +172,12 @@ fn document(output: &Output, code: i32) -> Value {
     assert_eq!(output.status.code(), Some(code));
     assert!(output.stderr.is_empty());
     assert!(output.stdout.is_ascii());
-    serde_json::from_slice(&output.stdout).unwrap()
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if doc.get("command").is_some() {
+        assert_eq!(doc["code"], code);
+        return doc["data"].clone();
+    }
+    doc // token-efficiency also returns a report in plain mode.
 }
 
 #[test]
@@ -269,7 +274,7 @@ fn explicit_profile_wins_and_missing_credentials_never_fall_back_to_primary() {
             .arg(&isolated.0);
         let missing = cmd.output().unwrap();
         assert_eq!(
-            document(&missing, 1)["error"]["code"],
+            document(&missing, 3)["error"]["code"],
             "daemon_unconfigured"
         );
 
@@ -385,7 +390,7 @@ fn token_efficiency_rejects_reports_for_different_operations() {
     ] {
         let (_, output) = token_reply(args, 200, &report);
         assert_eq!(
-            document(&output, 1)["error"]["code"],
+            document(&output, 5)["error"]["code"],
             "invalid_daemon_response",
             "{args:?}"
         );
@@ -403,7 +408,7 @@ fn unversioned_reports_are_only_accepted_for_token_efficiency() {
         .unwrap();
     server.join().unwrap();
     assert_eq!(
-        document(&output, 1)["error"]["code"],
+        document(&output, 5)["error"]["code"],
         "invalid_daemon_response"
     );
 }
@@ -449,12 +454,12 @@ fn token_efficiency_keeps_http_contract_and_provider_failures_nonzero() {
         ),
     ] {
         let (_, output) = token_reply(&["apply", "--dry-run"], status, &report);
-        assert_eq!(document(&output, 1)["error"]["code"], error);
+        assert_eq!(document(&output, if status == 409 { 4 } else { 5 })["error"]["code"], error);
     }
     let mut report = token_status();
     report["providers"][2]["error"] = json!("config_unavailable");
     let (_, output) = token_reply(&["status"], 200, &report);
-    assert_eq!(document(&output, 1), report);
+    assert_eq!(document(&output, 5), report);
 }
 
 #[test]
@@ -491,7 +496,7 @@ fn status_fails_closed_for_legacy_and_disabled_harness() {
         let (_, server) = mock(&skill, 200, "", response);
         let output = skill.run(&["status", "--json"]);
         server.join().unwrap();
-        let body = document(&output, 1);
+        let body = document(&output, 3);
         assert_eq!(body["error"]["code"], "harness_unconfigured");
         assert_eq!(body["ok"], false);
     }
@@ -542,7 +547,7 @@ fn prompt_dispatches_model_and_prompt_with_bearer() {
 #[test]
 fn http_failures_keep_status_and_discard_remote_error_strings() {
     let skill = SkillDir::new();
-    for status in [302, 401, 404, 429, 503] {
+    for status in [302, 401, 403, 404, 429, 500, 503] {
         let (_, server) = mock(
             &skill,
             status,
@@ -557,7 +562,7 @@ fn http_failures_keep_status_and_discard_remote_error_strings() {
             serde_json::from_slice::<Value>(&request.body).unwrap(),
             json!({"prompt": "mock request"})
         );
-        let body = document(&output, 1);
+        let body = document(&output, if matches!(status, 401 | 403 | 429) { 4 } else { 5 });
         assert_eq!(body["error"]["code"], "daemon_http_error");
         assert_eq!(body["error"]["http_status"], status);
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -617,7 +622,7 @@ fn malformed_success_and_explicit_failure_are_errors() {
         let (_, server) = mock(&skill, 200, "", response);
         let output = skill.run(&["prompt", "--prompt", "hello", "--json"]);
         server.join().unwrap();
-        assert_eq!(document(&output, 1)["error"]["code"], code);
+        assert_eq!(document(&output, 5)["error"]["code"], code);
         assert!(!String::from_utf8(output.stdout).unwrap().contains(TOKEN));
     }
 }
@@ -626,13 +631,13 @@ fn malformed_success_and_explicit_failure_are_errors() {
 fn missing_configuration_and_unreachable_listener_fail_closed() {
     let skill = SkillDir::new();
     let output = skill.run(&["status", "--json"]);
-    assert_eq!(document(&output, 1)["error"]["code"], "daemon_unconfigured");
+    assert_eq!(document(&output, 3)["error"]["code"], "daemon_unconfigured");
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
     skill.endpoint(port, TOKEN);
     let output = skill.run(&["status", "--json"]);
-    assert_eq!(document(&output, 1)["error"]["code"], "daemon_unreachable");
+    assert_eq!(document(&output, 3)["error"]["code"], "daemon_unreachable");
 }
 
 #[test]
@@ -651,7 +656,7 @@ fn refuses_to_send_bearer_to_an_unpublished_port() {
         &endpoint,
         "--json",
     ]);
-    assert_eq!(document(&output, 1)["error"]["code"], "daemon_unconfigured");
+    assert_eq!(document(&output, 4)["error"]["code"], "daemon_unconfigured");
     assert!(
         matches!(socket.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );

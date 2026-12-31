@@ -684,7 +684,7 @@ fn fail_closed_status(
     let val = Value::Object(obj);
     let text = render_status_text(&val, check_health.then_some(HealthState::Unknown));
     StatusOutcome {
-        exit_code: if check_health { 1 } else { 0 },
+        exit_code: if check_health { crate::EXIT_RUNTIME } else { 0 },
         json_output: val,
         text_output: text,
     }
@@ -800,7 +800,7 @@ pub fn run_status(
     let val = Value::Object(out);
     let text = render_status_text(&val, check_health.then_some(health));
     let exit_code = if check_health && health != HealthState::Healthy {
-        1
+        crate::EXIT_RUNTIME
     } else {
         0
     };

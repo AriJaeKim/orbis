@@ -93,7 +93,7 @@ fn explicit_skill_dir_cannot_be_overridden_by_the_primary_profile() {
         .args(["status", "--check-ready", "--json", "--now", now]);
     assert_eq!(cmd.output().unwrap().status.code(), Some(0));
     cmd.args(["--skill-dir", isolated.dir()]);
-    assert_eq!(cmd.output().unwrap().status.code(), Some(1));
+    assert_eq!(cmd.output().unwrap().status.code(), Some(5));
     let duplicate = cmd.args(["--skill-dir", primary.dir()]).output().unwrap();
     assert_eq!(duplicate.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&duplicate.stdout).unwrap();
@@ -110,7 +110,7 @@ fn every_shared_case_matches_in_json_and_text() {
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let expect = &case["expect"];
-        let exit = i32::try_from(case["exit"].as_i64().unwrap()).unwrap();
+        let exit = match case["exit"].as_i64() { Some(0) => 0, Some(1) => 5, _ => panic!("unexpected contract exit") };
         let args = strings(&case["args"]);
         skill.prepare(case);
 
@@ -121,7 +121,7 @@ fn every_shared_case_matches_in_json_and_text() {
         assert!(stdout.is_ascii(), "{name}: non-ASCII JSON: {stdout}");
         let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{name}: {e}: {stdout}"));
         assert_eq!(out.status.code(), Some(exit), "{name}: {stdout}");
-        assert_eq!(doc.as_object().unwrap().len(), 7, "{name}: {stdout}");
+        assert_eq!(doc["data"].as_object().unwrap().len(), 7, "{name}: {stdout}");
         assert_eq!(doc["schema"], contract["schema"], "{name}");
         assert_eq!(doc["checked_at"], contract["now"], "{name}");
         assert_eq!(doc["ready"], expect["ready"], "{name}");
@@ -184,7 +184,7 @@ fn shared_accepted_max_snapshot_age_values_are_used_as_given() {
         // The fixture snapshot is 30 s old at the contract clock.
         let ready = 30.0 <= limit;
         assert_eq!(doc["ready"].as_bool(), Some(ready), "{good:?}");
-        assert_eq!(out.status.code(), Some(if ready { 0 } else { 1 }), "{good:?}");
+        assert_eq!(out.status.code(), Some(if ready { 0 } else { 5 }), "{good:?}");
     }
 }
 
@@ -318,13 +318,13 @@ fn rejects_linked_or_junction_skill_dir() {
 
     let out_json = run_dir(&link_skill, now, &["--json"]);
     let doc: Value = serde_json::from_slice(&out_json.stdout).expect("parse json");
-    assert_eq!(out_json.status.code(), Some(1));
+    assert_eq!(out_json.status.code(), Some(5));
     assert_eq!(doc["ready"], Value::Bool(false));
     assert_eq!(doc["ready_reason"], "status_missing_or_unreadable");
     assert!(out_json.stderr.is_empty());
 
     let out_text = run_dir(&link_skill, now, &[]);
-    assert_eq!(out_text.status.code(), Some(1));
+    assert_eq!(out_text.status.code(), Some(5));
     assert_eq!(
         String::from_utf8(out_text.stdout).unwrap(),
         "not ready: status_missing_or_unreadable\n"
@@ -345,7 +345,7 @@ fn rejects_linked_or_junction_skill_dir() {
 
     let out_ancestor = run_dir(&link_parent.join("nested-skill"), now, &["--json"]);
     let doc_anc: Value = serde_json::from_slice(&out_ancestor.stdout).expect("parse ancestor json");
-    assert_eq!(out_ancestor.status.code(), Some(1));
+    assert_eq!(out_ancestor.status.code(), Some(5));
     assert_eq!(doc_anc["ready"], Value::Bool(false));
     assert_eq!(doc_anc["ready_reason"], "status_missing_or_unreadable");
 }

@@ -1,7 +1,18 @@
-exit=1
+exit=5
 --stdout--
 {
   "available": false,
+  "code": 5,
+  "command": "pace",
+  "data": {
+    "available": false,
+    "error": "skill_dir_missing",
+    "lines": [],
+    "now": "2026-12-04T17:00:00+00:00",
+    "ok": false,
+    "providers": [],
+    "schema_version": 1
+  },
   "error": "skill_dir_missing",
   "lines": [],
   "now": "2026-12-04T17:00:00+00:00",

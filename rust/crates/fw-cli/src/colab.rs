@@ -6,6 +6,7 @@ use crate::{default_skill_dir, harness, invalid_args, ok_out, CliOutput, EXIT_ER
 use serde_json::{json, Value};
 use std::time::Duration;
 
+type CommandResult = std::result::Result<Value, (i32, &'static str)>;
 type Result<T> = std::result::Result<T, &'static str>;
 const HELP: &str =
     "Usage: fleet-watch colab login | refresh | logout | status | teardown [RUNTIME_ID LEASE_ID]\n\
@@ -21,7 +22,7 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     let action = action.as_str();
     let result = match (action, rest) {
         ("--help" | "-h", []) => return ok_out(HELP.into()),
-        ("login" | "logout" | "refresh", []) => oauth::manage(action),
+        ("login" | "logout" | "refresh", []) => oauth::manage(action).map_err(|e| (oauth::exit_code(e), e)),
         ("status", []) => return status(),
         ("teardown", []) => teardown(None),
         ("teardown", [id, lease]) if !id.is_empty() && !lease.is_empty() => {
@@ -31,17 +32,17 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
     };
     match result {
         Ok(value) => ok_out(format!("{value}\n")),
-        Err(message) => CliOutput {
-            exit_code: EXIT_ERROR,
+        Err((exit_code, message)) => CliOutput {
+            exit_code,
             stdout: String::new(),
             stderr: format!("Colab: {message}\n"),
         },
     }
 }
 
-fn daemon(route: &str, body: &str) -> Result<Value> {
+fn daemon(route: &str, body: &str) -> CommandResult {
     let (port, token) = harness::credentials(&default_skill_dir(), None)
-        .map_err(|_| "Local daemon credentials unavailable")?;
+        .map_err(|e| (e.exit_code(), "Local daemon credentials unavailable"))?;
     let method = if body.is_empty() { "GET" } else { "POST" };
     match harness::exchange(
         port,
@@ -52,8 +53,9 @@ fn daemon(route: &str, body: &str) -> Result<Value> {
         Duration::from_secs(50),
         true,
     ) {
-        Ok((200, value)) => Ok(value),
-        _ => Err("Daemon request failed or was refused"),
+        Ok((200, value)) if value["ok"] != false && value["error"].is_null() => Ok(value),
+        Ok((status, value)) => Err((crate::output::refusal_exit(status, &value), "Daemon request was refused")),
+        Err(error) => Err((error.exit_code(), "Daemon request failed")),
     }
 }
 
@@ -69,8 +71,9 @@ fn status() -> CliOutput {
         })
         .to_string(),
     );
-    for error in [auth.err(), runtime.err()].into_iter().flatten() {
-        output.exit_code = EXIT_ERROR;
+    let auth_error = auth.err().map(|e| (oauth::exit_code(e), e));
+    for (code, error) in [auth_error, runtime.err()].into_iter().flatten() {
+        output.exit_code = code;
         output.stderr.push_str(error);
         output.stderr.push('\n');
     }
@@ -84,7 +87,7 @@ fn verified(v: &Value) -> bool {
         && v["cu_per_hour"].as_f64() == Some(0.0)
 }
 
-fn teardown(target: Option<(&str, &str)>) -> Result<Value> {
+fn teardown(target: Option<(&str, &str)>) -> CommandResult {
     if let Some((id, lease)) = target {
         daemon(
             STOP,
@@ -99,9 +102,9 @@ fn teardown(target: Option<(&str, &str)>) -> Result<Value> {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    let proof = daemon(STOP, r#"{"verify_only":true}"#).map_err(|_| UNVERIFIED)?;
+    let proof = daemon(STOP, r#"{"verify_only":true}"#).map_err(|(code, _)| (code, UNVERIFIED))?;
     if !verified(&proof) {
-        return Err(UNVERIFIED);
+        return Err((EXIT_ERROR, UNVERIFIED));
     }
     Ok(json!({"teardown_verified":true,"sessions":0,"active_assignments":0,"cu_per_hour":0}))
 }

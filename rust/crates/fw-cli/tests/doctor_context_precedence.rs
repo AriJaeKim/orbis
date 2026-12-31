@@ -124,7 +124,7 @@ fn doctor_blocks_legacy_antigravity_180k_clear_150k_t3_compact() {
         .to_string(),
     );
     let (code, doc) = fx.run_doctor_json();
-    assert_eq!(code, 1, "{doc}");
+    assert_eq!(code, 5, "{doc}");
     assert_eq!(doc["outcome"], "blocked");
     let check = precedence_check(&doc);
     assert_eq!(check["state"], "blocked");
@@ -143,7 +143,7 @@ fn doctor_blocks_legacy_claude_150k_clear_155k_compact() {
         &json!({ "env": { "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "155000" } }).to_string(),
     );
     let (code, doc) = fx.run_doctor_json();
-    assert_eq!(code, 1, "{doc}");
+    assert_eq!(code, 5, "{doc}");
     let check = precedence_check(&doc);
     assert_eq!(check["state"], "blocked");
     assert_eq!(check["reason"], "clear_compact_headroom_violated");

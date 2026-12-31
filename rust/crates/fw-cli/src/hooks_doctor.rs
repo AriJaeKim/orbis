@@ -1,7 +1,7 @@
 //! `fleet-watch hooks doctor` and `fleet-watch hooks repair`.
 //!
 //! Both use the shared [`fw_hooks::doctor`] classifier, the same rules the daemon's
-//! `GET /v1/hooks/health` applies. `doctor` is read-only and exits 1 when any
+//! `GET /v1/hooks/health` applies. `doctor` is read-only and exits 5 when any
 //! registered command targets a `missing` path or an `ephemeral_worktree`, naming the
 //! client, file, event and path. `repair` defaults to a dry run; `--apply` backs up
 //! each changed file to `<file>.bak-<UTC stamp>` and replaces it atomically, rewriting
