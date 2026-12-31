@@ -36,6 +36,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
 | `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
 | `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
+| `blackboard.sqlite3` | state_dir | CanonicalSqlite | `collab_blackboard` |
 | `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
 | `build_hygiene.json` | state_dir | CanonicalJson | `build_hygiene` |
 | `build_hygiene.lock` | state_dir | LockOrLog | `build_hygiene` |

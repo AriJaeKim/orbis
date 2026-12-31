@@ -361,3 +361,40 @@ fn coexists_with_legacy_team_collab_json_store() {
     assert_eq!(team.entries(now)[0].id, invite.id);
     assert_eq!(blackboard.active_count(BASE_MS).unwrap(), 1);
 }
+
+#[test]
+fn maintain_store_skips_missing_and_prunes_expired_rows() {
+    use crate::ports::maintenance::StoreOutcome;
+
+    let missing = TempDir::new("fw-blackboard-maint-missing");
+    assert_eq!(
+        super::maintain_store(missing.path()),
+        StoreOutcome::SkippedMissing
+    );
+    assert!(!missing.path().join(BLACKBOARD_DB_FILE_NAME).exists());
+
+    let dir = TempDir::new("fw-blackboard-maint-prune");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let now_ms = Utc::now().timestamp_millis();
+    let past_ms = now_ms - 60_000;
+    let fresh = NewEntry {
+        ttl_ms: Some(120_000),
+        ..entry("ops", "worker-b", "note", "fresh active entry kept during maintenance")
+    };
+    store.append(&fresh, past_ms).unwrap();
+    let expired = NewEntry {
+        ttl_ms: Some(1_000),
+        ..entry("ops", "worker-a", "note", "stale entry ready for maintenance purge")
+    };
+    store.append(&expired, past_ms).unwrap();
+
+    assert_eq!(store.raw_count().unwrap(), 2);
+    assert!(matches!(
+        super::maintain_store(dir.path()),
+        StoreOutcome::Maintained(_)
+    ));
+    assert_eq!(store.raw_count().unwrap(), 1);
+    let kept = store.query_topic("ops", 10, now_ms).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].author, "worker-b");
+}

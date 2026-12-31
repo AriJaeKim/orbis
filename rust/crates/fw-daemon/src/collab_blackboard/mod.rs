@@ -497,5 +497,28 @@ fn enforce_global_cap_tx(conn: &Connection, cap: usize) -> rusqlite::Result<usiz
     .execute(params![cap as i64])
 }
 
+/// Run bounded SQLite WAL/reclaim maintenance and purge expired entries for
+/// `blackboard.sqlite3` without creating a missing database file.
+pub(crate) fn maintain_store(state_dir: &Path) -> crate::ports::maintenance::StoreOutcome {
+    use crate::ports::maintenance::{Checkpoint, StoreOutcome, maintain_with_opener};
+    let outcome = maintain_with_opener(
+        state_dir,
+        BLACKBOARD_DB_FILE_NAME,
+        fw_core::coach_sqlite::open,
+    );
+    if matches!(outcome, StoreOutcome::Maintained(cp) if cp != Checkpoint::Busy) {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0);
+        if BlackboardStore::for_state_dir(state_dir)
+            .purge_expired(now_ms)
+            .is_err()
+        {
+            return StoreOutcome::Failed {
+                hint: "Could not prune expired blackboard entries.",
+            };
+        }
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests;
