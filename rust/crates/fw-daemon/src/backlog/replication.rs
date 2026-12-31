@@ -268,16 +268,16 @@ fn retried(
         }
         _ => return Ok(None),
     };
-    distributed_claims::sweep(tx, clock())?;
+    let now = distributed_claims::sweep(tx, clock())?;
     let found = tx
         .prepare(
             "SELECT q.id,q.repo FROM replicated_claims AS r JOIN backlog_items AS q ON q.id=r.item_id
              WHERE r.unreported=1 AND r.acked=1 AND q.claim_owner_host=?1 AND q.claim_worker_id=?2
              AND (?3 IS NULL OR q.id=?3) AND (?4 IS NULL OR q.repo=?4) AND (?5 IS NULL OR q.slice_id=?5)
-             AND r.node=?6
+             AND r.node=?6 AND q.claim_expires_at>?7
              ORDER BY q.seq",
         )?
-        .query_map(params![worker.host, worker.id, id, repo, slice, node], |r| {
+        .query_map(params![worker.host, worker.id, id, repo, slice, node, now.timestamp_millis()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -408,7 +408,14 @@ fn retire(
                 .optional()?;
             let Some((fence, terminal)) = found else { continue };
             let mut next = if terminal { closed(record(tx, id, now)?)? } else { held.clone() };
-            (next.term, next.rev, next.fence) = (lead.term, held.rev.saturating_add(1), held.fence.max(fence));
+            // The log retains the last issued claim token. An expiry advances
+            // the local ledger once without issuing that epoch to a worker.
+            // The next grant advances the ledger again and publishes its token.
+            let expired = !terminal
+                && distributed_claims::last_lease_event(tx, id)?.as_deref() == Some("lease_expired");
+            let issued = if expired { fence.saturating_sub(1) } else { fence };
+            (next.term, next.rev) = (lead.term, held.rev.saturating_add(1));
+            next.fence = held.fence.max(issued);
             (next.node, next.worker, next.lease_id, next.ttl_ms) = (None, None, None, None);
             next.scope = None;
             if next.status == "in_progress" {
@@ -444,7 +451,9 @@ fn flush(
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<bool> {
     let records = with(shared, |tx| {
-        let swept = distributed_claims::sweep(tx, clock())?;
+        // A returning leader's local deadlines may be obsolete. Reap only
+        // after adoption has restored the current term's remaining lease time.
+        let swept = distributed_claims::clock_tick(tx, clock())?;
         let now = swept.timestamp_millis();
         let pending = tx
             .prepare("SELECT item_id,term,rev,record FROM replicated_claims WHERE acked=0")?
@@ -510,7 +519,7 @@ fn flush(
 /// the time of each held claim. `false`, changing nothing from the log, if an ID
 /// names a different item here or none at all.
 fn adopt(tx: &Transaction, lead: &Leadership, clock: &dyn Fn() -> DateTime<Utc>) -> Result<bool> {
-    let now = distributed_claims::sweep(tx, clock())?;
+    let now = distributed_claims::clock_tick(tx, clock())?;
     let mut newer = Vec::new();
     let mut retaken = Vec::new();
     for (id, next) in &lead.items {

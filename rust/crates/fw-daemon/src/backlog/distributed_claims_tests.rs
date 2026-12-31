@@ -1,6 +1,9 @@
 use super::*;
 use crate::storage::tests::TempDir;
 use chrono::Duration;
+
+#[path = "distributed_claims/atomicity_tests.rs"]
+mod atomicity_tests;
 use std::sync::{Arc, Barrier};
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -355,15 +358,17 @@ fn a_leased_task_is_visible_without_its_secret_and_closes_cleanly() {
     let dir = TempDir::new("claim-visible");
     let mut db = Ledger::open(dir.path()).unwrap();
     let id = add(&mut db, "fw", "task", None, &[]);
-    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].as_str().unwrap().to_owned();
+    let (_, granted) = execute(&mut db, Op::Claim, Some(&id), by("pc-a"), Caller::Local, &Utc::now).unwrap();
+    let lease = granted["lease_id"].as_str().unwrap();
     let item = serde_json::to_string(&snapshot::item(&db.0, &id).unwrap()).unwrap();
-    assert!(item.contains("pc-a") && !item.contains(&lease), "{item}");
+    assert!(item.contains("pc-a") && !item.contains(lease), "{item}");
     let mut stmt = db.0.prepare("SELECT detail_json FROM backlog_events").unwrap();
     for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
-        assert!(!row.unwrap().contains(&lease));
+        assert!(!row.unwrap().contains(lease));
     }
     drop(stmt);
     db.close(&id, Close {
+        claim_fence_epoch: granted["claim_fence_epoch"].as_i64(),
         status: "done".into(),
         receipt: TerminalReceipt { kind: "merged_pr".into(), reference: "fw#1".into(), at: at(1), note: "merged".into() },
     })
@@ -840,7 +845,7 @@ fn claim_and_claim_next_invalidate_in_flight_git_probe_on_holder_reclaim_same_re
                     let mut db = self.shared.lock().unwrap();
                     let reclaimed = execute(&mut *db, Op::Claim, Some(&self.holder_id), by("pc-a"), Caller::Local, &|| at(60)).unwrap();
                     assert_eq!(reclaimed.0, 200);
-                    assert_eq!(reclaimed.1["claim_fence_epoch"].as_i64().unwrap(), self.first_epoch + 1);
+                    assert_eq!(reclaimed.1["claim_fence_epoch"].as_i64().unwrap(), self.first_epoch + 2);
                     run_git(self.repo, &["checkout", "-q", "holder-same-ref"]);
                     std::fs::write(self.repo.join("shared.txt"), "holder-conflict\n").unwrap();
                     run_git(self.repo, &["add", "shared.txt"]);

@@ -150,6 +150,7 @@ pub fn enqueue_scheduled(
         .map_err(|err| match err {
             Error::Invalid => "backlog_invalid",
             Error::Conflict => "backlog_conflict",
+            Error::StaleFencingToken => "stale_fencing_token",
             Error::StaleFenceEpoch(_) => "stale_fence_epoch",
             Error::Missing | Error::Unavailable => "backlog_unavailable",
         })?;
@@ -324,6 +325,7 @@ pub(super) mod tests {
             .close(
                 "BL-0001",
                 Close {
+                    claim_fence_epoch: None,
                     status: "dropped".into(),
                     receipt: TerminalReceipt {
                         kind: "dropped_by_owner".into(),

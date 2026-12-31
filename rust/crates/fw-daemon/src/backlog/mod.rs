@@ -46,6 +46,7 @@ pub enum Error {
     Missing,
     Unavailable,
     StaleFenceEpoch(StaleFenceEpoch),
+    StaleFencingToken,
 }
 impl From<rusqlite::Error> for Error {
     fn from(err: rusqlite::Error) -> Self {
@@ -72,6 +73,8 @@ pub struct TerminalReceipt {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Close {
+    // Only unclaimed rows accept an operator receipt without a lease epoch.
+    claim_fence_epoch: Option<i64>,
     status: String,
     #[serde(alias = "terminal_receipt", alias = "terminal_receipt_json")]
     receipt: TerminalReceipt,
@@ -369,13 +372,32 @@ impl Ledger {
             return Err(Error::Invalid);
         }
         self.write(|tx| {
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now();
+            let tick = distributed_claims::clock_tick(tx, now)?;
+            let (epoch, expires): (i64, Option<i64>) = tx.query_row(
+                "SELECT claim_fence_epoch,claim_expires_at FROM backlog_items WHERE id=?",
+                [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or(Error::Missing)?;
+            // The schema pairs claim_expires_at with claim_lease_id. Check under
+            // the receipt's write lock so a replacement cannot race this decision.
+            if (expires.is_some() || c.claim_fence_epoch.is_some())
+                && (epoch <= 0 || c.claim_fence_epoch != Some(epoch)
+                    || expires.is_none_or(|end| end <= tick.timestamp_millis()))
+            {
+                return Err(Error::StaleFencingToken);
+            }
+            let now = now.to_rfc3339();
             if r.kind == "superseded_by"
                 && !tx
                     .prepare("SELECT 1 FROM backlog_items WHERE id=?")?
                     .exists([&r.reference])?
             {
                 return Err(Error::Invalid);
+            }
+            // A refill worker can still be running. Only reconciliation can
+            // release its reservation safely, so defer closure until then.
+            if tx.prepare("SELECT 1 FROM refill_claims WHERE item_id=?")?.exists([id])? {
+                return Err(Error::Conflict);
             }
             let receipt = serde_json::to_string(&r).map_err(|_| Error::Invalid)?;
             let changed = tx.execute(

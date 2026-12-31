@@ -45,7 +45,11 @@ fn token(lease: &Value) -> Value {
 
 /// `POST /v1/backlog/{id}/close` with an operator's receipt.
 fn close(b: &WorkloadBalancer, id: &str, note: &str) {
-    let body = json!({"status": "done", "receipt": {"kind": "merged_pr", "reference": "orbis#1",
+    let epoch: Option<i64> = database(b).query_row(
+        "SELECT CASE WHEN claim_lease_id IS NOT NULL THEN claim_fence_epoch END FROM backlog_items WHERE id=?",
+        [id], |row| row.get(0),
+    ).unwrap();
+    let body = json!({"status": "done", "claim_fence_epoch": epoch, "receipt": {"kind": "merged_pr", "reference": "orbis#1",
         "at": "2026-01-01T00:00:00Z", "note": note}})
     .to_string();
     let raw = format!(

@@ -48,6 +48,7 @@ fn key_covers_review_open_blocked_and_completed_work() {
                 .close(
                     "BL-0001",
                     Close {
+                        claim_fence_epoch: None,
                         status: "done".into(),
                         receipt: TerminalReceipt {
                             kind: "merged_pr".into(),

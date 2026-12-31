@@ -222,7 +222,7 @@ impl Ledger {
         let run_id = format!("refill-{id}-{}", owner.epoch);
         let denied = std::cell::Cell::new(None);
         let claim = self.write(|tx| {
-            let now = distributed_claims::sweep(tx, now)?;
+            let now = distributed_claims::local_tick(tx, now)?;
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
             }
@@ -260,7 +260,7 @@ impl Ledger {
                 return Ok(None);
             }
             let changed = tx.execute(
-                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
+                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?, claim_fence_epoch=claim_fence_epoch+1,
                  worktree=coalesce(?,worktree), branch=coalesce(?,branch)
                  WHERE id=? AND updated_at=? AND worktree IS ? AND status='todo' AND terminal_receipt_json IS NULL
                  AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)",
@@ -560,7 +560,7 @@ impl Ledger {
             let Some((item,stamp))=tx.query_row("SELECT item_id,claimed_at FROM refill_claims JOIN refill_launching USING(run_id)
                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",params![run,std::process::id()],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(true)};
-            let now = distributed_claims::sweep(tx, Utc::now())?;
+            let now = distributed_claims::local_tick(tx, Utc::now())?;
             let Some((status,kind))=finished.map(PeerEnd::record) else {
                 tx.execute("UPDATE refill_claims SET heartbeat_ms=? WHERE run_id=?",params![now.timestamp_millis(),run])?;
                 return Ok(false)

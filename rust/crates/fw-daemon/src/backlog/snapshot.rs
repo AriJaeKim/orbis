@@ -25,6 +25,8 @@ pub(super) struct Item {
 #[derive(Default, Serialize)]
 struct Claim {
     #[serde(skip_serializing_if = "Option::is_none")]
+    claim_fence_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     claim_owner_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     claim_worker_id: Option<String>,
@@ -34,7 +36,7 @@ struct Claim {
     claim_pr_url: Option<String>,
 }
 const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json,\
-        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url,dedupe_key,tags,routine,seq FROM backlog_items";
+        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url,dedupe_key,tags,routine,seq,claim_fence_epoch FROM backlog_items";
 fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
         seq: r.get(25)?,
@@ -74,6 +76,7 @@ fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
             })
             .transpose()?,
         claim: Claim {
+            claim_fence_epoch: Some(r.get(26)?).filter(|epoch| *epoch != 0),
             claim_owner_host: r.get(18)?,
             claim_worker_id: r.get(19)?,
             claim_expires_at: r.get::<_, Option<i64>>(20)?.map(distributed_claims::timestamp).transpose()

@@ -52,6 +52,7 @@ pub(super) fn failure(err: Error) -> Response {
         Error::StaleFenceEpoch(epoch) => json_response(409, &json!({
             "error": "stale_fence_epoch", "incoming": epoch.incoming, "current": epoch.current,
         })),
+        Error::StaleFencingToken => json_response(409, &json!({"error": "stale_fencing_token"})),
         Error::Missing => error(404, "backlog_not_found"),
         Error::Unavailable => error(503, "backlog_unavailable"),
     }
@@ -140,7 +141,10 @@ fn handle(
     if is_lease_path(head.path) {
         return Ok(authority::respond(head, dir));
     }
-    with_ledger(store, |db| distributed_claims::sweep_expired(db, Utc::now()))?;
+    // A replica's deadline may be stale until the leader adopts the current log.
+    if !authority::refill_held(dir) {
+        with_ledger(store, |db| distributed_claims::sweep_expired(db, Utc::now()))?;
+    }
     if head.method == "POST" {
         let limit = crate::feature_requests::MAX_FEATURE_REQUEST_BODY_BYTES;
         if head.path == "/v1/backlog/propose" {

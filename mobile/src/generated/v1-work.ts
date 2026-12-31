@@ -106,6 +106,7 @@ export type BindingPatch = {
   worktree_path?: string | null;
 };
 export type CloseBacklogRequest = {
+  claim_fence_epoch?: number | null;
   receipt: TerminalReceipt;
   status: CloseStatus;
 };
