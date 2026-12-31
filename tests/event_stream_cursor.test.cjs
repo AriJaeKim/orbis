@@ -122,7 +122,7 @@ test("W6 a replayed event is applied once", async () => {
 
 test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat does not", async () => {
   const c = client();
-  const names = ["thread_message_delta", "local_reading_updated", "heartbeat", "daemon_draining",
+  const names = ["thread_message_delta", "model_catalog_drift", "local_reading_updated", "heartbeat", "daemon_draining",
     "harness_prompt_started", "harness_prompt_finished"];
   for (const [i, name] of names.entries()) {
     const id = "a-" + (i + 1);
@@ -131,7 +131,7 @@ test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat 
     assert.equal(c.storage.map.get(KEY), "a-" + (i + 1), name);
   }
   // The browser repeats the last ID on events that carry none.
-  c.sources[0].send("heartbeat", {}, "a-6");
+  c.sources[0].send("heartbeat", {}, "a-" + names.length);
   assert.equal(c.timers.length, 0);
   assert.equal(c.batches.length, 0);
   // The daemon owns the event list, so a new sequenced event must be added here too.
@@ -139,8 +139,7 @@ test("W7 each subscribed sequenced event moves the cursor and an idle heartbeat 
   const eventName = sse.match(/^    pub fn event_name\([^{}]*\{([\s\S]*?)^    \}/m);
   assert.ok(eventName, "expected LiveEvent::event_name in sse/events.rs");
   const wire = [...eventName[1].matchAll(/=> "([^"]+)",/g)].map(m => m[1]);
-  // Catalog drift is emitted by the daemon but has no delegate client listener.
-  assert.deepEqual(wire.sort(), [...names, "delegate_state_changed", "model_catalog_drift"].sort());
+  assert.deepEqual([...new Set(wire)].sort(), [...names, "delegate_state_changed"].sort());
 });
 
 // An idle keepalive as the browser delivers it: no transport, and the last ID it saw.
