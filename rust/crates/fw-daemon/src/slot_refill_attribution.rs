@@ -1,5 +1,6 @@
 //! Pair only accepted account observations with the local boot clock.
 use super::*;
+use fw_core::boot_clock::CLOCK_STEP_THRESHOLD_MS;
 use fw_core::maximize_usage::DEFAULT_MAX_TELEMETRY_AGE_S;
 
 #[derive(Clone, Default)]
@@ -17,6 +18,7 @@ impl AccountHistory {
             self.identity = identity;
             self.history = History::default();
             self.anchor = None;
+            self.peer_baseline = None;
         }
     }
 
@@ -29,10 +31,14 @@ impl AccountHistory {
             return false;
         };
         let max_ms = (DEFAULT_MAX_TELEMETRY_AGE_S * 1000.0) as u64;
+        let observed_ms = (observed - previous).num_milliseconds();
         observed > previous
-            && (observed - previous).num_milliseconds() <= max_ms as i64
+            && observed_ms <= max_ms as i64
             && clock.boot_ms > anchor.boot_ms
             && clock.boot_ms - anchor.boot_ms <= max_ms
+            // A step before the first planning tick is invisible to step_since.
+            && (clock.boot_ms - anchor.boot_ms).abs_diff(observed_ms as u64)
+                <= CLOCK_STEP_THRESHOLD_MS
             && clock.step_since(&anchor).is_none()
     }
 
@@ -49,7 +55,16 @@ impl AccountHistory {
         if shared || !valid {
             demand.worker_hours = None;
         }
-        let allow_increase = !shared && self.peer_baseline < Some(r.observed_at);
+        // Preserve initial calibration and retries of an unspent sample, but
+        // never complete a low-burn streak across a broken interval.
+        let continuous = match before {
+            None => clock.boot_ms != 0,
+            Some(at) if at == r.observed_at => self.anchor.is_some_and(|anchor| {
+                clock.boot_ms >= anchor.boot_ms && clock.step_since(&anchor).is_none()
+            }),
+            Some(_) => valid,
+        };
+        let allow_increase = continuous && !shared && self.peer_baseline < Some(r.observed_at);
         let plan = self
             .history
             .plan_with_admission(now, r, demand, allow_increase);
@@ -116,6 +131,48 @@ mod tests {
             clock,
             shared,
         )
+    }
+
+    #[test]
+    fn trained_rate_cannot_complete_a_low_burn_streak_across_a_clock_step() {
+        let mut account = AccountHistory::default();
+        let clock = FakeBootClock::new(BOOT, WALL);
+        sample(&mut account, clock.reading(), 0, 10., false, 1);
+        clock.advance(1_000);
+        let trained = sample(&mut account, clock.reading(), 1_000, 11., false, 1);
+        assert_eq!(trained.observed_pct_per_worker_hr, Some(4.));
+        assert_eq!(trained.new_admissions, 0);
+        clock.advance(1_000);
+        let clean = sample(&mut account.clone(), clock.reading(), 2_000, 12., false, 1);
+        assert_eq!(clean.new_admissions, 1);
+        clock.step_wall(2_001);
+        let stepped = sample(&mut account, clock.reading(), 4_001, 12., false, 1);
+        assert_eq!(stepped.observed_pct_per_worker_hr, Some(4.));
+        assert_eq!(stepped.new_admissions, 0);
+        assert_eq!(stepped.next_concurrent_workers, 1);
+    }
+
+    #[test]
+    fn step_between_observation_and_first_plan_invalidates_the_next_delta() {
+        let mut account = AccountHistory::default();
+        let clock = FakeBootClock::new(BOOT, WALL);
+        clock.step_wall(2_001);
+        sample(&mut account, clock.reading(), 0, 10., false, 1);
+        assert!(account.has_baseline());
+        clock.advance(1_000);
+        let next = sample(&mut account, clock.reading(), 3_001, 11., false, 1);
+        assert_eq!(next.observed_pct_per_worker_hr, None);
+        assert!(!account.has_baseline());
+    }
+
+    #[test]
+    fn switching_accounts_clears_the_peer_probe_fence() {
+        let mut account = AccountHistory::default();
+        let clock = FakeBootClock::new(BOOT, WALL);
+        sample(&mut account, clock.reading(), 0, 10., true, 0);
+        account.select(json!(["new-account"]));
+        let probe = sample(&mut account, clock.reading(), 0, 10., false, 0);
+        assert_eq!(probe.new_admissions, 1);
     }
 
     #[test]
