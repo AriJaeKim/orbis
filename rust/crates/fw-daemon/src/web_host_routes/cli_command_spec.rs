@@ -519,11 +519,16 @@ fn cli_command_spec_uses_saved_profile_on_argv_and_stdin() {
         }).unwrap();
         let (_, direct) = build_cli_command_spec_for_runner(&runner, runner.turn_budget(), &request, true).unwrap();
         let (_, stdin, prompt) = build_cli_stdin_command_spec_for_runner(&runner, runner.turn_budget(), &request, true).unwrap();
-        let mut cmd = Command::new("claude");
+        let mut cmd = super::cli_resolve::cli_command("claude".into(), "claude");
         stage_env(&mut cmd, runner.turn_budget(), "claude");
         if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
             let search = cmd.get_envs().find(|(key, _)| *key == "ENABLE_TOOL_SEARCH");
             assert_eq!(search.is_some(), compact_cli != Some(false));
+        }
+        if std::env::var_os("FW_COMPACT_MCP").is_none() {
+            let mcp = cmd.get_envs().find(|(key, _)| *key == "FW_COMPACT_MCP");
+            assert_eq!(mcp.and_then(|(_, value)| value).and_then(|s| s.to_str()),
+                (compact_cli != Some(false)).then_some("1"));
         }
         assert_eq!(prompt, request.prompt);
         assert_eq!(direct.last().unwrap(), &prompt);
