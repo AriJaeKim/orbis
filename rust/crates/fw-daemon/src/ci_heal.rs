@@ -13,6 +13,7 @@
 
 pub mod budget;
 pub mod classify;
+pub mod distill;
 pub mod repair;
 
 pub use budget::{

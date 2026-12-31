@@ -24,6 +24,7 @@ mod store;
 mod validation;
 mod writes;
 
+pub(crate) use validation::{sanitize_single_line, valid_lesson_path};
 pub(crate) use replay::snapshot_from_event_values;
 pub use snapshot::{
     CoachLessonView, CoachLessonsSnapshot, LessonStateFilter, load_snapshot_for_dirs,

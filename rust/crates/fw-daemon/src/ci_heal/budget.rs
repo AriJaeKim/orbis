@@ -14,6 +14,8 @@
 //!   [`STALE_ENTRY_DAYS`] days make room for a new PR.
 #![forbid(unsafe_code)]
 
+use super::distill::{RepairCompletion, ResolvedRepairInput, distill_resolved_repair};
+use crate::coach_lessons::propose_lesson_in_path;
 use crate::execution_journal::Owner;
 use chrono::{DateTime, Utc};
 use fw_core::storage::{SidecarLock, VerifiedDir};
@@ -43,7 +45,6 @@ const LOCK_FILE: &str = "ci_heal_budget.lock";
 const STATE_VERSION: u32 = 1;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 const MAX_PR_KEY_LEN: usize = 512;
-const FULL_SHA_LEN: usize = 40;
 const MAX_JOB_NAME_LEN: usize = 256;
 
 /// Configurable retry and repair budget limits.
@@ -248,9 +249,9 @@ fn normalize_pr_key(pr_key: &str) -> Result<String, BudgetError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Validate a full 40-character git commit SHA (ASCII hex) and normalize to lowercase.
+/// Validate a full git commit SHA (ASCII hex) and normalize to lowercase.
 fn normalize_head_sha(head_sha: &str) -> Result<String, BudgetError> {
-    if head_sha.len() != FULL_SHA_LEN || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::reviews::valid_sha(head_sha) {
         return Err(BudgetError::InvalidInput("invalid_head_sha"));
     }
     Ok(head_sha.to_ascii_lowercase())
@@ -597,6 +598,40 @@ impl BudgetStore {
         now: DateTime<Utc>,
     ) -> Result<bool, BudgetError> {
         self.settle(pr_key, head_sha, job_name, kind, false, now, |_| {})
+    }
+
+    /// Complete the matching repair before observing the new head. Pass a
+    /// JSON lesson path to opt in to post-resolution distillation.
+    pub fn complete_repair(
+        &self,
+        input: &ResolvedRepairInput<'_>,
+        lesson_path: Option<&Path>,
+        now: DateTime<Utc>,
+    ) -> Result<RepairCompletion, BudgetError> {
+        let pr = format!(
+            "https://github.com/{}/pull/{}",
+            input.repo_slug, input.pr_number
+        );
+        if !self.complete_active(
+            &pr,
+            input.failing_head_sha,
+            input.job_name,
+            AttemptKind::Repair,
+            now,
+        )? {
+            return Ok(RepairCompletion::NoActiveAttempt);
+        }
+        let Some(path) = lesson_path else {
+            return Ok(RepairCompletion::Completed);
+        };
+        Ok(match distill_resolved_repair(input) {
+            Ok(Some(req)) => match propose_lesson_in_path(path, &req) {
+                Ok(response) => RepairCompletion::Proposed(response.lesson.id),
+                Err(err) => RepairCompletion::ProposalRefused(err),
+            },
+            Ok(None) => RepairCompletion::Completed,
+            Err(err) => RepairCompletion::PolicyViolation(err),
+        })
     }
 
     /// Give back the slot of an in-flight rerun owned by this daemon that never reached GitHub.
