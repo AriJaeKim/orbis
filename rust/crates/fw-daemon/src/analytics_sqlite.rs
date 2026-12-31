@@ -7,7 +7,7 @@ pub use crate::ports::scorecard::{
     ScorecardQuery,
 };
 use crate::storage::{ensure_dir_no_reparse, regular_exists_no_follow, verify_dir_no_reparse};
-use crate::{db_maintenance::store_migration::verify_schema_version, sqlite_pool};
+use crate::{sqlite_pool, store_migration::verify_schema_version};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate};
 use fw_core::{
     quantile_sketch::{QuantileSketch, SketchScale},

@@ -240,7 +240,7 @@ impl ScheduleStore {
     ) -> Result<Option<T>, StateError> {
         let run = |conn: &mut Connection| {
             let tx = conn.transaction_with_behavior(access.behavior())?;
-            crate::db_maintenance::store_migration::verify_schema_version(&tx, SCHEMA_VERSION)
+            crate::store_migration::verify_schema_version(&tx, SCHEMA_VERSION)
                 .map_err(rusqlite::Error::from)?;
             if access != Access::Read
                 && let Some(stale) = crate::backlog::fencing::advance(&tx, self.fleet_epoch().unwrap_or_default())?

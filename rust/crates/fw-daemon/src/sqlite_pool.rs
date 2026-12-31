@@ -10,9 +10,7 @@
 //! W3b/W9 will wire the hot_backup and restore_verified APIs to CLI/HTTP callers.
 #![forbid(unsafe_code)]
 
-use crate::{
-    db_maintenance::store_migration::verify_schema_version, ports::memory_profile, storage,
-};
+use crate::{ports::memory_profile, storage, store_migration::verify_schema_version};
 use rusqlite::{Connection, Error, OpenFlags, Result, Transaction, TransactionBehavior};
 use std::{
     path::{Path, PathBuf},
