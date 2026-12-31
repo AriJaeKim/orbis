@@ -96,6 +96,26 @@ fn unsafe_path() -> io::Error {
         "unverified storage object or component",
     )
 }
+pub(crate) fn plain(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return false;
+        }
+    }
+    meta.is_file() || meta.is_dir()
+}
+
+pub(crate) fn read_verified(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let path = absolute_path(path)?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(unsafe_path)?;
+    VerifiedDir::strict(path.parent().ok_or_else(unsafe_path)?)?.bounded_read(name, limit)
+}
+
 fn component(name: &str) -> io::Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '/', ':', '\0']) {
         return Err(unsafe_path());

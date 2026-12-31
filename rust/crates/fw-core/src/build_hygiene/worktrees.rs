@@ -49,13 +49,17 @@ fn git(path: &Path) -> Command {
     cmd
 }
 
-fn read(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    capture(git(path).args(args), Duration::from_secs(15))
+fn read(budget: &Budget<'_>, path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    budget.check()?;
+    capture(git(path).args(args), budget.deadline)
 }
 
-fn capture(cmd: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
-    use std::{io::Read, sync::mpsc, thread, time::Instant};
-    let deadline = Instant::now() + timeout;
+fn capture(cmd: &mut Command, deadline: Instant) -> io::Result<Vec<u8>> {
+    use std::{io::Read, sync::mpsc, thread};
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+    if Instant::now() >= deadline {
+        return Err(reject("sweep budget exhausted"));
+    }
     let mut child = cmd.stdout(Stdio::piped()).spawn()?;
     let pipe = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -103,7 +107,8 @@ pub(super) fn pointer(path: &Path, prefix: &str, excluded_dirs: &[String]) -> io
     if !meta.is_file() || meta.len() > 32768 {
         return Err(reject("invalid Git pointer"));
     }
-    let text = fs::read_to_string(path)?;
+    let bytes = crate::storage::read_verified(path, 32768)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| reject("invalid Git pointer"))?;
     let path = PathBuf::from(
         text.trim_end()
             .strip_prefix(prefix)
@@ -140,6 +145,7 @@ pub(super) fn untracked_target(
     path: &Path,
     target: &Path,
     excluded_dirs: &[String],
+    budget: &Budget<'_>,
 ) -> io::Result<()> {
     // A missing marker can hide a tracked target in an enclosing repository.
     // Require a checkout at the pool child and reject intervening repositories.
@@ -151,7 +157,7 @@ pub(super) fn untracked_target(
             _ => return Err(reject("ambiguous nested repository")),
         }
     }
-    let owner = read(parent, &["rev-parse", "--show-toplevel"])?;
+    let owner = read(budget, parent, &["rev-parse", "--show-toplevel"])?;
     let owner = std::str::from_utf8(owner.trim_ascii()).map_err(|_| reject("invalid Git root"))?;
     if Path::new(owner).canonicalize()? != path.canonicalize()? {
         return Err(reject("unexpected owning repository"));
@@ -160,8 +166,8 @@ pub(super) fn untracked_target(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| reject("invalid target"))?;
-    if !read(parent, &["ls-files", "--", "target", name])?.is_empty()
-        || read(parent, &["check-ignore", "-q", "--", "target/"]).is_err()
+    if !read(budget, parent, &["ls-files", "--", "target", name])?.is_empty()
+        || read(budget, parent, &["check-ignore", "-q", "--", "target/"]).is_err()
     {
         return Err(reject("target is tracked or not ignored"));
     }
@@ -177,7 +183,13 @@ struct Checkout {
     bytes: u64,
 }
 
-fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Checkout> {
+fn eligible(
+    path: &Path,
+    age: u64,
+    excluded_dirs: &[String],
+    budget: &Budget<'_>,
+) -> io::Result<Checkout> {
+    budget.check()?;
     let marker = path.join(".git");
     let admin = pointer(&marker, "gitdir: ", excluded_dirs)?;
     let Some(registry) = admin.parent().filter(|p| p.ends_with("worktrees")) else {
@@ -193,7 +205,7 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
     if !checked(&admin.join("commondir"), excluded_dirs)?.is_file()
         || pointer(&admin.join("gitdir"), "", excluded_dirs)?.canonicalize()?
             != marker.canonicalize()?
-        || fs::read_to_string(admin.join("commondir"))?.trim() != "../.."
+        || crate::storage::read_verified(&admin.join("commondir"), 32768)?.trim_ascii() != b"../.."
     {
         return Err(reject("registration mismatch"));
     }
@@ -205,7 +217,7 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
             _ => return Err(reject("invalid Git admin file")),
         }
     }
-    let inventory = inspect(path, age, false, excluded_dirs)?;
+    let inventory = inspect(path, age, false, excluded_dirs, budget)?;
     let repo =
         crate::git_read::Repository::open(path).ok_or_else(|| reject("cannot open checkout"))?;
     if repo.has_includes()
@@ -222,7 +234,7 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
     }
     let head = repo.head().ok_or_else(|| reject("missing HEAD"))?;
     drop(repo);
-    let config = read(path, &["config", "--name-only", "--list"])?;
+    let config = read(budget, path, &["config", "--name-only", "--list"])?;
     if String::from_utf8_lossy(&config)
         .lines()
         .any(|key| key.starts_with("filter.") || key == "core.worktree")
@@ -232,6 +244,7 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
     let mut merged = false;
     for base in BASES {
         if read(
+            budget,
             path,
             &[
                 "merge-base",
@@ -249,10 +262,11 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
     if !merged {
         return Err(reject("unpushed or unmerged HEAD"));
     }
-    if read(path, &["ls-files", "-v", "-z"])?
+    if read(budget, path, &["ls-files", "-v", "-z"])?
         .split(|&b| b == 0)
         .any(|line| !line.is_empty() && !line.starts_with(b"H "))
         || !read(
+            budget,
             path,
             &[
                 "status",
@@ -267,8 +281,9 @@ fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Check
         return Err(reject("dirty, ignored or hidden files"));
     }
     idle(&admin)?;
-    if read(path, &["rev-parse", "HEAD"])?.trim_ascii() != head.as_bytes()
-        || read(path, &["symbolic-ref", "--short", "HEAD"])?.trim_ascii() != branch.as_bytes()
+    if read(budget, path, &["rev-parse", "HEAD"])?.trim_ascii() != head.as_bytes()
+        || read(budget, path, &["symbolic-ref", "--short", "HEAD"])?.trim_ascii()
+            != branch.as_bytes()
     {
         return Err(reject("checkout changed"));
     }
@@ -285,15 +300,13 @@ pub(super) fn clean_old_worktrees(
     path: &Path,
     age: u64,
     excluded_dirs: &[String],
-    stopped: &impl Fn() -> bool,
+    budget: &Budget<'_>,
     report: &mut BuildHygieneReport,
 ) -> io::Result<()> {
-    let checkout = eligible(path, age, excluded_dirs)?;
+    let checkout = eligible(path, age, excluded_dirs, budget)?;
     if !report.dry_run {
-        if stopped() {
-            return Err(reject("stopped"));
-        }
-        if eligible(path, age, excluded_dirs)? != checkout || stopped() {
+        budget.check()?;
+        if eligible(path, age, excluded_dirs, budget)? != checkout || budget.check().is_err() {
             return Err(reject("changed or stopped"));
         }
         #[cfg(windows)]
@@ -307,19 +320,11 @@ pub(super) fn clean_old_worktrees(
                 return Ok(());
             }
         }
-        if stopped() {
-            return Err(reject("stopped"));
-        }
-        let mut child = git(&checkout.main)
-            .args(["worktree", "remove", "--"])
-            .arg(path)
-            .spawn()?;
-        let status = child.wait();
-        if !matches!(status, Ok(s) if s.success()) {
-            let error = status
-                .err()
-                .unwrap_or_else(|| reject("Git refused worktree removal"));
-            if eligible(path, age, excluded_dirs).is_ok_and(|current| current == checkout) {
+        budget.check()?;
+        let mut remove = git(&checkout.main);
+        remove.args(["worktree", "remove", "--"]).arg(path);
+        if let Err(error) = capture(&mut remove, budget.deadline) {
+            if eligible(path, age, excluded_dirs, budget).is_ok_and(|current| current == checkout) {
                 return Err(error);
             }
             report.partial(path, error);

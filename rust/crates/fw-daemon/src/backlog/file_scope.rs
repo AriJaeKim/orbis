@@ -454,6 +454,11 @@ fn configure_isolated_git_env(cmd: &mut Command) {
         .stderr(Stdio::piped());
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROBE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run_git_command(
     mut cmd: Command,
     deadline: Instant,
@@ -461,6 +466,8 @@ fn run_git_command(
     if Instant::now() >= deadline {
         return Err(MergeProbeError::GitTimedOut);
     }
+    #[cfg(test)]
+    PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             MergeProbeError::GitUnavailable
@@ -575,6 +582,28 @@ impl Drop for IsolatedBareGitDir {
 fn resolve_probe_inputs(
     repo_path: &Path, base: &str, head_a: &str, head_b: &str, deadline: Instant,
 ) -> std::result::Result<(PathBuf, String, String, String), MergeProbeError> {
+    validate_checkout_path(repo_path)?;
+    if Instant::now() >= deadline {
+        return Err(MergeProbeError::GitTimedOut);
+    }
+    if let Some(repo) = fw_core::git_read::Repository::open(repo_path).filter(|repo| !repo.has_includes()) {
+        let common = repo.common_dir();
+        let objects = common.join("objects");
+        validate_safe_dir(common)?;
+        validate_safe_dir(&objects)?;
+        let ids = [base, head_a, head_b].map(|reference| {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            valid_hex_oid(&repo.hot_commit(reference)?)
+        });
+        if Instant::now() >= deadline {
+            return Err(MergeProbeError::GitTimedOut);
+        }
+        if let [Some(base), Some(a), Some(b)] = ids {
+            return Ok((objects, base, a, b));
+        }
+    }
     let (base_arg, a_arg, b_arg) = (
         format!("{base}^{{commit}}"),
         format!("{head_a}^{{commit}}"),

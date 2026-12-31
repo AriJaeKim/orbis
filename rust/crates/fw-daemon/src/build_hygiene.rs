@@ -80,6 +80,7 @@ fn execute(
     dir: &Path,
     cfg: &Config,
     req: Request,
+    run_id: Option<&str>,
     activity: &Arc<Activity>,
     stopped: impl Fn() -> bool,
 ) -> Result<Value, Response> {
@@ -96,6 +97,9 @@ fn execute(
     let now = Utc::now().timestamp();
     let mut value = json!(report);
     value["reason"] = json!(req.reason);
+    if let Some(id) = run_id {
+        value["run_id"] = json!(id);
+    }
     value["finished_at"] = json!(now);
     value["last_full_sweep"] = if !req.dry_run && req.scope == Scope::All && !stopped() {
         json!(now)
@@ -167,9 +171,41 @@ fn handle(
         if req.reason.trim().is_empty() || req.reason.len() > 128 {
             return Err(bad());
         }
-        execute(dir, &cfg, req, activity.ok_or_else(unavailable)?, || {
-            (signals.shutdown)() || (signals.estop)(dir)
-        })
+        if (signals.shutdown)() || (signals.estop)(dir) {
+            return Err(error(409, "estop_active"));
+        }
+        if !cfg.enabled && !req.dry_run {
+            return Err(error(409, "hygiene_disabled"));
+        }
+        let activity = Arc::clone(activity.ok_or_else(unavailable)?);
+        let dir = dir.to_owned();
+        let id = storage::nonce().map_err(|_| unavailable())?;
+        let receipt = json!({"accepted":true, "run_id":id, "reason":req.reason,
+                             "dry_run":req.dry_run, "status_url":"/v1/hygiene/status"});
+        // Transfer the same lock used by PATCH and the scheduler. There is no
+        // unbounded queue and no window for a second request to start a sweep.
+        thread::Builder::new()
+            .name("hygiene-request".into())
+            .spawn(move || {
+                let _guard = _lock;
+                let result = execute(&dir, &cfg, req, Some(&id), &activity, || {
+                    (signals.shutdown)() || (signals.estop)(&dir)
+                });
+                if let Err(response) = result {
+                    let failure =
+                        serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+                    let _ = save(
+                        &dir,
+                        REPORT,
+                        &json!({
+                            "run_id": id, "error": failure, "finished_at": Utc::now().timestamp(),
+                            "last_full_sweep": last(&dir)["last_full_sweep"]
+                        }),
+                    );
+                }
+            })
+            .map_err(|_| unavailable())?;
+        Ok(receipt)
     }
 }
 
@@ -223,7 +259,7 @@ fn tick(dir: &Path, activity: &Arc<Activity>, was_low: &mut bool, stopping: impl
         },
         reason: if scheduled { "scheduled" } else { "low_disk" }.into(),
     };
-    if execute(dir, &current, req, activity, stopping).is_ok() {
+    if execute(dir, &current, req, None, activity, stopping).is_ok() {
         *was_low = low;
     }
 }

@@ -282,7 +282,12 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Ve
 }
 
 pub(crate) fn run_git_bounded(root_dir: &Path, args: &[&str]) -> Option<(String, bool)> {
-    let mut cmd = build_readonly_git_command(root_dir, args);
+    capture_git(build_readonly_git_command(root_dir, args))
+}
+
+pub(super) fn capture_git(mut cmd: Command) -> Option<(String, bool)> {
+    #[cfg(test)]
+    super::CONTEXT_GIT_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = fw_meters::ChildGuard::spawn_in_tree(&mut cmd).ok()?;
     let stdout_pipe = child.child_mut().stdout.take()?;
     let (tx, rx) = mpsc::sync_channel(1);

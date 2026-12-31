@@ -2,6 +2,8 @@
 //! follow replacement refs or run repository-provided programs.
 #![forbid(unsafe_code)]
 
+mod hot;
+
 use gix::bstr::ByteSlice;
 use std::{collections::BTreeSet, ops::ControlFlow, path::Path, time::Instant};
 
@@ -18,8 +20,12 @@ fn options() -> gix::open::Options {
 impl Repository {
     /// Require the checkout itself, not a bare repo or a directory inside a checkout.
     pub fn open(root: &Path) -> Option<Self> {
+        let common = hot::checkout_common(root)?;
         let repo = gix::open_opts(root, options()).ok()?;
-        if repo.is_bare() || repo.workdir()?.canonicalize().ok()? != root.canonicalize().ok()? {
+        if repo.is_bare()
+            || repo.workdir()?.canonicalize().ok()? != root.canonicalize().ok()?
+            || repo.common_dir().canonicalize().ok()? != common.canonicalize().ok()?
+        {
             return None;
         }
         Some(Self(repo))
@@ -82,6 +88,7 @@ impl Repository {
     /// The fields consumed by worktree list and membership checks, in Git's
     /// porcelain -z format. Keep primary first and never return a partial record.
     pub fn worktrees(&self, cap: usize, deadline: Instant) -> Option<(Vec<u8>, bool)> {
+        hot::check_registry(self.common_dir(), deadline)?;
         let mut records = Vec::new();
         let mut size = 0;
         for repo in self.0.worktrees_including_main().ok()? {

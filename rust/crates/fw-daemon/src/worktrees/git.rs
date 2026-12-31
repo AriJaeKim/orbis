@@ -250,11 +250,50 @@ pub(super) fn verify_repo_root(
     if canonical_repo.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
         return Err(not_root());
     }
-    Repository::open(canonical_repo).ok_or_else(not_root)?;
+    if Repository::open(canonical_repo).is_none() {
+        let top = git_path(canonical_repo, "--show-toplevel", start, timeout)?;
+        if top.canonicalize().ok().as_deref() != Some(canonical_repo) {
+            return Err(not_root());
+        }
+    }
     if start.elapsed() >= timeout {
         return Err(git_timed_out(timeout));
     }
     Ok(())
+}
+
+/// The marker and exact root checks prevent parent discovery from authorizing
+/// a subdirectory when gix cannot open a repository (for example, reftable).
+fn git_path(
+    root: &Path,
+    option: &str,
+    start: Instant,
+    timeout: Duration,
+) -> Result<PathBuf, WorktreeError> {
+    let invalid = || WorktreeError::InvalidInput("invalid repository path".into());
+    let marker = root.join(".git").symlink_metadata().map_err(|_| invalid())?;
+    if crate::storage::is_reparse_or_symlink(&marker) || (!marker.is_file() && !marker.is_dir()) {
+        return Err(invalid());
+    }
+    let mut cmd = git_command(root);
+    if option != "--show-toplevel" {
+        cmd.arg("--git-dir=.git");
+    }
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args(["rev-parse", "--path-format=absolute", option]);
+    let out = run_git_bounded_with_timeout(
+        cmd,
+        MAX_REV_PARSE_PATH_BYTES,
+        MAX_STDERR_BYTES,
+        timeout.checked_sub(start.elapsed()).ok_or_else(|| git_timed_out(timeout))?,
+    )?;
+    let raw = std::str::from_utf8(&out.stdout).map_err(|_| invalid())?.trim_end_matches(['\r','\n']);
+    let path = PathBuf::from(raw);
+    if !out.status.success() || out.stdout_truncated || !path.is_absolute() || raw.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
 fn max_list_bytes() -> usize {
@@ -317,14 +356,27 @@ pub(super) fn read_worktree_registry(
     #[cfg(test)]
     WORKTREE_LIST_LAUNCHES.with(|count| count.set(count.get() + 1));
     let deadline = Instant::now() + timeout;
-    let data = Repository::open(canonical_repo).and_then(|repo| repo.worktrees(cap, deadline));
+    let data = Repository::open(canonical_repo).filter(|repo| !repo.has_includes()).and_then(|repo| repo.worktrees(cap, deadline));
     if Instant::now() >= deadline {
         return Err(git_timed_out(timeout));
     }
-    let (stdout, stdout_truncated) = data.ok_or_else(|| WorktreeError::GitFailed {
-        code: None,
-        message: "cannot read worktree registry".into(),
-    })?;
+    let (stdout, stdout_truncated) = if let Some(data) = data {
+        data
+    } else {
+        // Pin the marker so Git cannot discover an enclosing repository.
+        let mut cmd = removal_command(&canonical_repo.join(".git"), canonical_repo);
+        cmd.args(["worktree", "list", "--porcelain", "-z"]);
+        let out = run_git_bounded_with_timeout(
+            cmd, cap, MAX_STDERR_BYTES, deadline.saturating_duration_since(Instant::now()),
+        )?;
+        if !out.status.success() {
+            return Err(WorktreeError::GitFailed {
+                code: out.status.code(),
+                message: "cannot read worktree registry".into(),
+            });
+        }
+        (out.stdout, out.stdout_truncated)
+    };
     Ok(Registry { stdout, stdout_truncated })
 }
 
@@ -439,14 +491,13 @@ pub(super) fn resolve_repo_git_dir(
     timeout: Duration,
 ) -> Result<PathBuf, WorktreeError> {
     let start = Instant::now();
-    let repo = Repository::open(canonical_repo).ok_or_else(|| WorktreeError::GitFailed {
-        code: None,
-        message: "cannot open repository".into(),
-    })?;
-    let joined = match option {
-        "--git-common-dir" => repo.common_dir(),
-        "--absolute-git-dir" => repo.git_dir(),
-        _ => return Err(WorktreeError::InvalidInput("unknown repository directory".into())),
+    if !matches!(option, "--git-common-dir" | "--absolute-git-dir") {
+        return Err(WorktreeError::InvalidInput("unknown repository directory".into()));
+    }
+    let joined = match Repository::open(canonical_repo) {
+        Some(repo) if option == "--git-common-dir" => repo.common_dir().to_owned(),
+        Some(repo) => repo.git_dir().to_owned(),
+        None => git_path(canonical_repo, option, start, timeout)?,
     };
     if start.elapsed() >= timeout {
         return Err(git_timed_out(timeout));
@@ -454,7 +505,7 @@ pub(super) fn resolve_repo_git_dir(
     if joined.as_os_str().len() >= MAX_REV_PARSE_PATH_BYTES {
         return Err(WorktreeError::LimitExceeded("oversized Git directory path".into()));
     }
-    verify_dir_no_reparse(joined).map_err(|err| {
+    verify_dir_no_reparse(&joined).map_err(|err| {
         if err.kind() == io::ErrorKind::InvalidData {
             WorktreeError::ForbiddenPath(format!("repo git common dir is redirected: {err}"))
         } else {

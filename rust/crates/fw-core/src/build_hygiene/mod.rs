@@ -9,9 +9,10 @@ pub use config::Config;
 use config::{check_entry, checked};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const GIB: u64 = 1 << 30;
@@ -27,6 +28,7 @@ pub enum Scope {
 #[derive(Default, Debug, Serialize)]
 pub struct BuildHygieneReport {
     pub dry_run: bool,
+    pub budget_exhausted: bool,
     pub before_free_bytes: Option<u64>,
     pub after_free_bytes: Option<u64>,
     pub reclaimed_bytes: u64,
@@ -52,6 +54,7 @@ struct Inventory {
     bytes: u64,
     locks: Vec<fs::File>,
     cargo: bool,
+    entries: Vec<(PathBuf, bool)>,
 }
 
 fn old_enough(meta: &fs::Metadata, minutes: u64) -> io::Result<()> {
@@ -74,16 +77,56 @@ fn sibling(path: &Path, purpose: &str) -> io::Result<PathBuf> {
     )))
 }
 
+// Charge entries when discovered, before growing the stack. One budget
+// covers every root, both safety passes, Git commands and retirement.
+struct Budget<'a> {
+    left: Cell<usize>,
+    deadline: Instant,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Budget<'_> {
+    fn exhausted(&self) -> bool {
+        self.left.get() == 0 || Instant::now() >= self.deadline
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.exhausted() {
+            return Err(reject("sweep budget exhausted"));
+        }
+        if (self.stopped)() {
+            return Err(reject("stopped"));
+        }
+        Ok(())
+    }
+
+    fn charge(&self, n: usize) -> io::Result<()> {
+        let left = self.left.get();
+        self.left.set(left.saturating_sub(n));
+        if self.exhausted() || left / 128 != self.left.get() / 128 {
+            self.check()?;
+        }
+        Ok(())
+    }
+}
+
 fn inspect(
     path: &Path,
     minutes: u64,
     target: bool,
     excluded_dirs: &[String],
+    budget: &Budget<'_>,
 ) -> io::Result<Inventory> {
     let mut inventory = Inventory::default();
-    let mut pending = vec![path.to_owned()];
+    let mut pending = vec![(path.to_owned(), 0)];
     checked(path, excluded_dirs)?;
-    while let Some(item) = pending.pop() {
+    while let Some((item, depth)) = pending.pop() {
+        if depth > 64 {
+            return Err(reject("inventory depth exceeded"));
+        }
+        if budget.exhausted() {
+            return Err(reject("sweep budget exhausted"));
+        }
         let meta = fs::symlink_metadata(&item)?;
         check_entry(&item, &meta, excluded_dirs)?;
         old_enough(&meta, minutes)?;
@@ -95,22 +138,30 @@ fn inspect(
             return Err(reject("nested repository"));
         }
         if meta.is_dir() {
-            for entry in fs::read_dir(item)? {
-                pending.push(entry?.path());
+            let _pin = crate::storage::VerifiedDir::strict(&item)?;
+            for entry in fs::read_dir(&item)? {
+                budget.charge(1)?;
+                pending.push((entry?.path(), depth + 1));
             }
         } else {
             #[cfg(windows)]
             rust_targets::probe_image(&item)?;
             inventory.bytes = inventory.bytes.saturating_add(meta.len());
-            if name == ".cargo-lock"
-                || name == ".cargo-build-lock"
-                || name == ".cargo-artifact-lock"
+            if name.eq_ignore_ascii_case(".cargo-lock")
+                || name.eq_ignore_ascii_case(".cargo-build-lock")
+                || name.eq_ignore_ascii_case(".cargo-artifact-lock")
             {
+                if inventory.locks.len() >= 128 {
+                    return Err(reject("too many Cargo locks"));
+                }
                 inventory.locks.push(rust_targets::claim(&item)?);
                 inventory.cargo = true;
             } else if name == ".rustc_info.json" && item.parent() == Some(path) {
                 inventory.cargo = true;
             }
+        }
+        if target {
+            inventory.entries.push((item, meta.is_dir()));
         }
     }
     Ok(inventory)
@@ -153,6 +204,11 @@ pub fn sweep<P>(
     stopped: impl Fn() -> bool,
     reserve: impl Fn(&Path) -> Option<P>,
 ) -> io::Result<BuildHygieneReport> {
+    let budget = Budget {
+        left: Cell::new(150_000),
+        deadline: Instant::now() + Duration::from_secs(30),
+        stopped: &stopped,
+    };
     #[cfg(not(test))]
     config.validate()?;
     #[cfg(test)]
@@ -166,7 +222,11 @@ pub fn sweep<P>(
         before_free_bytes: minimum(),
         ..Default::default()
     };
-    for root in &config.roots {
+    'roots: for root in &config.roots {
+        if let Err(e) = budget.check() {
+            report.skip(root, e);
+            break;
+        }
         let age = if config.under_pressure(free(root)) {
             config.low_disk_target_min_age_minutes
         } else {
@@ -180,9 +240,9 @@ pub fn sweep<P>(
             }
         };
         for entry in entries {
-            if stopped() {
-                report.skip(root, reject("stopped"));
-                return Ok(report);
+            if let Err(e) = budget.charge(1).and_then(|_| budget.check()) {
+                report.skip(root, e);
+                break 'roots;
             }
             let path = match entry {
                 Ok(entry) => entry.path(),
@@ -210,7 +270,7 @@ pub fn sweep<P>(
                     &path,
                     age,
                     &config.excluded_dirs,
-                    &stopped,
+                    &budget,
                     &mut report,
                 );
             }
@@ -219,7 +279,7 @@ pub fn sweep<P>(
                     &path,
                     config.worktree_min_age_minutes,
                     &config.excluded_dirs,
-                    &stopped,
+                    &budget,
                     &mut report,
                 )
             {
@@ -227,6 +287,7 @@ pub fn sweep<P>(
             }
         }
     }
+    report.budget_exhausted = budget.exhausted();
     report.after_free_bytes = minimum();
     Ok(report)
 }

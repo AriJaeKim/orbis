@@ -124,87 +124,6 @@ pub(super) fn remove_worktree_locked_with_admin(
     )
 }
 
-fn is_valid_git_sha(s: &str) -> bool {
-    matches!(s.len(), 40 | 64)
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-/// Resolve a worktree's `HEAD` commit SHA purely from filesystem metadata without
-/// spawning `git`. Returns `None` on any ambiguity, redirect, or unsupported ref format
-/// so callers fall back cleanly to `git worktree list`.
-fn resolve_head_fast(git_dir: &Path) -> Option<String> {
-    crate::storage::verify_dir_no_reparse(git_dir).ok()?;
-    let head_bytes = crate::storage::read(&git_dir.join("HEAD"), 512).ok()?;
-    let head = std::str::from_utf8(&head_bytes).ok()?.trim();
-    if let Some(ref_name) = head.strip_prefix("ref:") {
-        let ref_name = ref_name.trim();
-        if !ref_name.starts_with("refs/")
-            || ref_name.contains("..")
-            || ref_name.contains('\\')
-            || ref_name.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return None;
-        }
-        let is_per_worktree_ref = ref_name.starts_with("refs/worktree/")
-            || ref_name.starts_with("refs/bisect/")
-            || ref_name.starts_with("refs/rewritten/");
-        if is_per_worktree_ref {
-            let loose = git_dir.join(ref_name);
-            if crate::storage::regular_exists_no_follow(&loose).ok()? {
-                let val = crate::storage::read(&loose, 128).ok()?;
-                let sha = std::str::from_utf8(&val).ok()?.trim();
-                return is_valid_git_sha(sha).then(|| sha.to_owned());
-            }
-            return None;
-        }
-        let common_bytes = crate::storage::read(
-            &git_dir.join("commondir"),
-            crate::worktrees::MAX_REV_PARSE_PATH_BYTES,
-        )
-        .ok()?;
-        let common_raw = std::str::from_utf8(&common_bytes).ok()?.trim();
-        if common_raw.is_empty() {
-            return None;
-        }
-        let common_dir = {
-            let p = Path::new(common_raw);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                git_dir.join(p)
-            }
-        };
-        crate::storage::verify_dir_no_reparse(&common_dir).ok()?;
-        let loose = common_dir.join(ref_name);
-        if crate::storage::regular_exists_no_follow(&loose).ok()? {
-            let val = crate::storage::read(&loose, 128).ok()?;
-            let sha = std::str::from_utf8(&val).ok()?.trim();
-            return is_valid_git_sha(sha).then(|| sha.to_owned());
-        }
-        let packed = common_dir.join("packed-refs");
-        if crate::storage::regular_exists_no_follow(&packed).ok()? {
-            let bytes = crate::storage::read(&packed, 512 * 1024).ok()?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-                    continue;
-                }
-                if let Some((sha, name)) = line.split_once(' ')
-                    && name == ref_name
-                    && is_valid_git_sha(sha)
-                {
-                    return Some(sha.to_owned());
-                }
-            }
-        }
-        None
-    } else {
-        is_valid_git_sha(head).then(|| head.to_owned())
-    }
-}
-
 impl WorktreeService {
     /// Return the external 2-slot `CARGO_TARGET_DIR` leased to `worktree_id`, if any.
     pub fn cargo_target_dir(&self, worktree_id: &str) -> Option<PathBuf> {
@@ -382,7 +301,7 @@ impl WorktreeService {
             if let Some((git_dir, resolved_head, snapshot)) = candidate {
                 let current_meta = (!resolved_head.is_empty()
                     && crate::worktrees::cleanup::verify_backlink(&target, &git_dir).is_ok()
-                    && resolve_head_fast(&git_dir).as_deref() == Some(resolved_head.as_str()))
+                    && fw_core::git_read::Repository::private_head(&git_dir).as_deref() == Some(resolved_head.as_str()))
                 .then(|| DiffMetadata::read(&git_dir))
                 .flatten();
                 let mut cache = self.diff_cache.lock().expect("diff cache poisoned");

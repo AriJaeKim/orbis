@@ -137,7 +137,7 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
             scope: Scope::All,
             reason: "reserved".into(),
         };
-        let report = execute(dir, &load(dir).unwrap(), req, &activity, || false)
+        let report = execute(dir, &load(dir).unwrap(), req, None, &activity, || false)
             .ok()
             .unwrap();
         assert_eq!(report["skipped"][0]["reason"], "worktree reserved");
@@ -147,9 +147,25 @@ fn hygiene_routes_persist_preview_apply_and_stop() {
         let paths: Vec<std::path::PathBuf> = serde_json::from_value(paths.clone()).unwrap();
         assert_eq!(paths, std::slice::from_ref(&target));
     };
-    check_target(&run(true, 200)["candidates"]);
+    let finish = |dry| {
+        let receipt = run(dry, 200);
+        assert_eq!(receipt["accepted"], true);
+        assert!(receipt["run_id"].is_string());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let report = status()["last_report"].take();
+            if report["run_id"] == receipt["run_id"]
+                && !storage::is_locked(&dir.join("build_hygiene.lock")).unwrap()
+            {
+                return report;
+            }
+            assert!(std::time::Instant::now() < deadline, "{report}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    check_target(&finish(true)["candidates"]);
     assert!(target.exists());
-    check_target(&run(false, 200)["removed_targets"]);
+    check_target(&finish(false)["removed_targets"]);
     assert!(!target.exists());
     assert_eq!(status()["last_report"]["reason"], "test");
     estop::engage(dir, None, Utc::now()).unwrap();
@@ -200,4 +216,52 @@ fn hygiene_pressure_crossing_bypasses_schedule_once() {
     let before = last(dir);
     tick(dir, &Arc::default(), &mut low, || false);
     assert_eq!(last(dir), before);
+}
+
+#[test]
+fn manual_sweep_returns_while_worker_owns_the_lock() {
+    // Block only the worker, with a timeout so a regression cannot hang the suite.
+    fn pause(dir: &Path) -> bool {
+        if thread::current().name() == Some("hygiene-request") {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !dir.join("resume").exists() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return true;
+        }
+        false
+    }
+    let temp = TempDir::new("async-hygiene");
+    let dir = temp.path();
+    let body = r#"{"dry_run":true,"scope":"all","reason":"preview"}"#;
+    let raw = format!(
+        "POST /v1/hygiene/run HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let head = fw_http_proto::parse_head(raw.as_bytes()).ok().unwrap();
+    let activity = Arc::default();
+    let run = || {
+        respond(
+            Some(dir),
+            &head,
+            Some(&activity),
+            StopSignals {
+                estop: pause,
+                shutdown: || false,
+            },
+        )
+    };
+    let receipt = run();
+    assert_eq!(receipt.status, 200);
+    assert_eq!(run().status, 409);
+    assert!(last(dir).is_null());
+    fs::write(dir.join("resume"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while storage::is_locked(&dir.join("build_hygiene.lock")).unwrap() {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let receipt: Value = serde_json::from_slice(&receipt.body).unwrap();
+    assert_eq!(last(dir)["run_id"], receipt["run_id"]);
+    assert!(!last(dir)["error"].is_null());
 }

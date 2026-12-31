@@ -22,10 +22,14 @@ fn head(path: &Path) -> String {
 }
 
 fn check_refs(path: &Path) {
-    let repo = Repository::open(path).unwrap();
+    let repo = Repository::open(path).filter(|repo| !repo.has_includes()).unwrap();
     let branch = git(path, &["branch", "--show-current"]);
     assert_eq!(repo.branch().as_deref().unwrap_or_default(), branch.trim());
     assert_eq!(repo.head().unwrap(), head(path));
+    assert_eq!(
+        Repository::private_head(repo.git_dir()).unwrap(),
+        head(path)
+    );
     assert_eq!(repo.commit("HEAD").unwrap(), head(path));
     for (option, actual) in [
         ("--absolute-git-dir", repo.git_dir()),
@@ -170,7 +174,10 @@ fn workspace_context_discovers_parent_without_loosening_checkout_validation() {
     let subdir = f.repo.join("src/nested");
     fs::create_dir_all(&subdir).unwrap();
     assert!(Repository::open(&subdir).is_none());
-    for args in [&["branch", "--show-current"][..], &["rev-parse", "--verify", "HEAD"]] {
+    for args in [
+        &["branch", "--show-current"][..],
+        &["rev-parse", "--verify", "HEAD"],
+    ] {
         let actual = crate::workspace_routes::run_git_bounded(&subdir, args).unwrap();
         assert_eq!(actual, (git(&subdir, args).trim().to_owned(), false));
     }
@@ -345,6 +352,10 @@ fn zero_git_children() {
             1
         );
         assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 0);
+        assert_eq!(
+            crate::workspace_routes::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get),
+            0
+        );
         return;
     }
     let f = TempGitFixture::new("gix-zero");
@@ -390,4 +401,28 @@ fn zero_git_children() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(count() - baseline, 0, "git children traced during reads");
+}
+
+#[test]
+fn nonstandard_metadata_uses_bounded_git_fallback() {
+    let f = TempGitFixture::new("gix-fallback");
+    git(&f.repo, &["config", "include.path", "optional-config"]);
+    assert!(Repository::open(&f.repo).unwrap().has_includes());
+    let expected = head(&f.repo);
+    assert_eq!(handoff_git(&f.repo, &["rev-parse", "--verify", "HEAD"]).as_ref(), Some(&expected));
+    assert!(WorktreeService::new(&f.worktree_root, &f.repo).is_ok());
+    let list = git(&f.repo, &["worktree", "list", "--porcelain", "-z"]);
+    super::super::GIT_SPAWNS.with(|n| n.set(0));
+    crate::workspace_routes::CONTEXT_GIT_SPAWNS.with(|n| n.set(0));
+    let out = super::super::git::read_worktree_registry(&f.repo, Duration::from_secs(5)).unwrap();
+    assert_eq!(out.stdout, list.as_bytes());
+    assert_eq!(super::super::GIT_SPAWNS.with(std::cell::Cell::get), 1);
+    assert_eq!(
+        crate::workspace_routes::run_git_bounded(&f.repo, &["rev-parse", "--verify", "HEAD"]),
+        Some((expected, false))
+    );
+    assert_eq!(
+        crate::workspace_routes::CONTEXT_GIT_SPAWNS.with(std::cell::Cell::get),
+        1
+    );
 }
