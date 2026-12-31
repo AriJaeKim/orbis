@@ -1,4 +1,5 @@
 //! Recreate the FTS projection from the active local symbol inventory.
+use self::IndexKind::{Docs, Symbols, Vectors};
 use crate::{
     dynamic_rag::RagPolicyStore,
     live_routes::LiveServices,
@@ -143,19 +144,29 @@ pub(crate) fn index_previews(
     Ok(())
 }
 
+pub(crate) fn supports_chunks(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    tx.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='chunks_fts'",
+        [],
+        |r| {
+            let mut schema = r.get::<_, String>(0)?;
+            schema.retain(|c| !c.is_ascii_whitespace());
+            Ok(schema
+                .eq_ignore_ascii_case("CREATEVIRTUALTABLEchunks_ftsUSINGfts5(heading,body,path)"))
+        },
+    )
+    .optional()
+    .map(|supported| supported.unwrap_or(false))
+}
+
 fn rebuild_docs(
     path: &Path,
     deadline: Instant,
     previews_only: bool,
 ) -> Result<usize, &'static str> {
-    write_immediate(path, deadline, "rebuild_timeout", false, |tx| {
-        let supported: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='chunks_fts'
-             AND replace(lower(sql),' ','')='createvirtualtablechunks_ftsusingfts5(heading,body,path)')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !supported {
+    write_immediate(path, deadline, "rebuild_timeout", Docs, |tx| {
+        if !supports_chunks(tx)? {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         index_previews(tx, "chunks")?;
@@ -181,7 +192,7 @@ fn rebuild_docs(
 
 fn project_symbols(path: &Path) -> Result<usize, &'static str> {
     let deadline = Instant::now() + REBUILD_TIMEOUT;
-    let rows = write_immediate(path, deadline, "rebuild_timeout", true, |tx| {
+    let rows = write_immediate(path, deadline, "rebuild_timeout", Symbols, |tx| {
         // Keep the same rowids and token fields used by the symbol producer.
         tx.execute("DELETE FROM symbols_fts", [])?;
         let rows = tx.execute(
@@ -237,18 +248,45 @@ fn rebuild(
     rebuild_docs(&docs, Instant::now() + REBUILD_TIMEOUT, false).map(|n| (0, n))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexKind {
+    Symbols,
+    Docs,
+    Vectors,
+}
+
+// Segments per level. Start incremental work one segment before SQLite's default
+// of four. Keep the default crisis threshold to avoid extra synchronous merges.
+const AUTOMERGE_SEGMENTS: i64 = 3;
+
+fn tune_fts(tx: &rusqlite::Transaction<'_>, table: &str) -> rusqlite::Result<()> {
+    // FTS5 persists this setting. Avoid upgrading unchanged syncs to writers.
+    let configured: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table}_config WHERE k='automerge' AND v=?)"),
+        [AUTOMERGE_SEGMENTS],
+        |r| r.get(0),
+    )?;
+    if !configured {
+        tx.execute(
+            &format!("INSERT INTO {table}({table},rank) VALUES('automerge',?)"),
+            [AUTOMERGE_SEGMENTS],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_immediate<T>(
     path: &Path,
     deadline: Instant,
     timeout: &'static str,
-    symbols: bool,
+    kind: IndexKind,
     update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, &'static str> {
     write_index(
         path,
         deadline,
         timeout,
-        symbols,
+        kind,
         rusqlite::TransactionBehavior::Immediate,
         update,
     )
@@ -263,8 +301,17 @@ pub(crate) fn sync_index<T>(
     mut update: impl FnMut(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, &'static str> {
     use rusqlite::TransactionBehavior::Deferred;
-    match write_index(path, deadline, "sync_timeout", true, Deferred, &mut update) {
-        Err("sync_snapshot_busy") => write_immediate(path, deadline, "sync_timeout", true, update),
+    match write_index(
+        path,
+        deadline,
+        "sync_timeout",
+        Symbols,
+        Deferred,
+        &mut update,
+    ) {
+        Err("sync_snapshot_busy") => {
+            write_immediate(path, deadline, "sync_timeout", Symbols, update)
+        }
         result => result,
     }
 }
@@ -273,7 +320,7 @@ fn write_index<T>(
     path: &Path,
     deadline: Instant,
     timeout: &'static str,
-    symbols: bool,
+    kind: IndexKind,
     behavior: rusqlite::TransactionBehavior,
     update: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, &'static str> {
@@ -285,15 +332,20 @@ fn write_index<T>(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "index_open_failed")?;
-    db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|_| "index_setup_failed")?;
-    db.pragma_update(None, "trusted_schema", false)
-        .map_err(|_| "index_setup_failed")?;
-    // Withdrawn projects must not stay readable in free pages. Low-memory tiers keep FILE.
-    let temp_store = crate::rag_sqlite::memory_profile::active_profile().temp_store;
-    db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
-        .and_then(|()| db.pragma_update(None, "temp_store", temp_store.pragma_value()))
-        .map_err(|_| "index_setup_failed")?;
+    let symbols = kind == Symbols;
+    if kind == Vectors {
+        crate::rag_collections::configure_vector_writer(&db).map_err(|_| "index_setup_failed")?;
+    } else {
+        db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+            .map_err(|_| "index_setup_failed")?;
+        db.pragma_update(None, "trusted_schema", false)
+            .map_err(|_| "index_setup_failed")?;
+        // Withdrawn projects must not stay readable in free pages. Low-memory tiers keep FILE.
+        let temp_store = crate::rag_sqlite::memory_profile::active_profile().temp_store;
+        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .and_then(|()| db.pragma_update(None, "temp_store", temp_store.pragma_value()))
+            .map_err(|_| "index_setup_failed")?;
+    }
     db.progress_handler(
         SQLITE_PROGRESS_VM_STEPS,
         Some(move || Instant::now() >= deadline),
@@ -344,6 +396,12 @@ fn write_index<T>(
         rusqlite::Error::QueryReturnedNoRows => "empty_symbol_inventory",
         other => fail(other),
     })?;
+    // Let deferred sync finish discovery before the first configuration write.
+    if symbols {
+        tune_fts(&tx, "symbols_fts").map_err(fail)?;
+    } else if kind == Docs && supports_chunks(&tx).map_err(fail)? {
+        tune_fts(&tx, "chunks_fts").map_err(fail)?;
+    }
     let removed = format!("SELECT EXISTS(SELECT * FROM temp.indexed_before EXCEPT {indexed})");
     if tracked && tx.query_row(&removed, [], |r| r.get(0)).map_err(fail)? {
         tx.execute_batch(&format!(

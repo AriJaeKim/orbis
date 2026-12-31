@@ -47,6 +47,16 @@ fn pattern(value: &str) -> bool {
     )
 }
 
+pub(crate) fn configure_vector_writer(conn: &Connection) -> rusqlite::Result<()> {
+    let busy = Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS);
+    sqlite_pool::configure(conn, busy, sqlite_pool::Durability::Full)?;
+    // A reader may block a legacy shard's switch. Keep FULL until WAL is active.
+    if sqlite_pool::enable_wal(conn, busy)? {
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    Ok(())
+}
+
 fn upsert(
     root: &Path,
     key: &Key,
@@ -139,12 +149,7 @@ fn upsert(
     }
     let sql = || -> rusqlite::Result<()> {
         let mut conn = Connection::open(&path)?;
-        let busy = Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS);
-        sqlite_pool::configure(&conn, busy, sqlite_pool::Durability::Full)?;
-        // An existing file keeps the journal mode its indexer chose.
-        if !existing {
-            sqlite_pool::enable_wal(&conn, busy)?;
-        }
+        configure_vector_writer(&conn)?;
         let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
         let max_pages = MAX_VECTOR_FILE_BYTES as i64 / page_size;
         conn.pragma_update(None, "max_page_count", max_pages)?;
@@ -154,7 +159,7 @@ fn upsert(
         if !existing {
             tx.execute_batch(
                 "CREATE TABLE vectors(scope TEXT NOT NULL, digest TEXT NOT NULL,
-                vec BLOB NOT NULL, scale REAL NOT NULL, PRIMARY KEY(scope,digest));
+                vec BLOB NOT NULL, scale REAL NOT NULL, PRIMARY KEY(scope,digest)) WITHOUT ROWID;
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE VIEW collection_info AS SELECT
                     CAST((SELECT value FROM meta WHERE key='dimensions') AS INTEGER) AS dimensions,
