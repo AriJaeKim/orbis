@@ -46,47 +46,25 @@ test("mobile corner tools reserve top clearance on <= 768px tabs so + New Custom
   assert.match(block, /padding-top:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*56px\)/);
 });
 
-test("FAB collision avoidance clears visible Queue instead (.fw-sq-alt) and re-clamps on composer changes", () => {
-  const start = navJs.indexOf("  const ORB_POS_KEY =");
-  const source = navJs.slice(start, navJs.indexOf("})();", start));
-  const styles = {};
-  const altRect = { left: 260, right: 370, top: 680, bottom: 710, width: 110, height: 30 };
-  const composeRect = { left: 0, right: 390, top: 675, bottom: 820, width: 390, height: 145 };
-  let mutCb = null;
-  const altEl = { hidden: false, getBoundingClientRect: () => altRect };
-  const composeEl = { hidden: false, getBoundingClientRect: () => composeRect };
-  const element = { addEventListener() {}, setAttribute() {}, querySelector: () => null, classList: { contains: () => false } };
-  const nav = {
-    ...element,
-    querySelector: () => element,
-    style: { setProperty(k, v) { styles[k] = parseFloat(v); } },
-    classList: { add() {}, contains: () => false, remove() {}, toggle() {} },
-    getBoundingClientRect: () => ({ left: 320, top: 680, width: 50, height: 50 }),
-    children: [],
+test("composer mutations update its measured height independently of flat navigation", t => {
+  const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+  const { window: w } = new JSDOM('<nav class="bottom-nav"></nav><form id="orchCompose"></form>',
+    { runScripts: "outside-only" });
+  t.after(() => w.close());
+  const compose = w.document.getElementById("orchCompose");
+  let height = 145;
+  compose.getBoundingClientRect = () => ({ height });
+  let onMutation;
+  w.MutationObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { if (target === compose) onMutation = this.callback; }
   };
-  const win = { innerWidth: 390, innerHeight: 844, CSS: { supports: () => false }, matchMedia: () => ({ matches: true }), addEventListener() {} };
-  const doc = {
-    documentElement: { style: { setProperty() {} } },
-    querySelector: (sel) => sel === ".fw-sq-alt" ? altEl : null,
-    getElementById: (id) => id === "orchCompose" ? composeEl : element,
-    body: { classList: { toggle() {}, add() {}, remove() {} } },
-    addEventListener() {},
-  };
-  const env = {
-    window: win, document: doc, nav, orbBtn: { ...element, getAttribute: () => "false" }, closeBtn: element,
-    getComputedStyle: () => ({ getPropertyValue: () => "1" }),
-    localStorage: { getItem: () => JSON.stringify({ rx: 0.9, ry: 0.9 }), setItem() {} },
-    MutationObserver: class { constructor(fn) { this._fn = fn; } observe(target) { if (target === composeEl) mutCb = this._fn; } },
-    setTimeout() {}, clearTimeout() {},
-  };
-  const api = new Function(...Object.keys(env), source + "\nreturn { clampOrbPos, syncComposerHeight };")(...Object.values(env));
-  const pos = api.clampOrbPos(310, 680);
-  assert.ok(pos.y + 50 <= composeRect.top - 6, `expected orb bottom ${pos.y + 50} above ${composeRect.top - 6}`);
-  assert.ok(typeof mutCb === "function", "expected MutationObserver on #orchCompose");
-  composeRect.top = 600;
-  altRect.top = 605;
-  mutCb();
-  assert.ok(styles["--fw-orb-y"] + 50 <= composeRect.top - 6, "re-clamped saved FAB above taller composer");
+  w.eval(navJs);
+  const style = w.document.documentElement.style;
+  assert.equal(style.getPropertyValue("--fw-composer-h"), "145px");
+  height = 219.5;
+  onMutation();
+  assert.equal(style.getPropertyValue("--fw-composer-h"), "220px");
 });
 
 test("3D Orbit label placement prioritizes selected/active nodes and offsets or suppresses overlapping labels", () => {
@@ -573,7 +551,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   row.className = "orch-entry";
   row.dataset.kind = "assistant";
   const label = makeEl("strong");
-  label.textContent = "codex · gpt-6.2-sol";
+  label.textContent = "codex Â· gpt-6.2-sol";
   const body = makeEl("div");
   body.className = "fw-md";
   body.textContent = "Reply text";
@@ -586,7 +564,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
   const existingHead = makeEl("div");
   existingHead.className = "orch-entry-head";
   const restoredLabel = makeEl("strong");
-  restoredLabel.textContent = "antigravity · gemini-4-neon";
+  restoredLabel.textContent = "antigravity Â· gemini-4-neon";
   existingHead.append(restoredLabel);
   const restoredBody = makeEl("div");
   restoredBody.className = "fw-md";
@@ -657,8 +635,6 @@ test("chat stream anchors bottom-to-top and console stays pinned with collapse-i
     };
   }
   const els = {
-    fwNavOrbToggle: mkEl("fwNavOrbToggle"),
-    fwNavPillClose: mkEl("fwNavPillClose"),
     openSettingsBtn: mkEl("openSettingsBtn"),
     orchCompose: mkEl("orchCompose"),
     orchComposeMinBtn: mkEl("orchComposeMinBtn"),

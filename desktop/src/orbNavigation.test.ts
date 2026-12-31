@@ -29,19 +29,27 @@ function between(start: string, end: string) {
   return html.slice(from, to);
 }
 
-function setupNavigation(inChats = true, width = 390) {
+function setupNavigation(width = 390) {
   const frame = document.body.appendChild(document.createElement("iframe"));
   const doc = frame.contentDocument!;
-  for (const selector of [".bottom-nav", "#openSettingsBtn", "#settingsBackdrop", "#headerModeLabel", "#fwChatsSidebar", "#fwChatsBackdrop"]) {
+  for (const selector of [".bottom-nav", "#orchCompose", "#openSettingsBtn", "#settingsBackdrop", "#headerModeLabel", "#fwChatsSidebar", "#fwChatsBackdrop"]) {
     doc.body.append(page.querySelector(selector)!.cloneNode(true));
   }
   const byId = (id: string) => doc.getElementById(id)!;
-  const overview = doc.body.appendChild(doc.createElement("section"));
+  const nav = doc.querySelector<HTMLElement>(".bottom-nav")!;
+  const rect = nav.getBoundingClientRect();
+  nav.getBoundingClientRect = () => ({ ...rect, height: 63.5 });
+  const main = doc.body.appendChild(doc.createElement("main"));
+  main.className = "app-main";
+  const overview = main.appendChild(doc.createElement("section"));
   overview.id = "tab-overview";
-  overview.classList.toggle("is-active", inChats);
-  overview.innerHTML = '<span id="chatsActiveTitle">Thread</span><div id="chatsMessageStream">History</div><textarea id="composerTextarea"></textarea>';
+  overview.classList.add("is-active");
+  overview.innerHTML = '<div class="fw-chats-main"></div><span id="chatsActiveTitle">Thread</span><div id="chatsMessageStream">History</div><textarea id="composerTextarea"></textarea>';
   const switchTab = vi.fn();
-  Object.assign(frame.contentWindow!, { switchTab, innerWidth: width });
+  Object.assign(frame.contentWindow!, {
+    switchTab, innerWidth: width,
+    matchMedia: (query: string) => ({ matches: query === "(max-width: 1023px)" && width <= 1023 }),
+  });
   const pageBubble = vi.fn();
   // Mirror Android's capture selector, including synthetic clicks in this fixture.
   doc.addEventListener("click", event => {
@@ -68,19 +76,7 @@ function setupNavigation(inChats = true, width = 390) {
     "return window.__fwOpenLeftDrawer;",
   ].join("\n");
   const openDrawer = new Function("document", "window", "$", "switchTab", script)(doc, frame.contentWindow, byId, switchTab);
-  return { doc, byId, switchTab, pageBubble, openDrawer };
-}
-
-function openMenu(inChats = true) {
-  const { doc, byId, switchTab, pageBubble } = setupNavigation(inChats);
-  const nav = doc.querySelector(".bottom-nav")!;
-  const orb = byId("fwNavOrbToggle");
-  orb.click();
-  expect(nav.classList.contains("is-pill-open")).toBe(true);
-  const settings = nav.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
-  const mode = nav.querySelector<HTMLButtonElement>(".bottom-mode")!;
-  const newChat = nav.querySelector<HTMLButtonElement>(".bottom-new-chat")!;
-  return { nav, orb, mode, settings, newChat, byId, switchTab, pageBubble, doc };
+  return { doc, byId, switchTab, pageBubble, openDrawer, nav, main };
 }
 
 function applyStyles(doc: Document, width: number, ...ids: string[]) {
@@ -99,7 +95,7 @@ function applyStyles(doc: Document, width: number, ...ids: string[]) {
 }
 
 it.each([390, 1023])("replaces Inbox and the footer with a Settings shortcut at %ipx", width => {
-  const { doc, byId, openDrawer } = setupNavigation(true, width);
+  const { doc, byId, openDrawer } = setupNavigation(width);
   const computed = applyStyles(doc, width, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
   const sidebar = byId("fwChatsSidebar");
   const backdrop = byId("fwChatsBackdrop");
@@ -130,7 +126,7 @@ it.each([390, 1023])("replaces Inbox and the footer with a Settings shortcut at 
 });
 
 it("keeps Inbox and the original footer on desktop", () => {
-  const { doc, byId } = setupNavigation(true, 1024);
+  const { doc, byId } = setupNavigation(1024);
   const computed = applyStyles(doc, 1024, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
   const header = byId("fwChatsSidebar").querySelector(".fw-chats-sb-head")!;
   expect(computed(header.querySelector('[aria-label="Settings"]')!).display).toBe("none");
@@ -138,77 +134,59 @@ it("keeps Inbox and the original footer on desktop", () => {
   expect(computed(byId("fwChatsSbFooter")).display).toBe("flex");
 });
 
-it.each([390, 600])("puts the three actions below the five page tabs at %ipx", width => {
-  const { nav, mode, settings, newChat, doc, orb } = openMenu();
-  const tabs = Array.from(nav.querySelectorAll(".bottom-tab[data-tab]"));
-  expect(orb.title).toContain("Mode, Settings, New Chat");
-  const computed = applyStyles(doc, width, "fwGeminiDesignSystem");
-  expect(computed(nav).gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))");
-  expect(tabs.map(tab => tab.getAttribute("data-tab"))).toEqual(["home", "chats", "work", "fleet", "usage"]);
-  expect(computed(nav.querySelector("#fwNavPillClose")!).position).toBe("absolute");
-  expect(computed(nav.querySelector("#fwNavPillClose")!).bottom).toBe("calc(100% + 8px)");
-  const actions = [mode, settings, newChat];
-  expect(actions.map(button => button.textContent?.trim())).toEqual(["Mode", "Settings", "New Chat"]);
-  actions.forEach((button, i) => {
-    expect(computed(button).gridArea).toBe("2 / " + (i + 2));
-    expect(computed(button).display).toBe("flex");
-    expect(button.type).toBe("button");
-    expect(button.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
-    expect(button.matches(".bottom-nav button.bottom-tab, [data-tab]")).toBe(false);
-  });
-  expect(nav.querySelectorAll("button.bottom-tab")).toHaveLength(5);
-  settings.click();
-  for (const action of actions) expect(computed(action).display).toBe("none");
+it.each([390, 1023])("keeps four bound tabs above reserved mobile space at %ipx", width => {
+  const { doc, nav, main, switchTab, pageBubble } = setupNavigation(width);
+  const tabs = Array.from(nav.querySelectorAll<HTMLButtonElement>("button.bottom-tab"));
+  const labels = ["Now", "Chat", "Work", "System"];
+  expect(doc.querySelector("#fwNavOrbToggle, #fwNavPillClose, .bottom-orb-action")).toBeNull();
+  expect(nav.children).toHaveLength(4);
+  expect(tabs.map(tab => tab.textContent?.trim())).toEqual(labels);
+  expect(tabs.map(tab => tab.getAttribute("aria-label"))).toEqual(labels);
+  expect(nav.style.gridTemplateColumns).toBe("repeat(4, minmax(0, 1fr))");
+  expect(doc.documentElement.style.getPropertyValue("--fw-bottom-nav-height")).toBe("64px");
+  expect(main.style.paddingBottom).toBe("var(--fw-bottom-nav-height)");
+  const chat = main.querySelector<HTMLElement>(".fw-chats-main")!;
+  expect(chat.style.paddingBottom).toContain("--fw-bottom-nav-height");
+  expect(chat.style.getPropertyValue("--fw-nav-orb-clearance")).toBe("0px");
+  for (const tab of tabs) {
+    expect(tab.style.display).toBe("flex");
+    tab.click();
+  }
+  expect(switchTab.mock.calls).toEqual([["home"], ["chats"], ["work"], ["fleet"]]);
+  expect(pageBubble).toHaveBeenCalledTimes(4);
 });
 
-it("closes the orb before opening the current Mode picker without selecting a page", () => {
-  const { mode, orb, byId, switchTab, pageBubble, nav, doc } = openMenu();
-  expect(mode.getAttribute("aria-label")).toContain("Default");
-  byId("fwNavPillClose").click();
-  byId("headerModeLabel").textContent = "Engineer";
-  doc.documentElement.dataset.mode = "engineer";
-  orb.click();
-  expect(mode.getAttribute("aria-label")).toContain("Engineer");
-  const onFocus = vi.fn(() => orb.getAttribute("aria-expanded"));
-  doc.addEventListener("focusin", onFocus);
-  mode.click();
-  expect(onFocus).toHaveReturnedWith("false");
-  expect(nav.classList.contains("is-pill-open")).toBe(false);
-  expect(byId("fwModePickerBackdrop").hidden).toBe(false);
-  expect((doc.activeElement as HTMLElement).dataset.pickMode).toBe("engineer");
+it("marks exactly one current page on startup and restored routes", () => {
+  const { doc, nav } = setupNavigation();
+  const win = doc.defaultView!;
+  function expectCurrent(label: string) {
+    const current = nav.querySelectorAll('[aria-current="page"]');
+    expect(current).toHaveLength(1);
+    expect(current[0].getAttribute("aria-label")).toBe(label);
+    expect(Array.from(nav.querySelectorAll(".is-active"))).toEqual([current[0]]);
+  }
+  expectCurrent("Now");
+  for (const [tab, label] of Object.entries({ overview: "Chat", quotas: "Work", usage: "System", home: "Now" })) {
+    win.dispatchEvent(new win.CustomEvent("fw-tab-change", { detail: { tab } }));
+    expectCurrent(label);
+  }
+});
+
+it("minimizes the composer and restores draft focus without navigating", () => {
+  const { doc, byId, switchTab } = setupNavigation();
+  const compose = byId("orchCompose");
+  const pill = byId("orchComposePill");
+  const draft = byId("orchDraft");
+  draft.focus();
+  byId("orchComposeMinBtn").click();
+  expect(compose.classList.contains("is-collapsed")).toBe(true);
+  expect(pill.hidden).toBe(false);
+  expect(pill.getAttribute("aria-expanded")).toBe("false");
+  expect(doc.activeElement).toBe(pill);
+  pill.click();
+  expect(compose.classList.contains("is-collapsed")).toBe(false);
+  expect(pill.hidden).toBe(true);
+  expect(pill.getAttribute("aria-expanded")).toBe("true");
+  expect(doc.activeElement).toBe(draft);
   expect(switchTab).not.toHaveBeenCalled();
-  expect(pageBubble).not.toHaveBeenCalled();
-});
-
-it.each([true, false])("closes the orb and resets the chat without a page bubble (in Chats: %s)", inChats => {
-  const { newChat, orb, byId, switchTab, pageBubble, doc } = openMenu(inChats);
-  const computed = applyStyles(doc, 390, "fwGeminiDesignSystem", "fwUnifiedDesignSystem");
-  expect(computed(byId("fwChatsSbFooter")).display).toBe("none");
-  const onNew = vi.fn(() => orb.getAttribute("aria-expanded"));
-  byId("chatsNewThreadBtn").addEventListener("click", onNew);
-  newChat.click();
-  expect(onNew).toHaveBeenCalledTimes(1);
-  expect(onNew).toHaveReturnedWith("false");
-  expect(doc.body.classList.contains("fw-nav-pill-open")).toBe(false);
-  expect(switchTab.mock.calls).toEqual(inChats ? [] : [["chats"]]);
-  if (!inChats) expect(switchTab).toHaveBeenCalledBefore(onNew);
-  expect(byId("chatsActiveTitle").textContent).toBe("New Chat");
-  expect(byId("chatsEmptyState")).toBeTruthy();
-  expect(doc.activeElement).toBe(byId("composerTextarea"));
-  expect(pageBubble).not.toHaveBeenCalled();
-});
-
-it("collapses the menu before opening the existing Settings sheet and preserves the active tab", () => {
-  const { nav, orb, settings, byId, switchTab, doc } = openMenu();
-  const selected = nav.querySelector(".is-active");
-  const onOpen = vi.fn(() => orb.getAttribute("aria-expanded"));
-  byId("openSettingsBtn").addEventListener("click", onOpen);
-  settings.click();
-  expect(onOpen).toHaveReturnedWith("false");
-  expect(nav.classList.contains("is-pill-open")).toBe(false);
-  expect(doc.body.classList.contains("fw-nav-pill-open")).toBe(false);
-  expect(byId("settingsBackdrop").classList.contains("is-open")).toBe(true);
-  expect(doc.activeElement).toBe(byId("closeSettingsBtn"));
-  expect(switchTab).not.toHaveBeenCalled();
-  expect(nav.querySelector(".is-active")).toBe(selected);
 });
