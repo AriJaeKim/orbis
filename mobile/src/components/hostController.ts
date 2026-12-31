@@ -1,3 +1,4 @@
+import { unauthorized } from '../api/hostSession';
 import type { ThreadPage } from '../api/contracts';
 import type { DaemonClient } from '../api/daemonClient';
 import { DISCARD_FAILED, ThreadOutbox } from '../screens/threadOutbox';
@@ -23,6 +24,7 @@ export type HostView = Readonly<{
 }>;
 export type HostState = Readonly<{
   status: 'opening' | 'ready' | 'failed';
+  pendingCleanup?: number;
   profiles: readonly HostProfile[];
   active?: HostView;
   switchingTo?: string;
@@ -48,6 +50,7 @@ export class HostController {
   private storage?: ProfileStorage;
   private host?: Host;
   private readonly run = serial();
+  private readonly authRequired = new Set<string>();
   private readonly selected = new Map<string, string>();
   private readonly boxes = new Map<string, Boxes>();
 
@@ -95,7 +98,9 @@ export class HostController {
     // An edit ends the active session even when a later step of it fails.
     const url = this.state.profiles.find(profile => profile.uuid === uuid)?.url;
     try {
-      if ((await storage.edit(uuid, changes)).url !== url) {
+      const updated = await storage.edit(uuid, changes);
+      if (changes.token !== undefined) this.authRequired.delete(uuid);
+      if (updated.url !== url) {
         // Drafts, notices and the open thread belong to the old address, like its cache.
         if (this.host?.view.profile.uuid === uuid) this.unbind();
         this.boxes.delete(uuid);
@@ -106,9 +111,23 @@ export class HostController {
   });
   remove = (uuid: string) => this.change(undefined, async storage => {
     try { await storage.remove(uuid); }
-    finally { await this.rebind(storage); }
-    this.selected.delete(uuid);
-    this.boxes.delete(uuid);
+    finally {
+      try { await this.rebind(storage); }
+      finally {
+        if (!this.state.profiles.some(profile => profile.uuid === uuid)) {
+          this.authRequired.delete(uuid);
+          this.selected.delete(uuid);
+          this.boxes.delete(uuid);
+        }
+      }
+    }
+  });
+
+  retryCleanup = () => this.change(undefined, async storage => {
+    await storage.retryCleanup();
+    const pendingCleanup = await storage.pendingCleanup();
+    this.update({ pendingCleanup });
+    if (pendingCleanup) throw new Error('Some host data could not be removed. Retry cleanup.');
   });
 
   private change(switchingTo: string | undefined, work: (storage: ProfileStorage) => Promise<void>) {
@@ -139,7 +158,7 @@ export class HostController {
 
   private async rebind(storage: ProfileStorage) {
     const profiles = await storage.list();
-    this.update({ profiles });
+    this.update({ profiles, pendingCleanup: await storage.pendingCleanup() });
     try {
       const session = await storage.active() ?? (profiles.length ? await storage.switchTo(profiles[0].uuid) : null);
       if (session) await this.bind(session);
@@ -158,7 +177,7 @@ export class HostController {
     host.stop?.abort();
     host.unsubscribers.splice(0).forEach(unsubscribe => unsubscribe());
     host.boxes.forEach(box => box.dispose());
-    this.boxes.set(host.view.profile.uuid, host.boxes);
+    this.boxes.set(host.view.profile.uuid, new Map([...(host.previous ?? []), ...host.boxes]));
     this.host = undefined;
   }
   private unbind() {
@@ -170,7 +189,9 @@ export class HostController {
   private async bind(session: HostSession) {
     if (this.host?.session === session) return;
     const { uuid } = session.profile;
-    const [snapshot, rows] = await Promise.all([session.snapshot(), session.outbox.list()]);
+    const [snapshot, rows, drafts] = await Promise.all([
+      session.snapshot(), session.outbox.list(), session.outbox.drafts.list(),
+    ]);
     const remembered = this.selected.get(uuid);
     const threadId = snapshot.threads.some(thread => thread.id === remembered) ? remembered : snapshot.threads[0]?.id;
     const tail = threadId ? await session.tail(threadId) : null;
@@ -185,22 +206,24 @@ export class HostController {
       },
     };
     const threads = new Set(rows.map(row => row.threadId));
+    for (const draft of drafts) threads.add(draft.threadId);
     if (threadId) threads.add(threadId);
     for (const id of threads) {
-      this.addBox(host, id, rows.filter(row => row.threadId === id));
+      this.addBox(host, id, rows.filter(row => row.threadId === id), drafts.filter(draft => draft.threadId === id));
     }
     this.host = host;
     this.publishBoxes(host);
     void this.connect(host);
   }
 
-  private addBox(host: Host, threadId: string, rows?: Awaited<ReturnType<HostSession['outbox']['list']>>) {
+  private addBox(host: Host, threadId: string, rows?: Awaited<ReturnType<HostSession['outbox']['list']>>,
+    drafts?: Awaited<ReturnType<HostSession['outbox']['drafts']['list']>>) {
     if (host.boxes.has(threadId)) return;
     const box = new ThreadOutbox(threadId, {
-      client: host.session.client, durable: host.session.outbox, rows, previous: host.previous?.get(threadId), now: this.now,
+      client: host.session.client, durable: host.session.outbox, rows, drafts, previous: host.previous?.get(threadId), now: this.now,
     });
     host.boxes.set(threadId, box);
-    box.setOnline(host.view.connection === 'live');
+    box.setOnline(host.view.connection === 'live', this.authRequired.has(host.view.profile.uuid));
     host.unsubscribers.push(box.subscribe(() => this.publishBoxes(host)));
   }
 
@@ -262,13 +285,18 @@ export class HostController {
 
   private connection(host: Host, connection: ConnectionState, connectionError = '') {
     this.show(host, { connection, connectionError });
-    host.boxes.forEach(box => box.setOnline(connection === 'live'));
+    const authRequired = this.authRequired.has(host.view.profile.uuid);
+    host.boxes.forEach(box => box.setOnline(connection === 'live', authRequired));
   }
 
   private async connect(host: Host) {
     // watch() refuses a second caller until the previous one has unwound.
     await host.watching;
     if (host.closed || host.stop || !this.state.foreground) return;
+    if (this.authRequired.has(host.view.profile.uuid)) {
+      this.connection(host, 'offline', 'Authentication required. Update the token or refresh to retry.');
+      return;
+    }
     const stop = host.stop = new AbortController();
     this.connection(host, 'connecting');
     // watch() would send through one queue, blind to what a box already has on the
@@ -284,7 +312,10 @@ export class HostController {
   private changed(host: Host, stop: AbortController, error?: unknown) {
     if (stop.signal.aborted || host.closed) return;
     if (error) {
-      this.connection(host, 'offline', message(error));
+      if (unauthorized(error)) {
+        this.authRequired.add(host.view.profile.uuid);
+        this.connection(host, 'offline', 'Authentication required. Update the token or refresh to retry.');
+      } else this.connection(host, 'offline', message(error));
       return;
     }
     if (host.view.connection !== 'live') this.connection(host, 'live');
@@ -329,6 +360,7 @@ export class HostController {
     const { host } = this;
     if (!host || this.state.refreshing) return;
     if (host.view.connection !== 'live') {
+      this.authRequired.delete(host.view.profile.uuid);
       host.stop?.abort();
       host.stop = undefined;
       await this.connect(host);
@@ -340,6 +372,7 @@ export class HostController {
       await this.reload(host);
     } catch (error) {
       if (!host.closed) {
+        if (unauthorized(error)) this.authRequired.add(host.view.profile.uuid);
         // Reconnect, so the stream itself reports whether the host is reachable.
         this.connection(host, 'offline', message(error));
         host.stop?.abort();

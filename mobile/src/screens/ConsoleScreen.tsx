@@ -218,7 +218,7 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
   useEffect(() => history.receive(tail), [history, tail]);
   const messages = useSyncExternalStore(history.subscribe, history.snapshot);
   const data = messages.page?.messages;
-  const { draft, revision, prompt, steering, queue, notices, reply, sent } =
+  const { draft, draftError, uploadIds, revision, prompt, steering, queue, notices, reply, sent } =
     useSyncExternalStore(outbox.subscribe, outbox.snapshot);
   useLayoutEffect(() => {
     if (!active) return;
@@ -291,10 +291,13 @@ function Conversation({ client, thread, active, live, tail, previews, refreshThr
       <Copy tone={item.error ? 'error' : 'muted'}>
         {item.error ?? (item.deliveredMode === 'steered' ? 'Accepted by running agent.' : 'Queued by daemon. Read status unknown.')} · {item.text}
       </Copy>
-      {item.error && <Button label="Copy text to draft" disabled={!!draft} onPress={() => outbox.copyToDraft(item.id)} />}
+      {item.error && <Button label="Restore draft" disabled={!!draft || !!uploadIds?.length} onPress={() => outbox.copyToDraft(item.id)} />}
       <Button label="Dismiss" onPress={() => outbox.dismiss(item.id)} />
     </View>)}
     {active && approvals && thread.id.startsWith('t3:') && <ThreadApprovals controller={approvals} thread={thread.id} />}
+    {draftError && <Copy tone="error">Draft changes could not be saved on this device.</Copy>}
+    {!!uploadIds?.length && <Button label={'Remove attached files (' + uploadIds.length + ')'}
+      onPress={() => outbox.edit(draft, [])} />}
     <Field label="Prompt" multiline value={draft} onChangeText={outbox.edit} />
     <Button label={!live ? 'Queue prompt' : prompt || steering || queue.length ? 'Send follow-up' : 'Send prompt'} selected
       disabled={!draft.trim()} onPress={() => outbox.submit(revision, data?.at(-1)?.id)} />

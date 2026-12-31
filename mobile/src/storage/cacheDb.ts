@@ -7,6 +7,7 @@ export async function initializeCache(db: Database) {
     PRAGMA foreign_keys=ON;
     PRAGMA journal_mode=DELETE;
     PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, threadId TEXT NOT NULL, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, position INTEGER, data TEXT, olderCursor TEXT);
     CREATE TABLE IF NOT EXISTS messages(
       threadId TEXT REFERENCES threads(id) ON DELETE CASCADE,
@@ -28,6 +29,7 @@ export async function holdForUrlChange(db: Database) {
   await transaction(db, async () => {
     await db.execAsync(`
       UPDATE durable_outbox SET state='held',error=NULL WHERE state IN ('pending','failed');
+      DELETE FROM drafts;
       DELETE FROM messages;
       DELETE FROM threads;
       DELETE FROM quotas;

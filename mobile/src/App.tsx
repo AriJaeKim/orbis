@@ -6,7 +6,9 @@ import { humanApprovals, type OwnerTransport } from './api/humanApprovals';
 import { createApprovalSessions } from './api/approvalController';
 import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import * as SecureStore from 'expo-secure-store';
-import { AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
+import preferences from 'expo-sqlite/kv-store';
+import { createLegacyConnectionStore } from './storage/legacyConnection';
+import { Alert, AppState, KeyboardAvoidingView, Platform, StatusBar, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { Connection } from './api/connection';
 import { createDaemonClient } from './api/daemonClient';
@@ -85,7 +87,12 @@ export default function App() {
     void SecureStore.getItemAsync(ROUTE_KEY, KEYCHAIN_OPTIONS).then(value => {
       if (mounted && !navigated.current) setTab(restoreDestination(value));
     }, () => { /* First visit opens Home. */ });
-    void SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS).then(value => {
+    void preferences.getItem(THEME_KEY).then(async saved => {
+      if (saved !== null) return saved;
+      const legacy = await SecureStore.getItemAsync(THEME_KEY, KEYCHAIN_OPTIONS);
+      if (legacy !== null) await preferences.setItem(THEME_KEY, legacy);
+      return legacy;
+    }).then(value => {
       if (mounted && (value === 'light' || value === 'dark' || value === 'high-contrast' || value === 'xreal-hud')) {
         setTheme(value);
       }
@@ -99,7 +106,7 @@ export default function App() {
 
   function changeTheme(value: ThemeName) {
     setTheme(value);
-    void SecureStore.setItemAsync(THEME_KEY, value, KEYCHAIN_OPTIONS).catch(() => {
+    void preferences.setItem(THEME_KEY, value).catch(() => {
       setThemeError('Could not remember the appearance setting on this device.');
     });
   }
@@ -112,6 +119,14 @@ export default function App() {
         {status === 'failed' && <Page title="Orbis">
           <Copy tone="error">Could not open the saved hosts on this device. {hosts.error}</Copy>
           <Button label="Try again" onPress={() => void controller.start()} />
+          <Button label="Forget legacy connection" onPress={() => Alert.alert('Forget legacy connection?',
+            'Remove old single-host credentials from this device. Saved host profiles stay intact.', [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Forget', style: 'destructive', onPress: () => {
+                void createLegacyConnectionStore(SecureStore, KEYCHAIN_OPTIONS).clear()
+                  .then(controller.start, () => Alert.alert('Could not clear the saved connection. Try again.'));
+              } },
+            ])} />
         </Page>}
         {status === 'ready' && <>
           {!!themeError && <Copy tone="error">{themeError}</Copy>}

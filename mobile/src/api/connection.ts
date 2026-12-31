@@ -32,10 +32,10 @@ export function validateServerUrl(input: string, allowPrivateHttp = false): stri
   let url: URL;
   try { url = new URL(candidate); }
   catch { throw new Error('Enter a valid server hostname and port.'); }
-  if (url.hostname !== host || (authority[3] && Number(authority[3]) === 0)) {
+  if (url.hostname !== host || (authority[3] && authority[3].startsWith('0'))) {
     throw new Error('Enter the server hostname or a standard IP address.');
   }
-  if (url.protocol === 'http:' && host !== 'localhost' && host !== '127.0.0.1'
+  if (url.protocol === 'http:' && host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]'
     && !(allowPrivateHttp && isPrivateIp(host))) {
     throw new Error('Use HTTPS or enable HTTP for a private IPv4 address.');
   }

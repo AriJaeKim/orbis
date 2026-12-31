@@ -38,9 +38,15 @@ export type Requeued = Readonly<{
   /** Pending rows of the thread that precede this one in send order. */
   ahead: readonly string[];
 }>;
+export type Draft = Readonly<{ id: string; threadId: string; text: string; uploadIds?: readonly string[] }>;
 export interface DurableOutbox {
+  drafts: {
+    id(): string;
+    list(): Promise<Draft[]>;
+    save(draft: Draft): Promise<void>;
+  };
   /** Resolves after SQLite commit. Call flush after enqueue and on reconnect. */
-  enqueue(prompt: Prompt): Promise<string>;
+  enqueue(prompt: Prompt, draftId?: string): Promise<string>;
   list(): Promise<OutboxItem[]>;
   flush(): Promise<void>;
   confirmHeld(url: string): Promise<void>;

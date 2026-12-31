@@ -87,6 +87,11 @@ export function HostManager({ state, controller, test, loadSaved }: {
 
   const locked = busy || switchingTo !== undefined;
   return <Card title="Hosts">
+    {!!state.pendingCleanup && <>
+      <Copy tone="error">Local cleanup pending for {state.pendingCleanup} removed host(s).</Copy>
+      <Button label="Retry cleanup" disabled={busy}
+        onPress={() => void act(controller.retryCleanup, 'Local cleanup complete.')} />
+    </>}
     {!profiles.length && <Copy tone="muted">No hosts yet. Add one to connect.</Copy>}
     {profiles.map(host => <Card key={host.uuid} title={host.name}>
       <Copy tone="muted">{host.url}</Copy>

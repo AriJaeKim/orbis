@@ -52,30 +52,47 @@ public final class PageBubbleActivity extends Activity implements SharedPreferen
         view.setWebViewClient(new WebViewClient() {
             @Override
             public boolean onRenderProcessGone(WebView web, RenderProcessGoneDetail detail) {
-                if (web == view) {
+                return WebViewRecovery.rendererGone(view, web, () -> {
                     view = null;
                     WebViewLifecycle.rendererGone(web);
-                    finish();
-                }
-                return true;
+                }, PageBubbleActivity.this::finish);
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView web, WebResourceRequest request) {
-                String url = request.getUrl().toString();
+                String url = WebViewRecovery.requestUrl(request, WebResourceRequest::getUrl);
+                if (url == null) return true;
                 return web != view || !isCurrent() || !BubblePage.isDocument(server, url) || !transportAllowed(url);
             }
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView web, WebResourceRequest request) {
-                String url = request.getUrl().toString();
-                boolean allowed = request.isForMainFrame()
+                String url = WebViewRecovery.requestUrl(request, WebResourceRequest::getUrl);
+                boolean allowed = url != null && (request.isForMainFrame()
                         ? BubblePage.isDocument(server, url)
                         : (ApkUpdateVerifier.isSameOrigin(server, url)
-                                || BubblePage.isAllowedSubresource(server, url));
+                                || BubblePage.isAllowedSubresource(server, url)));
                 if (web == view && allowed && isCurrent() && transportAllowed(url)) return null;
                 return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", Collections.emptyMap(),
                         new ByteArrayInputStream(new byte[0]));
+            }
+
+            @Override
+            public void onReceivedError(WebView web, WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                if (request == null || request.isForMainFrame()) pageFailed(web);
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView web, WebResourceRequest request, WebResourceResponse response) {
+                if (request == null || request.isForMainFrame()) pageFailed(web);
+            }
+
+            @Override
+            public void onReceivedSslError(WebView web, android.webkit.SslErrorHandler handler,
+                    android.net.http.SslError error) {
+                handler.cancel();
+                pageFailed(web);
             }
 
             @Override
@@ -97,6 +114,12 @@ public final class PageBubbleActivity extends Activity implements SharedPreferen
         });
         setContentView(view);
         view.loadUrl(entry);
+    }
+
+    private void pageFailed(WebView web) {
+        if (web != view || isFinishing() || isDestroyed()) return;
+        android.widget.Toast.makeText(this, "Could not load bubble page", android.widget.Toast.LENGTH_SHORT).show();
+        finish();
     }
 
     private boolean isCurrent() {

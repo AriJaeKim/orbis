@@ -50,7 +50,11 @@ export function createLegacyConnectionStore(storage: SecureStorage, options?: Se
   return {
     async load(): Promise<Connection | null> {
       const current = await get(KEY);
-      if (current !== null) return parseStoredConnection(current);
+      if (current !== null) {
+        const parsed = parseStoredConnection(current);
+        await bestEffortDelete(LEGACY_KEY);
+        return parsed;
+      }
       const legacy = await get(LEGACY_KEY);
       if (legacy === null) return null;
       const parsed = parseStoredConnection(legacy);
@@ -64,8 +68,8 @@ export function createLegacyConnectionStore(storage: SecureStorage, options?: Se
       await bestEffortDelete(LEGACY_KEY);
     },
     async clear() {
-      await del(KEY);
-      await del(LEGACY_KEY);
+      const results = await Promise.allSettled([KEY, LEGACY_KEY].map(async key => del(key)));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     },
   };
 }
