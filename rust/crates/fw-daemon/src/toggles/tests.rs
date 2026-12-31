@@ -1,4 +1,5 @@
 mod approval;
+mod burn_goals;
 mod safety_guardrails;
 mod burn_mode;
 mod context_mirror;

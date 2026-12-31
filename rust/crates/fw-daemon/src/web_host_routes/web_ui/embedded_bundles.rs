@@ -118,6 +118,7 @@ pub(super) const EMBEDDED_WEB_UI_BUNDLES: &[EmbeddedAsset] = &[
         include_str!("../../../../../../web/assets/bundles/w4-controls-suite/01-version.js"),
         include_str!("../../../../../../web/assets/bundles/w4-controls-suite/02-name-from-intent.js"),
         include_str!("../../../../../../web/assets/bundles/w4-controls-suite/03-build-pacing-providers.js"),
+        include_str!("../../../../../../web/assets/bundles/w4-controls-suite/03b-burn-goals.js"),
         include_str!("../../../../../../web/assets/bundles/w4-controls-suite/04-render-script-run.js"),
     ).as_bytes()),
     ("bundles/token-econ-charts.css", CSS, include_str!("../../../../../../web/assets/bundles/token-econ-charts.css").as_bytes()),

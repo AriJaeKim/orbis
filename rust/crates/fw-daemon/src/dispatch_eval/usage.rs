@@ -107,6 +107,7 @@ pub(crate) fn overlay_saved_pacing(status: &mut Value, config: &Value, t: &Toggl
     crate::runtime::overlay_persisted_pacing_modes(status, config, Some(t));
     if let Some(obj) = status.as_object_mut() {
         overlay_pacing_caps(obj, t);
+        obj.insert("burn_goals".into(), json!(t.burn_goals));
     }
 }
 

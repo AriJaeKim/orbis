@@ -141,6 +141,19 @@ impl LiveInputs<'_> {
         let pre_reset_burn = toggle_state.as_ref().map_or(Value::Null, |state| {
             burn_status(status, providers, state.as_ref(), now)
         });
+        let burn_goal_status = toggle_state
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|state| {
+                json!(crate::dispatch_eval::burn_goals::evaluate_burn_goals(
+                    &state.burn_goals,
+                    status,
+                    providers,
+                    now,
+                ))
+            })
+            .unwrap_or(Value::Null);
         let toggles_val = toggle_state
             .as_ref()
             .ok()
@@ -376,6 +389,7 @@ impl LiveInputs<'_> {
         }
         payload.insert("toggles".into(), toggles_val);
         payload.insert("pre_reset_burn".into(), pre_reset_burn);
+        payload.insert("burn_goal_status".into(), burn_goal_status);
         payload.insert("rag".into(), rag);
         payload.insert("rag_contents".into(), rag_contents);
         payload.insert("rag_server".into(), rag_server);

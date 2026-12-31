@@ -19,6 +19,9 @@
 //!   and never recommends forbidden models.
 #![forbid(unsafe_code)]
 
+pub(crate) mod burn_goals;
+#[cfg(test)]
+mod burn_goals_tests;
 pub(crate) mod usage;
 mod models;
 pub(crate) mod effort_matrix;
@@ -897,6 +900,7 @@ pub(crate) fn overlay_pre_reset_burn_windows(status: &mut Value, toggles: &Toggl
     if let Some(obj) = status.as_object_mut() {
         usage::overlay_pacing_caps(obj, toggles);
         obj.insert("model_burn_modes".into(), model_burn_modes(toggles));
+        obj.insert("burn_goals".into(), serde_json::json!(toggles.burn_goals));
         obj.insert(
             "provider_burn_modes".into(),
             Value::Object(ProviderKind::ALL.into_iter().map(|provider| {
