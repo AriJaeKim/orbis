@@ -368,10 +368,8 @@
     const v = fmtVer(ver);
     if (!v) return;
     if (updCurrentTag) updCurrentTag.textContent = v;
-    ["settingsCoreBundledStatus", "coreBundledStatus"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = "Bundled Rust Core (fw-core " + v + ") · Local IPC unverified · Cloud relay unknown";
-    });
+    const el = document.getElementById("settingsCoreBundledStatus") || document.getElementById("coreBundledStatus");
+    if (el) el.textContent = "Bundled Rust Core (fw-core " + v + ") · Local IPC unverified · Cloud relay unknown";
   }
   function applyUpdaterState(d) {
     if (!d || typeof d !== "object") return;

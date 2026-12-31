@@ -140,7 +140,7 @@
     }
 
     // Render Pending Reviews column (read-only live PR links)
-    const revList = $("dfhReviewsList");
+    const revList = $("workOpenPrsList") ? null : $("dfhReviewsList");
     if (revList) {
       if (!prOk) {
         updateHubList(revList, '<div class="live-empty-note">Fetching open PRs from GitHub…</div>');

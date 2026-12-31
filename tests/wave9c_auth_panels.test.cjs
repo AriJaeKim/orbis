@@ -104,9 +104,11 @@ test("#11 App & Connection removes hardcoded v4.0.0 and misleading updater fallb
   assert.equal(ids.fwUpdaterCurrentTag.textContent, "v0.4.0");
   assert.match(ids.settingsCoreBundledStatus.textContent, /fw-core v0\.4\.0/);
 
-  for (const id of ["settingsCoreBundledStatus", "coreBundledStatus"]) {
-    assert.match(ids[id].textContent, /Local IPC unverified.*Cloud relay unknown/);
-  }
+  assert.match(ids.settingsCoreBundledStatus.textContent, /Local IPC unverified.*Cloud relay unknown/);
+  assert.equal(ids.coreBundledStatus.textContent, "");
+  delete ids.settingsCoreBundledStatus;
+  await ctx.refreshUpdaterStatus();
+  assert.match(ids.coreBundledStatus.textContent, /Local IPC unverified.*Cloud relay unknown/);
   assert.doesNotMatch(html, /Local IPC ready|Zero cloud relay/);
 
   mode = "check_502";

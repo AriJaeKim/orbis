@@ -52,7 +52,7 @@ test("status polls keep heartbeats but skip unchanged pipeline and badge writes"
   assert.match(win.document.body.textContent, /Connected.*30%/);
 });
 
-test("timestamp-only live polls keep current data without DOM writes and recover after errors", async t => {
+function liveFixture(t) {
   const { win, run } = fixture(t, `
     <button id="fleetDelegatePreference"></button><button id="ossReuseCheck"></button>
     <span id="simpleStatusBadge"></span><span id="liveRefreshAge"></span>
@@ -84,6 +84,11 @@ test("timestamp-only live polls keep current data without DOM writes and recover
     section("  function renderOverviewStatus(force)", "  function renderPipeline()") +
     section("  function updateLiveHeaderStatus()", "  function buildAuxFetchInit"));
   const poll = () => win.fetchLive(false);
+  return { win, run, poll, data, output, setOffline(value) { offline = value; } };
+}
+
+test("timestamp-only live polls keep current data without DOM writes and recover after errors", async t => {
+  const { win, run, poll, data, output, setOffline } = liveFixture(t);
   await poll();
   assert.equal(output.textContent, "idle");
   assert.equal(win.$("simpleStatusBadge").textContent, "Check Meter");
@@ -126,10 +131,190 @@ test("timestamp-only live polls keep current data without DOM writes and recover
   data.active_prompts[0].phase = "done";
   await poll();
   assert.equal(output.textContent, "done");
-  offline = true;
+  setOffline(true);
   await poll();
   assert.equal(output.textContent, "error");
-  offline = false;
+  setOffline(false);
   await poll();
   assert.equal(output.textContent, "done");
+});
+
+function conditionalPoll(t) {
+  const { win, run, data, poll } = liveFixture(t);
+  const tag = 'W/"live"';
+  let now = Date.parse(data.generated_at);
+  win.Date.now = () => now;
+  data.fleet = { nodes: [{ host: "first", is_self: true }] };
+  data.open_prs = { ok: true, items: [{ number: 1, updated_at: data.generated_at }] };
+  const calls = { reads: [], writes: 0, encodes: 0, lists: 0, retries: 0, secrets: 0, errors: 0 };
+  Object.assign(win, {
+    fwLivePath: "/v1/live", fwOssOnboarding: { generation: 1 }, __fwLivePollEpoch: 0,
+    __fwFlushOfflinePrompts() { calls.retries++; },
+    __fwPollPendingSecrets() { calls.secrets++; },
+    showToast() {}, invalidateLiveRenderFingerprints() { win.liveRenderFp = {}; },
+    renderPipeline() { calls.lists++; win.document.querySelector("main").replaceChildren("list"); },
+    async fetch(url, init) {
+      const known = init.headers?.["If-None-Match"];
+      calls.reads.push([url, known]);
+      return { status: known ? 304 : 200, ok: !known, headers: { get: () => tag },
+        json: () => { if (known) throw Error("304 body read"); return structuredClone(data); } };
+    },
+  });
+  win.console.error = () => { calls.errors++; };
+  const stringify = win.JSON.stringify;
+  win.JSON.stringify = (...args) => { calls.encodes++; return stringify(...args); };
+  const storage = win.Storage.prototype.setItem;
+  win.Storage.prototype.setItem = function (...args) { calls.writes++; return storage.apply(this, args); };
+  run(section("async function fwTimedRequest(", "// A single in-flight read per mutation epoch.") +
+    section("  const STALE_PR_WINDOW_MS =", "  function buildCompanionLocalReply(") +
+    section("  function loadLiveSnapshotCache()", "  function updateTailscaleReconnectPill()"));
+  return { win, poll, calls, data, tag, advance(ms) { now += ms; } };
+}
+
+test("one live 200 then 100 validated weak 304s keep freshness and retries without encoding, writing or replacing lists", async t => {
+  const { win, poll, calls, advance, tag } = conditionalPoll(t);
+  await poll();
+  assert.equal(calls.lists, 1);
+  assert.equal(calls.writes, 1);
+  const baseline = calls.encodes;
+  assert.ok(baseline >= 2);
+  const list = win.document.querySelector("main").firstChild;
+  for (let i = 0; i < 100; i++) {
+    advance(5000);
+    win.updateLiveHeaderStatus();
+    assert.equal(win.$("liveRefreshAge").textContent, "5s");
+    await poll();
+    assert.equal(win.$("liveRefreshAge").textContent, "0s");
+  }
+  assert.equal(calls.reads.length, 101);
+  assert.ok(calls.reads.slice(1).every(([url, value]) => url === "/v1/live" && value === tag));
+  assert.equal(calls.encodes, baseline);
+  assert.equal(calls.writes, 1);
+  assert.equal(calls.lists, 1);
+  assert.equal(win.document.querySelector("main").firstChild, list);
+  assert.equal(calls.retries, 100);
+  assert.equal(calls.secrets, 101);
+  assert.equal(calls.errors, 0);
+  advance(24 * 60 * 60 * 1000);
+  await poll();
+  assert.equal(calls.lists, 2, "PR crossed the recent window");
+  assert.equal(calls.writes, 1);
+});
+
+test("retained live data needs a successful paint for this UI generation and foreground state", async t => {
+  const { win, calls, poll } = conditionalPoll(t);
+  await poll();
+  for (const change of [
+    () => win.__fwLivePollEpoch++, () => win.state.mode = "pro",
+    () => win.liveRenderFp.snapshot = "", () => win.__fwLiveSnapshot = {},
+  ]) {
+    const before = calls.encodes;
+    change();
+    await poll();
+    assert.ok(calls.encodes > before);
+  }
+  let renders = 0;
+  const render = win.syncPromptConsoleWithLive;
+  win.syncPromptConsoleWithLive = data => { renders++; render(data); };
+  win.shouldSkipBackgroundHydrate = () => true;
+  await poll();
+  await poll();
+  assert.equal(renders, 0);
+  win.shouldSkipBackgroundHydrate = () => false;
+  await poll();
+  await poll();
+  assert.equal(renders, 1);
+  win.liveRenderFp.snapshot = "";
+  win.syncPromptConsoleWithLive = () => { throw Error("paint failed"); };
+  await poll();
+  assert.equal(calls.errors, 1);
+  win.syncPromptConsoleWithLive = () => renders++;
+  await poll();
+  await poll();
+  assert.equal(renders, 2);
+  win.isPollResponseStale = () => true;
+  await poll();
+  win.isPollResponseStale = () => false;
+  const before = calls.encodes;
+  await poll();
+  assert.ok(calls.encodes > before);
+  assert.equal(calls.writes, 1);
+});
+
+test("live validators do not cross host identity, onboarding, mutation, force refresh or tag mismatch", async t => {
+  const { win, calls, poll, tag } = conditionalPoll(t);
+  await poll();
+  for (const invalidate of [
+    () => win.liveData.fleet.nodes[0].host = "second",
+    () => win.fwOssOnboarding.generation++,
+    () => win.fwPanelReadsInvalidate(win.fwLivePath),
+  ]) {
+    invalidate();
+    await poll();
+    assert.equal(calls.reads.at(-1)[1], undefined);
+  }
+  await win.fetchLive(true);
+  assert.deepEqual(calls.reads.at(-1), ["/v1/live?refresh=1", undefined]);
+  await poll();
+  assert.equal(calls.reads.at(-1)[1], undefined);
+  const fetch = win.fetch;
+  win.fetch = async () => ({ status: 304, headers: { get: () => tag + "different" } });
+  await assert.rejects(win.fwPanelRead(win.fwLivePath), /Unvalidated/);
+  win.fetch = fetch;
+  await poll();
+  assert.equal(calls.reads.at(-1)[1], undefined);
+  assert.equal(calls.errors, 0);
+});
+
+
+test("a new origin cannot join an old host's in-flight live read or inherit its tag", async () => {
+  const vm = require("node:vm");
+  const replies = [], requests = [];
+  const ctx = vm.createContext({
+    location: { origin: "https://one.test" }, fwLivePath: "/v1/live", AbortController, setTimeout, clearTimeout,
+    fetch(url, init) {
+      requests.push(init.headers?.["If-None-Match"]);
+      const reply = Promise.withResolvers();
+      replies.push(reply);
+      return reply.promise;
+    },
+  });
+  vm.runInContext(section("async function fwTimedRequest(", "// A single in-flight read per mutation epoch."), ctx);
+  const live = () => ctx.fwPanelRead(ctx.fwLivePath);
+  const ok = host => ({ ok: true, status: 200, headers: { get: () => '"same"' }, json: async () => ({ host_id: host }) });
+  const first = live();
+  replies[0].resolve(ok("one"));
+  await first;
+  const old = live();
+  ctx.location.origin = "https://two.test";
+  const current = live();
+  assert.deepEqual(requests, [undefined, '"same"', undefined]);
+  replies[2].resolve(ok("two"));
+  assert.equal((await current).data.host_id, "two");
+  const revalidated = () => ({ status: 304, headers: { get: () => '"same"' } });
+  replies[1].resolve(revalidated());
+  await assert.rejects(old, /Unvalidated/);
+  const next = live();
+  replies[3].resolve(revalidated());
+  assert.equal((await next).data.host_id, "two");
+});
+
+test("Team Gate writes only Safety with a timeline fallback and no required host", async t => {
+  const { win, poll, data } = liveFixture(t);
+  win.document.body.insertAdjacentHTML("beforeend",
+    '<div id="timelineTeamGatePanel"><div id="timelineTeamGateBody"></div></div><div id="safetyTeamGateBody"></div>');
+  win.renderTeamGatePoolsMarkup = gate => gate.label;
+  data.team_gate = { label: "current" };
+  await poll();
+  assert.equal(win.$("safetyTeamGateBody").textContent, "current");
+  assert.equal(win.$("timelineTeamGateBody").textContent, "");
+  win.$("safetyTeamGateBody").remove();
+  data.team_gate.label = "fallback";
+  await poll();
+  assert.equal(win.$("timelineTeamGateBody").textContent, "fallback");
+  assert.equal(win.$("timelineTeamGatePanel").hidden, false);
+  win.$("timelineTeamGatePanel").remove();
+  data.team_gate.label = "unmounted";
+  await poll();
+  assert.ok(win.liveRenderFp.snapshot);
 });

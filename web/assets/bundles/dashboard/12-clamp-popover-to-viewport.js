@@ -331,14 +331,17 @@
   }
 
   function openCustomizeFw(focusSection) {
-    renderCustomizeModal(true);
-    const bd = $("customizeFwBackdrop");
-    if (!bd) return;
-    openExclusiveDrawer(bd, closeCustomizeFw);
-    if (focusSection === "providers" && $("customizeProvidersGroup") && $("customizeProvidersGroup").scrollIntoView) {
-      $("customizeProvidersGroup").scrollIntoView({ behavior: "smooth", block: "start" });
+    const providers = focusSection === "providers";
+    const target = $(providers ? "settingsOverviewProvidersList" : "settingsOverviewBlocksList");
+    const page = target?.closest?.("[data-settings-page-panel]")?.dataset.settingsPagePanel;
+    if ($("settingsBackdrop") && typeof window.fwOpenSettings === "function") {
+      window.fwOpenSettings(page || (providers ? "providers" : "appearance"));
+      if (target) {
+        const fold = target.closest?.("details");
+        if (fold) fold.open = true;
+        window.requestAnimationFrame(() => target.scrollIntoView?.({ block: "start" }));
+      }
     }
-    if ($("closeCustomizeFwBtn")) $("closeCustomizeFwBtn").focus();
   }
 
   function closeCustomizeFw() {

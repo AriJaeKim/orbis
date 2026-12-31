@@ -2,6 +2,43 @@
 (function (host) {
   "use strict";
   const REFRESH_MS = 30_000;
+  // Only the registered element's own attributes or immediate children. No
+  // body-wide subtree scans. Batch each listener once per delivery.
+  const scopes = new Map();
+  let observer;
+  function observe(target, options, listener) {
+    if (!target || typeof host.MutationObserver !== "function") return () => {};
+    observer ??= new host.MutationObserver(records => {
+      const pending = new Set();
+      for (const record of records) {
+        for (const { options, listener } of scopes.get(record.target) || []) {
+          if (record.type === "childList" ? options.childList : options.attributeFilter?.includes(record.attributeName)) {
+            pending.add(listener);
+          }
+        }
+      }
+      for (const notify of pending) notify();
+    });
+    function bind(node, entries) {
+      const attributeFilter = [...new Set(entries.flatMap(entry => entry.options.attributeFilter || []))];
+      const config = { childList: entries.some(entry => entry.options.childList) };
+      if (attributeFilter.length) config.attributeFilter = attributeFilter;
+      observer.observe(node, config);
+    }
+    const entry = { options, listener };
+    const entries = scopes.get(target) || [];
+    entries.push(entry);
+    scopes.set(target, entries);
+    bind(target, entries);
+    return () => {
+      const index = entries.indexOf(entry);
+      if (index < 0) return;
+      entries.splice(index, 1);
+      if (!entries.length) scopes.delete(target);
+      observer.disconnect();
+      scopes.forEach((remaining, node) => bind(node, remaining));
+    };
+  }
   function el(tag, text, className) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -34,7 +71,8 @@
   }
   function mount(id, setup) {
     const root = document.getElementById(id);
-    if (!root) return;
+    if (!root || root.dataset.operatorMounted) return;
+    root.dataset.operatorMounted = "1";
     const status = el("div", "", "setting-desc");
     status.setAttribute("role", "status");
     const content = el("div");
@@ -63,21 +101,24 @@
       load ??= await setup(content, run);
       return load();
     }
-    root.addEventListener("toggle", () => {
+    function syncTimer(event) {
       host.clearInterval(timer);
-      if (!root.open) return;
-      run(refresh);
+      if (!root.open || document.hidden || !root.isConnected) return;
+      const resume = event.type === "visibilitychange";
+      if (!resume || (root.getClientRects().length && !content.contains(document.activeElement))) run(refresh, resume);
       timer = host.setInterval(() => {
         if (!document.hidden && root.getClientRects().length && !content.contains(document.activeElement)) {
           run(refresh, true);
         }
       }, REFRESH_MS);
-    });
+    }
+    root.addEventListener("toggle", syncTimer);
+    document.addEventListener("visibilitychange", syncTimer);
   }
   function prWatchBody(url) {
     const id = host.__fwActiveChatThreadId;
     return typeof id === "string" && id !== "subs-console" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)
       ? {url, thread_id: id} : {url};
   }
-  host.FWOperatorPanel = {el, button, request, mount, prWatchBody};
+  host.FWOperatorPanel = {el, button, request, mount, observe, prWatchBody};
 })(window);

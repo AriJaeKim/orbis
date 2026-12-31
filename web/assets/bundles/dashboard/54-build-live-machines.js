@@ -113,7 +113,7 @@
     if ($("ragStage2Stat")) $("ragStage2Stat").textContent = prOk ? conflictLabel : "Unknown";
 
     const list = $("ragChunksList");
-    if (list) {
+    if (list && !$("workOpenPrsList")) {
       list.innerHTML = "";
       if (!prOk) {
         list.innerHTML = '<div class="live-empty-note">Fetching open PRs from GitHub…</div>';
@@ -163,7 +163,7 @@
     }
 
     const qHost = $("overviewQueueList");
-    if (qHost) {
+    if (qHost && !document.getElementById?.("workCoreQueueList")) {
       qHost.innerHTML = "";
       if (!gqAvailable) {
         qHost.innerHTML = '<div class="live-empty-note">CORE gate queue unavailable.</div>';

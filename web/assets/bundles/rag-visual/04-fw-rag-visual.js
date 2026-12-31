@@ -53,14 +53,15 @@
   window.FW_RAG_VISUAL = Object.freeze({ mount: mountRagFlowVisual, mountFleet: mountFleetRagContents, getContents, setLiveRag });
 
   function bootFleet() {
-    const host = document.getElementById("fleetRagContents");
+    const system = document.getElementById("systemRagContents");
+    const host = system || document.getElementById("fleetRagContents");
     if (!host || host.dataset.frcMounted) return;
     host.dataset.frcMounted = "1";
     const fleet = mountFleetRagContents(host);
-    const panel = document.getElementById("fleet-rag");
+    const panel = system ? system.closest(".tab-panel, [data-settings-page-panel]") : document.getElementById("fleet-rag");
     let lastLoad = 0;
     const loadIfVisible = (force) => {
-      if (!panel || !panel.classList.contains("is-active")) return;
+      if (document.hidden || (panel ? !panel.classList.contains("is-active") : !system)) return;
       if (!force && Date.now() - lastLoad < CFG.contentsTtlMs) return;
       lastLoad = Date.now();
       fleet.load(false);
@@ -69,9 +70,11 @@
       const t = e.target && e.target.closest ? e.target.closest("[data-fleet-sub='rag']") : null;
       if (t) setTimeout(() => loadIfVisible(true), 0);
     });
-    if (panel && "MutationObserver" in window) {
-      new MutationObserver(() => loadIfVisible(false)).observe(panel, { attributes: true, attributeFilter: ["class"] });
-    }
+    const onShow = () => loadIfVisible(false);
+    const options = { attributes: true, attributeFilter: ["class"] };
+    document.addEventListener("visibilitychange", onShow);
+    if (panel && window.FWOperatorPanel?.observe) window.FWOperatorPanel.observe(panel, options, onShow);
+    else if (panel && "MutationObserver" in window) new MutationObserver(onShow).observe(panel, options);
     loadIfVisible(true);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootFleet, { once: true });

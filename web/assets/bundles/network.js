@@ -68,29 +68,50 @@ const fwPanelReads = new Map();
 const HTTP_NOT_MODIFIED = 304;
 // The latest live poll that parsed. An unchanged snapshot answers 304 without a body.
 let fwLiveRetained = null;
+function fwLiveIdentity(data) {
+  const nodes = data?.fleet?.nodes;
+  const self = Array.isArray(nodes) ? nodes.find(node => node?.is_self) : null;
+  return [self?.id, self?.host_id, self?.host, self?.ip, self?.dns, data?.host_id, data?.daemon_id].join("\0");
+}
 function fwPanelRead(url) {
-  if (fwPanelReads.has(url)) return fwPanelReads.get(url);
   const epoch = globalThis.fwOssOnboarding?.generation ?? 0;
+  const origin = globalThis.location?.origin;
+  const live = url === globalThis.fwLivePath;
+  const previous = fwPanelReads.get(url);
+  if (previous && (!live || (previous.epoch === epoch && previous.origin === origin))) return previous;
   const pending = fwTimedRequest(12000, async signal => {
     const cache = url.startsWith("/v1/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
-    const live = url === globalThis.fwLivePath;
-    const known = live && fwLiveRetained?.epoch === epoch ? fwLiveRetained : null;
+    const known = live && fwLiveRetained?.epoch === epoch && fwLiveRetained.origin === origin
+      && fwLiveRetained.identity === fwLiveIdentity(fwLiveRetained.data) ? fwLiveRetained : null;
     const init = { credentials: "same-origin", cache, signal };
     if (known) init.headers = { "If-None-Match": known.tag };
     const res = await fwRetryRead(() => fetch(url, init), signal);
-    if (known && res.status === HTTP_NOT_MODIFIED && epoch === (globalThis.fwOssOnboarding?.generation ?? 0)) {
-      return { data: known.data, tag: known.tag };
+    const tag = res.headers?.get("ETag");
+    if (live && res.status === HTTP_NOT_MODIFIED) {
+      if (!known || known !== fwLiveRetained || fwPanelReads.get(url) !== pending
+          || epoch !== (globalThis.fwOssOnboarding?.generation ?? 0) || origin !== globalThis.location?.origin
+          || known.identity !== fwLiveIdentity(known.data) || tag !== known.tag) {
+        if (known === fwLiveRetained) fwLiveRetained = null;
+        throw new Error("Unvalidated live response");
+      }
+      // A weak validator confirms the retained representation, not byte equality.
+      return { data: known.data, tag, retained: known, unchanged: true };
     }
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     if (url.startsWith(globalThis.fwLivePath) && epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) {
       throw new Error("Demo mode changed");
     }
-    const tag = res.headers?.get("ETag");
-    // A read dropped by a mutation must not become the baseline for later polls.
-    if (live && fwPanelReads.get(url) === pending) fwLiveRetained = tag ? { data, tag, epoch } : null;
+    if (live) {
+      if (fwPanelReads.get(url) !== pending || origin !== globalThis.location?.origin) {
+        throw new Error("Superseded live response");
+      }
+      fwLiveRetained = tag ? { data, tag, epoch, origin, identity: fwLiveIdentity(data) } : null;
+      return { data, tag, retained: fwLiveRetained, unchanged: false };
+    }
     return { data, tag };
   }).finally(() => { if (fwPanelReads.get(url) === pending) fwPanelReads.delete(url); });
+  if (live) Object.assign(pending, { epoch, origin });
   fwPanelReads.set(url, pending);
   return pending;
 }

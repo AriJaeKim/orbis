@@ -154,13 +154,16 @@
   function mountOverviewProviders() {
     const sec = $("overviewProvidersSection");
     if (sec) {
-      const target = isProLikeMode(state.mode) ? $("overviewProvidersSlotPro") : $("overviewProvidersSlotSimple");
-      if (target) target.appendChild(sec);
+      const target = $("systemProvidersSlot") ||
+        (isProLikeMode(state.mode) ? $("overviewProvidersSlotPro") : $("overviewProvidersSlotSimple"));
+      if (target && sec.parentElement !== target) target.appendChild(sec);
     }
     const maxTok = $("overviewMaxTokenSection");
     if (maxTok) {
-      maxTok.hidden = true;
-      maxTok.style.display = "none";
+      const target = $("systemMaxTokenSlot");
+      if (target && maxTok.parentElement !== target) target.appendChild(maxTok);
+      maxTok.hidden = !target;
+      maxTok.style.display = target ? "" : "none";
     }
   }
 

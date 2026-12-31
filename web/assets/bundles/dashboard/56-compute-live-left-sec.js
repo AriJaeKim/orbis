@@ -201,17 +201,38 @@
     const forceRender = !!(opts && opts.force);
     const background = !forceRender && shouldSkipBackgroundHydrate();
     const prItemsSnap = openPrView(data?.open_prs);
+    const applied = liveRenderFp.applied;
+    liveRenderFp.applied = null;
+    if (!forceRender && opts?.unchanged && opts.retained && applied?.retained === opts.retained
+        && liveData === data && window.liveData === data && window.__fwLiveSnapshot === data
+        && liveRenderFp.snapshot && applied.snapshot === liveRenderFp.snapshot
+        && applied.epoch === window.__fwLivePollEpoch && applied.mode === state.mode
+        && applied.background === background && applied.recent === prItemsSnap.recent.length) {
+      updateLiveHeaderStatus();
+      liveRenderFp.applied = applied;
+      return false;
+    }
     const { generated_at, snapshot_age_s, ...content } = data;
     const snapFp = JSON.stringify([state.mode, background, prItemsSnap.recent.length, content]);
     liveData = data;
     window.liveData = window.__fwLiveSnapshot = data;
-    if (!forceRender && liveRenderFp.snapshot === snapFp) return false;
+    function markApplied() {
+      liveRenderFp.snapshot = snapFp;
+      if (opts?.retained) {
+        liveRenderFp.applied = { retained: opts.retained, epoch: window.__fwLivePollEpoch, mode: state.mode,
+          background, recent: prItemsSnap.recent.length, snapshot: snapFp };
+      }
+    }
+    if (!forceRender && liveRenderFp.snapshot === snapFp) {
+      markApplied();
+      return false;
+    }
     hydrateDelegatePreference(data?.toggles);
     ossSwitch.hydrate(data?.toggles);
     renderFallbackModels(data);
     if (background) {
       updateLiveHeaderStatus();
-      liveRenderFp.snapshot = snapFp;
+      markApplied();
       return;
     }
     try { if (window.fwUx5 && typeof window.fwUx5.onLive === "function") window.fwUx5.onLive(data); } catch (_) {}

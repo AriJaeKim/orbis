@@ -143,7 +143,7 @@
 
     const overviewStreamFp = fwSliceFingerprint({
       gq: data && data.gate_queue,
-      prs: [data?.open_prs?.ok, prItemsSnap],
+      prs: [data?.open_prs?.ok, data?.open_prs?.count, prItemsSnap],
       merged: data && data.merged_prs,
       audit: data && data.audit_log,
       traces: data && data.thinking_traces
@@ -169,7 +169,7 @@
     renderPrioritizationPanel();
     renderMaximizeUsage();
     const pipelineFp = fwSliceFingerprint({
-      prs: [data?.open_prs?.ok, prItemsSnap],
+      prs: [data?.open_prs?.ok, data?.open_prs?.count, prItemsSnap],
       loops: state.loops,
       gq: data && data.gate_queue,
       te: data && data.timeline_estimates
@@ -205,8 +205,11 @@
     const teamGateFp = fwSliceFingerprint(data && data.team_gate);
     if (forceRender || liveRenderFp.teamGate !== teamGateFp) {
       liveRenderFp.teamGate = teamGateFp;
-      if ($("timelineTeamGateBody")) $("timelineTeamGateBody").innerHTML = renderTeamGatePoolsMarkup(data.team_gate);
-      if ($("safetyTeamGateBody")) $("safetyTeamGateBody").innerHTML = renderTeamGatePoolsMarkup(data.team_gate);
+      const safety = $("safetyTeamGateBody");
+      const pools = safety || $("timelineTeamGateBody");
+      const duplicate = $("timelineTeamGatePanel");
+      if (duplicate) duplicate.hidden = Boolean(safety);
+      if (pools) pools.innerHTML = renderTeamGatePoolsMarkup(data.team_gate);
     }
 
     if (orbitEngine && typeof orbitEngine.updateLive === "function") {
@@ -216,18 +219,19 @@
       renderDefaultFleetHubLive(data);
     }
     updateLiveHeaderStatus();
-    liveRenderFp.snapshot = snapFp;
     } finally {
       restorePollUiState(uiSnap);
     }
+    markApplied();
   }
   async function fetchLive(force) {
     if (fwDemoActive()) return;
     const epoch = globalThis.fwOssOnboarding?.generation ?? 0;
-    if (liveInFlight && liveInFlight.epoch === epoch && !force) return;
+    const origin = globalThis.location?.origin;
+    if (liveInFlight && liveInFlight.epoch === epoch && liveInFlight.origin === origin && !force) return;
     if (!force && typeof window.__fwOrchIsRunning === "function" && window.__fwOrchIsRunning()
         && isSlowNetworkConnection() && Date.now() - liveLastOkMs < LIVE_POLL_INFLIGHT_PROMPT_MS) return;
-    const request = { epoch };
+    const request = { epoch, origin };
     liveInFlight = request;
     const reqEpoch = window.__fwLivePollEpoch;
     const fetchStartedAt = Date.now();
@@ -235,8 +239,8 @@
     if (btn) btn.classList.add("is-loading");
     try {
       if (force) fwPanelReadsInvalidate(window.fwLivePath);
-      const { data } = await fwPanelRead(force ? "/v1/live?refresh=1" : "/v1/live");
-      if (request !== liveInFlight || fwDemoActive() || epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) return;
+      const { data, retained, unchanged } = await fwPanelRead(force ? "/v1/live?refresh=1" : "/v1/live");
+      if (request !== liveInFlight || origin !== globalThis.location?.origin || fwDemoActive() || epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) return;
       if (fwSyntheticSnapshot(data)) {
         window.fwOssOnboarding?.enterDemoMode(data);
         return;
@@ -245,27 +249,24 @@
       liveLastOkMs = Date.now();
       liveConsecutiveErrors = 0;
       window.__fwTailscaleOffline = false;
-      if (isPollResponseStale(reqEpoch, !!force)) {
-        liveFetchErr = null;
-        liveUsingCachedSnapshot = false;
-        liveLiveSyncedOnce = true;
-        saveLiveSnapshotCache(data);
-        updateLiveHeaderStatus();
-        try {
-          window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
-        } catch (_) {}
-        return;
-      }
-      const wasCached = liveUsingCachedSnapshot;
+      const stale = isPollResponseStale(reqEpoch, !!force);
+      const wasCached = !stale && liveUsingCachedSnapshot;
       liveUsingCachedSnapshot = false;
       liveLiveSyncedOnce = true;
       liveCachedSavedAtMs = 0;
       liveFetchErr = null;
-      saveLiveSnapshotCache(data);
-      let changed = true;
+      if (!unchanged) saveLiveSnapshotCache(data);
+      let changed = !unchanged;
       try {
-        changed = hydrateFromLive(data, { force: !!force || wasCached }) !== false;
+        if (stale) {
+          if (retained) liveRenderFp.applied = null;
+          updateLiveHeaderStatus();
+        } else {
+          changed = hydrateFromLive(data, { force: !!force || wasCached, retained, unchanged }) !== false;
+        }
       } catch (hydrateErr) {
+        // A renderer can throw after setting a slice fingerprint. Retry every slice.
+        for (const key of Object.keys(liveRenderFp)) liveRenderFp[key] = null;
         if (typeof console !== "undefined" && console.error) {
           console.error("hydrateFromLive error:", hydrateErr);
         }
@@ -276,7 +277,7 @@
         try {
           window.dispatchEvent(new CustomEvent("fw:live-connected", { detail: data }));
         } catch (_) {}
-        try { window.__fwRefreshSidebarWorkers?.(); } catch (_) {}
+        try { if (!stale) window.__fwRefreshSidebarWorkers?.(); } catch (_) {}
       } else {
         // Delivery retries must continue even when there is nothing new to paint.
         try { window.__fwFlushOfflinePrompts?.(); } catch (_) {}
@@ -286,12 +287,12 @@
       }
       if (force) showToast("Live telemetry refreshed (" + fmtClockShort(data.generated_at) + ")");
     } catch (err) {
-      if (request !== liveInFlight || epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) return;
+      if (request !== liveInFlight || origin !== globalThis.location?.origin || epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) return;
       liveLastDurationMs = Date.now() - fetchStartedAt;
       liveConsecutiveErrors += 1;
       liveFetchErr = String(err && err.message ? err.message : err);
       window.fwRemoteAccess?.checkLiveFailure?.(liveFetchErr);
-      liveRenderFp.snapshot = liveRenderFp.safety = null;
+      liveRenderFp.applied = liveRenderFp.snapshot = liveRenderFp.safety = null;
       renderGuardSettings();
       const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
       const markedOffline = browserOffline || liveConsecutiveErrors >= LIVE_OFFLINE_FAILURE_THRESHOLD;

@@ -1,8 +1,13 @@
   function renderPipeline() {
-    const list = $("pipelineLoopsList");
+    const workQueue = $("workCoreQueueList");
+    const list = workQueue || $("pipelineLoopsList");
+    const gq = liveData?.gate_queue || {};
+    const gqAvail = Boolean(liveData?.gate_queue) && gq.available !== false;
     if (list) {
       list.innerHTML = "";
-      if (state.loops.length === 0) {
+      if (!gqAvail && !state.loops.length) {
+        list.innerHTML = '<div class="live-empty-note">CORE gate queue unavailable.</div>';
+      } else if (state.loops.length === 0) {
         list.innerHTML = '<div class="live-empty-note">CORE gate queue is idle (0 running, 0 queued).</div>';
       } else {
         const CORE_BAR_MAX_PCT = 95;
@@ -50,8 +55,8 @@
       }
     }
 
-    const gq = (liveData && liveData.gate_queue) || {};
-    const gqAvail = Boolean(liveData && liveData.gate_queue) && gq.available !== false;
+    const count = $("nowCoreQueueCount");
+    if (count) count.textContent = gqAvail ? (gq.running || []).length + " running · " + (gq.queued || []).length + " queued" : "Unknown";
     if ($("pipelineGateTag")) {
       if (!gqAvail) {
         $("pipelineGateTag").textContent = "UNAVAILABLE";
@@ -63,9 +68,11 @@
         $("pipelineGateTag").className = "tag " + (rLen > 0 ? "accent" : "ok");
       }
     }
-    const prHost = $("fleetOpenPrsList");
+    const prHost = $("workOpenPrsList") || $("fleetOpenPrsList");
     const { visible: prs, summary } = openPrView(liveData?.open_prs);
-    const prOk = !!liveData?.open_prs?.ok;
+    const snapshot = liveData?.open_prs;
+    const prOk = snapshot?.ok === true && Array.isArray(snapshot.items) &&
+      (snapshot.count === undefined || snapshot.count === snapshot.items.length);
     if ($("pipelinePrCountTag")) $("pipelinePrCountTag").textContent = prOk ? summary : "Unknown";
     if (prHost) {
       prHost.innerHTML = "";
@@ -166,7 +173,7 @@
 
     // Simple Fleet "What's Running" step cards
     const simpleRun = $("simpleFleetRunningMount");
-    if (simpleRun && liveData) {
+    if (!workQueue && simpleRun && liveData) {
       const rArr = gq.running || [];
       const qArr = gq.queued || [];
       const doneArr = gq.recent_completed || [];

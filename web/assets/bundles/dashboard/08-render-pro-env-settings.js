@@ -163,7 +163,7 @@
   let coreVerifySeq = 0;
   async function verifyCustomCoreEndpoint(sourceInputId) {
     const inp = $(sourceInputId || "customCoreEndpoint") || $("customCoreEndpoint") || $("settingsCustomCoreEndpoint");
-    const statusEls = [$("coreCustomStatus"), $("settingsCoreCustomStatus")].filter(Boolean);
+    const statusEls = [$("settingsCoreCustomStatus") || $("coreCustomStatus")].filter(Boolean);
     if (!inp || !statusEls.length) return;
     const rawVal = inp.value;
     [$("customCoreEndpoint"), $("settingsCustomCoreEndpoint")].forEach((el) => {
@@ -247,7 +247,7 @@
     const statusTags = [$("coreModeStatusTag"), $("settingsCoreModeStatusTag")].filter(Boolean);
     const uthBadge = $("uthCoreBadge");
     const inputs = [$("customCoreEndpoint"), $("settingsCustomCoreEndpoint")].filter(Boolean);
-    const customStatuses = [$("coreCustomStatus"), $("settingsCoreCustomStatus")].filter(Boolean);
+    const customStatuses = [$("settingsCoreCustomStatus") || $("coreCustomStatus")].filter(Boolean);
 
     bundledBtns.forEach((btn) => {
       btn.classList.toggle("is-active", !isCustom);
