@@ -3,7 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("./support/web_page.cjs").dashboardPage();
+const { dashboardPage, scriptBlocks } = require("./support/web_page.cjs");
+const html = dashboardPage();
 
 function section(start, end) {
   const i = html.indexOf(start);
@@ -88,12 +89,10 @@ const defer = () => { let resolve; const p = new Promise((r) => { resolve = r; }
 const strip = section("const adhocEpoch = ", "const allSubs = [];");
 
 test("every inline <script> in web/index.html parses", () => {
-  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let m, count = 0;
-  while ((m = re.exec(html))) {
-    const attrs = m[1];
+  let count = 0;
+  for (const [attrs, source] of scriptBlocks(html)) {
     if (/\bsrc=/.test(attrs) || (/\btype=/.test(attrs) && !/type=["'](text|application)\/javascript["']/.test(attrs))) continue;
-    assert.doesNotThrow(() => new vm.Script(m[2], { filename: "index.html#script" + count }), "script " + count);
+    assert.doesNotThrow(() => new vm.Script(source, { filename: "index.html#script" + count }), "script " + count);
     count++;
   }
   assert.ok(count > 10, "found inline scripts: " + count);
@@ -181,7 +180,7 @@ test("Workers tab loads /v1/adhoc, offers Open Thread, and shows load errors", a
   assert.match(list.innerHTML, /data-worker-key="adhoc:adhoc_8"/);
   env.run('selectedWorkerKey = "adhoc:adhoc_8"; renderWorkersTab();');
   assert.match(detail.innerHTML, /fwSbWdOpenThreadBtn/);
-  assert.match(detail.innerHTML, new RegExp(new Date(T0 + 1000).toISOString().replace(/\./g, "\\.")));
+  assert.ok(detail.innerHTML.includes(new Date(T0 + 1000).toISOString()));
   buttons.fwSbWdOpenThreadBtn.onclick();
   assert.ok(calls.includes("load adhoc_8"));
 

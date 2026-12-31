@@ -309,7 +309,7 @@ def ts_interfaces(text):
 
 def ts_string_unions(text):
     out = {}
-    for m in re.finditer(r'export\s+type\s+(\w+)\s*=\s*((?:\s*\|?\s*"[^"]*")+)\s*;', text):
+    for m in re.finditer(r'export\s+type\s+(\w+)\s*=\s*((?:\|\s*)?"[^"]*"(?:\s*\|\s*"[^"]*")*)\s*;', text):
         out[m.group(1)] = re.findall(r'"([^"]*)"', m.group(2))
     return out
 

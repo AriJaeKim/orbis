@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const html = require("./support/web_page.cjs").dashboardPage();
+const { dashboardPage, scriptBlocks } = require("./support/web_page.cjs");
+const html = dashboardPage();
 
 function between(start, end) {
   const from = html.indexOf(start);
@@ -45,9 +46,9 @@ test("Subs scroll arrow follows the threshold and scrolls the active list smooth
 });
 
 test("all inline dashboard scripts parse", () => {
-  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const scripts = scriptBlocks(html);
   assert.ok(scripts.length > 10);
-  for (const [, attrs, source] of scripts) {
+  for (const [attrs, source] of scripts) {
     if (!/ld\+json|importmap/.test(attrs)) new Function(source);
   }
 });

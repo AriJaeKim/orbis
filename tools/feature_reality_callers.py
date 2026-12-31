@@ -26,10 +26,24 @@ DYNAMIC = "\0"
 MAX_VARIANTS = 64
 
 
-class _AuthScript(HTMLParser):
-    linked = False
+class PageScripts(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.linked = False
+        self.sources = []
+        self.in_script = False
+        self.feed(page)
+        self.close()
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.sources.append(data)
+
+    def handle_endtag(self, tag):
+        self.in_script = False
 
     def handle_starttag(self, tag, attrs):
+        self.in_script = tag == "script"
         attr = dict(attrs)
         if (tag == "script" and attr.get("type", "") in {"", "module", "text/javascript", "application/javascript"}
                 and attr.get("src") in {AUTH, "./" + AUTH, "/" + AUTH}):
@@ -329,8 +343,7 @@ def _route_callback(body):
 
 def web_callers(page, scripts, web=WEB):
     """Scan the catalog's script blocks independently, adding only a linked auth gate."""
-    auth = _AuthScript()
-    auth.feed(page)
+    auth = PageScripts(page)
     blocks = list(scripts)
     if auth.linked and (web / AUTH).is_file():
         blocks.append((web / AUTH).read_text(encoding="utf-8"))

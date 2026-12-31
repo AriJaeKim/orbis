@@ -410,7 +410,7 @@
     const wpUrl = readLocalWallpaperDataUrl();
     if (layer) {
       if (style === "wallpaper" && wpUrl) {
-        layer.style.backgroundImage = 'url("' + wpUrl.replace(/"/g, '\\"') + '")';
+        layer.style.backgroundImage = 'url("' + wpUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '")';
       } else {
         layer.style.backgroundImage = "";
       }

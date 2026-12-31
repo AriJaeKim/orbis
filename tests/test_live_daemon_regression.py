@@ -91,22 +91,19 @@ def node_syntax_errors(scripts):
     return json.loads(done.stdout)
 
 
-def inline_classic_scripts(html):
-    out = []
-    for match in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", html, re.I):
-        attrs, source = match.groups()
-        if re.search(r"""type\s*=\s*["']?(?!text/javascript|application/javascript)""", attrs, re.I):
-            continue  # JSON-LD, import maps and other non-classic payloads
-        if "src=" in attrs.lower():
-            continue
-        out.append(source)
-    return out
-
-
-class _ExternalClassicScriptParser(HTMLParser):
+class _ClassicScriptParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.srcs = []
+        self.inline = []
+        self.capture = False
+
+    def handle_data(self, data):
+        if self.capture:
+            self.inline.append(data)
+
+    def handle_endtag(self, tag):
+        self.capture = False
 
     def handle_starttag(self, tag, attrs):
         if tag.lower() != "script":
@@ -116,16 +113,25 @@ class _ExternalClassicScriptParser(HTMLParser):
         if script_type and script_type not in ("text/javascript", "application/javascript"):
             return  # JSON-LD, import maps, module scripts and other non-classic payloads
         src = attr_map.get("src", "")
+        self.capture = "src" not in attr_map
         if not src or src.startswith(("http://", "https://", "//")):
             return
         self.srcs.append(src if src.startswith("/") else "/" + src.lstrip("./"))
 
 
-def external_classic_script_srcs(html):
-    parser = _ExternalClassicScriptParser()
+def classic_scripts(html):
+    parser = _ClassicScriptParser()
     parser.feed(html)
     parser.close()
-    return parser.srcs
+    return parser
+
+
+def inline_classic_scripts(html):
+    return classic_scripts(html).inline
+
+
+def external_classic_script_srcs(html):
+    return classic_scripts(html).srcs
 
 
 class DaemonLookupTest(unittest.TestCase):

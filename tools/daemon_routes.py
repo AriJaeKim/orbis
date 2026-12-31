@@ -299,7 +299,7 @@ def helper_policy(source, name):
     strings = dict(re.findall(r'const (\w+): &str = "([^"]+)";', source))
     body = source.split(f"fn {name}(", 1)[1].split("\n    }", 1)[0]
     policy = {}
-    for keys, token in re.findall(r'((?:Self::\w+(?:\(_\))?|\s*\|\s*|_)+) => ("[A-Z, ]+"|\w+)', body):
+    for keys, token in re.findall(r'((?:Self::\w+(?:\(_\))?|_)(?:\s*\|\s*(?:Self::\w+(?:\(_\))?|_))*) => ("[A-Z, ]+"|\w+)', body):
         for key in re.findall(r'Self::(\w+)', keys) or ["_"]:
             policy[key] = strings.get(token, token.strip('"')).split(", ")
     return policy

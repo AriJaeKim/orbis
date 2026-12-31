@@ -3,8 +3,9 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const html = require("./support/web_page.cjs").dashboardPage();
-const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+const { dashboardPage, scriptBlocks } = require("./support/web_page.cjs");
+const html = dashboardPage();
+const scripts = scriptBlocks(html);
 const section = (start, end) => {
   const i = html.indexOf(start), j = html.indexOf(end, i);
   assert.ok(i >= 0 && j > i, start);
@@ -14,7 +15,7 @@ const reads = section("async function fwTimedRequest", "function fwOnReconnect")
 const reply = (data, tag) => ({ ok: true, json: async () => data, headers: { get: () => tag } });
 
 test("parse every inline script and data block", t => {
-  for (const [, attrs, body] of scripts) {
+  for (const [attrs, body] of scripts) {
     if (/application\/ld\+json|importmap/.test(attrs)) JSON.parse(body);
     else new vm.Script(body, { filename: attrs || "inline" });
   }
@@ -27,7 +28,7 @@ function drawers(t, fetch) {
   });
   t.after(() => dom.window.close());
   dom.window.fetch = fetch;
-  dom.window.eval(reads + scripts.find(([, attr]) => attr.includes("fwMainChatT3DrawersScript"))[2]);
+  dom.window.eval(reads + scripts.find(([attr]) => attr.includes("fwMainChatT3DrawersScript"))[1]);
   return dom.window;
 }
 
@@ -133,7 +134,7 @@ test("inspector coalesces both reads, skips matching versions and handles partia
 test("Projects shares overlapping sync and only rebuilds when the revision changes", async () => {
   let renders = 0, reads = 0, revision = 1;
   const ctx = vm.createContext({
-    isConnected: () => true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
+    demoEpoch: () => 0, projectCounts: {}, isConnected: () => true, projects: [{ id: "p", revision }], activeProjectId: null, dirty: new Set(),
     roots: [], snapshots: new Map(), projectRecord: p => p, serialize: f => Promise.resolve().then(f),
     async requestProject() { reads++; return { projects: [{ id: "p", revision }] }; },
     renderAll() { renders++; }, cacheProjects() {}
