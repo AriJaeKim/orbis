@@ -265,3 +265,27 @@ fn manual_sweep_returns_while_worker_owns_the_lock() {
     assert_eq!(last(dir)["run_id"], receipt["run_id"]);
     assert!(!last(dir)["error"].is_null());
 }
+
+#[test]
+fn exhausted_sweeps_rotate_across_roots_without_advancing_completion() {
+    let cfg = Config {
+        roots: vec!["first".into(), "second".into(), "third".into()],
+        ..Default::default()
+    };
+    let mut previous = json!({"last_full_sweep": 17});
+    for expected in ["first", "second", "third", "first"] {
+        let (rotated, start) = rotated_config(&cfg, &previous);
+        assert_eq!(rotated.roots[0], Path::new(expected));
+        let mut exhausted = json!({"budget_exhausted": true});
+        record_progress(&mut exhausted, &previous, start, 3, true, 42);
+        assert_eq!(exhausted["last_full_sweep"], 17);
+        let mut preview = json!({"budget_exhausted": false});
+        record_progress(&mut preview, &exhausted, start, 3, false, 43);
+        assert_eq!(preview["next_root"], exhausted["next_root"]);
+        previous = preview;
+    }
+    let mut complete = json!({"budget_exhausted": false});
+    record_progress(&mut complete, &previous, 1, 3, true, 44);
+    assert_eq!(complete["last_full_sweep"], 44);
+    assert_eq!(complete["next_root"], 0);
+}

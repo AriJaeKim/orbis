@@ -53,7 +53,7 @@ fn reject(message: &'static str) -> io::Error {
 struct Inventory {
     bytes: u64,
     locks: Vec<fs::File>,
-    cargo: bool,
+    cargo_marker: Option<PathBuf>,
     entries: Vec<(PathBuf, bool)>,
 }
 
@@ -155,9 +155,9 @@ fn inspect(
                     return Err(reject("too many Cargo locks"));
                 }
                 inventory.locks.push(rust_targets::claim(&item)?);
-                inventory.cargo = true;
+                inventory.cargo_marker = Some(item.clone());
             } else if name == ".rustc_info.json" && item.parent() == Some(path) {
-                inventory.cargo = true;
+                inventory.cargo_marker = Some(item.clone());
             }
         }
         if target {

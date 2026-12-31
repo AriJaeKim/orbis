@@ -34,6 +34,13 @@ fn pointer(path: &Path, prefix: &str) -> Option<PathBuf> {
         base = base.parent()?;
         relative = rest;
     }
+    // Windows absolute() collapses interior parents before strict verification.
+    if relative
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
     let dir = std::path::absolute(base.join(relative)).ok()?;
     VerifiedDir::strict(&dir).ok()?;
     dir.canonicalize().ok()
@@ -116,12 +123,40 @@ impl Repository {
     /// Probe inputs are simple validated ref names or hex OIDs. Leave revision
     /// expressions and unusual symbolic refs to the Git fallback.
     pub fn hot_commit(&self, name: &str) -> Option<String> {
-        if name != "HEAD" {
+        if name == "HEAD" {
+            check_head(self.git_dir(), self.common_dir(), false)?;
+        } else {
+            if !name.is_ascii()
+                || name.starts_with("worktrees/")
+                || name.starts_with("main-worktree/")
+                || name
+                    .split(['/', '\\'])
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return None;
+            }
             gix::validate::reference::name_partial(name.as_bytes().as_bstr()).ok()?;
             // gix can retain the linked worktree's relative "../.." spelling.
             let common = self.common_dir().canonicalize().ok()?;
-            for prefix in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
-                check_loose(&common.join(format!("{prefix}{name}")))?;
+            let admin = self.git_dir().canonicalize().ok()?;
+            // gix omits the leading refs/ when the input already looks full.
+            let prefix = if name.starts_with("refs/") {
+                ""
+            } else {
+                "refs/"
+            };
+            let candidates =
+                ["", "tags/", "heads/", "remotes/"].map(|kind| format!("{prefix}{kind}{name}"));
+            for candidate in [name.to_owned()]
+                .into_iter()
+                .chain(candidates)
+                .chain([format!("{prefix}remotes/{name}/HEAD")])
+            {
+                // Partial names can expand into private refs too (e.g. bisect/foo).
+                check_loose(&common.join(&candidate))?;
+                if admin != common {
+                    check_loose(&admin.join(&candidate))?;
+                }
             }
         }
         self.commit(name)

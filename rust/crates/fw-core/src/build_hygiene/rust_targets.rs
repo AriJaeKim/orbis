@@ -72,7 +72,7 @@ fn clean(
     let _pin = dir.pin_subdir(name, &original)?;
     let inventory = inspect(target, age, true, excluded_dirs, budget)?;
     // A retirement name alone cannot establish ownership after an interruption.
-    if !inventory.cargo {
+    if inventory.cargo_marker.is_none() {
         return Err(reject("unrecognized Cargo output"));
     }
     worktrees::untracked_target(path, target, excluded_dirs, budget)?;
@@ -125,7 +125,7 @@ fn clean(
         let second = inspect(&destination, age, true, excluded_dirs, budget)?;
         if second.entries.len() != count
             || second.bytes != inventory.bytes
-            || second.cargo != inventory.cargo
+            || second.cargo_marker.is_none()
         {
             return Err(reject("target changed during retirement"));
         }
@@ -163,10 +163,13 @@ fn clean(
         if retired.dir_id()? != id {
             return Err(reject("retired directory replaced"));
         }
-        for (i, (item, is_dir)) in locked.entries.iter().skip(1).rev().enumerate() {
-            if i % 128 == 0 || budget.exhausted() {
-                budget.check()?;
-            }
+        // Keep one proven marker and its ancestors until every other entry
+        // is gone. The final chain is bounded by the inventory depth limit.
+        let marker = locked
+            .cargo_marker
+            .as_ref()
+            .ok_or_else(|| reject("missing Cargo marker"))?;
+        let remove_entry = |(item, is_dir): &(PathBuf, bool)| -> io::Result<()> {
             let _parent = crate::storage::VerifiedDir::strict(item.parent().unwrap())?;
             let meta = fs::symlink_metadata(item)?;
             check_entry(item, &meta, excluded_dirs)?;
@@ -175,8 +178,24 @@ fn clean(
             } else {
                 fs::remove_file(item)?;
             }
+            Ok(())
+        };
+        let mut last = Vec::new();
+        for (i, entry) in locked.entries.iter().skip(1).rev().enumerate() {
+            if i % 128 == 0 || budget.exhausted() {
+                budget.check()?;
+            }
+            if marker.starts_with(&entry.0) {
+                last.push(entry);
+            } else {
+                remove_entry(entry)?;
+            }
         }
         budget.check()?;
+        dir.verify_subdir(leaf, &retired)?;
+        for entry in last {
+            remove_entry(entry)?;
+        }
         dir.verify_subdir(leaf, &retired)?;
         drop(retired);
         fs::remove_dir(&destination)

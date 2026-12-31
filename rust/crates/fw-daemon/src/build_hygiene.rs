@@ -76,6 +76,37 @@ fn due(cfg: &Config, last: &Value, now: i64) -> Option<i64> {
     )
 }
 
+fn rotated_config(cfg: &Config, previous: &Value) -> (Config, usize) {
+    let mut rotated = cfg.clone();
+    let start = previous["next_root"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n < cfg.roots.len())
+        .unwrap_or(0);
+    rotated.roots.rotate_left(start);
+    (rotated, start)
+}
+
+fn record_progress(
+    value: &mut Value,
+    previous: &Value,
+    start: usize,
+    count: usize,
+    applied_all: bool,
+    now: i64,
+) {
+    value["last_full_sweep"] = previous["last_full_sweep"].clone();
+    value["next_root"] = previous["next_root"].clone();
+    if applied_all {
+        if value["budget_exhausted"] == true {
+            value["next_root"] = json!((start + 1) % count.max(1));
+        } else {
+            value["last_full_sweep"] = json!(now);
+            value["next_root"] = json!(0);
+        }
+    }
+}
+
 fn execute(
     dir: &Path,
     cfg: &Config,
@@ -90,9 +121,16 @@ fn execute(
     if !cfg.enabled && !req.dry_run {
         return Err(error(409, "hygiene_disabled"));
     }
-    let report = build_hygiene::sweep(cfg, req.scope, req.dry_run, available, &stopped, |path| {
-        activity.remove(path.file_name()?.to_str()?).ok()
-    })
+    let previous = last(dir);
+    let (rotated, start) = rotated_config(cfg, &previous);
+    let report = build_hygiene::sweep(
+        &rotated,
+        req.scope,
+        req.dry_run,
+        available,
+        &stopped,
+        |path| activity.remove(path.file_name()?.to_str()?).ok(),
+    )
     .map_err(|_| error(503, "hygiene_unavailable"))?;
     let now = Utc::now().timestamp();
     let mut value = json!(report);
@@ -101,11 +139,14 @@ fn execute(
         value["run_id"] = json!(id);
     }
     value["finished_at"] = json!(now);
-    value["last_full_sweep"] = if !req.dry_run && req.scope == Scope::All && !stopped() {
-        json!(now)
-    } else {
-        last(dir)["last_full_sweep"].take()
-    };
+    record_progress(
+        &mut value,
+        &previous,
+        start,
+        cfg.roots.len(),
+        !req.dry_run && req.scope == Scope::All && !stopped(),
+        now,
+    );
     save(dir, REPORT, &value)?;
     Ok(value)
 }

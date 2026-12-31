@@ -667,3 +667,65 @@ fn redirect_at_project_parent_cannot_expose_another_target() {
     assert!(report.removed_targets.is_empty() && !report.skipped.is_empty());
     assert!(outside.join("target/debug/output").is_file());
 }
+
+#[test]
+fn interrupted_retirement_keeps_nested_lock_until_payload_is_gone() {
+    let f = Fixture::new();
+    let target = f.target();
+    let retired = sibling(&target, "retiring").unwrap();
+    fs::rename(target, &retired).unwrap();
+    let output = retired.join("debug/output");
+    let report = sweep(
+        &f.cfg,
+        Scope::Targets,
+        false,
+        |_| None,
+        || !output.exists(),
+        |_| Some(()),
+    )
+    .unwrap();
+    assert_eq!(report.partially_removed.len(), 1, "{report:?}");
+    assert!(!output.exists());
+    assert!(retired.join("debug/.cargo-lock").is_file());
+    let retry = f.sweep(Scope::Targets, false);
+    assert_eq!(retry.removed_targets, std::slice::from_ref(&retired));
+    assert!(!retired.exists());
+}
+
+#[test]
+fn git_read_linked_private_and_remote_refs_are_bounded() {
+    let f = Fixture::new();
+    let linked = f.checkout();
+    let repo = crate::git_read::Repository::open(&linked).unwrap();
+    let oid = repo.head().unwrap();
+    let admin = repo.git_dir();
+    assert_ne!(
+        admin.canonicalize().unwrap(),
+        repo.common_dir().canonicalize().unwrap()
+    );
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "refs/bisect/test",
+        "refs/worktree/test",
+        "refs/rewritten/test",
+    ] {
+        let path = admin.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+        assert_eq!(repo.hot_commit(name), None, "{name}");
+    }
+    let remote = repo.common_dir().join("refs/remotes/alias");
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(remote.join("HEAD"), format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+    assert_eq!(repo.hot_commit("alias"), None);
+    let outside = f.root.join("external");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("tip"), format!("{oid}\n")).unwrap();
+    let link = admin.join("refs/worktree/redirect");
+    redirect(&link, &outside);
+    assert_eq!(repo.hot_commit("refs/worktree/redirect/tip"), None);
+    assert_eq!(repo.hot_commit("refs/worktree/../heads/topic"), None);
+    fs::write(admin.join("HEAD"), format!("{oid}\n{}", " ".repeat(4096))).unwrap();
+    assert_eq!(repo.hot_commit("HEAD"), None);
+}
