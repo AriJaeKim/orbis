@@ -6,7 +6,7 @@ impl EventBus {
 
     /// Create a bus with explicit bounds. Fails if `subscriber_queue_capacity == 0`
     /// or `max_subscribers == 0`.
-    pub fn with_config(config: BusConfig) -> io::Result<Self> {
+    pub fn with_config(mut config: BusConfig) -> io::Result<Self> {
         if config.subscriber_queue_capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -19,6 +19,8 @@ impl EventBus {
                 "max_subscribers must be at least 1",
             ));
         }
+        config.replay_capacity = config.replay_capacity.min(DEFAULT_REPLAY_CAPACITY);
+        config.replay_max_bytes = config.replay_max_bytes.min(DEFAULT_REPLAY_MAX_BYTES);
         Ok(Self {
             last_estop: Arc::new(Mutex::new(false)),
             on_estop: Arc::default(),
@@ -87,39 +89,24 @@ impl EventBus {
             id: state.next_id.saturating_add(1),
             event,
         };
-        let cursor = sequenced.wire_id();
-        let payload = sequenced.payload(&sequenced.event, &cursor);
-        let mut counter = BoundedByteCounter {
-            written: 0,
-            limit: MAX_EVENT_PAYLOAD_BYTES,
-        };
-        if serde_json::to_writer(&mut counter, &payload).is_err() {
-            if !truncate {
-                return Err(PublishError::PayloadTooLarge {
-                    max_bytes: MAX_EVENT_PAYLOAD_BYTES,
-                });
+        let live = !state.subscribers.is_empty();
+        let retain = live || state.replay.enabled();
+        let broadcast = match Broadcast::encode(&sequenced, retain) {
+            Err(_) if truncate => {
+                sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
+                Broadcast::encode(&sequenced, retain)?
             }
-            sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
-            counter.written = 0;
-            serde_json::to_writer(&mut counter, &sequenced.payload(&sequenced.event, &cursor))
-                .map_err(|_| PublishError::PayloadTooLarge {
-                    max_bytes: MAX_EVENT_PAYLOAD_BYTES,
-                })?;
-        }
-        // JSON is a single line. Keep frame encoding lazy outside the bus lock.
-        let wire_bytes = counter.written
-            + "id: \nevent: \ndata: \n\n".len()
-            + cursor.len()
-            + sequenced.event.event_name().len();
-        let broadcast = Arc::new(Broadcast {
-            event: sequenced.clone(),
-            frame: Default::default(),
-        });
+            result => result?,
+        };
         state.next_id = sequenced.id;
         state.revisions.insert(domain, sequenced.revision);
         if let Some(key) = sequenced.event.delta_key() {
             record_delta_key(&mut state, key, sequenced.id, SSE_DELTA_KEY_RING_CAPACITY);
         }
+        let Some(broadcast) = broadcast else {
+            state.replay.reset(sequenced.id);
+            return Ok(sequenced);
+        };
         let reading = match &sequenced.event {
             LiveEvent::LocalReadingUpdated {
                 snapshot,
@@ -129,19 +116,14 @@ impl EventBus {
             }
             _ => None,
         };
-        state.replay.push(ReplayEntry {
-            id: sequenced.id,
-            wire_bytes,
-            reading_at: reading,
-            broadcast: Arc::clone(&broadcast),
-        });
-        let mut evict = Vec::new();
-        for (&sub_id, sub) in &state.subscribers {
+        if !live {
+            state.replay.push(broadcast, reading);
+            return Ok(sequenced);
+        }
+        let wire_bytes = broadcast.frame.len();
+        state.replay.push(Arc::clone(&broadcast), reading);
+        state.subscribers.retain(|_, sub| {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
-            if q.closed {
-                evict.push(sub_id);
-                continue;
-            }
             // A stale reading must never replace a fresher pending snapshot.
             let key = reading
                 .filter(|at| q.last_reading.is_none_or(|last| *at >= last))
@@ -151,18 +133,19 @@ impl EventBus {
                 .offer(sequenced.id, key, wire_bytes, Arc::clone(&broadcast))
                 .is_err()
             {
-                // Slow consumer: free queued events immediately and trigger clean disconnect.
+                // Release both queues now, even if the socket writer is stalled.
                 q.queue.clear_pending();
+                q.replay = VecDeque::new();
                 q.lagged = true;
                 q.closed = true;
                 sub.condvar.notify_all();
-                evict.push(sub_id);
-            } else {
-                sub.condvar.notify_one();
+                return false;
             }
-        }
-        for sub_id in evict {
-            state.subscribers.remove(&sub_id);
+            sub.condvar.notify_one();
+            true
+        });
+        if state.subscribers.is_empty() {
+            state.replay.on_idle();
         }
         Ok(sequenced)
     }
@@ -211,6 +194,7 @@ impl EventBus {
         let sub_id = state.next_sub_id;
         let sub_inner = Arc::new(SubscriberInner::new(
             self.inner.config.subscriber_queue_capacity,
+            replay_backlog,
         ));
         state.subscribers.insert(sub_id, Arc::clone(&sub_inner));
 
@@ -218,7 +202,6 @@ impl EventBus {
             bus: self.clone(),
             sub_id,
             inner: sub_inner,
-            replay_backlog,
             replay_truncated,
             stream_reset_reason,
             reset_frame_emitted: false,
@@ -230,11 +213,9 @@ impl EventBus {
     /// Snapshot all retained events with `id > last_event_id` without registering a subscriber.
     pub fn replay_since(&self, last_event_id: u64) -> Vec<SequencedEvent> {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .replay
-            .after(last_event_id)
-            .map(|ev| ev.event.clone())
-            .collect()
+        let frames: Vec<_> = state.replay.after(last_event_id).cloned().collect();
+        drop(state);
+        frames.iter().map(|ev| ev.owned(self.epoch())).collect()
     }
 
     /// Sequence ID of the most recently published event, or `0` if none published yet.
@@ -297,6 +278,7 @@ impl EventBus {
     pub fn close(&self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
+        state.replay.on_idle();
         for (_, sub) in state.subscribers.drain() {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
             q.closed = true;
@@ -331,7 +313,6 @@ pub struct EventSubscription {
     bus: EventBus,
     sub_id: u64,
     inner: Arc<SubscriberInner>,
-    replay_backlog: VecDeque<Arc<Broadcast>>,
     replay_truncated: bool,
     stream_reset_reason: Option<StreamResetReason>,
     reset_frame_emitted: bool,
@@ -359,7 +340,7 @@ impl EventSubscription {
             .unwrap_or_else(|e| e.into_inner());
         let recovery = ResnapshotRequired {
             reason,
-            oldest_available_cursor: state.replay.oldest().map(|ev| ev.event.wire_id()),
+            oldest_available_cursor: state.replay.oldest().map(|ev| format_event_id(self.bus.epoch(), ev.id)),
             current_cursor: format_event_id(self.bus.epoch(), state.next_id),
             replay_truncated: self.replay_truncated && reason != LAGGED_REASON,
         };
@@ -389,21 +370,10 @@ impl EventSubscription {
 
     /// Non-blocking poll for the next event or terminal state.
     pub fn try_recv(&mut self) -> Option<RecvOutcome> {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.lagged {
-            self.replay_backlog.clear();
-            return Some(RecvOutcome::Lagged);
+        match self.recv_timeout(Duration::ZERO) {
+            RecvOutcome::Timeout => None,
+            outcome => Some(outcome),
         }
-        if let Some(ev) = self.replay_backlog.pop_front() {
-            return Some(RecvOutcome::Event(Box::new(ev.event.clone())));
-        }
-        if let Some(ev) = state.queue.pop_front() {
-            return Some(RecvOutcome::Event(Box::new(ev.event.clone())));
-        }
-        if state.closed {
-            return Some(RecvOutcome::Closed);
-        }
-        None
     }
 
     /// Wait up to `timeout` for the next event, lag eviction, or bus close.
@@ -419,7 +389,7 @@ impl EventSubscription {
         shutdown: Option<&AtomicBool>,
     ) -> RecvOutcome {
         match self.next_delivery(timeout, shutdown) {
-            Delivery::Event(ev) => RecvOutcome::Event(Box::new(ev.event.clone())),
+            Delivery::Event(ev) => RecvOutcome::Event(Box::new(ev.owned(self.bus.epoch()))),
             Delivery::Timeout => RecvOutcome::Timeout,
             Delivery::Lagged => RecvOutcome::Lagged,
             Delivery::Closed => RecvOutcome::Closed,
@@ -437,10 +407,12 @@ impl EventSubscription {
                 return Delivery::Closed;
             }
             if state.lagged {
-                self.replay_backlog.clear();
                 return Delivery::Lagged;
             }
-            if let Some(ev) = self.replay_backlog.pop_front() {
+            if let Some(ev) = state.replay.pop_front() {
+                if state.replay.is_empty() {
+                    state.replay = VecDeque::new();
+                }
                 return Delivery::Event(ev);
             }
             if let Some(ev) = state.queue.pop_front() {
@@ -465,19 +437,10 @@ impl EventSubscription {
 
 impl Drop for EventSubscription {
     fn drop(&mut self) {
-        {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-            state.queue.clear_pending();
-            self.inner.condvar.notify_all();
+        let mut state = self.bus.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.subscribers.remove(&self.sub_id).is_some() && state.subscribers.is_empty() {
+            state.replay.on_idle();
         }
-        let mut bus_state = self
-            .bus
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        bus_state.subscribers.remove(&self.sub_id);
     }
 }
 

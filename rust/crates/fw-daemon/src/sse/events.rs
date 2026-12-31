@@ -246,7 +246,23 @@ pub struct SequencedEvent {
 pub(super) struct WirePayload<'a> {
     #[serde(flatten)]
     event: &'a LiveEvent,
-    transport: Value,
+    transport: Transport<'a>,
+}
+
+// Borrow the metadata instead of building a JSON object just to serialize it.
+#[derive(Serialize)]
+struct Transport<'a> {
+    domain: &'static str,
+    revision: u64,
+    cursor: &'a str,
+    origin: &'static str,
+    correlation_id: &'a str,
+    freshness: Freshness,
+}
+
+#[derive(Serialize)]
+struct Freshness {
+    published_at_ms: i64,
 }
 
 impl SequencedEvent {
@@ -267,7 +283,7 @@ impl SequencedEvent {
         format_sse_frame(Some(&cursor), Some(self.event.event_name()), &data)
     }
 
-    pub(super) fn payload<'a>(&self, event: &'a LiveEvent, cursor: &str) -> WirePayload<'a> {
+    pub(super) fn payload<'a>(&self, event: &'a LiveEvent, cursor: &'a str) -> WirePayload<'a> {
         let correlation = match event {
             LiveEvent::ThreadMessageDelta { message_id, .. } => message_id,
             LiveEvent::DelegateStateChanged { task_id, .. } => task_id,
@@ -277,12 +293,14 @@ impl SequencedEvent {
         };
         WirePayload {
             event,
-            transport: serde_json::json!({
-                "domain": event.domain(), "revision": self.revision, "cursor": cursor,
-                "origin": "fw-daemon",
-                "correlation_id": truncate_utf8(correlation, MAX_CORRELATION_ID_BYTES),
-                "freshness": {"published_at_ms": self.published_at_ms}
-            }),
+            transport: Transport {
+                domain: event.domain(),
+                revision: self.revision,
+                cursor,
+                origin: "fw-daemon",
+                correlation_id: utf8_prefix(correlation, MAX_CORRELATION_ID_BYTES),
+                freshness: Freshness { published_at_ms: self.published_at_ms },
+            },
         }
     }
 }
@@ -445,12 +463,6 @@ pub fn parse_last_event_id(raw: Option<&str>) -> Option<LastEventId> {
     Some(LastEventId { epoch: None, seq })
 }
 
-#[cfg(debug_assertions)]
-fn exceeds_payload_limit(event: &impl Serialize, limit: usize) -> bool {
-    let mut counter = BoundedByteCounter { written: 0, limit };
-    serde_json::to_writer(&mut counter, event).is_err()
-}
-
 /// Redact and bound a short harness event label (request id, target, model, outcome).
 fn harness_field(value: &str) -> String {
     truncate_utf8(
@@ -473,14 +485,15 @@ fn harness_model_field(value: &str) -> String {
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    utf8_prefix(s, max_bytes).to_owned()
+}
+
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_owned()
+    &s[..end]
 }
 
 include!("events/truncation.rs");

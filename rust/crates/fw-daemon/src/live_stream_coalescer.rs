@@ -146,7 +146,12 @@ impl<K: Eq, V> LiveStreamCoalescer<K, V> {
         }
         let (cursor, (bytes, value)) = self.pending.pop_first()?;
         self.pending_bytes -= bytes;
-        self.replaceable.retain(|_, id| *id != cursor);
+        if self.pending.is_empty() {
+            // Release the final B-tree nodes and any owned entity identities.
+            self.clear_pending();
+        } else {
+            self.replaceable.retain(|_, id| *id != cursor);
+        }
         Some(value)
     }
 
@@ -274,6 +279,19 @@ impl TextDeltaCoalescer {
 mod tests {
     use super::*;
     use EntityFamily::{Message, TurnItem};
+
+    #[test]
+    fn draining_last_item_releases_identity_and_preserves_cursor() {
+        let mut queue = LiveStreamCoalescer::default();
+        let identity = std::sync::Arc::new("key".repeat(1024));
+        queue.offer(1, Some((EntityFamily::Message, identity.clone())), 1, 42).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&identity), 2);
+        assert_eq!(queue.pop_front(), Some(42));
+        assert_eq!(std::sync::Arc::strong_count(&identity), 1);
+        assert_eq!(queue.usage(), Usage::default());
+        assert_eq!(queue.offer(1, None, 1, 0), Err(OfferError::NonIncreasingCursor));
+        assert_eq!(queue.deliver().unwrap().capacity(), 0);
+    }
 
     #[test]
     fn paired_snapshots_keep_the_survivors_original_resume_positions() {

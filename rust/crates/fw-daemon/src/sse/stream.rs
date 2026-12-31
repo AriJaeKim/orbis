@@ -190,11 +190,10 @@ fn stream_with_probe<W: Write>(
         }
         match delivery {
             Delivery::Event(ev) => {
-                let frame = ev.frame();
-                if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                if writer.write_all(&ev.frame).is_err() || writer.flush().is_err() {
                     return StreamExit::IoError;
                 }
-                if matches!(ev.event.event, LiveEvent::DaemonDraining { .. }) {
+                if ev.draining {
                     return StreamExit::Shutdown;
                 }
                 last_activity = Instant::now();
