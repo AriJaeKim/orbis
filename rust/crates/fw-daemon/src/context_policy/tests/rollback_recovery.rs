@@ -258,6 +258,20 @@ fn future_and_invalid_v3_upgrade_journals_fail_closed() {
     let (_, p_path, p_bytes, _) = seed_legacy_profile(&store, "alpha", 190_000, 155_000);
     let journal_path = store.v3_upgrade_journal_path();
 
+    for target in [Value::Null, json!("malformed")] {
+        let invalid = json!({
+            "schema_version": 1,
+            "kind": "rollback",
+            "policy_preimage_sha256": null,
+            "policy_json": target,
+            "profiles": []
+        });
+        fs::write(&journal_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(matches!(ThreadStore::open(dir.path()), Err(StoreError::Corrupt(_))));
+        assert_eq!(fs::read(&policy_path).unwrap(), policy_before);
+        assert!(journal_path.exists());
+    }
+
     let future = json!({
         "schema_version": 2,
         "kind": "upgrade",
@@ -487,6 +501,37 @@ fn stale_v3_upgrade_journal_fails_closed_when_files_diverged() {
         assert_eq!(fs::read(&policy_path).unwrap(), policy_before);
         assert!(store.v3_upgrade_journal_path().exists());
     }
+}
+
+#[test]
+fn canary_rollback_can_redo_first_policy_and_legacy_profile_migration() {
+    let dir = crate::storage::tests::TempDir::new("canary-redo-first-policy");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let policy_path = dir.path().join("sessions/context-policy.json");
+    let (_, path, legacy, _) = seed_legacy_profile(&store, "alpha", 190_000, 155_000);
+    assert!(!policy_path.exists());
+
+    let (_, policy, mut profiles) = store
+        .commit_context_policy_checked(ContextPolicy::default(), None, false)
+        .unwrap();
+    let upgraded = fs::read(&path).unwrap();
+    assert_ne!(upgraded, legacy);
+    store
+        .restore_context_policy_with_profiles(Some(&policy), None, &profiles)
+        .unwrap();
+    assert!(!policy_path.exists());
+    assert_eq!(fs::read(&path).unwrap(), legacy);
+
+    // ContextUndo::roll_back reverses each snapshot for compensation.
+    for snap in &mut profiles {
+        std::mem::swap(&mut snap.before_bytes, &mut snap.after_bytes);
+    }
+    store
+        .restore_context_policy_with_profiles(None, Some(&policy), &profiles)
+        .unwrap();
+    assert_eq!(fs::read(policy_path).unwrap(), policy);
+    assert_eq!(fs::read(path).unwrap(), upgraded);
+    assert!(!store.v3_upgrade_journal_path().exists());
 }
 
 #[test]

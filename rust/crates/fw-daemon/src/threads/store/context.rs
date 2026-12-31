@@ -283,9 +283,9 @@ impl ThreadStore {
                     .map_err(|err| StoreError::Corrupt(err.into()))?;
             }
             V3JournalKind::Rollback => {
-                if journal.policy_preimage_sha256.is_none() {
+                if journal.policy_preimage_sha256.is_none() && journal.policy_json.is_none() {
                     return Err(StoreError::Corrupt(
-                        "v3 rollback journal missing policy preimage hash".into(),
+                        "v3 rollback journal missing both policy preimage and target".into(),
                     ));
                 }
                 if let Some(policy_json) = journal.policy_json.as_deref() {
