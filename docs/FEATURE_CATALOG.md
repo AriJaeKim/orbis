@@ -19,7 +19,7 @@ Generated from repository source and the 16 domain shards under `docs/catalog/do
 | Desktop panels | 35 |
 | Hook modes | 16 |
 | Curated loops | 16 |
-| Mobile shells and screens | 8 |
+| Mobile shells and screens | 6 |
 | Daemon stores (registered) | 137 |
 
 Workspace · `fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`
@@ -30,7 +30,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **268 of 272** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **402** entries. Manifest overrides determine **7** entries.
+Found client requests for **268 of 272** distinct literals or dynamic prefixes across the full API. **35 of 35** desktop panels have reachable mounts before behavioral overrides. Uncalled same-`Resource` compatibility aliases (excluded from caller counts): /v1/dashboard → /v1/dashboard/snapshot, /v1/models → /v1/models/catalog. Static checks determine **400** entries. Manifest overrides determine **7** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -44,8 +44,8 @@ Found client requests for **268 of 272** distinct literals or dynamic prefixes a
 | Desktop panels | 34 | 0 | 1 | 0 | 35 |
 | Hook modes | 16 | 0 | 0 | 0 | 16 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
-| Mobile shells and screens | 7 | 1 | 0 | 0 | 8 |
-| **Total** | 400 | 3 | 6 | 0 | 409 |
+| Mobile shells and screens | 5 | 1 | 0 | 0 | 6 |
+| **Total** | 398 | 3 | 6 | 0 | 407 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -66,7 +66,7 @@ Found client requests for **268 of 272** distinct literals or dynamic prefixes a
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
 | Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `polymath_research`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
-| Mobile shells and screens | Live & Wired | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
+| Mobile shells and screens | Live & Wired | `ConsoleScreen`, `NowScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
 
 </details>
@@ -501,7 +501,7 @@ Panels are `*Panel` components plus direct `WORKBENCH_PANELS` entries (`TurnEven
 | Android APK | `cuw.companion` | `android/build_apk.py` |
 | Android APK | `com.fleetwatch.app` | `android/fw-app/build_fw_apk.py` |
 | iOS WebView shell | SwiftUI with WKWebView | `ios/FleetWatchApp/Sources/FleetWatchApp.swift` |
-| Mobile Expo | `ApprovalsScreen`, `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen` | `mobile/src/App.tsx` |
+| Mobile Expo | `ConsoleScreen`, `NowScreen`, `SettingsScreen` | `mobile/src/App.tsx` |
 
 ### `fleet-watch` commands
 
