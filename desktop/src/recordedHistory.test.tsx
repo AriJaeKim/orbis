@@ -6,7 +6,13 @@ import { readWorkspaceSummaries } from "./workspaceSnapshots";
 import { DEMO_PROVIDERS_PACING } from "./demo";
 
 const invoke = vi.hoisted(() => vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>());
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class { onmessage: ((msg: unknown) => void) | null = null; },
+  isTauri: () => true,
+  invoke,
+}));
+
+type StreamChannel = { onmessage: ((msg: unknown) => void) | null };
 
 const now = new Date().toISOString();
 const row = { id: "one", title: "Loaded thread", model: "auto", provider: "auto",
@@ -46,7 +52,7 @@ function serve(scan: (cursor: unknown) => unknown, afterSend = () => page(32, 51
       case "get_providers_pacing": return DEMO_PROVIDERS_PACING;
       case "daemon_list_thread_summaries": return scan(args?.cursor);
       case "daemon_list_delegates": return [];
-      case "daemon_poll_events": return new Promise(() => {});
+      case "daemon_stream_events": return undefined;
       case "daemon_web_prompt": sent = true; return { ok: true };
       case "daemon_get_thread_page":
         reads.push(args?.cursor);
@@ -292,7 +298,11 @@ it("merges a generic retry after a transient completion read failure, preserving
   let poll!: (value: unknown) => void;
   let latest = 0;
   invoke.mockImplementation(async (cmd, args) => {
-    if (cmd === "daemon_poll_events") return new Promise(resolve => { poll = resolve; });
+    if (cmd === "daemon_stream_events") {
+      const ch = args?.onEvent as StreamChannel;
+      poll = (value) => ch.onmessage?.({ type: "batch", ...(value as object) });
+      return undefined;
+    }
     if (cmd === "daemon_get_thread_page" && !args?.cursor) {
       latest++;
       if (latest === 2) throw new Error("transient failure");
@@ -326,7 +336,11 @@ it("keeps an in-flight completion page valid when a confirmed prompt's own read 
   let finish!: (value: unknown) => void;
   let count = 0;
   invoke.mockImplementation(async (cmd, args) => {
-    if (cmd === "daemon_poll_events") return new Promise(resolve => { poll = resolve; });
+    if (cmd === "daemon_stream_events") {
+      const ch = args?.onEvent as StreamChannel;
+      poll = (value) => ch.onmessage?.({ type: "batch", ...(value as object) });
+      return undefined;
+    }
     if (cmd === "daemon_get_thread_page" && ++count === 2) return new Promise(resolve => { finish = resolve; });
     return original(cmd, args);
   });

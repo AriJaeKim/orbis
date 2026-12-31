@@ -9,25 +9,22 @@ use super::*;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-    time::Duration,
+    collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{Mutex, MutexGuard}, time::Duration,
 };
 
 mod claims;
 mod runs;
-pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
+pub(crate) use claims::{
+    RecoveredOrphan, live_schedule_claims, refirable_occurrence_roots, schedule_delegate_root,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {
     pub(super) version: u32,
-    #[serde(default)]
-    pub(super) max_fence_epoch: u64,
-    #[serde(deserialize_with = "schedule_output::read_items")]
-    pub(super) items: Vec<ScheduleRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) orphan_retries: BTreeMap<String, Vec<String>>,
+    #[serde(default)] pub(super) max_fence_epoch: u64,
+    #[serde(deserialize_with = "schedule_output::read_items")] pub(super) items: Vec<ScheduleRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub(super) orphan_retries: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] pub(super) staged_outputs: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -36,6 +33,7 @@ pub(super) struct ScheduleSnapshot {
     pub(super) records: BTreeMap<String, ScheduleRecord>,
     // Delegate root -> remaining thread targets. An empty list still needs a delegate scan.
     orphan_retries: BTreeMap<String, Vec<String>>,
+    pub(super) staged_outputs: BTreeSet<String>,
 }
 
 fn generate_schedule_id(
@@ -65,14 +63,11 @@ pub struct ScheduleStore {
     due_hint: crate::due_hint::DueHint,
     claim_logs: claims::ClaimLogs,
     pub(super) memory_state: state_db::MemoryState,
-    #[cfg(test)]
-    pub(super) fail_persist: AtomicBool,
-    #[cfg(test)]
-    pub(super) fail_persist_remaining: AtomicUsize,
-    #[cfg(test)]
-    pub(super) persist_count: AtomicUsize,
-    #[cfg(test)]
-    pub(super) scan_count: AtomicUsize,
+    needs_output_recovery: std::sync::atomic::AtomicBool,
+    #[cfg(test)] pub(super) fail_persist: AtomicBool,
+    #[cfg(test)] pub(super) fail_persist_remaining: AtomicUsize,
+    #[cfg(test)] pub(super) persist_count: AtomicUsize,
+    #[cfg(test)] pub(super) scan_count: AtomicUsize,
 }
 
 impl ScheduleStore {
@@ -97,25 +92,22 @@ impl ScheduleStore {
             items: Mutex::default(),
             due_hint: crate::due_hint::DueHint::new(),
             claim_logs: Default::default(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_persist_remaining: AtomicUsize::new(0),
-            #[cfg(test)]
-            persist_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_count: AtomicUsize::new(0),
+            needs_output_recovery: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)] fail_persist: AtomicBool::new(false),
+            #[cfg(test)] fail_persist_remaining: AtomicUsize::new(0),
+            #[cfg(test)] persist_count: AtomicUsize::new(0),
+            #[cfg(test)] scan_count: AtomicUsize::new(0),
         }
     }
-
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
-        Self::open_at(path.as_ref(), None)
+    pub(super) fn mark_output_recovery(&self) {
+        self.needs_output_recovery.store(true, std::sync::atomic::Ordering::Release);
     }
-
+    pub(super) fn take_output_recovery(&self) -> bool {
+        self.needs_output_recovery.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> { Self::open_at(path.as_ref(), None) }
     /// Bind this writer to a fleet lease. Cadence runs use fleet_once IDs.
-    pub fn open_fleet_once(path: impl AsRef<Path>, epoch: u64) -> Result<Self, ScheduleError> {
-        Self::open_at(path.as_ref(), Some(epoch))
-    }
+    pub fn open_fleet_once(path: impl AsRef<Path>, epoch: u64) -> Result<Self, ScheduleError> { Self::open_at(path.as_ref(), Some(epoch)) }
 
     fn open_at(path: &Path, fleet_epoch: Option<u64>) -> Result<Self, ScheduleError> {
         let store = Self {
@@ -187,6 +179,7 @@ impl ScheduleStore {
             }
             snapshot.max_fence_epoch = parsed.max_fence_epoch;
             snapshot.orphan_retries = parsed.orphan_retries;
+            snapshot.staged_outputs = parsed.staged_outputs;
             let map = &mut snapshot.records;
             for mut item in parsed.items {
                 if item.category == ScheduleCategory::ModelCalibration {
@@ -230,6 +223,9 @@ impl ScheduleStore {
         }
         *current = snapshot;
         *revision = digest;
+        if digest.is_some() {
+            self.mark_output_recovery();
+        }
         Ok(())
     }
 
@@ -296,12 +292,15 @@ impl ScheduleStore {
             items: Vec<&'a ScheduleRecord>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             orphan_retries: &'a BTreeMap<String, Vec<String>>,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            staged_outputs: &'a BTreeSet<String>,
         }
         let payload = BorrowedSchedules {
             version: SCHEDULES_FILE_VERSION,
             max_fence_epoch: snapshot.max_fence_epoch,
             items: snapshot.records.values().collect(),
             orphan_retries: &snapshot.orphan_retries,
+            staged_outputs: &snapshot.staged_outputs,
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| ScheduleError::Io(format!("serialize failed: {e}")))?;
@@ -327,7 +326,7 @@ impl ScheduleStore {
         self.mutate_snapshot(|snapshot| f(&mut snapshot.records))
     }
 
-    fn mutate_snapshot<T>(
+    pub(super) fn mutate_snapshot<T>(
         &self,
         f: impl FnOnce(&mut ScheduleSnapshot) -> Result<(bool, T), ScheduleError>,
     ) -> Result<T, ScheduleError> {
@@ -350,6 +349,7 @@ impl ScheduleStore {
         staged.max_fence_epoch = self.fleet_epoch().unwrap_or_default();
         let (changed, result) = f(&mut staged)?;
         if changed {
+            Self::prune_staged_outputs(&mut staged);
             self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;

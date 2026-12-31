@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { V1_ROUTES } from "../../generated/v1-client";
 import { PanelWorkbench } from "../../panelWorkbench/PanelWorkbench";
 import { WORKBENCH_GROUPS, WORKBENCH_PANELS } from "../../panelWorkbench/panelRegistry";
-import { useLocalEstop } from "./LocalEstop";
+import { LocalEstopBanner, useLocalEstop } from "./LocalEstop";
 
 function LocalEstop({ connected, visible = true }: { connected: boolean; visible?: boolean }) {
   return useLocalEstop(connected, visible);
@@ -147,5 +147,58 @@ describe("Local emergency stop", () => {
     expect(screen.queryByText(/Stop new/)).toBeNull();
     view.rerender(<LocalEstop connected={false} />);
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("renders a host-specific persistent banner outside Settings when active or corrupt", async () => {
+    const onOpenSettings = vi.fn();
+    ipc.mockResolvedValueOnce({ active: false });
+    const view = render(<LocalEstopBanner connected onOpenSettings={onOpenSettings} />);
+    await waitFor(() => expect(ipc).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("local-estop-banner")).toBeNull();
+
+    ipc.mockResolvedValueOnce({ active: true, reason: "maintenance", ...identity });
+    view.rerender(<LocalEstopBanner connected={false} onOpenSettings={onOpenSettings} />);
+    view.rerender(<LocalEstopBanner connected onOpenSettings={onOpenSettings} />);
+    const banner = await screen.findByTestId("local-estop-banner");
+    expect(banner.textContent).toContain("this computer");
+    expect(banner.textContent).toContain("maintenance");
+    expect(banner.textContent).toContain("Other computers are unaffected.");
+    fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    ipc.mockResolvedValueOnce({ active: true, corrupt: true });
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(screen.getByTestId("local-estop-banner").textContent).toContain("unreadable on this computer"));
+  });
+
+  it("updates LocalEstopBanner immediately when useLocalEstop toggles stop status without focus", async () => {
+    let active = false;
+    ipc.mockImplementation(async (_command, args) => {
+      const { method } = (args as { request: { method: string } }).request;
+      if (method !== "GET") active = method === "POST";
+      return active ? { active: true, reason: "drill", ...identity } : { active: false, ...identity };
+    });
+    render(
+      <>
+        <LocalEstopBanner connected />
+        <LocalEstop connected />
+      </>,
+    );
+    await screen.findByText("Local stop inactive");
+    expect(screen.queryByTestId("local-estop-banner")).toBeNull();
+    const initialCalls = ipc.mock.calls.length;
+
+    fireEvent.click(screen.getByText("Stop new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm stop"));
+    const banner = await screen.findByTestId("local-estop-banner");
+    expect(banner.textContent).toContain("drill");
+    // Only POST + useLocalEstop readback GET; banner updated via subscriber without re-polling.
+    expect(ipc).toHaveBeenCalledTimes(initialCalls + 2);
+
+    fireEvent.click(await screen.findByText("Resume new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm resume"));
+    await waitFor(() => expect(screen.queryByTestId("local-estop-banner")).toBeNull());
+    // Only resume safety GET + DELETE + useLocalEstop readback GET.
+    expect(ipc).toHaveBeenCalledTimes(initialCalls + 5);
   });
 });

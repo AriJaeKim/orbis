@@ -49,8 +49,13 @@ pub const PROVIDERS: &[&str] = &[
 ];
 
 const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const REFRESH_PROBE_TIMEOUT_SECS: u64 = 2;
+const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_secs(REFRESH_PROBE_TIMEOUT_SECS);
+const REFRESH_POLL_INTERVAL_MS: u64 = 20;
+const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(REFRESH_POLL_INTERVAL_MS);
+const DEFAULT_LLAMA_CPP_PORT: u16 = 8080;
+const LOCAL_CATALOG_TIMEOUT_MS: u64 = 300;
+const LOCAL_CATALOG_MAX_RESPONSE_BYTES: usize = MAX_CACHE_FILE_BYTES as usize;
 
 /// A single allowed, live-discovered model projected into the catalog response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +101,7 @@ pub trait ModelCatalogProbe {
 #[derive(Debug, Clone)]
 pub struct LocalProbe {
     runtimes: std::collections::BTreeMap<String, String>,
+    probe_runtimes: bool,
     t3_home: PathBuf,
     codex_home: PathBuf,
     t3_quota: T3QuotaConfig,
@@ -109,6 +115,7 @@ impl LocalProbe {
             t3_home,
             codex_home,
             runtimes: Default::default(),
+            probe_runtimes: true,
             t3_quota: T3QuotaConfig::default(),
         }
     }
@@ -120,6 +127,7 @@ impl LocalProbe {
         let home = std::env::home_dir()?;
         Some(Self {
             runtimes: runtime_urls(&Value::Null),
+            probe_runtimes: true,
             t3_quota: T3QuotaConfig::default(),
             t3_home: std::env::var_os("T3CODE_HOME")
                 .map(PathBuf::from)
@@ -129,6 +137,13 @@ impl LocalProbe {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
         })
+    }
+
+    #[must_use]
+    fn without_runtime_probes(&self) -> Self {
+        let mut clone = self.clone();
+        clone.probe_runtimes = false;
+        clone
     }
 }
 
@@ -399,7 +414,7 @@ fn runtime_urls(registry: &Value) -> std::collections::BTreeMap<String, String> 
         ("ollama", DEFAULT_OLLAMA_PORT, "/api/tags"),
         ("bonsai", DEFAULT_BONSAI_PORT, "/v1/models"),
         ("qwen4", DEFAULT_LOCAL_LLM_PORT, "/v1/models"),
-        ("llama.cpp", 8080, "/v1/models"),
+        ("llama.cpp", DEFAULT_LLAMA_CPP_PORT, "/v1/models"),
     ] {
         urls.insert(id.to_owned(), format!("http://127.0.0.1:{port}{path}"));
     }
@@ -452,8 +467,8 @@ fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
             url: url.to_owned(),
             headers: vec![],
             body: vec![],
-            timeout: Duration::from_millis(300),
-            max_response_bytes: 4 * 1024 * 1024,
+            timeout: Duration::from_millis(LOCAL_CATALOG_TIMEOUT_MS),
+            max_response_bytes: LOCAL_CATALOG_MAX_RESPONSE_BYTES,
         })
         .ok()?;
     if response.status != 200 {
@@ -471,3 +486,4 @@ fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
 mod tests;
 
 include!("model_catalog_routes/discovery.rs");
+include!("model_catalog_routes/cache.rs");

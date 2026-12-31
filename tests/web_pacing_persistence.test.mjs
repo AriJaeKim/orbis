@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { dashboardPage } from "./support/web_page.cjs";
+import { dashboardPage, scriptBlocks } from "./support/web_page.cjs";
 
 const html = dashboardPage();
 const { ORBIS_PACING_MODES } = pacingFixture;
@@ -182,9 +182,9 @@ test("hydration leaves local state alone when status cannot be read", async () =
 });
 
 test("every inline script block in web/index.html parses", () => {
-  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter(([, a]) => !/\bsrc=|type="(?!module|text\/javascript)/i.test(a));
+  const scripts = scriptBlocks(html).filter(([a]) => !/\bsrc=|type="(?!module|text\/javascript)/i.test(a));
   assert.ok(scripts.length > 0);
-  for (const [, , body] of scripts) assert.doesNotThrow(() => new vm.Script(body));
+  for (const [, body] of scripts) assert.doesNotThrow(() => new vm.Script(body));
 });
 
 test("offline Hold reverts the selector at once and a reconnect hydrate keeps the confirmed Auto", async () => {

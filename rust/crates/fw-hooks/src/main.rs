@@ -3,6 +3,7 @@ use fw_hooks::cli::{Mode, parse_cli};
 use fw_hooks::guards;
 use fw_hooks::handoff_snapshot;
 use fw_hooks::lesson_prompt_inject;
+use fw_hooks::polymath_research;
 use fw_hooks::rag_inject;
 use fw_hooks::usage_hook;
 use fw_hooks::usage_statusline;
@@ -10,6 +11,56 @@ use fw_hooks::{auto_refill, dispatch_gate_hook};
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+// The host starts each advisory as a separate process, sometimes serially.
+// Partition one budget so even three stalled invocations cannot stack full waits.
+// Polymath is newer and off by default. Its own short limit comes on top.
+const ADVISORY_BUDGET_MS: u64 = 2_000;
+const RAG_MS: u64 = rag_inject::MAX_TIMEOUT_MS;
+const COACH_MS: u64 = 500;
+const POLYMATH_MS: u64 = 500;
+const USAGE_MS: u64 = ADVISORY_BUDGET_MS - RAG_MS - COACH_MS;
+const GUARD_MS: u64 = 2_000;
+
+fn deadline(mode: &Mode) -> Option<(Duration, bool)> {
+    let (ms, enforcing) = match mode {
+        Mode::UsageHook { .. } => (USAGE_MS, false),
+        Mode::LessonPromptInject { .. } => (COACH_MS, false),
+        Mode::RagInject { .. } => (RAG_MS, false),
+        Mode::PolymathResearch { .. } => (POLYMATH_MS, false),
+        Mode::Guard(cli) => (GUARD_MS, guards::deadline::initial_timeout_policy(cli)),
+        Mode::DispatchGateHook { .. } => (GUARD_MS, true),
+        _ => return None,
+    };
+    Some((Duration::from_millis(ms), enforcing))
+}
+
+fn arm_deadline(start: Instant, mode: &Mode) {
+    let Some((budget, enforcing)) = deadline(mode) else {
+        return;
+    };
+    // A watchdog in the one-shot shim also covers blocked stdin, filesystem
+    // calls and lock acquisition. Never join a stalled hook on the timeout path.
+    guards::deadline::set_enforcing(enforcing);
+    let expire = || {
+        if guards::deadline::enforcing() {
+            let _ = writeln!(io::stderr(), "PreToolUse guard deadline exceeded. Tool call blocked.");
+            std::process::exit(2);
+        }
+        std::process::exit(0);
+    };
+    if std::thread::Builder::new()
+        .name("hook-deadline".into())
+        .spawn(move || {
+            std::thread::sleep(budget.saturating_sub(start.elapsed()));
+            expire();
+        })
+        .is_err()
+    {
+        expire();
+    }
+}
 
 fn write_stdout_safe(mut out: impl Write, bytes: &[u8]) {
     let _ = out.write_all(bytes);
@@ -25,6 +76,7 @@ fn is_handoff_snapshot_invocation(args: &[std::ffi::OsString]) -> bool {
 }
 
 fn main() {
+    let start = Instant::now();
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == OsStr::new("--version") {
         let line = format!("fw-hook-shim {}\n", env!("CARGO_PKG_VERSION"));
@@ -32,7 +84,7 @@ fn main() {
         return;
     }
     let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
-    match parse_cli(args).map(|(_, mode)| mode) {
+    match parse_cli(args).map(|(_, mode)| mode).inspect(|mode| arm_deadline(start, mode)) {
         Some(Mode::PostBuildHygiene { config, skill_dir }) => {
             fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
         }
@@ -72,6 +124,9 @@ fn main() {
         Some(Mode::LessonPromptInject { config, skill_dir }) => {
             lesson_prompt_inject::run(config.as_deref(), skill_dir.as_deref());
         }
+        Some(Mode::PolymathResearch { config, skill_dir }) => {
+            polymath_research::run(config.as_deref(), skill_dir.as_deref());
+        }
         Some(Mode::HandoffSnapshot { config, skill_dir }) => {
             handoff_snapshot::run(config.as_deref(), skill_dir.as_deref());
         }
@@ -89,6 +144,7 @@ fn main() {
                  fw-hook-shim --module auto_refill --skill-dir DIR\n  \
                  fw-hook-shim --module rag_inject [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module lesson_prompt_inject [--config PATH] [--skill-dir DIR]\n  \
+                 fw-hook-shim --module polymath_research [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module child_checkpoint [--config PATH] [--skill-dir DIR]"
             );

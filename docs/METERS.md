@@ -306,7 +306,7 @@ ledger's own fallback when Python has no tz database. They are the same zone tha
 - For Codex, pick each window by its `window_min`, never by position: the five-hour window is the one of
   `primary`/`secondary` with `window_min` 300, the weekly one has 10080. If neither or both match, that window is
   unknown. A window of any other length is shown in neither column. The `five_hour` and `weekly` aliases carry
-  the same values for recognised lengths. This is the saved view's rule (SAVED_USAGE_VIEW.md), and the desktop
+  the same values for recognised lengths. This is the saved view's rule (archive/legacy-python/SAVED_USAGE_VIEW.md), and the desktop
   window follows it.
 - A Codex window whose `usedPercent` is unusable is left out of `primary`/`secondary` (never written as 0), but
   its duration stays in **`advertised_min`** (a list, one entry per advertised window, `null` when the duration
@@ -372,7 +372,7 @@ with at most one call in flight per source:
   `elapsed_ms`, `binary_mtime_epoch` and a redacted `stderr_tail`.
 - `stale` is written by a running daemon, so `stale: false` alone does not make a meter current: a daemon that
   stopped leaves its last `stale: false` behind. Treat a meter as current only under the saved view's rule
-  ([SAVED_USAGE_VIEW.md](SAVED_USAGE_VIEW.md)): `ok: true`, `stale` exactly `false` (missing is not current), a
+  ([SAVED_USAGE_VIEW.md](archive/legacy-python/SAVED_USAGE_VIEW.md)): `ok: true`, `stale` exactly `false` (missing is not current), a
   recent `as_of`, and `checked_at` and `updated_at` within the status container's age limit, in that order.
 - Judge each window on its own as well, as the saved view does: a window is unknown when its `pct` is not a number
   within 0-100 (a bool or a string is not a number), or when its reset (`resets_at_epoch`, else `resets_at`) is

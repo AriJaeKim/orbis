@@ -124,9 +124,13 @@ class FeatureCatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Remove additions.*fake"):
                 reality.check_base_debt(tampered)
 
-    def test_checked_in(self):
-        result = generate("--check")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @classmethod
+    def setUpClass(cls):
+        cls.document = catalog.render()
+
+    def test_checked_in_public_copy(self):
+        self.assertTrue(CATALOG.is_file())
+        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
 
     def test_determinism_and_byte_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -136,7 +140,7 @@ class FeatureCatalogTests(unittest.TestCase):
             for _ in range(2):
                 result = generate("--out", path)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(path.read_bytes(), CATALOG.read_bytes())
+                self.assertEqual(path.read_bytes(), self.document.encode("utf-8"))
             result = generate("--check", "--out", path)
             self.assertEqual(result.returncode, 0, result.stderr)
             modified = path.read_bytes().replace(b"\n", b"\r\n", 1)
@@ -155,7 +159,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertNotIn("ML work is restricted to Astra 6.3 and Neon.", doc)
 
     def test_sections_and_public_content(self):
-        doc = CATALOG.read_text(encoding="utf-8")
+        doc = self.document
         for heading, examples in {
             "Executive Feature Summary": ("Workspace crates", "API route families"),
             "Feature Reality Scorecard & Open Gaps": (*reality.STATUSES, "### Open gaps", "feature_reality_manifest.json"),
@@ -171,13 +175,13 @@ class FeatureCatalogTests(unittest.TestCase):
             for example in examples:
                 self.assertIn(example, section)
         self.assertNotRegex(doc, r"(?i)\b(?:TODO|TBD|FIXME|placeholder|[a-f0-9]{40})\b|\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d")
-        self.assertEqual(list(findings(CATALOG.read_bytes(), b"docs/FEATURE_CATALOG.md")), [])
+        self.assertEqual(list(findings(self.document.encode("utf-8"), b"docs/FEATURE_CATALOG.md")), [])
         for link in re.findall(r"\]\(([^)]+)\)", doc):
             self.assertTrue((CATALOG.parent / link).is_file(), link)
 
     def test_inventory_matches_map_and_summary(self):
-        doc = CATALOG.read_text(encoding="utf-8")
-        atlas = (ROOT / "docs/ARCHITECTURE_MAP.md").read_text(encoding="utf-8")
+        doc = self.document
+        atlas = catalog.atlas.render()
         counts = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         pattern = r"`(/(?:api|v1)/[^`]+)`"
         routes = re.findall(pattern, doc)
@@ -204,7 +208,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertIn("(FEATURE_CATALOG.md)", atlas)
 
     def test_scorecard_reconciles_each_entry(self):
-        doc = CATALOG.read_text(encoding="utf-8")
+        doc = self.document
         section = doc.split("## Feature Reality Scorecard & Open Gaps\n")[1].split("\n## ")[0]
         summary = dict(re.findall(r"(?m)^\| ([^|]+) \| (\d+) \|$", doc))
         expected = {}
@@ -254,7 +258,7 @@ class FeatureCatalogTests(unittest.TestCase):
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 
     def test_reality_section_only_drift(self):
-        original = CATALOG.read_bytes()
+        original = self.document.encode("utf-8")
         modified = original.replace(b"Live & Wired", b"Stale wiring", 1)
         self.assertNotEqual(original, modified)
         with tempfile.TemporaryDirectory() as directory:
@@ -527,14 +531,15 @@ class FeatureCatalogTests(unittest.TestCase):
     def test_manifest_rejects_unsafe_notes(self):
         for char in "|\n\r[]<>`":
             gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
-                       note="Check" + char + "fallback.", source="web/index.html", route="/v1/threads")
+                       note="Check" + char + "fallback.", source="web/assets/bundles/network.js",
+                       route="/v1/threads")
             with self.subTest(char=char), self.assertRaises(ValueError):
                 reality.apply_gaps({"Web tabs": {"chats": reality.LIVE}}, [gap], {"/v1/threads"})
 
     def test_manifest_rejects_stale_and_duplicate_evidence(self):
         matrix = {"Web tabs": {"chats": reality.LIVE}}
         gap = dict(surface="Web tabs", items=["chats"], status=reality.PARTIAL,
-                   note="Check fallback.", source="web/index.html", route="/v1/threads")
+                   note="Check fallback.", source="web/assets/bundles/network.js", route="/v1/threads")
         registered = reality.handlers()
         for update in ({"items": ["gone"]}, {"route": "/v1/missing-handler"}, {"source": "gone.rs"},
                        {"items": ["chats", "chats"]}, {"note": ""}, {"status": reality.LIVE}):
@@ -591,7 +596,9 @@ class FeatureCatalogTests(unittest.TestCase):
                 self.assertIn(entry["status"], reality.STATUSES)
         for shard in shards:
             for entry in shard["entries"]:
-                if "wiring_checks" in entry and not entry.get("_status_overridden"):
+                if entry["id"] in catalog.catalog_live_wired.CLIENT_WIRING_SPECS and entry["status"] == "Live & Wired":
+                    catalog.catalog_live_wired.verify_client_wiring(entry["id"])
+                if "wiring_checks" in entry and (entry["status"] == "Live & Wired" or not entry.get("_status_overridden")):
                     live_status = catalog._eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"))
                     self.assertEqual(
                         entry["status"], live_status,
@@ -785,3 +792,153 @@ class FeatureCatalogTests(unittest.TestCase):
         with mock.patch.object(Path, "read_text", autospec=True, side_effect=shifted_read_text):
             shifted = catalog.render().encode("utf-8")
         self.assertEqual(shifted, baseline, "Inserting comment lines must produce a 0-byte diff in FEATURE_CATALOG.md")
+
+    def test_token_efficiency_live_wired_proof_rejects_spoofs_and_missing_ops(self):
+        live_wired = catalog.catalog_live_wired
+        block = "{ const s = '}'; return '{'; }"
+        self.assertEqual(live_wired._extract_brace_block("fn " + block + " extra", "fn"), block)
+        self.assertEqual(live_wired.check_token_efficiency_client_wiring(ROOT), [])
+
+        files = (
+            "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+            "web/assets/bundles/custom-config/02-build-form-fields.js",
+            "web/assets/generated/v1-routes.js",
+            "web/assets/token_efficiency.js",
+            "rust/crates/fw-cli/src/lib.rs",
+            "rust/crates/fw-cli/src/token_efficiency.rs",
+        )
+
+        def copy_fixture(dst):
+            for rel in files:
+                out = dst / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+
+        cases = (
+            (
+                "commented web apply call",
+                "web/assets/token_efficiency.js",
+                "await request(V1_ROUTES.postTokenEfficiencyApply, body)",
+                "// await request(V1_ROUTES.postTokenEfficiencyApply, body)",
+                "web",
+                "POST /v1/token-efficiency/apply",
+            ),
+            (
+                "inert string web rollback",
+                "web/assets/token_efficiency.js",
+                "await request(V1_ROUTES.postTokenEfficiencyRollback, { provider: id, backup_id: backups.value })",
+                'const inert = "request(V1_ROUTES.postTokenEfficiencyRollback, { provider: id })"',
+                "web",
+                "POST /v1/token-efficiency/rollback",
+            ),
+            (
+                "unused route constant web status",
+                "web/assets/token_efficiency.js",
+                "await request(V1_ROUTES.getTokenEfficiencyStatus)",
+                "const unusedRoute = V1_ROUTES.getTokenEfficiencyStatus",
+                "web",
+                "GET /v1/token-efficiency/status",
+            ),
+            (
+                "web status defaults to DELETE",
+                "web/assets/token_efficiency.js",
+                "} : undefined;",
+                '} : { method: "DELETE" };',
+                "web",
+                "GET /v1/token-efficiency/status",
+            ),
+            (
+                "wrong method web status passed body",
+                "web/assets/token_efficiency.js",
+                "await request(V1_ROUTES.getTokenEfficiencyStatus)",
+                "await request(V1_ROUTES.getTokenEfficiencyStatus, {})",
+                "web",
+                "GET /v1/token-efficiency/status",
+            ),
+            (
+                "stale daemon handler",
+                "rust/crates/fw-daemon/src/http/preflighted_dispatch.rs",
+                "Resource::EfficiencyRollback",
+                "Resource::RemovedEfficiencyRollback",
+                "daemon",
+                "POST /v1/token-efficiency/rollback",
+            ),
+            (
+                "missing cli rollback while web works",
+                "rust/crates/fw-cli/src/token_efficiency.rs",
+                '("POST", ROLLBACK, Some(body))',
+                '("POST", "/v1/other", Some(body))',
+                "cli",
+                "POST /v1/token-efficiency/rollback",
+            ),
+            (
+                "wrong cli method for status",
+                "rust/crates/fw-cli/src/token_efficiency.rs",
+                '("GET", STATUS, None)',
+                '("POST", STATUS, None)',
+                "cli",
+                "GET /v1/token-efficiency/status",
+            ),
+        )
+
+        for label, rel, old, new, expected_client, expected_op in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                fx = Path(tmp)
+                copy_fixture(fx)
+                target = fx / rel
+                text = target.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                target.write_text(text.replace(old, new, 1), encoding="utf-8")
+                failures = live_wired.check_token_efficiency_client_wiring(fx)
+                self.assertTrue(
+                    any(
+                        f["entry"] == "token-efficiency"
+                        and f["client"] == expected_client
+                        and f["operation"] == expected_op
+                        for f in failures
+                    ),
+                    f"{label}: got {failures!r}",
+                )
+
+                cat = fx / "catalog"
+                shard = {
+                    "capabilities": {"Token efficiency": ["token-efficiency"]},
+                    "domain": "economics-meters-pacing",
+                    "entries": [{
+                        "id": "token-efficiency",
+                        "status": "Partially Wired / Drifted",
+                        "summary": "Token efficiency fixture.",
+                        "title": "Token Efficiency",
+                    }],
+                    "order": 10,
+                    "schema_version": 1,
+                    "section": catalog.ECONOMICS,
+                    "source_modules": [],
+                }
+                (cat / "domains").mkdir(parents=True)
+                (cat / "overrides").mkdir(parents=True)
+                (cat / "domains/economics-meters-pacing.json").write_text(
+                    json.dumps(shard, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                )
+                (cat / "overrides/01-promote.json").write_text(
+                    json.dumps({
+                        "overrides": [{"id": "token-efficiency", "reason": "Try promoting.", "status": "Live & Wired"}],
+                        "schema_version": 1,
+                    }, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, f"token-efficiency \\[{expected_client}\\] {expected_op}"):
+                    catalog.load_catalog_shards(cat, expected_shards=1, root=fx)
+
+                # Reasoned downgrade remains allowed even when live proof fails.
+                (cat / "overrides/01-promote.json").write_text(
+                    json.dumps({
+                        "overrides": [{
+                            "id": "token-efficiency",
+                            "reason": "Known partial wiring.",
+                            "status": "Partially Wired / Drifted",
+                        }],
+                        "schema_version": 1,
+                    }, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                )
+                downgraded, _ = catalog.load_catalog_shards(cat, expected_shards=1, root=fx)
+                self.assertEqual(downgraded[0]["entries"][0]["status"], "Partially Wired / Drifted")

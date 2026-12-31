@@ -2,6 +2,19 @@
 
 The native `fw-hook-shim` binary runs Fleet Watch hooks and the Claude Code statusline. See the [hook reference](../../../docs/hooks.md) for the full list of modes and configuration options.
 
+## Hook deadlines
+
+The shim blocks a stalled enforcement or dispatch check after two seconds with
+exit code 2 and a diagnostic on stderr. Surgical read advice times out silently.
+The prompt cache guard blocks on timeout only for a strict `PreToolUse` event.
+The write scanner allows timeouts by default. Setting `on_error` to `ask` or
+requiring Bloom checks makes a timeout block the tool call.
+The prompt advisories run as separate processes, so usage, Coach and RAG split a
+two-second budget even when the host invokes them serially. Usage gets one second,
+Coach and RAG get 500 ms each. The opt-in Polymath hook adds up to 500 ms. Each limit includes configuration, input, lock waits and
+network work. A timed-out advisory exits successfully without waiting for results.
+Host process launch and scheduling overhead are outside these limits.
+
 ## Example arguments
 
 - `--module guard_commands --config PATH`
@@ -12,6 +25,7 @@ The native `fw-hook-shim` binary runs Fleet Watch hooks and the Claude Code stat
 - `--module dispatch_gate_hook --skill-dir DIR`
 - `--module auto_refill --skill-dir DIR`
 - `--module rag_inject [--config PATH] [--skill-dir DIR]`
+- `--module polymath_research [--config PATH] [--skill-dir DIR]`
 - `--module handoff_snapshot [--config PATH] [--skill-dir DIR]` ([compaction events](../../../docs/hooks.md#snapshot-around-compaction))
 - `--version`
 
@@ -29,7 +43,7 @@ Task IDs, pool names, and remote host names must be public labels of 1–64 ASCI
 
 ## Intentional cutover / parity notes
 
-- `usage_hook`: when `daemon/hook_seen.lock` remains held past the 2-second deadline, the hook still computes any context read-only and skips updating `hook_seen.json` so the lock holder's cursor stays intact.
+- `usage_hook`: when `daemon/hook_seen.lock` remains held past the 350 ms lock budget, the hook still computes any context read-only and skips updating `hook_seen.json` so the lock holder's cursor stays intact.
 - `dispatch_gate_hook`: commercial-neutral by default (no built-in personal team pools); pools must be explicitly configured under `dispatch_gate.pools` in `<skill>/config.json`.
 - `dispatch_gate_hook`: deny responses write the PreToolUse JSON envelope with **no** trailing newline; allow writes empty stdout.
 - `usage_statusline --wrap`: pumps child stdin and stdout concurrently to prevent pipe deadlocks and resolves Git Bash -> noninteractive PowerShell on Windows (`/bin/sh` on Unix).

@@ -398,3 +398,82 @@ fi
             self.assertIn("SHA-256 mismatch", result.stderr)
             self.assertFalse((root / "Orbis' bin").exists())
             self.assertFalse((root / "fw-daemon.called").exists())
+
+    def test_unset_home_without_install_dir_fails_with_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = (ROOT / "install.sh").read_text(encoding="utf8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("ORBIS_") and k != "HOME"}
+            env["ARCH"] = "arm64"
+            # MSYS/Git Bash repopulates HOME at startup, so unset it inside the shell too.
+            result = subprocess.run([SH, "-s", "--", "--dry-run"], cwd=root, env=env,
+                                    input=FIXTURES + "\nunset HOME\n" + script,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("HOME is unset", result.stderr)
+            self.assertNotIn("unbound variable", result.stderr)
+
+    def test_install_dir_with_colon_or_newline_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.install(root, "arm64", "--dry-run", "--dir", "/tmp/a:b")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid install dir", result.stderr)
+        # Pass newline via shell variable so Windows argv quoting cannot split it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.install(
+                root, "arm64", "--dry-run", inject="ORBIS_INSTALL_DIR='/tmp/a\nb'\n"
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid install dir", result.stderr)
+
+    def test_path_contains_dir_matches_glob_chars_literally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = (ROOT / "install.sh").read_text(encoding="utf8")
+            # Extract path_contains_dir function directly from install.sh.
+            start = script.index("path_contains_dir()")
+            end = script.index("\nmain()")
+            fn = script[start:end]
+            probe = (
+                fn
+                + '\nPATH="/tmp/ab:/usr/bin";'
+                + ' if path_contains_dir "/tmp/a[b]"; then exit 2; fi'
+                + '\nPATH="/tmp/a*b:/usr/bin";'
+                + ' if path_contains_dir "/tmp/a*b"; then exit 0; else exit 3; fi'
+            )
+            check = subprocess.run([SH, "-c", probe], text=True, capture_output=True, timeout=30)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_base_url_rejects_control_chars_and_https_pins_curl_proto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.install(
+                root,
+                "arm64",
+                "--dry-run",
+                "--version",
+                "v1.2.3",
+                inject="ORBIS_BASE_URL='https://example.com/rel\ninjected'\n",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("control characters or newlines", result.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.release(root, "arm64")
+            log_curl = r"""
+curl() {
+  printf '%s\n' "$*" >> curl.args
+  case "$1" in
+    -fsSLI) echo "https://github.com/example/repo/releases/tag/v1.2.3"; return 0;;
+  esac
+  while [ "$1" != -o ]; do shift; done
+  cp "./${3##*/}" "$2"
+}
+"""
+            result = self.install(root, "arm64", "--no-path", inject=log_curl)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            logged = (root / "curl.args").read_text(encoding="utf-8")
+            self.assertIn("--proto =https --proto-redir =https", logged)

@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { DaemonFetch } from '../src/api/daemonClient';
@@ -22,12 +23,13 @@ function network(t: TestContext) {
   const requests: { host: number; path: string; token: string }[] = [];
   const posts: Post[] = [];
   const streams: { host: number; lastEventId?: string; aborted: boolean; push(text: string): void }[] = [];
-  const net = { mode: 'up' as 'up' | 'down' | 'hang', revision: 1 };
+  const net = { denied: '', mode: 'up' as 'up' | 'down' | 'hang', revision: 1 };
   const transport: DaemonFetch = async (raw, init) => {
     const url = new URL(raw);
     const host = hostNumber(raw);
     const token = init.headers.Authorization;
     requests.push({ host, path: url.pathname, token });
+    if (host === 1 && net.denied === url.pathname) return response({}, 401);
     if (net.mode === 'down') throw new TypeError('Network request failed');
     if (net.mode === 'hang') return new Promise((_, reject) =>
       init.signal?.addEventListener('abort', () => reject(new Error('aborted'))));
@@ -433,4 +435,123 @@ test('two syncs in the same millisecond both reach the screen', async t => {
   await settle();
   assert.equal(view().snapshot.lastSyncedAt, lastSyncedAt);
   assert.equal(view().tail?.messages[0].content, 'host 1 r2');
+});
+
+for (const path of ['/v1/events/stream', '/v1/status']) test('401 pauses only its host: ' + path, async t => {
+  const { seeded, launch, net, requests, posts } = network(t);
+  const start = await seeded(2);
+  const [a, b] = start.controller.snapshot().profiles;
+  start.controller.setForeground(false);
+  await start.controller.switchTo(a.uuid);
+  const box = start.view().boxes[0];
+  box.edit('wait');
+  box.submit(box.snapshot().revision);
+  await until(() => box.snapshot().queue.length, 'queued');
+  net.denied = path;
+  requests.length = 0;
+  const { controller, view } = await launch();
+  await until(() => view().connection === 'offline', '401');
+  for (let i = 0; i < 10; i++) {
+    controller.setForeground(false);
+    controller.setForeground(true);
+    await settle();
+  }
+  await controller.switchTo(b.uuid);
+  await until(() => view().connection === 'live', 'other host');
+  await controller.switchTo(a.uuid);
+  await until(() => view().connection === 'offline', 'latched');
+  const attempts = () => requests.filter(r => r.host === 1 && r.path === '/v1/events/stream').length;
+  await view().boxes[0].resume();
+  assert.equal(attempts(), 1);
+  assert.equal(posts.length, 0);
+  net.denied = '';
+  await controller.edit(a.uuid, { token: 'x'.repeat(32) });
+  await until(() => posts.length === 1, 'resumed');
+  assert.equal(attempts(), 2);
+  assert.equal(posts[0].token, 'Bearer ' + 'x'.repeat(32));
+  posts[0].reply({ ok: true, reply: 'done' });
+});
+
+test('failed draft save and enqueue retain the latest recovery across a host switch', async t => {
+  const { seeded, f } = network(t);
+  const app = await seeded(2);
+  const { controller } = app;
+  controller.setForeground(false);
+  const [one, two] = controller.snapshot().profiles;
+  openBox(app).edit('old');
+  await controller.switchTo(one.uuid);
+  await controller.switchTo(two.uuid);
+  const box = openBox(app);
+  assert.equal(box.snapshot().draft, 'old');
+  const db = new DatabaseSync(f.path(two.uuid));
+  try {
+    for (const table of ['drafts', 'durable_outbox']) {
+      db.exec(`CREATE TRIGGER fail_${table} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'full'); END`);
+    }
+  } finally { db.close(); }
+  box.edit(' latest ', ['new']);
+  await until(() => box.snapshot().draftError, 'failed draft save');
+  box.submit(box.snapshot().revision);
+  await until(() => box.snapshot().notices.length, 'failed enqueue');
+  await controller.switchTo(one.uuid);
+  assert.deepEqual(openBox(app).snapshot().notices, []);
+  await controller.switchTo(two.uuid);
+  const { draft, notices } = openBox(app).snapshot();
+  assert.equal(draft, '');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].error, 'Not queued and not sent.');
+  assert.equal(notices[0].recovery?.text, ' latest ');
+  assert.deepEqual(notices[0].recovery?.uploadIds, ['new']);
+});
+
+test('two switches and a restart keep host-owned unsent drafts and references', async t => {
+  const { seeded, launch, posts } = network(t);
+  const { controller, view } = await seeded(2);
+  controller.setForeground(false);
+  const [a, b] = controller.snapshot().profiles;
+  await controller.switchTo(a.uuid);
+  const x = view().boxes.find(box => box.threadId === 'shared')!;
+  x.edit(' exact ', ['one', 'two']);
+  await controller.select('only-1');
+  for (let i = 0; i < 2; i++) {
+    await controller.switchTo(b.uuid);
+    assert.equal(view().boxes[0].snapshot().draft, '');
+    await controller.switchTo(a.uuid);
+  }
+  const app = await launch(false);
+  const restored = app.view().boxes.find(box => box.threadId === 'shared')!;
+  assert.equal(restored.snapshot().draft, ' exact ');
+  assert.deepEqual(restored.snapshot().uploadIds, ['one', 'two']);
+  assert.equal(posts.length, 0);
+  restored.submit(restored.snapshot().revision);
+  restored.edit('newer');
+  await until(() => restored.snapshot().queue.length, 'committed');
+  const next = (await launch(false)).view().boxes.find(box => box.threadId === 'shared')!.snapshot();
+  assert.equal(next.draft, 'newer');
+  assert.equal(next.queue.length, 1);
+  assert.deepEqual(next.queue[0].uploadIds, ['one', 'two']);
+});
+
+test('watch retries 503 but ends on a definitive 401', async t => {
+  let attempts = 0;
+  const f = fixture(t, async () => response({}, ++attempts === 1 ? 503 : 401));
+  const store = await f.open();
+  await store.add(input());
+  const session = (await store.active())!;
+  const stop = new AbortController();
+  const errors: unknown[] = [];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const watching = session.watch(stop.signal, error => errors.push(error));
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+  await tick();
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(300_000);
+  await tick();
+  stop.abort();
+  await watching;
+  assert.equal(attempts, 2);
+  assert.equal(errors.length, 2);
 });

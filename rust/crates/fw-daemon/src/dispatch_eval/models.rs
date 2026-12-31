@@ -30,10 +30,11 @@ pub(crate) fn select_tier(
 
 /// Registry configurations contain ID strings. Discovery rows can also describe
 /// tier and effort support. An empty registry list is the schema default.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Candidate<'a> {
     model: Model<'a>,
     efforts: Option<&'a [Value]>,
+    capabilities: crate::model_registry::Capabilities,
 }
 
 pub(crate) fn valid_catalog_id(id: &str) -> bool {
@@ -113,7 +114,16 @@ fn configured(provider: ProviderKind, row: &Value) -> Option<Candidate<'_>> {
             legacy_pins: &[],
         }
     };
-    Some(Candidate { model, efforts })
+    let capabilities = if row.is_object() {
+        crate::provider_ingest::catalog_capabilities(row)
+    } else {
+        crate::model_registry::Capabilities::default()
+    };
+    Some(Candidate {
+        model,
+        efforts,
+        capabilities,
+    })
 }
 
 fn configured_models(provider: ProviderKind, providers: &Value) -> Option<&Value> {
@@ -149,6 +159,7 @@ fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item =
         .map(|&model| Candidate {
             model,
             efforts: None,
+            capabilities: crate::model_registry::Capabilities::default(),
         })
         .chain(
             rows.and_then(Value::as_array)
@@ -156,6 +167,40 @@ fn candidates(provider: ProviderKind, providers: &Value) -> impl Iterator<Item =
                 .flatten()
                 .filter_map(move |row| configured(provider, row)),
         )
+}
+
+/// Fail-soft when capability metadata is unknown (`None`), rejecting only
+/// candidates explicitly incapable of the requested inputs, tools, or context.
+fn satisfies_requirements(
+    provider: ProviderKind,
+    inline: &crate::model_registry::Capabilities,
+    discovered: Option<&crate::model_registry::Capabilities>,
+    req: &crate::auto_router::ModelRequirements,
+) -> bool {
+    if req.requires_raw_media && !provider.has_weekly_quota() {
+        return false;
+    }
+    let vision = inline
+        .supports_vision
+        .or_else(|| discovered.and_then(|c| c.supports_vision));
+    if req.requires_vision && vision == Some(false) {
+        return false;
+    }
+    let tools = inline
+        .supports_tools
+        .or_else(|| discovered.and_then(|c| c.supports_tools));
+    if req.requires_tools && tools == Some(false) {
+        return false;
+    }
+    if let Some(min_ctx) = req.min_context_tokens {
+        let context = inline
+            .context_window_tokens
+            .or_else(|| discovered.and_then(|c| c.context_window_tokens));
+        if context.is_some_and(|have| have < min_ctx) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A live endpoint or an explicit schedule may name a custom model without a
@@ -275,7 +320,10 @@ impl<'a> Selector<'a> {
             .then_some(name)
             .and_then(crate::runner::targets::ml_model);
         let provider_burn = self.status["provider_burn_modes"][name] == true
-            || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider);
+            || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider)
+            || meter.is_some_and(|(_, now)| {
+                burn_goals::provider_goal_active_in_status(self.status, self.providers, provider, now)
+            });
         let bps = |pct: f64| (pct.clamp(0.0, 100.0) * 100.0).round() as u32;
         let catch_up = meter.is_some_and(|(_, now)| {
             usage::catch_up_burn_active(self.status, self.status, self.providers, None, name, now)
@@ -304,12 +352,24 @@ impl<'a> Selector<'a> {
                 let id = model.id;
                 let canonical = canonical_id(id);
                 let score_id = self.policy.map_or(canonical, |p| capability_id(p, name, id, canonical));
+                let discovered_caps = catalog.and_then(|c| {
+                    c.models
+                        .iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(id) || m.id.eq_ignore_ascii_case(canonical))
+                        .map(|m| &m.capabilities)
+                });
                 if forced.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(id))
                     || pin.is_some_and(|p| !p.eq_ignore_ascii_case(id))
                     || self.ml && !crate::runner::targets::ml_target(name, canonical)
-                    || self
-                        .policy
-                        .is_some_and(|p| !p.is_candidate_capable(name, score_id))
+                    || self.policy.is_some_and(|p| {
+                        !p.is_candidate_capable(name, score_id)
+                            || !satisfies_requirements(
+                                provider,
+                                &candidate.capabilities,
+                                discovered_caps,
+                                &p.requirements,
+                            )
+                    })
                 {
                     return None;
                 }
@@ -360,7 +420,20 @@ impl<'a> Selector<'a> {
                     catch_up: Reverse(catch_up),
                     capability_fit: Reverse(bps(capability * 100.0)),
                     ml_secondary: ml_default.is_some_and(|preferred| preferred != canonical),
-                    burn: Reverse(self.burn(id, auto_burn, provider_burn)),
+                    burn: Reverse(self.burn(
+                        id,
+                        auto_burn,
+                        provider_burn,
+                        meter.is_some_and(|(_, now)| {
+                            burn_goals::model_goal_active_in_status(
+                                self.status,
+                                self.providers,
+                                provider,
+                                id,
+                                now,
+                            )
+                        }),
+                    )),
                     headroom,
                     effort_support,
                 };
@@ -374,9 +447,12 @@ impl<'a> Selector<'a> {
             .min_by_key(RankedChoice::key)
     }
 
-    fn burn(&self, id: &str, auto_burn: bool, inherited: bool) -> u8 {
+    fn burn(&self, id: &str, auto_burn: bool, inherited: bool, model_goal: bool) -> u8 {
         if !super::burn_model_allowed(id) {
             return 0;
+        }
+        if model_goal {
+            return 2;
         }
         let explicit = model_burn_override(&self.status["model_burn_modes"], id);
         if explicit == Some(true) {

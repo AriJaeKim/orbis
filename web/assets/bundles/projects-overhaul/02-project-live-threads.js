@@ -56,8 +56,7 @@
     const seenTitles = new Set(manual.map((q) => String(q.title || "").trim().toLowerCase()).filter(Boolean));
     const result = [...manual];
     const backlogItems = Array.isArray(liveQueueData?.backlog?.queue_items)
-      ? liveQueueData.backlog.queue_items
-      : (Array.isArray(liveQueueData?.backlog?.todo_items) ? liveQueueData.backlog.todo_items : []);
+      ? liveQueueData.backlog.queue_items : [];
     for (const row of backlogItems) {
       if (!row) continue;
       const st = String(row.status || "todo").toLowerCase();
@@ -117,10 +116,14 @@
   function syncProjects() {
     if (!isConnected()) return Promise.resolve();
     if (projectSync) return projectSync;
+    const epoch = demoEpoch();
+    const stale = () => !isConnected() || epoch !== demoEpoch();
     projectSync = serialize(async () => {
       // A remote 401 already has one interactive explanation and retry path.
       if ((await globalThis.fwPairingReady)?.needsLogin?.()) return;
+      if (stale()) return;
       const data = await requestProject("GET");
+      if (stale()) return;
       if (!Array.isArray(data.projects)) throw new Error("Invalid project response");
       const nextCounts = data.counts && typeof data.counts === "object" ? data.counts : {};
       const countsChanged = JSON.stringify(projectCounts) !== JSON.stringify(nextCounts);
@@ -138,6 +141,7 @@
       }
       const remote = new Map(data.projects.map(p => [p.id, projectRecord(p)]));
       for (const local of [...projects]) {
+        if (stale()) return;
         const existing = remote.get(local.id);
         if (dirty.has(local.id) && local.revision && existing?.revision !== local.revision) {
           // Preserve unsent work separately instead of overwriting newer queue or doc edits.
@@ -146,6 +150,7 @@
           copy.name += " (conflict copy)";
           const beforeCopy = JSON.stringify(local);
           await persist(copy);
+          if (stale()) return;
           dirty.delete(local.id);
           if (JSON.stringify(local) !== beforeCopy) {
             // Keep the edited object (including references captured by queued saves) on the copy.
@@ -158,6 +163,7 @@
             remote.set(copy.id, local);
             cacheProjects();
             await persist(local);
+            if (stale()) return;
           } else remote.set(copy.id, copy);
           window.showToast?.("Conflicting edits saved as a separate project.");
         } else if (dirty.has(local.id) || !local.revision) {
@@ -167,9 +173,11 @@
             local.id = "proj-" + crypto.randomUUID();
           }
           await persist(local);
+          if (stale()) return;
           remote.set(local.id, local);
         }
       }
+      if (stale()) return;
       projects = [...remote.values()].map(p => {
         const current = projects.find(x => x.id === p.id);
         if (current && dirty.has(current.id)) return current;
@@ -186,9 +194,12 @@
   }
 
   async function addProject(raw) {
+    if (isDemoMode()) return projectRecord(raw);
+    const epoch = demoEpoch();
     const p = projectRecord(raw);
     return serialize(async () => {
       if (isConnected()) await persist(p);
+      if (isDemoMode() || epoch !== demoEpoch()) return p;
       projects.unshift(p);
       cacheProjects();
       renderAll();
@@ -197,10 +208,14 @@
   }
 
   function appoint(project, id) {
+    if (typeof isDemoMode === "function" && isDemoMode()) return Promise.resolve();
+    const epoch = typeof demoEpoch === "function" ? demoEpoch() : (globalThis.fwOssOnboarding?.generation ?? 0);
     return serialize(async () => {
       const { project: saved } = await requestProject("PATCH", project.id, {
         expectedRevision: project.revision, orchestrator_thread_id: id
       });
+      if ((typeof isDemoMode === "function" && isDemoMode())
+          || epoch !== (typeof demoEpoch === "function" ? demoEpoch() : (globalThis.fwOssOnboarding?.generation ?? 0))) return;
       const previous = project.orchestrator_thread_id || project.mainThreadId;
       Object.assign(project, { mainThreadId: saved.mainThreadId, orchestrator_thread_id: saved.orchestrator_thread_id, revision: saved.revision });
       const released = previous?.startsWith("t3:") && previous !== (project.orchestrator_thread_id || project.mainThreadId)
@@ -236,7 +251,14 @@
   };
   if (connected) {
     window.addEventListener("DOMContentLoaded", syncProjects, { once: true });
-    window.addEventListener("focus", syncProjects);
+    const PROJECT_FOCUS_SYNC_MIN_MS = 5000;
+    let focusSyncedAt = -Infinity;
+    window.addEventListener("focus", () => {
+      const now = Date.now();
+      if (now - focusSyncedAt < PROJECT_FOCUS_SYNC_MIN_MS) return;
+      focusSyncedAt = now;
+      syncProjects();
+    });
     window.addEventListener("online", syncProjects);
   }
 

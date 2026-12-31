@@ -14,7 +14,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 317 paths / 404 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 318 paths / 405 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -210,6 +210,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/packs | `/v1/packs/{id}/waivers` | PUT |
 | /v1/pairing | `/v1/pairing/approve` | POST |
 | /v1/pairing | `/v1/pairing/begin` | POST |
+| /v1/pairing | `/v1/pairing/device` | POST |
 | /v1/pairing | `/v1/pairing/disconnect` | POST |
 | /v1/pairing | `/v1/pairing/sessions` | GET |
 | /v1/peers | `/v1/peers/estop` | POST |
@@ -350,3 +351,9 @@ python -I -X utf8 tools/generate_v1_clients.py
 The second command reads `docs/openapi.v1.json` and writes the web route table and both
 clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
 `V1Responses` by operation name. Callers still validate incoming data at runtime.
+
+`POST /v1/peers/reconcile` aliases `POST /v1/peers?scope=reconcile` before preflight.
+Sign the actual request target. Both use the legacy reply signature target and require a
+verified link, explicit service sharing and a shared project. Binary range probes compare
+SHA-256 fingerprints. Per-key winners for signed JUnit receipts and mutation canaries
+stay in the metadata replica and never change local policy.

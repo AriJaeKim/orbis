@@ -1,0 +1,70 @@
+
+.fw-attach-popover {
+  position: fixed;
+  z-index: 2147483000;
+  min-width: 216px;
+  padding: 6px;
+  border-radius: var(--radius-md, 16px);
+  border: 1px solid var(--line-strong, rgba(148, 163, 184, 0.24));
+  background: var(--bg-card, #141722);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-card, 0 12px 32px rgba(0, 0, 0, 0.36));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+:root[data-fw-surface="transparent"] .fw-attach-popover {
+  background: rgba(18, 22, 34, 0.62) !important;
+  backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
+  -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(1.25)) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+:root[data-fw-surface="ultra_clear"] .fw-attach-popover {
+  background: rgba(14, 18, 28, 0.38) !important;
+  backdrop-filter: blur(26px) saturate(1.35) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(1.35) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+.fw-attach-popover[hidden] { display: none !important; }
+.fw-attach-opt {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-sm, 10px);
+  background: transparent;
+  color: var(--ink, #f8fafc);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.fw-attach-opt svg {
+  flex-shrink: 0;
+  color: var(--ink-2, #cbd5e1);
+}
+.fw-attach-opt:hover,
+.fw-attach-opt:active {
+  background: color-mix(in srgb, var(--accent, #ec4899) 14%, rgba(255, 255, 255, 0.06));
+}
+.fw-attach-opt:hover svg {
+  color: var(--accent, #ec4899);
+}
+.fw-attach-direct-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
+}

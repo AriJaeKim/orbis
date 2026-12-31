@@ -107,7 +107,7 @@ impl PrWatch {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedState {
     version: u32,
-    watches: Vec<PrWatch>,
+    watches: Vec<Value>,
     /// Older binaries ignore this field and drop it on their next write.
     #[serde(default)]
     links: Vec<PrLink>,
@@ -117,6 +117,8 @@ struct PersistedState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Live {
     watches: Vec<PrWatch>,
+    /// Raw undecodable watch rows preserved verbatim so later writes never erase them.
+    quarantined_watches: Vec<Value>,
     links: Vec<PrLink>,
 }
 
@@ -206,7 +208,22 @@ impl PrWatcher {
                 {
                     return Err(io::Error::other("invalid pr watch state"));
                 }
-                Some(Live { watches: state.watches, links: state.links })
+                let mut watches = Vec::with_capacity(state.watches.len());
+                let mut quarantined_watches = Vec::new();
+                for raw in state.watches {
+                    match serde_json::from_value::<PrWatch>(raw.clone()) {
+                        Ok(watch) => watches.push(watch),
+                        Err(_) => quarantined_watches.push(raw),
+                    }
+                }
+                if !quarantined_watches.is_empty() {
+                    eprintln!(
+                        "fw-daemon: isolated {} undecodable PR watch row(s); continuing with {} valid watch(es)",
+                        quarantined_watches.len(),
+                        watches.len()
+                    );
+                }
+                Some(Live { watches, quarantined_watches, links: state.links })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -237,18 +254,24 @@ impl PrWatcher {
 
     fn commit(&self, live: &mut Live, next: Live) -> Result<(), PrWatchError> {
         if let Some(dir) = &self.dir {
+            let failure = || PrWatchError::new(503, "pr_watch_persistence_failed");
+            let mut raw_watches =
+                Vec::with_capacity(next.watches.len() + next.quarantined_watches.len());
+            for watch in &next.watches {
+                raw_watches.push(serde_json::to_value(watch).map_err(|_| failure())?);
+            }
+            raw_watches.extend(next.quarantined_watches.iter().cloned());
             let state = PersistedState {
                 version: STATE_VERSION,
-                watches: next.watches,
-                links: next.links,
+                watches: raw_watches,
+                links: next.links.clone(),
             };
-            let failure = || PrWatchError::new(503, "pr_watch_persistence_failed");
             let bytes = serde_json::to_vec(&state).map_err(|_| failure())?;
             if bytes.len() > MAX_STATE_BYTES {
                 return Err(failure());
             }
             dir.atomic_replace(STATE_FILE, &bytes).map_err(|_| failure())?;
-            *live = Live { watches: state.watches, links: state.links };
+            *live = next;
         } else {
             *live = next;
         }
@@ -267,19 +290,23 @@ impl PrWatcher {
 
     /// `GET /v1/prs`: active watches plus thread links (which outlive watches).
     pub fn list(&self) -> Value {
-        let Live { watches, links } =
+        let Live { watches, quarantined_watches, links } =
             self.snapshot().unwrap_or_else(|_| lock(&self.watches).clone());
         let watching = |link: &PrLink| {
             watches.iter().any(|w| w.pr == link.pr && w.thread_id.as_deref() == Some(&link.thread_id))
         };
-        json!({
+        let mut body = json!({
             "watches": watches.iter().map(PrWatch::to_json).collect::<Vec<_>>(),
             "count": watches.len(),
             "max_watches": MAX_WATCHES,
             "links": links.iter().map(|l| l.to_json(watching(l))).collect::<Vec<_>>(),
             "link_count": links.len(),
             "max_links": pr_links::MAX_LINKS,
-        })
+        });
+        if !quarantined_watches.is_empty() {
+            body["quarantined_count"] = json!(quarantined_watches.len());
+        }
+        body
     }
 
     /// `POST /v1/prs/links`: link a PR to a thread without watching it. Idempotent.
@@ -334,14 +361,14 @@ impl PrWatcher {
         }
         let id = watch_id(&pr, thread_id);
         {
-            let watches = self.snapshot()?.watches;
-            if let Some(existing) = watches.iter().find(|w| w.id == id) {
+            let live = self.snapshot()?;
+            if let Some(existing) = live.watches.iter().find(|w| w.id == id) {
                 let mut body = existing.to_json();
                 body["watching"] = json!(true);
                 body["created"] = json!(false);
                 return Ok(body);
             }
-            if watches.len() >= MAX_WATCHES {
+            if live.watches.len() + live.quarantined_watches.len() >= MAX_WATCHES {
                 return Err(PrWatchError::new(409, "watch_limit_reached"));
             }
         }
@@ -385,7 +412,7 @@ impl PrWatcher {
             body["created"] = json!(false);
             return Ok(body);
         }
-        if watches.len() >= MAX_WATCHES {
+        if watches.len() + live.quarantined_watches.len() >= MAX_WATCHES {
             return Err(PrWatchError::new(409, "watch_limit_reached"));
         }
         // Only a new PR consumes capacity. Multiple parent threads may follow the same PR.
@@ -533,7 +560,7 @@ impl PrWatcher {
             return report;
         };
         let mut next = live.clone();
-        let Live { watches, links } = &mut next;
+        let Live { watches, links, .. } = &mut next;
         let mut ci_events = Vec::new();
         'watch: for (original, result) in results {
             let Some(index) = watches.iter().position(|w| w == &original) else {

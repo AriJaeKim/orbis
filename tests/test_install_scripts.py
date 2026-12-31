@@ -45,6 +45,36 @@ def _start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServ
     return server, f"http://127.0.0.1:{port}"
 
 
+@functools.lru_cache(maxsize=4)
+def _build_version_exe(
+    output_line: str = "Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)",
+    exit_code: int = 0,
+) -> bytes:
+    ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+    assert ps_bin is not None, "powershell.exe or pwsh required on Windows"
+    with tempfile.TemporaryDirectory() as tmp:
+        out_exe = Path(tmp) / "fleet-watch.exe"
+        escaped = output_line.replace("\\", "\\\\").replace('"', '\\"')
+        cs = (
+            "public static class Program { public static int Main() { "
+            f'System.Console.WriteLine("{escaped}"); return {exit_code}; '
+            "} }"
+        )
+        cmd = (
+            f"Add-Type -OutputType ConsoleApplication -OutputAssembly '{out_exe}' "
+            f"-TypeDefinition '{cs}'"
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return out_exe.read_bytes()
+
+
 def _build_fixture_release(release_dir: Path, *, corrupt_checksum: bool = False,
                            omit: str = "", cli: bytes | None = None) -> str:
     archive_path = release_dir / TEST_ARCHIVE_NAME
@@ -140,7 +170,8 @@ class TestInstallPs1Windows(unittest.TestCase):
             release_dir = tmp_path / "release"
             release_dir.mkdir()
             install_dir = tmp_path / "installed"
-            digest = _build_fixture_release(release_dir, corrupt_checksum=False)
+            cli = _build_version_exe()
+            digest = _build_fixture_release(release_dir, corrupt_checksum=False, cli=cli)
 
             server, base_url = _start_static_server(release_dir)
             try:
@@ -159,7 +190,8 @@ class TestInstallPs1Windows(unittest.TestCase):
             for name in REQUIRED_WINDOWS_BINARIES:
                 target = install_dir / name
                 self.assertTrue(target.is_file(), f"missing installed binary {name}")
-                self.assertEqual(target.read_text(encoding="utf-8"), f"stub-{name}")
+                expected = cli if name == "fleet-watch.exe" else f"stub-{name}".encode()
+                self.assertEqual(target.read_bytes(), expected)
             self.assertTrue((install_dir / "LICENSE").is_file())
             self.assertTrue((install_dir / "NOTICE").is_file())
 
@@ -260,15 +292,29 @@ function Copy-Item {
         for name in REQUIRED_WINDOWS_BINARIES:
             (neighbor / name).write_bytes(b"untouched")
         # Use a real --version command so wildcard expansion by & is observable.
-        cli = Path(sys._base_executable).read_bytes()
+        cli = _build_version_exe()
         proc = self._upgrade(dest, cli=cli)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertIn(f"Python {sys.version.split()[0]}", proc.stdout)
+        self.assertIn("Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)", proc.stdout)
         for name in REQUIRED_WINDOWS_BINARIES:
             expected = cli if name == "fleet-watch.exe" else f"stub-{name}".encode()
             self.assertEqual((dest / name).read_bytes(), expected)
             self.assertEqual((neighbor / name).read_bytes(), b"untouched")
         self.assertFalse(list(dest.glob("*.old")))
+
+    def test_broken_version_binary_rolls_back_before_deleting_backups(self) -> None:
+        for label, bad_cli in (
+            ("invalid_output", _build_version_exe("unexpected banner")),
+            ("nonzero_exit", _build_version_exe("Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)", exit_code=2)),
+        ):
+            with self.subTest(case=label):
+                dest = self._installed()
+                proc = self._upgrade(dest, cli=bad_cli)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in dest.iterdir()},
+                    {name: f"original-{name}".encode() for name in REQUIRED_WINDOWS_BINARIES},
+                )
 
     def test_iex_dry_run_preserves_caller_scope_and_does_not_exit_session(self) -> None:
         ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
@@ -323,6 +369,135 @@ function Copy-Item {
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("C:\\only;C:\\newbin|0", proc.stdout)
+
+    def _extract_path_functions(self) -> str:
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        start = text.index("$MAX_CMD_PATH_LENGTH = ")
+        end = text.index("# Resolve effective options")
+        return text[start:end]
+
+    def test_add_dir_to_user_path_preserves_reg_expand_sz_and_dedups_variants(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        funcs = self._extract_path_functions()
+        cmd = (
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop';\n"
+            + funcs
+            + "\n"
+            + r"""
+$subKey = 'Software\OrbisTest-' + [Guid]::NewGuid().ToString('N')
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey)
+try {
+    $seed = '%USERPROFILE%\.local\bin;"C:\Foo\Bin";C:\'
+    $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $key.Dispose()
+
+    # Slash, trailing-slash, quote, '..' and drive-root variants must not duplicate.
+    foreach ($variant in @('C:/foo/bin', 'C:\Foo\Bin\', 'C:\Foo\bar\..\Bin', 'C:\', 'C:/')) {
+        if (Add-DirToUserPath -TargetDir $variant -RegistrySubKey $subKey -SkipSessionUpdate) {
+            throw "unexpected duplicate addition for $variant"
+        }
+    }
+    # Adding a brand-new dir succeeds and preserves REG_EXPAND_SZ + literal %USERPROFILE%.
+    if (-not (Add-DirToUserPath -TargetDir 'C:\NewOrbis\bin' -RegistrySubKey $subKey -SkipSessionUpdate)) {
+        throw 'expected new directory to be added'
+    }
+    $check = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $false)
+    $kind = $check.GetValueKind('Path')
+    $raw = $check.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $check.Dispose()
+    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "kind changed to $kind" }
+    if ($raw -notlike '*%USERPROFILE%\.local\bin*') { throw "env var expanded: $raw" }
+    if ($raw -notlike '*C:\NewOrbis\bin*') { throw "new dir missing: $raw" }
+    Write-Output 'EXPAND_SZ_OK'
+} finally {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false)
+}
+"""
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("EXPAND_SZ_OK", proc.stdout)
+
+    def test_add_dir_to_user_path_expands_for_dedup_and_tolerates_malformed_entries(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        funcs = self._extract_path_functions()
+        self.assertIn("SendMessageTimeout", funcs)
+        self.assertIn("WM_SETTINGCHANGE", funcs)
+        self.assertIn('"Environment"', funcs)
+        self.assertIn("Publish-EnvironmentChange", funcs)
+        cmd = (
+            "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop';\n"
+            + funcs
+            + "\n"
+            + r"""
+$subKey = 'Software\OrbisTest-' + [Guid]::NewGuid().ToString('N')
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey)
+try {
+    $seed = '%USERPROFILE%\.local\bin;C:\a|b;"C:\Foo\Bin";C:\'
+    $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $key.Dispose()
+
+    $expanded = Join-Path $env:USERPROFILE '.local\bin'
+    if (Add-DirToUserPath -TargetDir $expanded -RegistrySubKey $subKey -SkipSessionUpdate) {
+        throw "expanded path duplicated raw %USERPROFILE% entry: $expanded"
+    }
+    if (Add-DirToUserPath -TargetDir '%USERPROFILE%/.local/bin/' -RegistrySubKey $subKey -SkipSessionUpdate) {
+        throw 'raw %USERPROFILE% variant duplicated'
+    }
+    if (-not (Add-DirToUserPath -TargetDir 'C:\NewOrbis\bin' -RegistrySubKey $subKey -SkipSessionUpdate)) {
+        throw 'malformed PATH entry aborted valid append'
+    }
+    $check = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $false)
+    $kind = $check.GetValueKind('Path')
+    $raw = $check.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $check.Dispose()
+    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "kind changed to $kind" }
+    if ($raw -notlike '*%USERPROFILE%\.local\bin*') { throw "raw env var lost: $raw" }
+    if ($raw -notlike '*C:\a|b*') { throw "malformed entry lost: $raw" }
+    if ($raw -notlike '*C:\NewOrbis\bin*') { throw "new dir missing: $raw" }
+    Write-Output 'DEDUP_AND_MALFORMED_OK'
+} finally {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false)
+}
+"""
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("DEDUP_AND_MALFORMED_OK", proc.stdout)
+
+    def test_semicolon_and_unset_userprofile_fail_closed(self) -> None:
+        ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+        self.assertIsNotNone(ps_bin)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run_ps(["-Version", TEST_VERSION_TAG, "-InstallDir", f"{tmp};C:\\bad", "-DryRun"])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("';'", proc.stderr + proc.stdout)
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ORBIS_") and k.upper() != "USERPROFILE"}
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1), "-Version", TEST_VERSION_TAG, "-DryRun"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("USERPROFILE", proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

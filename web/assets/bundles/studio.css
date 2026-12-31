@@ -1,0 +1,49 @@
+
+.studio-row, #fwThinkingAnimSeg, #fwSurfaceStyleSeg {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-block:10px;
+}
+.studio-row label {display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap}
+.studio-row input, .studio-row select {max-width:100%; width:auto}
+#studioSample {padding:14px; border:2px solid; border-radius:12px}
+#studioSample span {display:inline-block; margin-inline-start:12px}
+#fwThinkingAnimCard .setting-desc {padding:8px 12px}
+:root[data-fw-thinking] .fw-gem-dot.is-working {background:var(--accent); animation:studioOrbit 1.6s ease-out infinite}
+@keyframes studioOrbit {from {transform:scale(.8);opacity:1} to {transform:scale(1.35);opacity:.45}}
+:root[data-fw-thinking="trace"] .fw-gem-dot.is-working {
+  width:30px; background:linear-gradient(100deg,var(--accent),var(--bg-card),var(--accent)) 0 0 / 200% 100%;
+  animation:studioTrace 1.4s linear infinite;
+}
+@keyframes studioTrace {to {background-position:200% 0}}
+:root[data-fw-thinking="pulse"] .fw-gem-dot.is-working {
+  margin-inline:10px; width:6px; height:6px; color:var(--accent);
+  box-shadow:-9px 0 currentColor, 9px 0 currentColor; animation:studioDots 1.4s ease-in-out infinite alternate;
+}
+:root[data-fw-thinking="bar"] .fw-gem-dot.is-working {width:28px; height:5px; animation:studioBar .8s ease-in-out infinite alternate}
+@keyframes studioDots {to {transform:translateY(-3px); opacity:.55}}
+@keyframes studioBar {from {transform:scaleX(.25)}}
+:root[data-fw-thinking="static"] .fw-gem-dot.is-working {animation:none}
+@media (prefers-reduced-motion:reduce) {
+  :root[data-fw-thinking] .fw-gem-dot.is-working {animation:none!important}
+}
+:root[data-studio-surface]:not([data-fw-style="gallery"]):not([data-fw-style="instrument"]) :is(.panel,.card,.setting-group,.fw-working-bubble,.orch-msg) {
+  background-color:color-mix(in srgb,var(--studio-card,var(--bg-card)) var(--studio-opacity),transparent)!important;
+  -webkit-backdrop-filter:blur(var(--studio-blur))!important;
+  backdrop-filter:blur(var(--studio-blur))!important;
+}
+:root[data-fw-surface="paper"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,#e7be84)}
+:root[data-fw-surface="liquid"] {--studio-card:color-mix(in srgb,var(--bg-card) 90%,var(--accent))}
+#fwLiveBgLayer[data-live-preset="stars"] .fw-live-bg-stage {
+  background:radial-gradient(circle,var(--ink) 1px,transparent 2px) 0 0/71px 83px,
+    radial-gradient(circle,var(--accent) 1px,transparent 3px) 0 0/113px 127px;
+  animation:studioStars calc(40s / var(--studio-speed,1)) linear infinite;
+}
+@keyframes studioStars {to {background-position:71px 83px,113px 127px}}
+#fwLiveBgLayer[data-live-preset="calm"] .fw-live-bg-stage {
+  background:linear-gradient(120deg,var(--accent),transparent,var(--violet)) 0 0/200% 100%;
+  animation:studioTrace calc(36s / var(--studio-speed,1)) ease-in-out infinite alternate;
+}
+#fwLiveBgLayer.is-paused[data-live-preset] .fw-live-bg-stage {animation-play-state:paused}
+#settingsPageProviders .studio-help {display:inline-block; margin:4px; text-transform:none; letter-spacing:normal}
+#settingsPageProviders [role="tooltip"] {display:block; padding:10px; max-width:42ch; font:normal 13px/1.5 system-ui;
+  color:var(--ink); background:var(--bg-card); border:1px solid var(--line); border-radius:10px}
+#settingsPageProviders [role="tooltip"][hidden] {display:none}

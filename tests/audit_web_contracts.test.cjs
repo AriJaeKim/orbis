@@ -6,7 +6,8 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
 
-const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
+const { dashboardPage, scriptBlocks } = require("./support/web_page.cjs");
+const html = dashboardPage().replace(/\r\n/g, "\n");
 const rust = (f) => fs.readFileSync("rust/crates/fw-daemon/src/" + f, "utf8");
 const httpRs = [
   rust("http.rs"),
@@ -35,7 +36,7 @@ const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, 
 
 test("every dashboard <script> parses", () => {
   let count = 0;
-  for (const [, attrs, source] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+  for (const [attrs, source] of scriptBlocks(html)) {
     if (/json|importmap/.test(attrs)) continue;
     const asset = attrs.match(/\bsrc="\/?(assets\/[\w/-]+\.js)"/);
     new vm.Script(asset ? fs.readFileSync("web/" + asset[1], "utf8") : source);
@@ -966,7 +967,7 @@ test("license tag reflects daemon status or an explicit unknown, never a static 
 test("custom core: a stale /v1/health success cannot mark a newer endpoint verified", async () => {
   let releaseA;
   const fetchImpl = async (url) => {
-    if (url.startsWith("http://a.test")) { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, service: "fw-daemon" }); }
+    if (new URL(url).hostname === "a.test") { await new Promise((r) => { releaseA = r; }); return jsonRes(200, { ok: true, service: "fw-daemon" }); }
     return jsonRes(503, { error: "x" });
   };
   const h = coreHarness(fetchImpl);

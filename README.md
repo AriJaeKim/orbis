@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/v0.8.2-native%20Rust-orange?logo=rust" alt="v0.8.2 native Rust"><br>
+  <img src="https://img.shields.io/badge/v0.9.0-native%20Rust-orange?logo=rust" alt="v0.9.0 native Rust"><br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/sponsors/AriJaeKim"><img src="https://img.shields.io/badge/Sponsor-AriJaeKim-ea4aaa?logo=githubsponsors" alt="Support / Donate on GitHub Sponsors"></a>
 </p>
@@ -122,9 +122,9 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 ## Full feature list
 
-The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **73 API families / 317 paths / 404 operations** across the /v1 namespace, excluding HEAD.
+The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **73 API families / 318 paths / 405 operations** across the /v1 namespace, excluding HEAD.
 
-The repository contains **11 Rust crates**, **74 canonical MCP tools**, **18 CLI commands**, **15 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **11 Rust crates**, **74 canonical MCP tools**, **19 CLI commands**, **16 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |
@@ -135,13 +135,13 @@ The repository contains **11 Rust crates**, **74 canonical MCP tools**, **18 CLI
 | **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
 | **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and nine provider pacing modes in Desktop and the daemon write route (`auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`). Missing readings stay `unknown`. |
 | **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. Project Memory stores editable entries with optional evidence and a commit SHA. Workers receive up to five matching entries from their parent thread's project. |
-| **Safety & hooks** | 15 `fw-hook-shim` modes (`auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
-| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 76 settings groups; Theme Studio); **Tauri Desktop** (8 views, 35 panels, 72 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
+| **Safety & hooks** | 16 `fw-hook-shim` modes (`auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `polymath_research`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
+| **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 76 settings groups; Theme Studio); **Tauri Desktop** (8 views, 35 panels, 79 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
 <summary>Complete itemized inventory (CLI commands, 74 canonical MCP tools, 16 curated loops, 35 desktop panels)</summary>
 
-- **CLI commands (18):** `auth`, `backlog`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `onboard`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
+- **CLI commands (19):** `auth`, `backlog`, `colab`, `compact-output`, `demo`, `diagnostics`, `doctor`, `harness`, `hooks`, `license`, `onboard`, `ops`, `pace`, `providers`, `status`, `token-efficiency`, `update`, `version`, `watch`
 - **Canonical MCP tools (74):** `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release`, `ci_logs`, `ci_rerun`, `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `create_threads`, `delegate_task`, `device_action`, `device_list`, `device_screenshot`, `dispatch_evaluate`, `dispatch_t3`, `environment_link`, `fetch_url`, `html_preview`, `html_render`, `lesson_get`, `lesson_list`, `lesson_match`, `lesson_propose`, `lesson_search`, `lesson_status`, `lesson_verify`, `link_pull_request`, `mcp_server_update`, `message_ack`, `message_poll`, `message_send`, `orchestrator_capabilities`, `pace_status`, `pr_list`, `preview_open`, `preview_screenshot`, `preview_snapshot`, `preview_status`, `project_memory_delete`, `project_memory_list`, `project_memory_upsert`, `project_rules`, `queue_status`, `rag_document`, `rag_search`, `request_secret`, `roster_status`, `schedule_delete`, `schedule_list`, `schedule_notepad`, `schedule_task`, `task_cancel`, `task_list`, `task_status`, `team_gate`, `theme_set`, `thread_interrupt`, `thread_launch`, `thread_list`, `thread_organize`, `thread_read`, `thread_send`, `unlink_pull_request`, `unwatch_pull_request`, `usage_history`, `usage_status`, `watch_pull_request`, `worktree_create`, `worktree_list`, `worktree_remove`
 - **Legacy MCP aliases:** `pr_watch` and `pr_unwatch` remain callable as aliases for `watch_pull_request` and `unwatch_pull_request`, respectively. They are excluded from `tools/list` and the canonical count.
 - **Curated 24/7 loops (16):** `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup`
@@ -159,7 +159,7 @@ The repository contains **11 Rust crates**, **74 canonical MCP tools**, **18 CLI
 | --- | --- |
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
 | `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (18 commands) |
-| `fw-hook-shim` | Handles 15 configured guard, pacing, RAG, handoff and build cleanup modes |
+| `fw-hook-shim` | Handles 16 configured guard, pacing, RAG, handoff and build cleanup modes |
 | `fw-mcp` | Registers 74 tools over stdio MCP. Availability depends on daemon configuration |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |
@@ -190,7 +190,7 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 
 ## Reference
 
-[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
+[Documentation index](docs/INDEX.md) · [Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
 
 ## Local heartbeat traces
 

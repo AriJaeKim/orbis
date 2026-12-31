@@ -169,7 +169,8 @@ fn antigravity_prompt_claims_are_independent_across_injectors_and_conversations(
     let dir = TempDir::new("agy-prompts");
     let skill = dir.path();
     let config = json!({"enabled":true,"modules":{
-        "lesson_prompt_inject":{"enabled":true}, "rag_inject":{"enabled":true}
+        "lesson_prompt_inject":{"enabled":true}, "rag_inject":{"enabled":true},
+        "polymath_research":{"enabled":true}
     }});
     fs::write(skill.join("hooks-config.json"), config.to_string()).unwrap();
     let invoke = |module: &str, input: &Value| {
@@ -181,7 +182,7 @@ fn antigravity_prompt_claims_are_independent_across_injectors_and_conversations(
     let prompt = crate::antigravity_prompt();
     let mut other = prompt.clone();
     other["conversationId"] = json!("another-conversation");
-    for module in ["lesson_prompt_inject", "rag_inject"] {
+    for module in ["lesson_prompt_inject", "rag_inject", "polymath_research"] {
         // No configured lessons or local API. The initial lookup yields no
         // matches, and only a repeated call short-circuits with an empty object.
         assert!(invoke(module, &prompt).is_empty());

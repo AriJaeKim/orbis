@@ -142,7 +142,6 @@
     if (aThr.status === "running") reattachWorkingTurn(tsDirect, aThr);
     tsDirect.scrollTop = tsDirect.scrollHeight;
   }
-
   async function loadThread(tid, bubbleReplies, t3Thread, opts) {
     if (!tid) return false;
     // Background selections must not change tabs.
@@ -162,7 +161,6 @@
       t3Thread = t3Snapshot.find(t => t.id === id) || t3Page.find(t => t.id === id) || { ...known, id };
       tid = "t3:" + id;
     }
-
     const showBubble = (items) => {
       if (!Array.isArray(items) || !items.length || typeof window.__fwOrchAddEntry !== "function") return;
       const ts = (isDockedOrch && orchStream) ? orchStream : streamEl;
@@ -393,6 +391,8 @@
               total: page.subthread_total, running: page.subthread_running })) });
       // Only events verified during the read need its start time. Later events use the applied counts.
       for (const paint of changes.values()) paint(snapshotAtMs);
+      if (!cursor && msgs === serverMsgs && current() && typeof document !== "undefined" && !document.hidden)
+        window.FwT3TextThreads?.controller?.confirmSeen?.(String(tid), thread.updated_at || thread.created_at || known?.updated_at || known?.created_at || "");
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -486,8 +486,8 @@
             ts.replaceChildren(...nodes);
           }
         } else {
-          const safeMsg = typeof esc === "function" ? esc(errMsg) : errMsg;
-          ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert">' + safeMsg + '</div>';
+          ts.innerHTML = '<div class="live-empty-note fw-thread-load-error" role="alert"></div>';
+          (ts.firstElementChild || ts).textContent = errMsg;
         }
       }
       return restore ? restore(tid, ctrl) : false;

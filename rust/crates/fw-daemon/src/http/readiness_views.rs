@@ -88,6 +88,14 @@ pub(super) fn derived_pacing(snap: &Snapshot, now: DateTime<Utc>) -> Value {
         .unwrap_or_else(|| json!({}));
     view["pre_reset_burn"] =
         crate::dispatch_eval::pre_reset_burn_status(snap.status, snap.providers, now);
+    let burn_goals = crate::dispatch_eval::burn_goals::goals_from_status(snap.status);
+    view["burn_goals"] = json!(burn_goals);
+    view["burn_goal_status"] = json!(crate::dispatch_eval::burn_goals::evaluate_burn_goals(
+        &burn_goals,
+        snap.status,
+        snap.providers,
+        now,
+    ));
     sanitize(&view)
 }
 

@@ -56,6 +56,8 @@ $CHECKSUMS_FILENAME = "SHA256SUMS.txt"
 $HTTP_TIMEOUT_SECONDS = 60
 $SHA256_HEX_LENGTH = 64
 $MIN_BINARY_BYTES = 1
+$MAX_CMD_PATH_LENGTH = 2047
+$MAX_REG_PATH_LENGTH = 32767
 $REPO_PATTERN = '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 $VERSION_PATTERN = '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'
 $SHA256_PATTERN = '^[0-9a-fA-F]{64}$'
@@ -69,21 +71,12 @@ function Test-EnvTruthy {
 }
 
 function Enable-Tls12 {
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch {
-        # Ignore on runtimes where ServicePointManager is not used
-    }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 }
 
 function Get-HostArch {
-    $arch = $env:PROCESSOR_ARCHITEW6432
-    if ([string]::IsNullOrWhiteSpace($arch)) {
-        $arch = $env:PROCESSOR_ARCHITECTURE
-    }
-    if ([string]::IsNullOrWhiteSpace($arch)) {
-        return "unknown"
-    }
+    $arch = if ([string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) { $env:PROCESSOR_ARCHITECTURE } else { $env:PROCESSOR_ARCHITEW6432 }
+    if ([string]::IsNullOrWhiteSpace($arch)) { return "unknown" }
     return $arch.Trim().ToUpperInvariant()
 }
 
@@ -180,24 +173,104 @@ function Invoke-DownloadFile {
     Invoke-WebRequest @params | Out-Null
 }
 
-function Add-DirToUserPath {
-    param([string]$TargetDir)
-    $currentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = @()
-    if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
-        $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+function Assert-SafePathEntry {
+    param([string]$PathValue)
+    if ([string]::IsNullOrWhiteSpace($PathValue)) { throw "InstallDir cannot be empty or whitespace." }
+    if ($PathValue.Contains(';')) { throw "InstallDir '$PathValue' must not contain ';'." }
+    if ($PathValue -match '[\x00-\x1F\x7F]') { throw "InstallDir must not contain control characters." }
+}
+
+function Normalize-PathEntry {
+    param([string]$Entry)
+    $value = $Entry.Trim()
+    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) { $value = $value.Substring(1, $value.Length - 2).Trim() }
+    if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+    try { $value = [Environment]::ExpandEnvironmentVariables($value) } catch {}
+    $value = $value.Replace('/', '\')
+    try {
+        if ([System.IO.Path]::IsPathRooted($value) -and -not $value.Contains('%')) { $value = [System.IO.Path]::GetFullPath($value) }
+        $root = [System.IO.Path]::GetPathRoot($value)
+        if (-not [string]::IsNullOrEmpty($root) -and $value.TrimEnd('\') -eq $root.TrimEnd('\')) { return ($root.TrimEnd('\') + '\').ToLowerInvariant() }
+    } catch {
+        # Keep trimmed slash-normalized string when path syntax is invalid (e.g. C:\a|b)
     }
-    $normalizedTarget = $TargetDir.TrimEnd('\').ToLowerInvariant()
-    foreach ($entry in $entries) {
-        if ($entry.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget) {
-            return $false
+    return $value.TrimEnd('\').ToLowerInvariant()
+}
+
+function Publish-EnvironmentChange {
+    $HWND_BROADCAST = [IntPtr]0xffff; $WM_SETTINGCHANGE = [uint32]0x001A
+    $SMTO_ABORTIFHUNG = [uint32]0x0002; $ENV_BROADCAST_TIMEOUT_MS = [uint32]5000
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'Orbis.NativeEnvBroadcast').Type) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Orbis { public static class NativeEnvBroadcast {
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+} }
+'@
         }
+        $result = [UIntPtr]::Zero
+        $sent = [Orbis.NativeEnvBroadcast]::SendMessageTimeout($HWND_BROADCAST, $WM_SETTINGCHANGE, [UIntPtr]::Zero, "Environment", $SMTO_ABORTIFHUNG, $ENV_BROADCAST_TIMEOUT_MS, [ref]$result)
+        if ($sent -eq [IntPtr]::Zero) { Write-Warning "Broadcast of WM_SETTINGCHANGE (Environment) did not complete; open a new terminal to pick up PATH changes." }
+    } catch { Write-Warning "Failed to broadcast WM_SETTINGCHANGE (Environment): $_" }
+}
+
+function Add-DirToUserPath {
+    param(
+        [string]$TargetDir,
+        [string]$RegistrySubKey = "Environment",
+        [switch]$SkipSessionUpdate
+    )
+    Assert-SafePathEntry -PathValue $TargetDir
+    $normalizedTarget = Normalize-PathEntry -Entry $TargetDir
+
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($RegistrySubKey)
+    if ($null -eq $key) {
+        throw "Failed to open HKCU\$RegistrySubKey for PATH update."
     }
-    $newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    $sessionMatches = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget })
-    if ($sessionMatches.Count -eq 0) {
-        $env:Path = "$TargetDir;$env:Path"
+    try {
+        $rawValue = $key.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $valueKind = if ($null -ne $rawValue) {
+            $key.GetValueKind("Path")
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $currentUserPath = if ($null -ne $rawValue) { [string]$rawValue } else { "" }
+        $entries = @()
+        if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
+            $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        foreach ($entry in $entries) {
+            if ((Normalize-PathEntry -Entry $entry) -eq $normalizedTarget) {
+                return $false
+            }
+        }
+        $newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }
+        if ($newUserPath.Length -gt $MAX_REG_PATH_LENGTH) {
+            throw "Updated User PATH exceeds $MAX_REG_PATH_LENGTH characters."
+        }
+        if ($newUserPath.Length -gt $MAX_CMD_PATH_LENGTH) {
+            Write-Warning "User PATH length ($($newUserPath.Length)) exceeds legacy cmd.exe limit of $MAX_CMD_PATH_LENGTH characters."
+        }
+        $key.SetValue("Path", $newUserPath, $valueKind)
+    } finally {
+        $key.Dispose()
+    }
+
+    if ($RegistrySubKey -eq "Environment") {
+        Publish-EnvironmentChange
+    }
+
+    if (-not $SkipSessionUpdate) {
+        $sessionMatches = @(
+            $env:Path -split ';' |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Normalize-PathEntry -Entry $_) -eq $normalizedTarget }
+        )
+        if ($sessionMatches.Count -eq 0) {
+            $env:Path = "$TargetDir;$env:Path"
+        }
     }
     return $true
 }
@@ -220,10 +293,13 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:ORBIS_INSTALL_DIR)) {
         $InstallDir = $env:ORBIS_INSTALL_DIR
-    } else {
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
         $InstallDir = Join-Path (Join-Path $env:USERPROFILE $DEFAULT_SUBDIR_PARENT) $DEFAULT_SUBDIR_BIN
+    } else {
+        throw "USERPROFILE is not set or empty. Pass -InstallDir or set ORBIS_INSTALL_DIR."
     }
 }
+Assert-SafePathEntry -PathValue $InstallDir
 
 if ([string]::IsNullOrWhiteSpace($BaseUrl) -and -not [string]::IsNullOrWhiteSpace($env:ORBIS_BASE_URL)) {
     $BaseUrl = $env:ORBIS_BASE_URL
@@ -318,8 +394,13 @@ try {
     # New-Item has no -LiteralPath on Windows PowerShell 5.1.
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     [void][IO.Directory]::CreateDirectory($InstallDir)
+    # PowerShell's call operator also expands brackets in executable paths.
+    $cliPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fleet-watch.exe"))
+    $daemonPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fw-daemon.exe"))
+    $cliVersion = $null
     $changes = [Collections.Stack]::new()
     $upgradeId = [Guid]::NewGuid().ToString("N")
+    $destPath = $InstallDir
     try {
         foreach ($name in $files.Keys) {
             $destPath = Join-Path $InstallDir $name
@@ -334,6 +415,15 @@ try {
             # Register before the copy, which may leave a partial file behind.
             $changes.Push(@{ Path = $destPath; Backup = $backupPath })
             Copy-Item -LiteralPath $files[$name] -Destination $destPath -Force
+        }
+        $destPath = Join-Path $InstallDir "fleet-watch.exe"
+        $versionLines = @(& $cliPath --version 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installed fleet-watch.exe --version failed with exit code $LASTEXITCODE."
+        }
+        $cliVersion = ($versionLines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($versionLines.Count -ne 1 -or $cliVersion -notmatch '^Fleet Watch [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)? \(fleet-watch, rust, [A-Za-z0-9_]+/[A-Za-z0-9_]+\)$') {
+            throw "Installed fleet-watch.exe --version returned invalid output."
         }
     } catch {
         $failure = $_
@@ -364,20 +454,9 @@ try {
         }
     }
 
-    # PowerShell's call operator also expands brackets in executable paths.
-    $cliPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fleet-watch.exe"))
-    $daemonPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fw-daemon.exe"))
-
     Write-Host ""
     Write-Host "Orbis $tag installed to $InstallDir"
-    try {
-        $cliVersion = & $cliPath --version 2>&1
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($cliVersion)) {
-            Write-Host "  CLI    : $cliVersion"
-        }
-    } catch {
-        # Best-effort version display
-    }
+    Write-Host "  CLI    : $cliVersion"
 
     if ($InstallService) {
         Write-Host "Registering background service (fw-daemon --install-service)..."

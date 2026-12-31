@@ -193,6 +193,16 @@ final class WebViewController: ObservableObject {
             isTailscaleHost: ServerURLValidator.isTailscaleHost(trustedOriginURL)
         )
     }
+
+    fileprivate func markContentProcessTerminationExhausted() {
+        isLoading = false
+        webSettingsOpen = false
+        loadFailure = WebLoadFailure(
+            message: "Web content process terminated repeatedly. Tap Reload to try again.",
+            isTLSError: false,
+            isTailscaleHost: ServerURLValidator.isTailscaleHost(trustedOriginURL)
+        )
+    }
 }
 
 /// WKUserContentController retains its handlers strongly; this proxy holds the coordinator
@@ -259,10 +269,25 @@ struct WebView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        /// Rolling window matching Android's WebViewRecovery.RetryWindow (max 2 automatic retries per 30s).
+        private struct RetryWindow {
+            private static let windowSeconds: TimeInterval = 30
+            private var older: TimeInterval = -windowSeconds
+            private var newer: TimeInterval = -windowSeconds
+
+            mutating func allow(now: TimeInterval) -> Bool {
+                guard now - older >= Self.windowSeconds else { return false }
+                older = newer
+                newer = now
+                return true
+            }
+        }
+
         private let controller: WebViewController
         private var activeNavigation: (navigation: WKNavigation, id: Int)?
         private var dialog: UIAlertController?
         private var reply: ((String?) -> Void)?
+        private var retryWindow = RetryWindow()
 
         private func takeNavigation(_ navigation: WKNavigation?) -> Int? {
             guard let active = activeNavigation, active.navigation === navigation else { return nil }
@@ -404,6 +429,17 @@ struct WebView: UIViewRepresentable {
         ) {
             guard let id = takeNavigation(navigation) else { return }
             controller.markNavigationFailed(id: id, error: error as NSError)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard controller.webView === webView else { return }
+            activeNavigation = nil
+            cancelDialog()
+            if retryWindow.allow(now: ProcessInfo.processInfo.systemUptime) {
+                controller.reload(fallbackURL: controller.trustedOriginURL)
+            } else {
+                controller.markContentProcessTerminationExhausted()
+            }
         }
 
         func webView(

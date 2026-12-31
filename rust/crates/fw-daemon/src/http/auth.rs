@@ -16,6 +16,7 @@ use super::{
     AUTH_RESET as RESET, AUTH_STATUS as STATUS,
 };
 mod init;
+pub(crate) mod peer_renewal;
 pub(super) use init::Local;
 
 pub(super) const MAX_BODY: u64 = 8 * 1024;
@@ -216,6 +217,8 @@ pub(super) fn respond(
     let result = if head.path == INIT {
         let caller = init::Caller { root, source, now, environment, token, local };
         init::respond(&head, &raw[..head.body_start], &caller)
+    } else if peer_renewal::requested(&head) {
+        peer_renewal::respond(&head, &raw[..head.body_start], root, source, now, environment)
     } else {
         handle(&head, root, source, now, head.secure_cookie, environment)
     };

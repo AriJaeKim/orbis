@@ -69,9 +69,13 @@ pub(super) fn grant_session(
     let id = hex::encode(random::<SESSION_BYTES>()?);
     // A concurrent request may have touched a session after this request began.
     s.sessions
-        .retain(|session| now < session.last || State::active(session, s.session_epoch, now));
+        .retain(|session| now < session.last || State::active(session, s.session_epoch, now)
+            || peer_renewal::renewable(session, s.session_epoch, now));
     if s.sessions.len() >= MAX_SESSIONS {
-        s.sessions.remove(0);
+        // An expired enrollment gives way before any session that still works.
+        let expired = s.sessions.iter()
+            .position(|session| now >= session.last && !State::active(session, s.session_epoch, now));
+        s.sessions.remove(expired.unwrap_or(0));
     }
     s.sessions.push(Session {
         environment: Some(environment),
@@ -81,6 +85,7 @@ pub(super) fn grant_session(
         last: now,
         peer: browser.is_none(),
         peer_source: browser.is_none().then_some(source),
+        peer_id: None,
         stay_logged_in: browser.unwrap_or(false),
     });
     tx.save()?;

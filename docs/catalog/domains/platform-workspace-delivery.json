@@ -208,6 +208,26 @@
           "save(path + \"/dismiss\""
         ]
       ]
+    },
+    {
+      "id": "backlog-cursor-pages",
+      "status": "Live & Wired",
+      "summary": "**Backlog cursor pages** · {status}. `GET /v1/backlog` accepts `cursor` or `offset`, not both, and returns `next_cursor` when more items match. The [cursor](../rust/crates/fw-daemon/src/backlog/snapshot.rs) encodes rank, priority and sequence, so the next page starts after the last returned item even if that item was deleted, and SQLite reads index-ordered ranges instead of skipping rows. Offset paging still works, and the web Backlog panel still pages by offset.",
+      "title": "Backlog cursor pages",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/backlog/routes.rs",
+          "f.cursor = Some(snapshot::Cursor::parse(&v)?);"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/snapshot.rs",
+          "\"next_cursor\":next_cursor"
+        ],
+        [
+          "rust/crates/fw-daemon/src/backlog/snapshot.rs",
+          "PageRange::SamePriority"
+        ]
+      ]
     }
   ],
   "order": 30,

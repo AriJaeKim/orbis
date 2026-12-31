@@ -1,0 +1,60 @@
+
+/* Default + Vibe are calm: all-Auto routing (no model picker) and collapsed live activity.
+   Engineer + Complex are untouched. Ids/classes stay in the DOM so scripts and tests keep working. */
+.orch-feed-summary { display: none; order: -1; }
+.orch-floating-badge { display: none; }
+:root[data-mode="default"] .orch-feed-summary,
+:root[data-mode="vibe"] .orch-feed-summary {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
+  padding: 4px 6px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--ink, #e6ebf5); font: 600 12px/1.2 var(--font-sans, system-ui, sans-serif);
+  text-align: left; cursor: pointer;
+}
+:root[data-mode="default"] .orch-feed-summary:hover,
+:root[data-mode="vibe"] .orch-feed-summary:hover { background: var(--bg-hover, rgba(148, 163, 184, 0.12)); }
+:root[data-mode="default"] .orch-feed-summary:focus-visible,
+:root[data-mode="vibe"] .orch-feed-summary:focus-visible { outline: 2px solid var(--accent, #5a8dee); outline-offset: 1px; }
+.orch-feed-summary-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orch-feed-summary-action { flex: 0 0 auto; color: var(--ink-2, var(--muted, #9aa4b2)); font-weight: 500; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary),
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] > :not(.orch-feed-summary) { display: none !important; }
+:root[data-mode="default"] #fwMainConsoleLiveFeed[data-collapsed="1"],
+:root[data-mode="vibe"] #fwMainConsoleLiveFeed[data-collapsed="1"] { gap: 0 !important; padding: 4px 8px !important; }
+
+/* Composer: no model/provider picker in Default or Vibe (phone rules force it visible, so out-rank them). */
+html:root[data-mode="default"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="vibe"] body #orchTargetBtn.orch-pill-target,
+html:root[data-mode="default"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="vibe"] body #promptComposer #composerTargetWrap.composer-target-wrap,
+html:root[data-mode="default"] body #composerTargetPill,
+html:root[data-mode="vibe"] body #composerTargetPill,
+html:root[data-mode="default"] body #orbitModelSheetBtn,
+html:root[data-mode="vibe"] body #orbitModelSheetBtn,
+:root[data-mode="vibe"] .composer-row.row-selects {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* Calm chrome: hide technical telemetry in Default + Vibe. */
+html:root[data-mode="default"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="vibe"] body #orchPage #orchDevicesBtn.orch-devices-btn,
+html:root[data-mode="default"] body #orchToggleAll,
+html:root[data-mode="vibe"] body #orchToggleAll,
+html:root[data-mode="default"] body #orchPipelineTogglePill,
+html:root[data-mode="vibe"] body #orchPipelineTogglePill,
+html:root[data-mode="default"] body #orchPipelineCard,
+html:root[data-mode="vibe"] body #orchPipelineCard,
+html:root[data-mode="default"] body #orchFloatingQueue,
+html:root[data-mode="vibe"] body #orchFloatingQueue,
+html:root[data-mode="default"] body #orchFloatingAgents,
+html:root[data-mode="vibe"] body #orchFloatingAgents,
+html:root[data-mode="default"] body #sideToggle {
+  display: none !important;
+}
+/* Active-work badge: only while agents are running. */
+html:root[data-mode="default"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="vibe"] body #orchFloatingPill[data-active="0"],
+html:root[data-mode="default"] body #orchFloatingPill:not([data-active]),
+html:root[data-mode="vibe"] body #orchFloatingPill:not([data-active]) { display: none !important; }
+html:root[data-mode="default"] body #orchFloatingPill .orch-floating-badge,
+html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { display: inline; }

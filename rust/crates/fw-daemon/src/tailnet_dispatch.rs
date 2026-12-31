@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod config_sync_tests;
 mod keepalive;
+mod renewal;
 pub(crate) mod telemetry;
 mod transport;
 
@@ -288,7 +289,7 @@ fn try_request_full<T: serde::Serialize>(
     path: &str,
     payload: Option<&T>,
     if_none_match: Option<&str>,
-    before_send: impl FnMut() -> Option<()>,
+    mut before_send: impl FnMut() -> Option<()>,
 ) -> Result<keepalive::HttpReply, Failure> {
     let payload = payload.map(serde_json::to_vec).transpose().map_err(|_| Failure::Refused)?;
     if let Some(token) = &endpoint.session {
@@ -299,7 +300,10 @@ fn try_request_full<T: serde::Serialize>(
             });
         }
         let path = if path == "/v1/delegates" { "/v1/peers?scope=delegate" } else { path };
-        return exchange(store, endpoint, path, payload, if_none_match, before_send, Some(("Peer", token)));
+        let mut send = || {
+            exchange(store, endpoint, path, payload.clone(), if_none_match, &mut before_send, Some(("Peer", token)))
+        };
+        return if path == "/v1/auth/logout" { send() } else { renewal::with_renewal(store, endpoint, token, send) };
     }
     let token = std::env::var(credential_env(&endpoint.name, endpoint.config.port))
         .ok()
@@ -509,9 +513,11 @@ fn config_sync_reply(status: u16, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
     }
 }
 
-// Trust a test listener for one exchange on the test thread only.
+// Trust a test listener for one exchange on the test thread only, or for every exchange
+// while `TEST_CLIENT_KEEP` is set.
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TEST_CLIENT_KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static TEST_CLIENT: std::cell::Cell<Option<std::sync::Arc<rustls::ClientConfig>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -522,8 +528,10 @@ pub(crate) fn reconcile(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, body: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let token = endpoint.session.as_ref()?;
-    let reply = exchange(store, endpoint, crate::peer_identity::config::RECONCILE, Some(body),
-        None, || Some(()), Some(("Peer", token))).ok()?;
+    let reply = renewal::with_renewal(store, endpoint, token, || {
+        exchange(store, endpoint, crate::peer_identity::config::RECONCILE, Some(body.clone()),
+            None, || Some(()), Some(("Peer", token)))
+    }).ok()?;
     (reply.status == HTTPS_OK).then_some(reply.body)
 }
 
@@ -535,7 +543,9 @@ fn exchange(
     let mode = store.load().map_err(|_| Failure::Refused)?.pq_tls;
     let config = mode.cached_client().map_err(|_| Failure::Refused)?;
     #[cfg(test)]
-    let config = TEST_CLIENT.take().unwrap_or(config);
+    let config = TEST_CLIENT.take()
+        .inspect(|client| if TEST_CLIENT_KEEP.get() { TEST_CLIENT.set(Some(client.clone())); })
+        .unwrap_or(config);
     let port = endpoint.config.port;
     let addr = SocketAddr::new(endpoint.ip.parse().map_err(|_| Failure::Refused)?, port);
     let is_derp = crate::live_routes::TailscalePeersBackend::is_peer_derp_relayed(&endpoint.name);
@@ -614,7 +624,9 @@ fn peer_request(
             .ok_or(Failure::Refused)?;
         rpc.send(|| transport::signed_head(base, &envelope), body, false, guard)
     };
-    if matches!(request.path, "/v1/peers/estop" | crate::peer_identity::config::RECONCILE) {
+    if matches!(request.path, "/v1/peers/estop" | crate::peer_identity::config::RECONCILE)
+        || renewal::is_renewal(request.path, signer.is_some())
+    {
         return host_send(&mut before_send);
     }
     let sent = std::cell::Cell::new(None);

@@ -270,3 +270,51 @@ fn remove_does_not_block_behind_slow_check_and_prevents_stale_state_write() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn loopback_server_with_rw_options_wires_install_dir_for_rollback_binary_sha256() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let root = temp_root("fw-repo-updater-rw-install-dir");
+    let daemon_dir = root.join("daemon");
+    let skill_dir = root.join("skill");
+    let bin_dir = skill_dir.join("bin");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let pending_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(
+        bin_dir.join(UPDATER_PENDING_JOURNAL_FILE_NAME),
+        format!(r#"{{"original_sha256":"{pending_sha}"}}"#),
+    )
+    .unwrap();
+
+    let server = crate::http::LoopbackServer::bind(0, Some(bearer()))
+        .unwrap()
+        .with_rw_options(daemon_dir, skill_dir);
+    let addr = server.local_addr().unwrap();
+    let request = req_bytes("GET", UPDATER_STATUS_PATH, &auth_hdr(), b"");
+    let client = thread::spawn(move || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(&request).unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let (s, l) = snap_values();
+    let snap = Snapshot { status: &s, providers: &l };
+    let until = Instant::now() + Duration::from_secs(2);
+    while !client.is_finished() && Instant::now() < until {
+        server.serve_one(&snap).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    let raw = String::from_utf8(client.join().unwrap()).unwrap();
+    let (_, body_str) = raw.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body_str).unwrap();
+    assert_eq!(body["rollback_binary_sha256"], pending_sha);
+
+    let _ = fs::remove_dir_all(root);
+}

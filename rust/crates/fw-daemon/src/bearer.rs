@@ -1,14 +1,25 @@
 pub(crate) use fw_auth::bearer::{digest_eq, is_token68};
 #[cfg(test)]
 pub(crate) use fw_auth::bearer::ct_eq_32;
-use fw_auth::browser as auth;
+use fw_auth::{auth_store::device_credentials, browser as auth};
 use fw_contract::{
     capabilities::{ScopeSet, TokenScope},
     environment::{MAX_TOKEN_LEN, MIN_TOKEN_LEN, RuntimeEnvironment},
 };
 use sha2::{Digest, Sha256};
-use std::{fmt, io};
+use std::{fmt, io, path::Path};
 use zeroize::Zeroizing;
+
+/// The token68 credential of a `Bearer` header, without comparing it to anything.
+pub(crate) fn bearer_credential(header: Option<&str>) -> Option<&str> {
+    let (scheme, credential) = header?.split_once(' ')?;
+    let credential = credential.trim_start_matches(' ');
+    (scheme.eq_ignore_ascii_case("bearer")
+        && credential.len() <= MAX_TOKEN_LEN
+        && is_token68(credential))
+    .then_some(credential)
+}
+
 /// The bearer secret a [`crate::http::LoopbackServer`] requires. Constant-time comparison uses only
 /// its SHA-256 `digest`, and `Debug` never prints the secret so it cannot reach a log
 /// through this type. The raw token is retained privately solely to issue the
@@ -71,6 +82,12 @@ impl BearerToken {
         now: u64,
     ) -> io::Result<Zeroizing<String>> {
         self.credentials().mint_scoped(scopes, ttl_secs, now)
+    }
+    /// This caller as an owner device, when `credential` is a current device key. A store
+    /// that cannot be read accepts no device.
+    pub(crate) fn for_device(&self, root: Option<&Path>, credential: &str, now: u64) -> Option<Self> {
+        let device = device_credentials::verify(root?, self.environment, credential, now).ok()??;
+        Some(Self { browser: auth::Browser::Device(device.hash), ..self.clone() })
     }
     pub(crate) fn verify_scoped(&self, credential: &str, now: u64) -> Option<ScopeSet> {
         self.credentials().verify_scoped(credential, now)

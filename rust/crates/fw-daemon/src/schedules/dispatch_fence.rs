@@ -25,6 +25,7 @@ thread_local!(static BEFORE_WRITER_CHECK: std::cell::Cell<Option<Box<dyn FnOnce(
 /// replicated the same stamp.
 pub(super) fn reserve_attempt(
     balancer: &crate::workload_balancer::WorkloadBalancer,
+    lease_id: &str,
     run: &DueScheduleRun,
     epoch: u64,
     held: bool,
@@ -33,7 +34,7 @@ pub(super) fn reserve_attempt(
     if let Some(hook) = BEFORE_RESERVATION.take() {
         hook();
     }
-    balancer.reserve_retry("schedules", &run.schedule_id, run.scheduled_for_ms, epoch, held)
+    balancer.reserve_retry("schedules", lease_id, run.scheduled_for_ms, epoch, held)
 }
 
 /// Name a refused reservation at its source: the vote can recover before the
@@ -56,6 +57,7 @@ impl super::super::service::RetryState {
         self.forget_busy(id);
         self.attempted.remove(id);
         self.manual_claims.remove(id);
+        self.manual_lease_ids.remove(id);
         if !active {
             self.manual_occurrences.remove(id);
         }
@@ -198,12 +200,25 @@ impl ScheduleService {
         });
     }
 
+    pub(super) fn lease_reservation_id<'a>(&self, run: &'a DueScheduleRun) -> std::borrow::Cow<'a, str> {
+        let manual = self.lock_retries().manual_lease_ids.contains(&run.occurrence_id)
+            || (!run.occurrence_id.starts_with("fleet_once:")
+                && !run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX)
+                && self.store.is_occurrence_manual(&run.schedule_id, &run.occurrence_id));
+        if manual {
+            std::borrow::Cow::Owned(format!("{}:manual", run.schedule_id))
+        } else {
+            std::borrow::Cow::Borrowed(&run.schedule_id)
+        }
+    }
+
     // Retries carry the original admission, even if this process lost and
     // reacquired the lease while an earlier batch was awaiting persistence.
     pub(super) fn discard_fenced(&self, id: &str) {
         let mut retries = self.lock_retries();
         retries.forget_busy(id);
         retries.manual_claims.remove(id);
+        retries.manual_lease_ids.remove(id);
         retries.pending_effects.remove(id);
         // Manual recovery needs this ID to settle only our own orphan.
         retries.attempted.remove(id);

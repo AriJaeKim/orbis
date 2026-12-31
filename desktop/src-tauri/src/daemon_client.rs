@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::contract::{DashboardSnapshot, ShellError, ShellErrorCode};
 use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, providers};
 
+pub(crate) mod event_channel;
 pub(crate) mod media;
 mod peer_config;
 pub(crate) mod steer;
@@ -31,7 +32,7 @@ pub use delegate_directory::list_delegate_directory;
 pub use thread_summaries::list_thread_summaries;
 
 /// Folder under the skill directory that holds the daemon's private state.
-pub const DAEMON_DIR: &str = "daemon";
+pub const DAEMON_DIR: &str = crate::runner::DAEMON_STATE_SUBDIR;
 /// The daemon's private endpoint record.
 pub const LOCAL_API_FILE: &str = "local-api.json";
 /// The only host the endpoint record may name (when it names one at all).
@@ -1543,39 +1544,48 @@ pub mod test_support {
     use std::net::{Ipv4Addr, TcpListener};
     use std::thread;
 
+    pub(crate) fn loopback_listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
     /// A loopback port nothing listens on (bound, then dropped).
     pub(crate) fn unused_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+        loopback_listener().local_addr().unwrap().port()
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (Vec<u8>, usize) {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(super::HEAD_END) && stream.read(&mut b).unwrap_or(0) == 1 {
+            head.push(b[0]);
+        }
+        let end = head.len();
+        let head_str = String::from_utf8_lossy(&head);
+        if let Some(len) = head_str
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: ").or_else(|| l.strip_prefix("content-length: ")))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            stream.take(len as u64).read_to_end(&mut head).unwrap();
+        }
+        (head, end)
+    }
+
+    pub(super) fn read_head(stream: &mut std::net::TcpStream) -> String {
+        let (mut request, end) = read_request(stream);
+        request.truncate(end);
+        String::from_utf8(request).unwrap()
     }
 
     /// Serve one connection; return the full raw request that arrived.
     pub(crate) fn serve_once(reply: &'static str) -> (u16, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = loopback_listener();
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 8192];
-            let mut got = Vec::new();
-            loop {
-                let n = s.read(&mut buf).unwrap();
-                got.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&got).to_string();
-                if let Some(i) = text.find("\r\n\r\n") {
-                    let len = text[..i]
-                        .lines()
-                        .find_map(|l| l.strip_prefix("Content-Length: "))
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if got.len() >= i + 4 + len {
-                        break;
-                    }
-                }
-                if n == 0 {
-                    break;
-                }
-            }
+            let (request, _) = read_request(&mut s);
             s.write_all(reply.as_bytes()).unwrap();
-            String::from_utf8_lossy(&got).to_string()
+            String::from_utf8_lossy(&request).into_owned()
         });
         (port, handle)
     }
@@ -1583,9 +1593,9 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::read_head;
     use super::*;
     use crate::contract::ShellErrorCode;
-    use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -1622,27 +1632,9 @@ mod tests {
         r
     }
 
-    fn read_head(stream: &mut TcpStream) -> String {
-        let mut head = Vec::new();
-        let mut b = [0u8; 1];
-        while !head.ends_with(HEAD_END) && stream.read(&mut b).unwrap_or(0) == 1 {
-            head.push(b[0]);
-        }
-        let head_str = String::from_utf8(head).unwrap();
-        if let Some(len) = head_str
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length: ").or_else(|| l.strip_prefix("content-length: ")))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-        {
-            let mut body = vec![0u8; len];
-            let _ = stream.read_exact(&mut body);
-        }
-        head_str
-    }
-
     /// Serve `n` connections on 127.0.0.1:0; `respond` maps each request head to a reply. Heads are sent back.
     pub(super) fn serve(n: usize, respond: fn(&str) -> Vec<u8>) -> (u16, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -1766,7 +1758,7 @@ mod tests {
 
     #[test]
     fn unreachable_port_is_reported_not_hung() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         assert_eq!(fetch_route(&api(port), STATUS_ROUTE).unwrap_err(), DaemonFallbackReason::Unreachable);
@@ -1854,7 +1846,7 @@ mod tests {
         assert!(!serialized.contains(TOKEN));
 
         // Daemon gone: the record is still there but nothing listens -> snapshot path (here: its error, unchanged).
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let dead = listener.local_addr().unwrap().port();
         drop(listener);
         write_local_api(&skill, serde_json::json!({"token": TOKEN, "http_port": dead}));
@@ -2127,7 +2119,7 @@ mod tests {
         for split in critical_splits {
             let first = full[..split].to_vec();
             let second = full[split..].to_vec();
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let listener = test_support::loopback_listener();
             let port = listener.local_addr().unwrap().port();
             let handle = std::thread::spawn(move || {
                 let (mut s, _) = listener.accept().unwrap();
@@ -2241,7 +2233,7 @@ mod tests {
 
         for (status, body, expected_code, expected_action) in cases {
             let reply_bytes = http(status, &body);
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let listener = test_support::loopback_listener();
             let port = listener.local_addr().unwrap().port();
             let (tx, heads) = mpsc::channel();
             std::thread::spawn(move || {
@@ -2281,7 +2273,7 @@ mod tests {
 
     #[test]
     fn idle_stream_reuses_one_socket_and_preserves_split_frames_until_closed() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = test_support::loopback_listener();
         let api = api(listener.local_addr().unwrap().port());
         let (resume, ready) = mpsc::channel();
         let worker = thread::spawn(move || {

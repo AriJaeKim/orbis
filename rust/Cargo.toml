@@ -4,7 +4,7 @@ members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw
 default-members = ["crates/fw-contract", "crates/fw-core", "crates/fw-hooks", "crates/fw-meters", "crates/fw-cli", "crates/fw-daemon", "crates/fw-mcp", "crates/fw-auth", "crates/fw-http-proto", "crates/fw-ml-onnx"]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -39,6 +39,14 @@ inherits = "release"
 # Parallel thin LTO for fast local DEV/PROD deploys (keep release for shipped builds).
 lto = "thin"
 codegen-units = 16
+
+[profile.dev]
+# Emit line tables for dev backtraces without full PDB/DWARF debug overhead.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from third-party dependencies to cut MSVC PDB/link overhead.
+debug = false
 
 [profile.test]
 # Emit line tables for test backtraces without full PDB/DWARF debug overhead.

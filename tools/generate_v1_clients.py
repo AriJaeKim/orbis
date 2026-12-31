@@ -461,9 +461,9 @@ export function scheduleClient(
         elif path.startswith("/v1/backlog") and name != "getBacklog" and not path.endswith(("/bookmarks", "/release")):
             backlog += "".join("  " + line for line in method.splitlines(keepends=True))
         # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
-        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests", "/v1/harnesses", "/v1/license",
-                              "/v1/local-llm", "/v1/memory-files", "/v1/merge-train",
-                              "/v1/preview/", "/v1/projects", "/v1/prompt", "/v1/prs", "/v1/ready", "/v1/skills", "/v1/traces", "/v1/x-watch")) or path.endswith(("/check", "/respond")):
+        elif path.startswith(("/v1/agent-rules", "/v1/colab/", "/v1/cores", "/v1/custom-scripts", "/v1/delegation/", "/v1/feature-requests",
+            "/v1/harnesses", "/v1/hook-", "/v1/license", "/v1/local-llm", "/v1/loops/", "/v1/mcp", "/v1/memory-files", "/v1/merge-train",
+            "/v1/models/drift", "/v1/preview/", "/v1/projects", "/v1/prompt", "/v1/prs", "/v1/rag/", "/v1/ready", "/v1/skills", "/v1/traces", "/v1/x-watch")) or path.endswith(("/check", "/respond")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

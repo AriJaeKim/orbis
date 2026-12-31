@@ -18,7 +18,6 @@ const MAX_NAME_CHARS: usize = 100;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_INPUT: usize = 1024 * 1024;
-const INVALID: &str = "The guard configuration is missing or invalid; confirm to proceed.";
 const ERROR: &str = "A configured guard could not evaluate this tool call; confirm to proceed.";
 pub const ALLOW: &str = "{}\n";
 
@@ -647,37 +646,10 @@ pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
 
+pub mod deadline;
 #[cfg(test)]
-thread_local! {
-    static RUNNER_REQUIRE_BLOOM_OVERRIDE: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn require_bloom_for_runner() -> bool {
-    #[cfg(test)]
-    if let Some(override_val) = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(std::cell::Cell::get) {
-        return override_val;
-    }
-    write_security_scan::require_bloom_enabled(&|k| std::env::var(k).ok())
-}
-
-#[cfg(test)]
-pub(crate) fn run_with_reader_env(
-    cli: &GuardCli,
-    reader: impl Read,
-    env_get: &impl Fn(&str) -> Option<String>,
-) -> String {
-    struct ResetGuard(Option<bool>);
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.set(self.0));
-        }
-    }
-    let next = Some(write_security_scan::require_bloom_enabled(env_get));
-    let prev = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.replace(next));
-    let _reset = ResetGuard(prev);
-    run_with_reader(cli, reader)
-}
+pub(crate) use deadline::run_with_reader_env;
+use deadline::require_bloom_for_runner;
 
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let mut data = Vec::new();
@@ -690,16 +662,21 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
     if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
         return ALLOW.to_owned();
     }
-    let cfg = overlay.and_then(|overlay| {
-        let bytes = bounded(
-            File::open(&cli.config).map_err(|_| Invalid)?,
-            MAX_CONFIG_BYTES,
-        )
-        .map_err(|_| Invalid)?;
-        require(bytes.len() <= MAX_CONFIG_BYTES)?;
-        let doc = parse(&bytes)?;
-        let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
+    let cfg = overlay.map_err(|_| "invalid guard overlay").and_then(|overlay| {
+        let file = File::open(&cli.config).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => "guard configuration not found",
+            io::ErrorKind::PermissionDenied => "guard configuration access denied",
+            _ => "cannot open guard configuration",
+        })?;
+        let bytes = bounded(file, MAX_CONFIG_BYTES).map_err(|_| "cannot read guard configuration")?;
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err("guard configuration exceeds the size limit");
+        }
+        let doc = parse(&bytes).map_err(|_| "invalid guard configuration JSON")?;
+        let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)
+            .map_err(|_| "invalid guard configuration schema")?;
         if cfg.enabled && cli.module == write_security_scan::MODULE_NAME {
+            deadline::set_enforcing(require_bloom_for_runner() || cfg.opts["on_error"] != "allow");
             cfg.waivers = desktop::waivers(cli);
         }
         Ok((cfg, overlay))
@@ -709,19 +686,23 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
     let (cfg, overlay) = match cfg {
         Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
         Ok(pair) => pair,
-        Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
-        Err(_) => {
+        Err(reason) => {
+            // Keep diagnostics independent of host decisions, including advisory-only events.
+            let _ = io::Write::write_fmt(&mut io::stderr(), format_args!("{}: {reason}\n", cli.module));
+            if cli.module == surgical_read_guard::MODULE_NAME {
+                return ALLOW.to_owned();
+            }
             let _ = reader.take(MAX_INPUT as u64).read_to_end(data);
             let (wire, submit) = crate::event::prefix(data);
             let reply = if scanner {
                 write_security_scan::not_scanned(
-                    "invalid settings",
+                    reason,
                     if require_bloom { "deny" } else { "allow" },
                 )
             } else if cli.module == prompt_cache_guard::MODULE_NAME && submit {
                 ALLOW.to_owned()
             } else {
-                envelope(&cli.module, "ask", "invalid_config", INVALID)
+                envelope(&cli.module, "ask", "invalid_config", reason)
             };
             return wire.line(reply);
         }
@@ -746,9 +727,7 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
         };
         wire.line(reply)
     };
-    let read = reader
-        .take((cfg.input_limit + 1) as u64)
-        .read_to_end(data);
+    let read = deadline::read_input(cli, &cfg, reader, data);
     if read.is_err() || data.len() > cfg.input_limit {
         return input_error(crate::event::prefix(data));
     }

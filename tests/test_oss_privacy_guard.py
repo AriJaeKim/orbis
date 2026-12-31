@@ -51,7 +51,8 @@ RULES = {
         rb"|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{28,}|xox[baprs]-[A-Za-z0-9-]{20,}"
         rb"|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}"
         rb"|GOCSPX-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
-        rb"|whsec_[A-Za-z0-9]{24,}|dp\.(?:st|pt|ct|sa|scim|audit)\.[A-Za-z0-9._-]{20,})\b"
+        rb"|whsec_[A-Za-z0-9]{24,}|dp\.(?:st|pt|ct|sa|scim|audit)\.[A-Za-z0-9._-]{20,}"
+        rb"|orb_v1\.[0-9a-fA-F]{32,})\b"
     ),
     "webhook URL": re.compile(
         rb"https://(?:hooks\.slack\.com/services/[A-Z0-9]+/[A-Z0-9]+/[A-Za-z0-9]{12,}"
@@ -596,15 +597,15 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
         )
 
     def test_local_pattern_file_loader_and_matching(self):
-        secret_word = b"synthfolder"
-        secret_digest = hashlib.sha256(secret_word).hexdigest()
+        sample_word = b"synthfolder"
+        sample_digest = hashlib.sha256(sample_word).hexdigest()
         payload = {
             "literals": ["SynthCorpHost"],
             "patterns": [
                 {"label": "local internal code", "regex": r"(?<![A-Za-z])ACME(?![A-Za-z])", "skip_prose": True},
                 {"label": "local secret host", "regex": r"secret-node-[0-9]+", "case_sensitive": True},
             ],
-            "word_digests": [secret_digest],
+            "word_digests": [sample_digest],
         }
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "local-privacy-patterns.json"
@@ -614,7 +615,7 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             rules_from_path = load_local_patterns(cfg)
             rules_from_env = load_local_patterns(environ={LOCAL_PATTERNS_ENV: str(cfg)})
             self.assertEqual(len(rules_from_path.patterns), 3)
-            self.assertEqual(rules_from_path.word_digests, frozenset((secret_digest,)))
+            self.assertEqual(rules_from_path.word_digests, frozenset((sample_digest,)))
             self.assertEqual(len(rules_from_env.patterns), 3)
 
             # Literals match case-insensitively across prose and code.
@@ -803,7 +804,7 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
         self.assertEqual(len(bloom.bits), _bloom_mod.DEFAULT_M_BITS // 8)
 
     def test_keyed_bloom_gen_and_privacy_guard_enforcement(self):
-        secrets_list = [
+        sample_terms = [
             "synth_user_91",
             "DESKTOP-9X4K2M1",
             "PrivateVaultDir",
@@ -819,7 +820,7 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             empty_bloom_path = tmp_dir / "empty_bloom.json"
             spec_path.write_text(
                 json.dumps({
-                    "tokens": secrets_list,
+                    "tokens": sample_terms,
                     "allowlist": [{"path": "docs/allowed.md", "token": "PrivateVaultDir"}],
                 }),
                 encoding="utf-8",
@@ -847,7 +848,7 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             bloom_obj = _bloom_mod.KeyedBloomFilter.from_json_bytes(raw_bytes)
             self.assertIsNotNone(bloom_obj.key_check_mac)
             lower_bits = bytes(bloom_obj.bits).lower()
-            for token in secrets_list:
+            for token in sample_terms:
                 needle = token.lower().encode("utf-8")
                 self.assertNotIn(needle, lower_raw, f"plaintext leaked in fixture JSON: {token}")
                 self.assertNotIn(needle, lower_bits, f"plaintext leaked in fixture bitset: {token}")
@@ -916,3 +917,8 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             loaded.validate_for_key(key, require_non_empty=True)
             fps = sum(1 for word in benign if loaded.contains_canonical(key, word))
             self.assertEqual(fps, 0, f"seed 0x{seed:02x} had {fps} false positives")
+
+    def test_orbis_scoped_token_pattern_detected(self):
+        tok = b"orb_v1." + b"a1b2c3d4" * 4
+        self.assertIn("provider credential", findings(tok, b"src/a.rs", local_rules=EMPTY_LOCAL_RULES))
+        self.assertNotIn("provider credential", findings(b"orb_v1.", b"src/a.rs", local_rules=EMPTY_LOCAL_RULES))

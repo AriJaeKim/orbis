@@ -48,8 +48,7 @@ pub struct ScheduleService {
 pub(super) struct RetryState {
     pub(super) waiting: Vec<RetryEntry>,
     pub(super) running: BTreeSet<String>,
-    /// Boot milliseconds at first refusal. Zero marks an expired admission
-    /// awaiting settlement and is never a valid boot-clock reading.
+    /// Boot milliseconds at first refusal. Zero marks an expired admission awaiting settlement.
     pub(super) busy_since: BTreeMap<String, u64>,
     #[cfg(test)]
     pub(super) test_clock: Option<Arc<fw_core::boot_clock::FakeBootClock>>,
@@ -71,6 +70,8 @@ pub(super) struct RetryState {
     pub(super) pending_outputs: Vec<(String, String, super::schedule_output::Output)>,
     /// Manual occurrences enqueued on this service via `request_manual_run` (scoped recovery).
     pub(super) manual_occurrences: BTreeSet<String>,
+    /// Manual occurrences whose failover lease reservation must not advance the cadence slot.
+    pub(super) manual_lease_ids: BTreeSet<String>,
     /// Pre-acquired manual claims and locks awaiting a terminal commit.
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }

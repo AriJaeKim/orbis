@@ -315,6 +315,7 @@ fn managed_fixture(root: &Path) -> (LocalLlm, u32) {
         endpoint: Endpoint::from_config(&config),
         started_at: Utc::now(),
         model_name: "synthetic".into(),
+        runtime: "llama.cpp",
     });
     let deadline = Instant::now() + Duration::from_millis(LOCAL_LLM_STOP_TIMEOUT_MS);
     while !marker.exists() && Instant::now() < deadline {
@@ -348,5 +349,103 @@ fn stop_reaps_only_owned_child_and_confirms_port_release() {
     assert_eq!(status["managed_pid"], pid);
     assert_eq!(stopped["status"], "stopped");
     assert!(stopped["managed_pid"].is_null());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn overlapping_status_reads_do_not_return_busy_and_warm_hits_use_cache() {
+    use std::sync::{Arc, mpsc};
+
+    let root = temp_root("fw-local-llm-overlap");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let config = for_listener(&listener);
+    fs::write(root.join(CONFIG_FILE), serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let (first_accepted_tx, first_accepted_rx) = mpsc::channel();
+    let (release_first_tx, release_first_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        // Hold connection #1 until the overlapping second status call finishes.
+        let (mut first_stream, _) = listener.accept().unwrap();
+        first_accepted_tx.send(()).unwrap();
+
+        // Connection #2 arrives while #1 is still blocked inside endpoint.probe().
+        send_health(&listener, "200 OK", r#"{"status":"ok"}"#);
+
+        // Now release connection #1.
+        release_first_rx.recv().unwrap();
+        first_stream
+            .set_read_timeout(Some(Duration::from_millis(LOCAL_LLM_HEALTH_TIMEOUT_MS)))
+            .unwrap();
+        let mut reader = BufReader::new(&first_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        let body = r#"{"status":"ok"}"#;
+        write!(
+            first_stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let llm = Arc::new(LocalLlm::default());
+    let llm_t1 = Arc::clone(&llm);
+    let root_t1 = root.clone();
+    let t1 = thread::spawn(move || llm_t1.handle(Action::Status, &root_t1, b""));
+
+    // Wait until Thread 1 is blocked inside endpoint.probe().
+    first_accepted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first probe should reach listener");
+
+    // Overlapping read MUST NOT return 503 local_llm_busy.
+    let second = llm
+        .handle(Action::Status, &root, b"")
+        .expect("overlapping status read must succeed without local_llm_busy");
+    assert_eq!(second["status"], "running");
+
+    release_first_tx.send(()).unwrap();
+    let first = t1
+        .join()
+        .unwrap()
+        .expect("first status read must succeed");
+    assert_eq!(first["status"], "running");
+    server.join().unwrap();
+
+    // Listener is now closed; a warm Status hit within TTL still returns cached "running"
+    // without touching the socket.
+    let warm = llm.handle(Action::Status, &root, b"").unwrap();
+    assert_eq!(warm["status"], "running");
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mutations_invalidate_cached_status() {
+    let root = temp_root("fw-local-llm-cache-invalidation");
+    let (llm, _pid) = managed_fixture(&root);
+
+    // Populate status cache while managed process is starting.
+    let cached = llm.handle(Action::Status, &root, b"").unwrap();
+    assert_eq!(cached["status"], "starting");
+
+    // Stop invalidates the cached status immediately.
+    let stopped = llm.handle(Action::Stop, &root, b"").unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    let post_stop = llm.handle(Action::Status, &root, b"").unwrap();
+    assert_eq!(post_stop["status"], "stopped");
+
+    // Config update invalidates the cached status immediately.
+    let mut cfg = load_config(&root.join(CONFIG_FILE)).unwrap();
+    cfg.alias = Some("updated-alias".into());
+    llm.handle(Action::Config, &root, &serde_json::to_vec(&cfg).unwrap())
+        .unwrap();
+    let post_config = llm.handle(Action::Status, &root, b"").unwrap();
+    assert_eq!(post_config["config"]["alias"], "updated-alias");
+
     fs::remove_dir_all(root).unwrap();
 }

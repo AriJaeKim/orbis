@@ -140,6 +140,34 @@
           "validate_policy_write("
         ]
       ]
+    },
+    {
+      "id": "global-agent-rules-editor",
+      "status": "Live & Wired",
+      "summary": "**Global Agent Rules editor** · {status}. The [Global Agent Rules](../web/assets/agent_rules_editor.js) panel edits `~/.fleet-watch/SHARED_AGENT_RULES.md` through `GET` and `PUT /v1/agent-rules`, with a diff, harness table, Reload and Revert. Saves send the loaded SHA-256 and report a file changed on disk, empty rules or rules over 256 KiB. An HTTP 401 on load or save keeps unsaved edits and says so. After sign-in, the panel asks you to save again if edits are pending, or reloads if the earlier load failed.",
+      "title": "Global Agent Rules editor",
+      "wiring_checks": [
+        [
+          "web/index.html",
+          "src=\"assets/agent_rules_editor.js\""
+        ],
+        [
+          "web/assets/agent_rules_editor.js",
+          "V1_ROUTES.putAgentRules"
+        ],
+        [
+          "web/assets/agent_rules_editor.js",
+          "base_sha256: loaded.sha256"
+        ],
+        [
+          "web/assets/agent_rules_editor.js",
+          "Unsaved edits are kept"
+        ],
+        [
+          "web/assets/agent_rules_editor.js",
+          "\"fw:pairing-connected\", onAuthRecovered"
+        ]
+      ]
     }
   ],
   "order": 20,

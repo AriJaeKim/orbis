@@ -32,13 +32,22 @@ const BREAKER_COLUMNS: &str =
 pub(super) enum Error {
     /// Other writers won every try.
     Contended,
+    /// The persisted row for this scope cannot be decoded.
+    Corrupt,
     Unavailable,
 }
 type Result<T> = std::result::Result<T, Error>;
 
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Unavailable
+    fn from(err: rusqlite::Error) -> Self {
+        match err {
+            rusqlite::Error::SqliteFailure(ffi, _)
+                if ffi.code == rusqlite::ErrorCode::DatabaseCorrupt =>
+            {
+                Self::Corrupt
+            }
+            _ => Self::Unavailable,
+        }
     }
 }
 impl From<std::io::Error> for Error {
@@ -63,6 +72,8 @@ pub(super) struct Loaded {
     pub(super) breakers: Vec<(String, Breaker)>,
     /// Thread id and payload.
     pub(super) held: Vec<(String, String)>,
+    pub(super) skipped_budgets: usize,
+    pub(super) corrupt_scopes: std::collections::BTreeSet<String>,
 }
 
 fn budget_row(row: &Row<'_>) -> rusqlite::Result<(BudgetRow, i64)> {
@@ -147,10 +158,27 @@ impl Store {
             return Ok(Loaded::default());
         };
         db.execute("DELETE FROM outage_budgets WHERE updated_at_ms < ?1", [expired_before_ms])?;
-        let budgets = db
-            .prepare(&format!("SELECT {BUDGET_COLUMNS} FROM outage_budgets"))?
-            .query_map([], |row| Ok(budget_row(row)?.0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut budgets = Vec::new();
+        let mut skipped_budgets = 0usize;
+        let mut corrupt_scopes = std::collections::BTreeSet::new();
+        let mut stmt = db.prepare(&format!("SELECT {BUDGET_COLUMNS} FROM outage_budgets"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            match budget_row(row) {
+                Ok((budget, _)) => budgets.push(budget),
+                Err(_) => {
+                    skipped_budgets += 1;
+                    if let Ok(scope_id) = row.get::<_, String>(0) {
+                        corrupt_scopes.insert(scope_id);
+                    }
+                }
+            }
+        }
+        if skipped_budgets > 0 {
+            eprintln!(
+                "warning: skipped {skipped_budgets} undecodable provider outage budget row(s)"
+            );
+        }
         let breakers = db
             .prepare(&format!("SELECT {BREAKER_COLUMNS} FROM route_breakers"))?
             .query_map([], |row| breaker_row(row).map(|(route, breaker, _)| (route, breaker)))?
@@ -159,7 +187,7 @@ impl Store {
             .prepare("SELECT thread_id, payload FROM held_prompts ORDER BY due_at_ms")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Loaded { budgets, breakers, held })
+        Ok(Loaded { budgets, breakers, held, skipped_budgets, corrupt_scopes })
     }
 
     /// Replace the budget of `scope_id` with what `update` makes of the stored one.
@@ -170,13 +198,18 @@ impl Store {
     ) -> Result<BudgetRow> {
         let db = self.create()?;
         for _ in 0..CAS_MAX_TRIES {
-            let stored = db
+            let stored = match db
                 .query_row(
                     &format!("SELECT {BUDGET_COLUMNS} FROM outage_budgets WHERE scope_id = ?1"),
                     [scope_id],
-                    budget_row,
+                    |row| Ok(budget_row(row)),
                 )
-                .optional()?;
+                .optional()?
+            {
+                None => None,
+                Some(Ok(row)) => Some(row),
+                Some(Err(_)) => return Err(Error::Corrupt),
+            };
             let row = update(stored.as_ref().map(|(row, _)| &row.budget));
             let budget = &row.budget;
             let changed = match stored {

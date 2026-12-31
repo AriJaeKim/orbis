@@ -229,7 +229,9 @@ impl Run<'_, '_> {
         self.step(Stage::Activate, |_| Ok(()))?;
 
         let mut done = self.policy.clone();
-        done.revision += 1;
+        done.revision = done.revision.checked_add(1).ok_or_else(|| {
+            refuse(error(503, "onboarding_policy_unavailable"), Stage::Activate.as_str(), &[])
+        })?;
         let desired = &reviewed.plan.desired;
         done.role = desired.role;
         done.runners.clone_from(&desired.runners);

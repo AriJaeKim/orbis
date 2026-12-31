@@ -2,6 +2,7 @@ import { type Connection, validateConnection, validateServerUrl } from '../api/c
 import type { DaemonFetch } from '../api/daemonClient';
 import { bindHost } from '../api/hostSession';
 import { holdForUrlChange, initializeCache } from './cacheDb';
+import { DEFAULT_DEVICE_NAME } from './deviceName';
 import { createLegacyConnectionStore, InvalidLegacyConnection, type SecureStorage, type SecureStorageOptions } from './legacyConnection';
 import { type Access, type Database, type SQLite, serial, transaction } from './sql';
 import type { HostInput, HostProfile, HostProfiles, HostSession } from './types';
@@ -12,6 +13,8 @@ interface Dependencies {
   options?: SecureStorageOptions;
   transport: DaemonFetch;
   uuid(): string;
+  /** Shown to the owner in Orbis Settings, where this phone can be disconnected. */
+  deviceName?: string;
   onClose?(): void;
 }
 
@@ -31,6 +34,8 @@ function normalize(input: HostInput) {
 }
 
 export interface ProfileStorage extends HostProfiles {
+  pendingCleanup(): Promise<number>;
+  retryCleanup(): Promise<void>;
   connection: {
     load(): Promise<Connection | null>;
     save(candidate: Connection): Promise<void>;
@@ -84,7 +89,23 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
     try { await cache.getAllAsync('PRAGMA user_version'); }
     finally { await cache.closeAsync(); }
     await sqlite.deleteDatabaseAsync(file);
+  }
+
+  async function purgeAndForget(id: string, retryLater = false) {
+    try { await purge(id); }
+    catch (error) {
+      if (retryLater) return;
+      throw error;
+    }
+    // Registry failures must surface even when one host's files are unavailable.
     await db.runAsync('DELETE FROM profiles WHERE uuid=?', id);
+  }
+
+  const pending = () => db.getAllAsync<Row>('SELECT uuid FROM profiles WHERE deleting=1');
+  async function sweep() {
+    for (const { uuid } of await pending()) {
+      await purgeAndForget(uuid, true);
+    }
   }
 
   async function add(input: HostInput, migrating = false) {
@@ -99,7 +120,7 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
       await db.runAsync(`UPDATE profiles SET deleting=0, migrated=?,
         active=NOT EXISTS(SELECT 1 FROM profiles WHERE active=1) WHERE uuid=?`, Number(migrating), id);
     } catch (error) {
-      await purge(id);
+      await purgeAndForget(id);
       throw error;
     }
     return find(id);
@@ -150,7 +171,7 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
     const [row] = await db.getAllAsync('SELECT uuid FROM profiles WHERE uuid=?', id);
     if (!row) throw new Error('Unknown host profile.');
     await db.runAsync('UPDATE profiles SET active=0,deleting=1 WHERE uuid=?', id);
-    await purge(id);
+    await purgeAndForget(id);
   }
 
   async function select(id: string) {
@@ -172,7 +193,8 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
         access(async () => {
           await db.runAsync('UPDATE profiles SET lastConnectedAt=? WHERE uuid=?', Date.now(), id);
           return find(id);
-        }));
+        }), deps.deviceName ?? DEFAULT_DEVICE_NAME, deviceKey =>
+        access(() => secure.setItemAsync(key(id), JSON.stringify({ url: host.url, token: deviceKey }), options)));
       await invalidate();
       await transaction(db, async () => {
         await db.execAsync('UPDATE profiles SET active=0 WHERE active=1');
@@ -193,7 +215,7 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
         active INTEGER DEFAULT 0, deleting INTEGER DEFAULT 0, migrated INTEGER DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS selected ON profiles(active) WHERE active=1;
     `);
-    for (const row of await db.getAllAsync<Row>('SELECT uuid FROM profiles WHERE deleting=1')) await purge(row.uuid);
+    await sweep();
     const legacy = createLegacyConnectionStore(secure, options);
     const saved = await legacy.load().catch(async error => {
       // Invalid saved bytes can be replaced. A locked keystore must still surface.
@@ -215,6 +237,8 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
   }
 
   return {
+    pendingCleanup: () => run(async () => (await pending()).length),
+    retryCleanup: () => run(sweep),
     list: () => run(async () => (await db.getAllAsync<Row>(
       'SELECT ' + fields + ' FROM profiles WHERE deleting=0 ORDER BY rowid')).map(profile)),
     active: () => run(async () => {

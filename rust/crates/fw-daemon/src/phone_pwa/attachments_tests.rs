@@ -448,3 +448,40 @@ fn serve_stream_rejects_disallowed_peers_with_403_before_reading_headers() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn listener_accepts_a_device_key_until_it_is_revoked() {
+    use crate::auth_store::device_credentials::{Issued, issue, revoke};
+    use RuntimeEnvironment::{Production, Staging};
+    let dir = temp_root("fw-pwa-device");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let Issued::Granted(key, device) = issue(&dir, Staging, "phone-0001", "Phone", now).unwrap()
+    else {
+        panic!("device refused");
+    };
+    let store = AttachmentStore::new(&dir, 1024).unwrap();
+    let bind = || {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        PhonePwaServer::bind(addr, PhonePwaConfig::default(), bearer(), store.clone()).unwrap()
+    };
+    let device_header = format!("Authorization: Bearer {}\r\n", *key);
+    // A new listener each time, as after a restart. The body is read only once authorized.
+    let upload = |server: &PhonePwaServer, header: &str| {
+        let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        client.write_all(&post_req(ATTACHMENTS_PATH, "127.0.0.1", header, b"ok")).unwrap();
+        let until = Instant::now() + IO_DEADLINE;
+        while !server.serve_one().unwrap() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut head = [0; 12];
+        client.read_exact(&mut head).unwrap();
+        String::from_utf8(head[9..].to_vec()).unwrap()
+    };
+    assert_eq!(upload(&bind().with_devices(&dir, Staging), &device_header), "201");
+    assert_eq!(upload(&bind().with_devices(&dir, Staging), &auth_header()), "201");
+    assert_eq!(upload(&bind().with_devices(&dir, Production), &device_header), "401");
+    assert_eq!(upload(&bind(), &device_header), "401");
+    assert!(revoke(&dir, Staging, &device.id, now).unwrap());
+    assert_eq!(upload(&bind().with_devices(&dir, Staging), &device_header), "401");
+    let _ = fs::remove_dir_all(&dir);
+}

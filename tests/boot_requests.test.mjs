@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
-import { dashboardPage } from "./support/web_page.cjs";
+import { dashboardPage, scriptBlocks } from "./support/web_page.cjs";
 
 const require = createRequire(import.meta.url);
 const { createCoalescer, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
@@ -285,8 +285,8 @@ test("hidden panels load at startup when the daemon does not serve boot_requests
 
 test("Cores load at startup for the composer; the editor template waits until it is opened", async () => {
   const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
-  const start = html.lastIndexOf("(", html.indexOf('const selectors = () => [...document.querySelectorAll("[data-user-core]")]'));
-  const script = html.slice(html.lastIndexOf("<script", start), html.indexOf("</script>", start)).replace(/^<script[^>]*>/, "");
+  const [, script] = scriptBlocks(html).find(([, body]) =>
+    body.includes('const selectors = () => [...document.querySelectorAll("[data-user-core]")]'));
   const markup = between('<details class="core-connect-card" id="userCores">', "<!-- Safety & Hooks (Under the Hood) -->");
   const dom = new JSDOM(markup + '<select data-user-core="chat"></select>', { url: BASE, runScripts: "outside-only" });
   const { window } = dom;
@@ -340,5 +340,32 @@ test("a lazy script runs once, and a failed load can be tried again", async () =
   assert.equal(window.fwLoadScript("tour"), loaded);
   assert.equal(scripts().length, 1);
   await assert.rejects(window.fwLoadScript("missing"), /No lazy script missing/);
+  window.close();
+});
+
+test("a lazy stylesheet loads once, and a failed load can be tried again", async () => {
+  const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
+  const dom = new JSDOM('<head><link id="tourCss" rel="lazy-style" href="/assets/bundles/tour.css?v=1"></head>',
+    { url: BASE, runScripts: "outside-only" });
+  const { window } = dom;
+  window.fetch = async () => new Response("{}");
+  window.eval(source.replace(/import\([^)]*\)/, "new Promise(() => {})"));
+  const styles = () => [...window.document.querySelectorAll('link[rel="stylesheet"]')];
+  assert.equal(styles().length, 0, "nothing loads before it is asked for");
+
+  const failed = window.fwLoadStyle("tourCss");
+  assert.equal(window.fwLoadStyle("tourCss"), failed);
+  assert.deepEqual(styles().map(link => link.href), [BASE + "assets/bundles/tour.css?v=1"]);
+  styles()[0].onerror();
+  await assert.rejects(failed, /Could not load tourCss/);
+  assert.equal(styles().length, 0);
+
+  const loaded = window.fwLoadStyle("tourCss");
+  assert.notEqual(loaded, failed);
+  styles()[0].onload();
+  await loaded;
+  assert.equal(window.fwLoadStyle("tourCss"), loaded);
+  assert.equal(styles().length, 1);
+  await assert.rejects(window.fwLoadStyle("missing"), /No lazy stylesheet missing/);
   window.close();
 });

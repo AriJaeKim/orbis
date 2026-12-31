@@ -640,7 +640,15 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
     let run_ro = make_run("sch-ro-main", "main-console", false);
     assert_eq!(
         routes
-            .dispatch(&run_ro, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .dispatch(
+                &run_ro,
+                &make_req(),
+                false,
+                false,
+                ComputeAttempts::default(),
+                &snap,
+                &Handoff::default()
+            )
             .unwrap(),
         "done"
     );
@@ -648,7 +656,15 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
     let run_missing = make_run("sch-missing-legacy", "legacy-deleted-thread", true);
     assert_eq!(
         routes
-            .dispatch(&run_missing, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .dispatch(
+                &run_missing,
+                &make_req(),
+                false,
+                false,
+                ComputeAttempts::default(),
+                &snap,
+                &Handoff::default()
+            )
             .unwrap(),
         "done"
     );
@@ -661,7 +677,15 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
     let run_full = make_run("sch-full-main", "main-console", false);
     assert_eq!(
         routes
-            .dispatch(&run_full, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .dispatch(
+                &run_full,
+                &make_req(),
+                false,
+                false,
+                ComputeAttempts::default(),
+                &snap,
+                &Handoff::default()
+            )
             .unwrap(),
         "done"
     );
@@ -783,6 +807,7 @@ fn exhausted_pinned_schedule_on_restricted_project_reports_quota_exhausted() {
         core_id: None,
         routing: ScheduleRouting::default(),
     };
-    let err = dispatcher.dispatch(&run).expect_err("restricted exhausted project must fail");
-    assert_eq!(err, "quota_exhausted");
+    let seen = dispatcher.dispatch_observed(&run);
+    assert_eq!(seen.submission, crate::schedules::Submission::NotSubmitted);
+    assert_eq!(seen.result.unwrap_err(), "quota_exhausted");
 }

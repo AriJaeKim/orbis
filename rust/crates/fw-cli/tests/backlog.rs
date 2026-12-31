@@ -138,3 +138,62 @@ fn bad_arguments_fail_before_a_request() {
     let help = dir.run(&["--help"]);
     assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("claim-next"));
 }
+
+#[test]
+fn help_json_argument_boundaries() {
+    let dir = Dir::new();
+    let assert_invalid_json = |subcmd: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleet-watch"))
+            .arg(subcmd)
+            .args(args)
+            .env("FW_SKILL_DIR", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{subcmd} {args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{subcmd} {args:?} stderr: {:?}", String::from_utf8_lossy(&out.stderr));
+        let body: Value = serde_json::from_slice(&out.stdout).expect("expected v1 JSON error on stdout");
+        assert_eq!(body["ok"], false, "{subcmd} {args:?}: {body}");
+        assert_eq!(body["schema_version"], 1, "{subcmd} {args:?}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_arguments", "{subcmd} {args:?}: {body}");
+    };
+    for args in [
+        &["claim", "BL-1234", "--worker", "--help", "--json"][..],
+        &["claim", "BL-1234", "--worker", "-h", "--json"],
+        &["bogus", "--help", "--json"],
+        &["claim", "BL-1234", "--workr", "w", "--help", "--json"],
+        &["claim", "BL-1234", "--help", "--json"],
+        &["--help", "--json"],
+        &["-h", "--json"],
+    ] {
+        assert_invalid_json("backlog", args);
+    }
+    for args in [
+        &["plan", "--file", "--help", "--json"][..],
+        &["plan", "--file", "-h", "--json"],
+        &["bogus", "--help", "--json"],
+        &["plan", "--fil", "x.json", "--help", "--json"],
+        &["plan", "--help", "--json"],
+        &["--help", "--json"],
+        &["-h", "--json"],
+    ] {
+        assert_invalid_json("onboard", args);
+    }
+    for (subcmd, args) in [
+        ("backlog", &["--help"][..]),
+        ("backlog", &["-h"]),
+        ("backlog", &["claim", "--help"]),
+        ("onboard", &["--help"]),
+        ("onboard", &["-h"]),
+        ("onboard", &["plan", "--help"]),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_fleet-watch"))
+            .arg(subcmd)
+            .args(args)
+            .env("FW_SKILL_DIR", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{subcmd} {args:?}: {out:?}");
+        assert!(out.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+    }
+}

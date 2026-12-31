@@ -97,6 +97,7 @@
       status: (base, init) => request(V1_ROUTES.getAuthStatus, base, init, fetchImpl),
       peers: init => request(V1_ROUTES.getPeers, "", init, fetchImpl),
       health: (base, init) => request(V1_ROUTES.getHealth, base, init, fetchImpl),
+      sessions: (base, init) => request(V1_ROUTES.getPairingSessions, base, init, fetchImpl),
       begin: (base, init) => request(V1_ROUTES.postPairingBegin, base, init, fetchImpl),
       disconnect: (base, init) => request(V1_ROUTES.postPairingDisconnect, base, init, fetchImpl),
     };
@@ -147,13 +148,13 @@
       return saved ? { Authorization: "Bearer " + saved.token } : {};
     }
 
-    async function read(send, opaque = false) {
+    async function read(send, opaque = false, headers = null) {
       const ctl = typeof AbortController === "function" ? new AbortController() : null;
       const timer = ctl ? setTimeout(() => ctl.abort(), PROBE_TIMEOUT_MS) : null;
       try {
         const res = await send(base(), {
-          cache: "no-store", mode: opaque ? "no-cors" : "same-origin", signal: ctl?.signal,
-          credentials: opaque ? "omit" : "same-origin",
+          cache: "no-store", mode: headers ? "cors" : opaque ? "no-cors" : "same-origin", signal: ctl?.signal,
+          credentials: opaque || headers ? "omit" : "same-origin", ...(headers && { headers }),
         });
         if (opaque) return { reachable: true };
         const data = res.ok || res.status === 401 ? await res.json().catch(() => null) : null;
@@ -197,7 +198,36 @@
         hosted = true;
       }
       if (!await read(calls.health, true)) return offline();
-      return stored() ? "connected" : "needs-pairing";
+      return checkPairing();
+    }
+
+    // A daemon restart drops temporary pairings, so ask the daemon before trusting a saved token.
+    async function checkPairing(depth = 0) {
+      const saved = stored();
+      if (!saved) return "needs-pairing";
+      const reply = await read(calls.sessions, false, { Authorization: "Bearer " + saved.token });
+      // Disconnect, or a new approval, may have replaced the token during the request.
+      if (stored()?.token !== saved.token) {
+        if (!stored()) return "needs-pairing";
+        return depth < 2 ? checkPairing(depth + 1) : "pairing-unknown";
+      }
+      const hasId = typeof saved.session_id === "string" && saved.session_id.length > 0;
+      const listed = hasId && Array.isArray(reply?.data?.sessions) && reply.data.sessions.some(s => s
+        && s.session_id === saved.session_id
+        && (s.expires_at === null || (typeof s.expires_at === "number"
+          && Number.isFinite(s.expires_at) && s.expires_at * 1000 > Date.now())));
+      if (reply?.status === 200 && listed) return "connected";
+      if (reply?.status === 401 || reply?.status === 403) {
+        forget();
+        state.remember = saved.remembered === true;
+        return "needs-pairing";
+      }
+      if (reply && reply.status !== 200) return offline();
+      // No usable answer: a slow daemon, one before 0.9 that hides the refusal behind CORS, or
+      // another server on this port. Keep the token and let the owner check again or connect.
+      if (!reply && !await read(calls.health, true)) return offline();
+      state.remember = saved.remembered === true;
+      return "pairing-unknown";
     }
 
     function set(patch) {
@@ -345,6 +375,7 @@
     const HEADLINES = {
       checking: "Checking Orbis…",
       "needs-pairing": "Connect this page to Orbis",
+      "pairing-unknown": "Couldn't confirm this page's connection to Orbis",
       pending: "Approve this page in the Orbis window",
       connected: "Connected to Orbis",
     };
@@ -392,7 +423,7 @@
         error.setAttribute("role", "alert");
         parts.push(error);
       }
-      if (crossOrigin() && ["needs-pairing", "unreachable"].includes(state.status)) {
+      if (crossOrigin() && ["needs-pairing", "pairing-unknown", "unreachable"].includes(state.status)) {
         const label = el("label", null, "setting-desc");
         const box = el("input");
         box.id = "fwConnectRemember";
@@ -407,7 +438,11 @@
         const label = state.status === "pending" ? "Try again" : "Connect";
         parts.push(button("fwConnectBtn", label, connect, "keycap-btn is-accent"));
       }
-      if (["needs-pairing", "pending", "unreachable"].includes(state.status)) parts.push(recoveryBlock());
+      if (state.status === "pairing-unknown") {
+        parts.push(el("div", "Check again first. If that doesn't help, connect this page again.", "setting-desc"),
+          button("fwConnectRetry", "Check again", connect, "keycap-btn is-accent"), button("fwConnectBtn", "Connect", () => pair()));
+      }
+      if (["needs-pairing", "pairing-unknown", "pending", "unreachable"].includes(state.status)) parts.push(recoveryBlock());
       panel.replaceChildren(...parts);
     }
 

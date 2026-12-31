@@ -20,6 +20,30 @@
   "domain": "economics-meters-pacing",
   "entries": [
     {
+      "id": "burn-time-goals",
+      "status": "Live & Wired",
+      "summary": "**Burn Time Goals ({status}).** Set a provider or model goal in the dashboard. Dispatch and slot refill use `by_deadline` to target a deadline or `to_on_pace` to catch up to the usage pace. (#857)",
+      "title": "Burn Time Goals",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/w4-controls-suite/03b-burn-goals.js",
+          "patchToggles({ burn_goals: patchMap })"
+        ],
+        [
+          "rust/crates/fw-daemon/src/dispatch_eval/models.rs",
+          "burn_goals::provider_goal_active_in_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/dispatch_eval/models.rs",
+          "burn_goals::model_goal_active_in_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/slot_refill_burn_plan.rs",
+          "eval::burn_goals::active_goal_target_cap("
+        ]
+      ]
+    },
+    {
       "id": "token-efficiency",
       "status": "Live & Wired",
       "summary": "**Token Efficiency ({status}).** On the Monitor / Safety tab under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.",
@@ -151,6 +175,30 @@
         [
           "rust/crates/fw-cli/src/ops.rs",
           "(\"GET\", \"/v1/analytics/digest/weekly\")"
+        ]
+      ]
+    },
+    {
+      "id": "prompt-tier-pricing",
+      "status": "Live & Wired",
+      "summary": "**Per-call prompt-tier pricing** · {status}. For models whose price depends on prompt size, [usage pricing](../rust/crates/fw-core/src/usage_pricing.rs) prices each call at its own tier. A Token Economics bucket can carry a per-call `calls` split. The daemon uses the split only when its call count and token totals match the bucket. It then prices each call before summing cost, category costs, speed premium, cache savings and cache-write premium. A split that does not match is ignored and the bucket stays unpriced. A total covering several calls, or an unknown number of calls, above the lowest tier threshold has no single tier. Orbis keeps a provider-reported cost for such a total and otherwise leaves it unpriced. It never estimates a split, speed premium or savings.",
+      "title": "Per-call prompt-tier pricing",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-core/src/usage_pricing.rs",
+          "fn resolve_tier("
+        ],
+        [
+          "rust/crates/fw-core/src/usage_pricing.rs",
+          "pub fn price_calls("
+        ],
+        [
+          "rust/crates/fw-daemon/src/token_economics.rs",
+          "fn call_usages("
+        ],
+        [
+          "rust/crates/fw-daemon/src/token_economics.rs",
+          "price_calls(rates, &calls, None)"
         ]
       ]
     }

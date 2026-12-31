@@ -115,7 +115,7 @@ fn attachment_error_response(err: &AttachmentError) -> Response {
 
 /// Inspects the already-received request head to decide whether a bounded POST body
 /// should be read before handing the buffer to [`route_request`].
-fn authorized_post_body_len(head: &[u8], token: &BearerToken, max_body: usize) -> Option<usize> {
+fn authorized_post_body_len(head: &[u8], accept: Accept<'_>, max_body: usize) -> Option<usize> {
     let text = std::str::from_utf8(head).ok()?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next()?;
@@ -144,7 +144,7 @@ fn authorized_post_body_len(head: &[u8], token: &BearerToken, max_body: usize) -
             return None;
         }
     }
-    if !token.authorizes(auth) {
+    if !accept(auth) {
         return None;
     }
     content_length.filter(|&n| n > 0 && n <= max_body)
@@ -152,7 +152,7 @@ fn authorized_post_body_len(head: &[u8], token: &BearerToken, max_body: usize) -
 
 fn read_bounded_request(
     stream: &mut TcpStream,
-    token: &BearerToken,
+    accept: Accept<'_>,
     max_body: usize,
     stop: Option<&AtomicBool>,
 ) -> io::Result<Vec<u8>> {
@@ -205,7 +205,7 @@ fn read_bounded_request(
     }
 
     // Phase 2: only read a request body for authenticated, bounded POST uploads.
-    let Some(body_len) = authorized_post_body_len(&buf[..end], token, max_body) else {
+    let Some(body_len) = authorized_post_body_len(&buf[..end], accept, max_body) else {
         return Ok(buf);
     };
     let target_len = end + HEAD_END.len() + body_len;
@@ -248,13 +248,15 @@ fn read_bounded_request(
 /// Authenticated HTTP/1.1 listener for the Phone PWA & Attachment Delivery surface.
 ///
 /// Enforces [`validate_remote_bind`] before binding and [`validate_peer_addr`] on every
-/// accepted peer address before reading request headers. Requires a [`BearerToken`] on
-/// every route.
+/// accepted peer address before reading request headers. Requires the [`BearerToken`], or a
+/// key of an owner device, on every route.
 pub struct PhonePwaServer {
     listener: TcpListener,
     config: PhonePwaConfig,
     token: BearerToken,
     store: AttachmentStore,
+    /// State root of the device keys that are also accepted.
+    devices: Option<PathBuf>,
 }
 
 impl PhonePwaServer {
@@ -283,7 +285,23 @@ impl PhonePwaServer {
             config,
             token,
             store,
+            devices: None,
         })
+    }
+
+    /// Also accept the owner's device keys of `environment` stored under `root`.
+    pub(crate) fn with_devices(mut self, root: &Path, environment: RuntimeEnvironment) -> Self {
+        self.token.environment = environment;
+        self.devices = Some(root.to_owned());
+        self
+    }
+
+    fn accepts(&self, header: Option<&str>) -> bool {
+        self.token.authorizes(header)
+            || crate::bearer::bearer_credential(header).is_some_and(|credential| {
+                let now = chrono::Utc::now().timestamp().max(0) as u64;
+                self.token.for_device(self.devices.as_deref(), credential, now).is_some()
+            })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -359,11 +377,11 @@ impl PhonePwaServer {
         if stream.set_nonblocking(false).is_err() {
             return;
         }
-        if let Ok(raw) =
-            read_bounded_request(&mut stream, &self.token, self.store.max_bytes(), stop)
+        let accept: Accept<'_> = &|header| self.accepts(header);
+        if let Ok(raw) = read_bounded_request(&mut stream, accept, self.store.max_bytes(), stop)
             && stream.set_write_timeout(Some(IO_DEADLINE)).is_ok()
         {
-            let response = route_request(&raw, self.config, &self.store, &self.token);
+            let response = route_authorized(&raw, self.config, &self.store, accept);
             let _ = stream.write_all(&response.to_bytes());
         }
     }

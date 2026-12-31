@@ -72,9 +72,16 @@ pub(crate) fn provider_burn_until_on_pace_eligible(
     let gate = pacing_gate_with_toggles(status, modes, toggles, provider);
     let explicit_burn = burn_requests_parallel(modes, toggles, provider);
     let pace = crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
-    let deadline = burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now);
+    let deadline = burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now);
     let catch_up_burn = catch_up_burn_active(status, modes, providers, toggles, provider, now);
-    burn_until_on_pace_eligible(gate, explicit_burn || deadline || catch_up_burn, pace.weekly_posture)
+    let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal_opt(
+        toggles, status, providers, provider, None, now,
+    );
+    burn_until_on_pace_eligible(
+        gate,
+        explicit_burn || deadline || catch_up_burn || goal_active,
+        pace.weekly_posture,
+    )
 }
 
 pub(super) struct ProviderStreams {
@@ -121,11 +128,14 @@ impl ProviderStreams {
         for (provider, &gate) in &gates {
             let mut explicit_burn = burn_requests_parallel(&modes, Some(t), provider);
             let pace = crate::dispatch_eval::usage::provider_pace(status, providers, Some(t), provider, now);
-            let deadline = burn_deadline(status, Some(t), provider, now)
+            let deadline = burn_deadline(status, providers, Some(t), provider, now)
                 .is_some_and(|at| at > now);
             let catch_up_burn = catch_up_burn_active(status, &modes, providers, Some(t), provider, now);
+            let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal(
+                &t.burn_goals, status, providers, provider, None, now,
+            );
             // A saved burn toggle is an opt-in, not proof of a live window.
-            if burn::enabled(t, provider) && !deadline && !catch_up_burn
+            if burn::enabled(t, provider) && !deadline && !catch_up_burn && !goal_active
                 && pace.reset_burn != Some(true)
                 && !crate::web_host_routes::never_hold(&modes, Some(t), provider)
             {
@@ -133,14 +143,14 @@ impl ProviderStreams {
                 explicit_burn = false;
             }
             let adaptive = gate == ProviderGateDecision::Allow && !constrained
-                && !serial.contains(provider) && burn::auto(status, &modes, t, provider, now)
-                && (deadline || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
+                && !serial.contains(provider) && burn::auto(status, &modes, providers, t, provider, now)
+                && (deadline || goal_active || pace.weekly_posture == Some(GlidePathPosture::CatchUp)
                     || catch_up_burn);
             if adaptive {
                 parallel.insert(provider.clone());
             }
             if burn_until_on_pace_eligible(
-                gate, explicit_burn || deadline || catch_up_burn, pace.weekly_posture,
+                gate, explicit_burn || deadline || catch_up_burn || goal_active, pace.weekly_posture,
             ) {
                 burn_eligible.insert(provider.clone());
                 burn_weights.insert(

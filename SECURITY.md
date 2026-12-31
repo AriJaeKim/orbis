@@ -6,7 +6,8 @@ Security fixes target the latest release and the latest commit on `main`.
 
 | Version | Supported |
 | --- | --- |
-| `0.8.x` | Yes (current release series) |
+| `0.9.x` | Yes (current release series) |
+| `0.8.x` | Yes |
 | `0.7.x` | Yes |
 | `0.6.x` | Yes |
 | `main` | Yes |

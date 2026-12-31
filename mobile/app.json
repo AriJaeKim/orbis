@@ -2,10 +2,10 @@
   "expo": {
     "name": "Orbis",
     "slug": "orbis-mobile",
-    "version": "0.8.2",
+    "version": "0.9.0",
     "backgroundColor": "#0d0f14",
     "splash": { "backgroundColor": "#0d0f14" },
-    "android": { "package": "com.orbis.mobile", "versionCode": 18, "allowBackup": false },
+    "android": { "package": "com.orbis.mobile", "versionCode": 19, "allowBackup": false },
     "ios": {
       "bundleIdentifier": "com.orbis.mobile",
       "infoPlist": {
@@ -13,6 +13,6 @@
         "NSAppTransportSecurity": { "NSAllowsLocalNetworking": true }
       }
     },
-    "plugins": ["expo-secure-store", ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]]
+    "plugins": [["expo-secure-store", { "configureAndroidBackup": true }], ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]]
   }
 }

@@ -12,6 +12,7 @@ use std::{
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_HOST_SAMPLE_AGE: Duration = crate::host::CPU_SAMPLE_MAX_AGE;
 const RAM_GUARD_PCT: f64 = 85.0;
 const CPU_GUARD_PCT: f64 = 90.0;
 
@@ -28,8 +29,9 @@ pub(crate) fn latest(history: &Value, now_ms: u64) -> Value {
 }
 
 struct HostLoad {
-    sampled_at: std::time::Instant,
+    ram_sampled_at: Option<std::time::Instant>,
     ram_pct: Option<f64>,
+    cpu_sampled_at: Option<std::time::Instant>,
     cpu_pct: Option<f64>,
 }
 
@@ -62,12 +64,18 @@ impl ResourceTelemetry {
                 let mut history = History::default();
                 while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     let ram_pct = crate::host::sample_memory().map(|sample| sample.used_percent);
-                    let cpu_pct = crate::host::sample_cpu_pct();
+                    let ram_sampled_at = ram_pct.map(|_| std::time::Instant::now());
+                    let cpu_reading = crate::host::sample_cpu_reading();
+                    let (cpu_pct, cpu_sampled_at) = match cpu_reading {
+                        Some((pct, at)) => (Some(pct), Some(at)),
+                        None => (None, None),
+                    };
                     *host_output
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HostLoad {
-                        sampled_at: std::time::Instant::now(),
+                        ram_sampled_at,
                         ram_pct,
+                        cpu_sampled_at,
                         cpu_pct,
                     });
                     sampler = sampler.or_else(|| ProcessSampler::attach(std::process::id()));
@@ -139,21 +147,45 @@ impl ResourceTelemetry {
 
     #[cfg(test)]
     pub(crate) fn set_host_sample_for_test(&self, ram_pct: f64, cpu_pct: impl Into<Option<f64>>) {
+        let now = std::time::Instant::now();
+        let cpu_pct = cpu_pct.into();
         *self.host_load.write().unwrap() = Some(HostLoad {
-            sampled_at: std::time::Instant::now(),
+            ram_sampled_at: Some(now),
             ram_pct: Some(ram_pct),
-            cpu_pct: cpu_pct.into(),
+            cpu_sampled_at: cpu_pct.map(|_| now),
+            cpu_pct,
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_cpu_sample_for_test(&self) {
+        if let Some(sample) = self.host_load.write().unwrap().as_mut() {
+            sample.cpu_sampled_at = std::time::Instant::now().checked_sub(MAX_HOST_SAMPLE_AGE);
+        }
+    }
+
     pub(crate) fn host_load(&self) -> (Option<f64>, Option<f64>) {
-        const MAX_HOST_SAMPLE_AGE: Duration = Duration::from_secs(15);
+        self.host_load_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn host_load_at(&self, now: std::time::Instant) -> (Option<f64>, Option<f64>) {
         self.host_load
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .filter(|sample| sample.sampled_at.elapsed() < MAX_HOST_SAMPLE_AGE)
-            .map(|sample| (sample.ram_pct, sample.cpu_pct))
+            .map(|sample| {
+                let ram = sample.ram_pct.filter(|_| {
+                    sample
+                        .ram_sampled_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < MAX_HOST_SAMPLE_AGE)
+                });
+                let cpu = sample.cpu_pct.filter(|_| {
+                    sample
+                        .cpu_sampled_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < MAX_HOST_SAMPLE_AGE)
+                });
+                (ram, cpu)
+            })
             .unwrap_or_default()
     }
 
@@ -286,5 +318,26 @@ mod tests {
         assert_eq!(sc.data_completeness.hosts_sampled, 2);
         assert_eq!(sc.kpis.guard_breach_asymmetry_pct, None);
         assert!((sc.kpis.load_balance_jain_index.unwrap() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn host_load_expires_cpu_independently_of_ram() {
+        let (stop, _) = mpsc::channel();
+        let telemetry = ResourceTelemetry {
+            published: Arc::new(RwLock::new(Arc::new(empty_history()))),
+            host_load: Arc::default(),
+            stop,
+            worker: None,
+        };
+        let t0 = std::time::Instant::now();
+        *telemetry.host_load.write().unwrap() = Some(HostLoad {
+            ram_sampled_at: Some(t0 + Duration::from_secs(10)),
+            ram_pct: Some(52.0),
+            cpu_sampled_at: Some(t0),
+            cpu_pct: Some(41.0),
+        });
+        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(14)), (Some(52.0), Some(41.0)));
+        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(15)), (Some(52.0), None));
+        assert_eq!(telemetry.host_load_at(t0 + Duration::from_secs(25)), (None, None));
     }
 }

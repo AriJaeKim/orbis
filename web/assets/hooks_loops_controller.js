@@ -14,8 +14,7 @@
   async function getV1Routes() {
     if (cachedV1Routes) return cachedV1Routes;
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
-    cachedV1Routes = V1_ROUTES;
-    return V1_ROUTES;
+    return (cachedV1Routes = V1_ROUTES);
   }
   const routeFor = async (key, fallback) => (await getV1Routes())[key] || fallback;
   const V1_ROOT = "/v1";
@@ -64,7 +63,7 @@
   const CAP_CLIENT_INSTALL = "client_install"; // registered in a client hook config by the CLI
   const CAPABILITY_NOTES = {
     [CAP_DAEMON_TOGGLE]: "Switch saves to the daemon guard overlay.",
-    [CAP_SELF_OPT_IN]: "Uses its own opt-in setting; the guard overlay never changes it.",
+    [CAP_SELF_OPT_IN]: "Uses its own opt-in setting, not a guard switch.",
     [CAP_CLIENT_INSTALL]: "Installed per client with `fleet-watch hooks install`.",
   };
   const HOOK_MODES = Object.freeze([
@@ -77,6 +76,7 @@
     { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop, PreCompact, PostToolUse, SessionStart", capability: CAP_SELF_OPT_IN },
     { key: "child_checkpoint", label: "Child Checkpoint", event: "SessionStart, UserPromptSubmit, PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "lesson_prompt_inject", label: "Lesson Prompt Inject", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },
+    { key: "polymath_research", label: "Polymath Research", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },
     { key: "post_build_hygiene", label: "Post-build cleanup", event: "PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "usage_hook", label: "Usage Hook", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },
     { key: "rag_inject", label: "RAG Inject", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },

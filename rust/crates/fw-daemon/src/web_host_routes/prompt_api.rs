@@ -344,7 +344,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if toggle_unavailable {
             return error(503, "auto_routing_unavailable");
         }
-        if !native_pin && !req.attachments.iter().any(is_image_attachment) {
+        if !native_pin && !classify_attachments(&req.attachments).has_raw_media {
             saved_task = match configured_task_route_with_rule(
                 config, toggle_state.as_ref(), policy, &req.prompt, &req.touched_paths, snap, now,
             ) {

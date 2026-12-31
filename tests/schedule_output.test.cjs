@@ -467,3 +467,61 @@ test("hidden schedule editor fields stay hidden despite the flex layout", () => 
   assert.match(css, /\.fws-field\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
   assert.ok(css.indexOf(".fws-field[hidden]") > css.indexOf(".fws-field {"), "hidden rule must follow the flex rule");
 });
+
+function scheduleEditor(fwsCall, demo = false) {
+  const loaded = [], shown = [], toasts = [];
+  const dlg = { fwsLoad: s => loaded.push(s), showModal: () => shown.push(1), querySelector: () => null };
+  const ctx = { fwsCall, FWX_W4_DEMO: demo, fwsBuildDialog: () => dlg, setTimeout() {},
+    fwsToast: (message, tone) => toasts.push([message, tone]) };
+  const open = vm.runInNewContext(slice("function fwsShowDialog(", "function initSched()") + ";fwsOpenDialog", ctx);
+  return { open, loaded, shown, toasts };
+}
+// The live row that Edit receives has no prompt and no monitor.
+const liveRow = { id: "a/b", name: "Nightly", provider: "auto" };
+
+test("Edit loads the full schedule by id, so the prompt never opens blank", async () => {
+  const calls = [];
+  const full = { ...liveRow, prompt: "Check services", monitor: { until: "clean" } };
+  const editor = scheduleEditor(async (...args) => { calls.push(args); return { schedule: full }; });
+  const opening = editor.open(liveRow);
+  assert.equal(editor.shown.length, 0, "nothing is editable before the details arrive");
+  await opening;
+  assert.deepEqual(calls, [["GET", "/a%2Fb"]]);
+  assert.deepEqual(editor.loaded, [full]);
+  assert.equal(editor.shown.length, 1);
+  assert.match(slice("const FWS = {", "}"), /api: "\/v1\/schedules"/);
+  await editor.open(null);
+  assert.equal(calls.length, 1, "a new schedule needs no read");
+  assert.equal(editor.loaded.at(-1), null);
+});
+
+test("Edit stays closed when the details are missing, and only the last click opens", async () => {
+  for (const fail of [async () => { throw Error("HTTP 503"); }, async () => ({ schedule: liveRow }), async () => ({})]) {
+    const editor = scheduleEditor(fail);
+    await editor.open(liveRow);
+    assert.deepEqual([editor.loaded.length, editor.shown.length], [0, 0]);
+    assert.match(editor.toasts[0][0], /Couldn't open the schedule/);
+    assert.equal(editor.toasts[0][1], "bad");
+  }
+  const waiting = [];
+  const editor = scheduleEditor((_, path) => new Promise(resolve => waiting.push(() =>
+    resolve({ schedule: { id: path, prompt: path } }))));
+  const first = editor.open({ id: "one" }), second = editor.open({ id: "two" });
+  waiting[1](); await second;
+  waiting[0](); await first;
+  assert.deepEqual(editor.loaded.map(s => s.prompt), ["/two"]);
+});
+
+test("window focus syncs projects at most once per interval", () => {
+  const listeners = {};
+  let now = 1_000_000, syncs = 0;
+  vm.runInNewContext(slice('window.addEventListener("DOMContentLoaded", syncProjects', 'window.addEventListener("online", syncProjects)'), {
+    window: { addEventListener: (name, fn) => { listeners[name] = fn; } },
+    syncProjects: () => { syncs += 1; }, Date: { now: () => now }
+  });
+  for (const [step, total] of [[0, 1], [10, 1], [4_989, 1], [1, 2], [100, 2]]) {
+    now += step;
+    listeners.focus();
+    assert.equal(syncs, total);
+  }
+});

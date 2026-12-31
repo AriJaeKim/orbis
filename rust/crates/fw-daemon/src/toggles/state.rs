@@ -309,6 +309,8 @@ pub struct ToggleState {
     pub grid_layout: Option<Vec<String>>,
     #[serde(default)]
     pub burn_mode_models: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub burn_goals: BTreeMap<String, BurnTimeGoal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(default)]
@@ -360,6 +362,7 @@ impl Default for ToggleState {
             provider_pacing: BTreeMap::new(),
             grid_layout: None,
             burn_mode_models: BTreeMap::new(),
+            burn_goals: BTreeMap::new(),
             maximize_usage: None,
             prefer_local_colab_mesh_delegates: false,
             peer_verify_mode: PeerVerifyMode::Observe,
@@ -460,6 +463,8 @@ pub struct TogglePatch {
     pub burn_mode: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     pub burn_mode_models: Option<BTreeMap<String, Option<bool>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_goals: Option<BTreeMap<String, Option<BurnTimeGoalPatch>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximize_usage: Option<MaximizeUsageSettings>,
     #[serde(

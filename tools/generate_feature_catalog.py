@@ -7,7 +7,7 @@ import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import atlas_inventory, feature_reality, generate_architecture_map as atlas
+from tools import atlas_inventory, catalog_live_wired, feature_reality, generate_architecture_map as atlas
 
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
@@ -134,7 +134,7 @@ def _validate_entry(entry, label, seen_ids=None):
         _validate_requires(entry["requires"], f"{label}.requires")
 
 
-def _apply_overrides(overrides_dir, entry_index):
+def _apply_overrides(overrides_dir, entry_index, root=ROOT):
     if not overrides_dir.is_dir():
         return
     seen_override_ids = set()
@@ -162,11 +162,18 @@ def _apply_overrides(overrides_dir, entry_index):
             if "summary" in item:
                 entry["summary"] = item["summary"]
             _validate_entry(entry, lbl)
+            if item.get("status") == "Live & Wired":
+                if target_id in catalog_live_wired.CLIENT_WIRING_SPECS:
+                    catalog_live_wired.verify_client_wiring(target_id, root=root)
+                elif "wiring_checks" in entry:
+                    live_status = _eval_wiring(entry["wiring_checks"], entry.get("wiring_mode", "raw"), root=root)
+                    if live_status != "Live & Wired":
+                        raise ValueError(f"{lbl}: cannot promote {target_id!r} to Live & Wired without passing wiring_checks")
             if "status" in item:
                 entry["_status_overridden"] = True
 
 
-def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN_SHARDS):
+def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN_SHARDS, root=ROOT):
     """Load, validate, and deterministically order all domain shards and optional overrides."""
     domains_dir = catalog_dir / "domains"
     if not domains_dir.is_dir():
@@ -232,7 +239,7 @@ def load_catalog_shards(catalog_dir=CATALOG_DIR, expected_shards=EXPECTED_DOMAIN
             validated_entries.append(copy)
             entry_index[copy["id"]] = copy
         shards.append({**shard, "entries": validated_entries, "source_modules": modules})
-    _apply_overrides(catalog_dir / "overrides", entry_index)
+    _apply_overrides(catalog_dir / "overrides", entry_index, root=root)
     shards.sort(key=lambda s: (SECTIONS.index(s["section"]), s["order"], s["domain"]))
     return shards, domains_by_section
 
@@ -286,8 +293,8 @@ def _requires_met(req, settings, tools, dynamic_source):
     )
 
 
-def _eval_wiring(checks, mode):
-    reader = (lambda rel: "".join(atlas.production(ROOT / rel).split())) if mode == "production_compact" else (lambda rel: atlas.read(ROOT / rel))
+def _eval_wiring(checks, mode, root=ROOT):
+    reader = (lambda rel: "".join(atlas.production(root / rel).split())) if mode == "production_compact" else (lambda rel: atlas.read(root / rel))
     return "Live & Wired" if all(tok in reader(rel) for rel, tok in checks) else "Partially Wired / Drifted"
 
 
@@ -308,6 +315,8 @@ def evidence(shards, settings, tools):
                     details[section].append(f"{prefix}{entry['summary']} · {codes(gates)}")
                 continue
             summary = entry["summary"]
+            if entry.get("status") == "Live & Wired" and entry["id"] in catalog_live_wired.CLIENT_WIRING_SPECS:
+                catalog_live_wired.verify_client_wiring(entry["id"])
             if entry.get("_status_overridden"):
                 summary = summary.replace("{status}", entry["status"]) if "{status}" in summary else f"**{entry['title']}** · {entry['status']}. {summary}"
             elif "wiring_checks" in entry:

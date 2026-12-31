@@ -4,8 +4,78 @@
 
 use super::*;
 use crate::host::{DiskSnapshot, MemoryPressure, MemorySnapshot};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 use fw_contract::pairing::{DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse};
+
+/// Independent timeout applied to each disk and PATH probe on `/v1/doctor`.
+const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on detached doctor probe threads so hung mounts never exhaust threads.
+const MAX_IN_FLIGHT_PROBES: usize = 8;
+static IN_FLIGHT_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+struct ProbeSlot;
+impl ProbeSlot {
+    fn acquire() -> Option<Self> {
+        let mut current = IN_FLIGHT_PROBES.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_IN_FLIGHT_PROBES {
+                return None;
+            }
+            match IN_FLIGHT_PROBES.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        IN_FLIGHT_PROBES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PendingProbe<T> {
+    rx: Option<mpsc::Receiver<Option<T>>>,
+}
+
+impl<T: Send + 'static> PendingProbe<T> {
+    fn spawn(probe: impl FnOnce() -> Option<T> + Send + 'static) -> Self {
+        let Some(slot) = ProbeSlot::acquire() else {
+            return Self { rx: None };
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("fw-doctor-probe".into())
+            .spawn(move || {
+                let _slot = slot;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe))
+                    .ok()
+                    .flatten();
+                let _ = tx.send(result);
+            });
+        Self {
+            rx: spawned.ok().map(|_| rx),
+        }
+    }
+
+    fn wait_until(self, deadline: std::time::Instant) -> Option<T> {
+        let rx = self.rx?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        rx.recv_timeout(remaining).ok().flatten()
+    }
+}
 
 /// Provider command-line tools the card reports: id, label, binary names.
 const PROVIDER_CLIS: [(&str, &str, &[&str]); 3] = [
@@ -56,6 +126,7 @@ fn disk_resource(disk: Option<DiskSnapshot>) -> DoctorResource {
 }
 
 /// `found(binaries)` is `None` when the search path itself cannot be read.
+#[cfg(test)]
 pub(super) fn build(
     snapshot: &'static str,
     environment: RuntimeEnvironment,
@@ -99,6 +170,53 @@ fn on_path(binaries: &[&str]) -> Option<bool> {
     Some(agy || binaries.iter().any(|bin| crate::live_routes::find_on_path(bin)))
 }
 
+pub(super) fn build_with_timeouts(
+    snapshot: &'static str,
+    environment: RuntimeEnvironment,
+    memory: Option<MemorySnapshot>,
+    disk_probe: Option<Box<dyn FnOnce() -> Option<DiskSnapshot> + Send>>,
+    cli_probe: impl Fn(&'static [&'static str]) -> Box<dyn FnOnce() -> Option<bool> + Send>,
+    timeout: Duration,
+) -> DoctorResponse {
+    // Launch every probe independently before waiting so one hung mount or
+    // PATH entry cannot consume the other probes' budgets or stall the response.
+    let deadline = std::time::Instant::now() + timeout;
+    let disk = disk_probe.map(PendingProbe::spawn);
+    let cli_probes: Vec<_> = PROVIDER_CLIS
+        .iter()
+        .map(|(id, label, binaries)| (*id, *label, PendingProbe::spawn(cli_probe(binaries))))
+        .collect();
+    let disk = disk.and_then(|probe| probe.wait_until(deadline));
+    let provider_clis = cli_probes
+        .into_iter()
+        .map(|(id, label, probe)| DoctorCli {
+            id: id.into(),
+            label: label.into(),
+            status: match probe.wait_until(deadline) {
+                Some(true) => "found",
+                Some(false) => "missing",
+                None => UNKNOWN,
+            }
+            .into(),
+        })
+        .collect();
+    DoctorResponse {
+        schema_version: SCHEMA_VERSION,
+        os: std::env::consts::OS.into(),
+        daemon: DoctorDaemon {
+            status: "connected".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            environment: environment.as_str().into(),
+            snapshot: snapshot.into(),
+            started_at_ms: fw_core::storage::own_start_time_s()
+                .map(|seconds| seconds.saturating_mul(1000)),
+        },
+        provider_clis,
+        memory: memory_resource(memory),
+        disk: disk_resource(disk),
+    }
+}
+
 pub(super) fn respond(
     snap: &Snapshot,
     environment: RuntimeEnvironment,
@@ -112,8 +230,20 @@ pub(super) fn respond(
         _ => "not_ready",
     };
     let memory = host_memory.or_else(crate::host::sample_memory);
-    let disk = state_dir.and_then(crate::host::sample_disk);
-    json_response(200, &json!(build(snapshot, environment, memory, disk, on_path)))
+    let disk_probe = state_dir.map(|dir| {
+        let dir = dir.to_path_buf();
+        Box::new(move || crate::host::sample_disk(&dir))
+            as Box<dyn FnOnce() -> Option<DiskSnapshot> + Send>
+    });
+    let response = build_with_timeouts(
+        snapshot,
+        environment,
+        memory,
+        disk_probe,
+        |binaries| Box::new(move || on_path(binaries)),
+        DOCTOR_PROBE_TIMEOUT,
+    );
+    json_response(200, &json!(response))
 }
 
 #[cfg(test)]
@@ -175,5 +305,67 @@ mod tests {
         assert_eq!(low.daemon.snapshot, "not_ready");
         assert_eq!((ok.memory.level.as_str(), ok.disk.level.as_str()), ("ok", "warning"));
         assert_eq!((low.memory.level.as_str(), low.disk.level.as_str()), ("ok", "critical"));
+    }
+
+    #[test]
+    fn slow_disk_or_cli_probe_times_out_independently_without_stalling_other_probes() {
+        let disk_snap = DiskSnapshot {
+            total_bytes: 100 << 30,
+            free_bytes: 20 << 30,
+            used_bytes: 80 << 30,
+            used_pct: 80.0,
+        };
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let disk_rx = std::sync::Arc::clone(&release_rx);
+        let start = std::time::Instant::now();
+        let response = build_with_timeouts(
+            "ready",
+            RuntimeEnvironment::Production,
+            None,
+            Some(Box::new(move || {
+                let _ = disk_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                Some(disk_snap)
+            })),
+            |binaries| Box::new(move || Some(binaries.contains(&"codex"))),
+            Duration::from_millis(60),
+        );
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(response.disk.status, "unknown");
+        assert!(response.disk.total_bytes.is_none());
+        let status = |resp: &DoctorResponse, id: &str| {
+            resp.provider_clis.iter().find(|cli| cli.id == id).unwrap().status.clone()
+        };
+        assert_eq!(status(&response, "codex"), "found");
+        assert_eq!(status(&response, "claude"), "missing");
+        let _ = release_tx.send(());
+
+        let (cli_release_tx, cli_release_rx) = mpsc::sync_channel::<()>(0);
+        let cli_rx = std::sync::Arc::new(std::sync::Mutex::new(cli_release_rx));
+        let start = std::time::Instant::now();
+        let response = build_with_timeouts(
+            "ready",
+            RuntimeEnvironment::Production,
+            None,
+            Some(Box::new(move || Some(disk_snap))),
+            |binaries| {
+                let rx = std::sync::Arc::clone(&cli_rx);
+                Box::new(move || {
+                    if binaries.contains(&"claude") {
+                        let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                        Some(true)
+                    } else {
+                        Some(binaries.contains(&"codex"))
+                    }
+                })
+            },
+            Duration::from_millis(60),
+        );
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(response.disk.status, "ok");
+        assert_eq!(status(&response, "claude"), "unknown");
+        assert_eq!(status(&response, "codex"), "found");
+        assert_eq!(status(&response, "gemini"), "missing");
+        let _ = cli_release_tx.send(());
     }
 }

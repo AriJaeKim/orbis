@@ -1,0 +1,17 @@
+
+#environmentBadge { cursor:pointer; font:600 11px system-ui; letter-spacing:.05em; padding:4px 8px;
+  border-radius:20px; border:1px solid currentColor; color:inherit; background:transparent; max-width:14ch; overflow:hidden; text-overflow:ellipsis }
+#environmentBadge[data-env="PROD"] { background:#742736; color:#fff1f2 }
+#environmentBadge[data-env="STAGING"] { background:#ffdc90; color:#422600 }
+#environmentBadge[data-env="DEV"] { background:#16485a; color:#cef5ff }
+#environmentEditor { width:min(26rem,88vw); box-sizing:border-box; border:1px solid #8794aa66; border-radius:16px; padding:22px; color:var(--text,#edf2ff); background:var(--surface,#182130) }
+#environmentEditor::backdrop { background:#050b1880 }
+#environmentEditor form, #environmentEditor label { display:grid; gap:6px; min-width:0 }
+#environmentEditor form { gap:14px }
+#environmentEditor h2, #environmentEditor p { margin:0 }
+#environmentEditor :is(input,textarea,select,button) { font:inherit; color:inherit; background:transparent; border:1px solid #8794aa99; border-radius:8px; padding:8px; min-width:0 }
+#environmentEditor option { background:Canvas; color:CanvasText }
+#environmentEditor button { cursor:pointer }
+#environmentEditor button:disabled { opacity:.45 }
+#environmentEditor .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between }
+#environmentEditor button[type=submit] { background:#365bb7; color:white }

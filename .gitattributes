@@ -20,6 +20,8 @@ web/assets/bundles/custom-config/01-custom-config-storage-key.js -text whitespac
 web/assets/bundles/wave-abc-logo/02-sync-rag-engine-controls.js -text whitespace=cr-at-eol
 web/assets/bundles/w4-controls-suite/01-version.js -text whitespace=cr-at-eol
 web/assets/bundles/w4-controls-suite/03-build-pacing-providers.js -text whitespace=cr-at-eol
+web/assets/bundles/projects-overhaul/02-project-live-threads.js -text whitespace=cr-at-eol
+web/assets/bundles/ux-w4/04-fws-build-dialog.js -text whitespace=cr-at-eol
 
 # Generated monolithic reference views compiled from source and docs/catalog/ shards.
 docs/ARCHITECTURE_MAP.md linguist-generated=true

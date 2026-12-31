@@ -147,4 +147,4 @@ Send a harmless held request through the actual native driver. Verify a hook den
 
 To withdraw the pilot, run <code>python -I -B -X utf8 tools/feature_lane_hooks.py rollback --host HOST</code> with the installation state directory. Inspect <code>status --host HOST</code>. Preserve the ledger and outstanding deliveries. Restore the enrollment-owned settings from the recorded backup after checking for later operator changes. The account owner's burn setting has a separate history.
 
-Readiness and cost are separate measurements. Compare 12 matched pairs using accepted features per provider quota point and tokens excluding cache reads per accepted feature, with identical acceptance checks. Include setup, failed attempts, review and rework. [Copyable AI setup prompt](AI_WORKFLOW_SETUP.md)
+Readiness and cost are separate measurements. Compare 12 matched pairs using accepted features per provider quota point and tokens excluding cache reads per accepted feature, with identical acceptance checks. Include setup, failed attempts, review and rework. [Copyable AI setup prompt](archive/legacy-python/AI_WORKFLOW_SETUP.md)

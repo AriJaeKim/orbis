@@ -1,0 +1,111 @@
+
+/* Overview Suggest pill (default OFF) */
+#promptComposer #goalStarters[hidden] {
+  display: none !important;
+}
+#composerSuggestBtn {
+  order: 10;
+  flex: 0 0 auto;
+}
+#composerSuggestBtn.is-active,
+#composerSuggestBtn[aria-expanded="true"] {
+  border-color: var(--accent, #ec4899) !important;
+  background: color-mix(in srgb, var(--accent, #ec4899) 18%, transparent) !important;
+  color: var(--ink, #f8fafc) !important;
+}
+/* Clean 2-row Overview Prompter hierarchy:
+   Row 1: [+] [Mic] [Auto Model] [Send]
+   Row 2: [Suggest] [Clarify] [Project Create] [Auto-Delegate] [Tools] */
+@media (max-width: 640px) {
+  #promptComposer .composer-toolbar.fw-inline-toolbar {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 8px 6px !important;
+    overflow: visible !important;
+  }
+  #promptComposer .composer-inline-scroll {
+    display: contents !important;
+  }
+  #promptComposer #composerAttachBtn { order: 1 !important; flex: 0 0 auto !important; }
+  #promptComposer #composerVoiceBtn { order: 2 !important; flex: 0 0 auto !important; }
+  #promptComposer #composerTargetWrap {
+    order: 3 !important;
+    flex: 1 1 115px !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+  #promptComposer .composer-actions-right {
+    order: 4 !important;
+    flex: 0 0 auto !important;
+    margin-left: auto !important;
+  }
+  #promptComposer #composerSuggestBtn {
+    order: 10 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #composerClarifyToggle {
+    order: 11 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #fwProjectCreateToggle,
+  #promptComposer [id*="projectCreate" i],
+  #promptComposer [data-project-create] {
+    order: 12 !important;
+    flex: 0 0 auto !important;
+    height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
+  }
+  #promptComposer #composerDelegateWrap {
+    order: 13 !important;
+    flex: 0 1 auto !important;
+    margin-left: 0 !important;
+    max-width: calc(100% - 42px) !important;
+  }
+  #promptComposer #customizeFwBtn {
+    order: 14 !important;
+    flex: 0 0 auto !important;
+    margin-left: auto !important;
+  }
+}
+/* Embedded Comprehensive/Quick toggle inside Clarify pill (only visible when Clarify is ON) */
+.fw-clarify-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--accent, #ec4899) 24%, rgba(15, 23, 42, 0.72));
+  border: 1px solid color-mix(in srgb, var(--accent, #ec4899) 55%, rgba(255, 255, 255, 0.16));
+  color: var(--ink, #f8fafc);
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fw-clarify-mode-badge:hover {
+  background: color-mix(in srgb, var(--accent, #ec4899) 36%, rgba(15, 23, 42, 0.8));
+}
+.fw-clarify-mode-badge[hidden] {
+  display: none !important;
+}
+/* Active mic pulsing indicator */
+#composerVoiceBtn.is-listening,
+#orchVoiceBtn.is-listening {
+  color: #fff !important;
+  background: #ef4444 !important;
+  border-color: #f87171 !important;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.35);
+  animation: fwMicPulse 1.15s ease-in-out infinite;
+}

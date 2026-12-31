@@ -1,0 +1,74 @@
+
+/* Default (Guided) Mode Overview Exact Layout Spec */
+html[data-mode="default"] #promptConsolePanel {
+  display: none !important;
+}
+html[data-mode="default"] #simpleStatusCard {
+  min-height: 132px;
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+html[data-mode="default"] #promptComposer {
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html[data-mode="default"] #promptComposer #composerTextarea {
+  min-height: 112px;
+}
+html[data-mode="default"] #promptComposer #composerOutput.is-open {
+  min-height: 200px;
+}
+html[data-mode="default"] #promptComposer #composerOutputBody {
+  min-height: 140px;
+}
+@media (max-width: 859px) {
+  html[data-mode="default"] #promptComposer {
+    min-height: 290px;
+  }
+  html[data-mode="default"] #promptComposer #composerTextarea {
+    min-height: 92px;
+  }
+}
+.fw-inline-traces {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
+  background: rgba(2, 6, 23, 0.52);
+}
+html[data-mode="default"] .fw-inline-traces.is-active {
+  display: flex;
+}
+.fw-inline-traces-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fw-inline-traces-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #38bdf8);
+}
+.fw-inline-traces-meta {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.fw-inline-traces-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}

@@ -1,11 +1,25 @@
 use super::*;
 use crate::{storage, workspace_routes::WorkspaceRoots};
 use serde_json::Value;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 
 pub(super) const LIMIT: usize = 512 * 1024;
 pub(crate) use crate::ports::projects::{STORE_LIMIT, valid, valid_store};
 static WRITE: Mutex<()> = Mutex::new(());
+
+/// Order the mutations of this process. The mutex holds no data, so a panicked
+/// writer leaves nothing in it to repair: every holder reads and validates the
+/// registry, and settles an interrupted delete, under the disk lock.
+fn lock_write() -> MutexGuard<'static, ()> {
+    WRITE.lock().unwrap_or_else(|poisoned| {
+        WRITE.clear_poison();
+        poisoned.into_inner()
+    })
+}
 
 pub(super) fn lock_writer(dir: &Path) -> Result<fw_core::storage::SidecarLock, Response> {
     let writer = fw_core::storage::lock_sidecar(
@@ -179,15 +193,15 @@ pub(super) fn respond(
     };
     let allowed = |name: &str| roots.is_some_and(|r| r.permits_project(name, &policy));
     let path = dir.join("projects.json");
-    let Ok(_guard) = WRITE.lock() else {
-        return error(500, "project_lock");
-    };
+    let reading = matches!(head.method, "GET" | "HEAD");
+    // Readers see one atomically replaced file and never wait for a mutation.
+    let _guard = (!reading).then(lock_write);
     if storage::ensure_dir_no_reparse(dir).is_err() {
         return error(500, "unsafe_project_store");
     }
     // WRITE only orders requests within this process. A shared staging daemon
     // must take the same disk lock before reading a revision for mutation.
-    let writer = if matches!(head.method, "GET" | "HEAD") {
+    let writer = if reading {
         None
     } else {
         match lock_writer(dir) {
@@ -206,6 +220,7 @@ pub(super) fn respond(
             .iter()
             .any(|row| row.get("orchestrator_thread_id").is_none())
     {
+        let _guard = lock_write();
         rows = match backfill(dir, svc, now) {
             Ok(updated) => updated,
             Err(response) => return response,
@@ -228,7 +243,7 @@ pub(super) fn respond(
     } else {
         None
     };
-    if matches!(head.method, "GET" | "HEAD") {
+    if reading {
         let counts = if matches!(res, Resource::ProjectRules(_)) {
             None
         } else {

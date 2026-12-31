@@ -232,3 +232,40 @@ test('an ended session can only stop its own prompts, never add, resend or reviv
   await assert.rejects(old.outbox.markFailed(ids[2], 'refused'), /Unknown host/);
   assert.equal(existsSync(f.path(a.uuid)), false);
 });
+
+for (const failure of ['key', 'cache']) test('isolates repeated purge failures: ' + failure, async t => {
+  const f = fixture(t, offline);
+  let storage = await f.open();
+  const [a, b, c] = await Promise.all([1, 2, 3].map(n => storage.add(input(n))));
+  await storage.switchTo(a.uuid);
+  const id = await (await storage.switchTo(b.uuid)).outbox.enqueue({ threadId: 'x', prompt: 'keep' });
+  const token = f.secrets.get(key(b.uuid));
+  const unlink = f.sqlite.deleteDatabaseAsync;
+  const remove = f.secure.deleteItemAsync;
+  let first = true;
+  f.secure.deleteItemAsync = async name => {
+    if ((failure === 'key' && name === key(a.uuid)) || (first && name === key(c.uuid))) throw Error('locked');
+    await remove(name);
+  };
+  f.sqlite.deleteDatabaseAsync = async name => {
+    if (failure === 'cache' && name.includes(a.uuid)) throw Error('locked');
+    await unlink(name);
+  };
+  for (const host of [a, c]) await assert.rejects(storage.remove(host.uuid), /locked/);
+  first = false;
+  for (let n = 0; n < 2; n++) {
+    storage = await f.open();
+    assert.deepEqual(await storage.list(), [b]);
+    assert.equal(await storage.pendingCleanup(), 1);
+    assert.equal((await (await storage.active())!.outbox.list())[0].clientRequestId, id);
+    await assert.rejects(storage.switchTo(a.uuid), /Unknown/);
+    assert.equal(f.secrets.has(key(c.uuid)), false);
+  }
+  f.sqlite.deleteDatabaseAsync = unlink;
+  f.secure.deleteItemAsync = remove;
+  await storage.retryCleanup();
+  assert.equal(await storage.pendingCleanup(), 0);
+  assert.equal(f.secrets.has(key(a.uuid)), false);
+  assert.equal(f.secrets.get(key(b.uuid)), token);
+  assert.equal(readdirSync(f.directory).some(file => file.includes(a.uuid)), false);
+});

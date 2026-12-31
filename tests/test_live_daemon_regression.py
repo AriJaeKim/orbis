@@ -12,6 +12,7 @@ Build it with ``cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --lo
 A missing override is an error. Without an override or a build the suite skips locally but fails under ``CI``.
 """
 
+from html.parser import HTMLParser
 import http.client
 import http.server
 import json
@@ -90,16 +91,47 @@ def node_syntax_errors(scripts):
     return json.loads(done.stdout)
 
 
+class _ClassicScriptParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.srcs = []
+        self.inline = []
+        self.capture = False
+
+    def handle_data(self, data):
+        if self.capture:
+            self.inline.append(data)
+
+    def handle_endtag(self, tag):
+        self.capture = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "script":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        script_type = attr_map.get("type", "").lower()
+        if script_type and script_type not in ("text/javascript", "application/javascript"):
+            return  # JSON-LD, import maps, module scripts and other non-classic payloads
+        src = attr_map.get("src", "")
+        self.capture = "src" not in attr_map
+        if not src or src.startswith(("http://", "https://", "//")):
+            return
+        self.srcs.append(src if src.startswith("/") else "/" + src.lstrip("./"))
+
+
+def classic_scripts(html):
+    parser = _ClassicScriptParser()
+    parser.feed(html)
+    parser.close()
+    return parser
+
+
 def inline_classic_scripts(html):
-    out = []
-    for match in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", html, re.I):
-        attrs, source = match.groups()
-        if re.search(r"""type\s*=\s*["']?(?!text/javascript|application/javascript)""", attrs, re.I):
-            continue  # JSON-LD, import maps and other non-classic payloads
-        if "src=" in attrs.lower():
-            continue
-        out.append(source)
-    return out
+    return classic_scripts(html).inline
+
+
+def external_classic_script_srcs(html):
+    return classic_scripts(html).srcs
 
 
 class DaemonLookupTest(unittest.TestCase):
@@ -291,6 +323,11 @@ class LiveDaemonTest(unittest.TestCase):
         for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
             self.assertIn('<script id="%s"' % script_id, html)
         scripts = inline_classic_scripts(html)
+        for src in external_classic_script_srcs(html):
+            s_status, s_headers, s_raw = self._raw("GET", src)
+            self.assertEqual(s_status, 200, f"failed to fetch classic script {src}")
+            self.assertIn("javascript", s_headers.get("content-type", "").lower(), src)
+            scripts.append(s_raw.decode("utf-8"))
         self.assertGreater(len(scripts), 20)
         errors = node_syntax_errors(scripts)
         if errors is None:

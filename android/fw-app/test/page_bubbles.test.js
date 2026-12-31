@@ -96,8 +96,8 @@ for (const origin of [new URL(entry).origin, "https://other.example"]) {
     assert.ok(!calls.some(call => Array.isArray(call) && call[0] !== "thread:1"));
 }
 
-// Exercise the actual inline script without a browser or Android runtime.
-const html = fs.readFileSync(path.join(__dirname, "../../../web/index.html"), "utf8");
+// Exercise the dashboard bundle without a browser or Android runtime.
+const html = require("../../../tests/support/web_page.cjs").dashboardPage();
 const source = html.match(/<script id="fwMessageBubbles">([\s\S]*?)<\/script>/)[1];
 function target() {
     const handlers = new Map();

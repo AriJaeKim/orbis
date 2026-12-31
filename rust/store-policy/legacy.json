@@ -680,7 +680,6 @@
   "crates/fw-daemon/src/schedules/artifacts.rs": [
     "d0e566bb5a1ca6448a8b",
     "5073c2837c2e81aa93aa",
-    "4e80d1dad10028bd2b26",
     "511a761e0c3cdc9155a3",
     "5b2621ccfb8890b65d46",
     "c81d44c5b26b14896dd6",
@@ -1000,9 +999,6 @@
   ],
   "crates/fw-daemon/src/uploads.rs": [
     "b4db51ae90b19b0a2846"
-  ],
-  "crates/fw-daemon/src/web_host_routes/cli_resolve.rs": [
-    "5e5807f2144ecebdadfd"
   ],
   "crates/fw-daemon/src/web_host_routes/prompt_history.rs": [
     "f2655eec700a35e39490"

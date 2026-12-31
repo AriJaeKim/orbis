@@ -6,7 +6,7 @@
 
 use crate::{
     post_build_hygiene,
-    child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
+    child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, polymath_research, prompt_cache_guard, rag_inject,
     surgical_read_guard, write_security_scan,
 };
 use serde::{Deserialize, Serialize};
@@ -189,7 +189,7 @@ impl Client {
 pub enum HookKind {
     /// Reads `--config`; `daemon/hooks_toggles.json` overrides its module switch.
     GuardOverlay,
-    /// Reads its own settings or skill-dir state; never the guard overlay.
+    /// Reads its own settings or skill-dir state. Only [`OVERLAY_OPT_IN`] modes read the overlay.
     Independent,
 }
 
@@ -199,7 +199,8 @@ pub enum HookKind {
 pub enum ConfigSource {
     /// `modules.<name>.enabled` in the canonical config, overridden by the daemon overlay.
     GuardOverlay,
-    /// Global `enabled` and `modules.<name>.enabled` in the canonical config (opt-in).
+    /// Global `enabled` and `modules.<name>.enabled` in the canonical config (opt-in). The
+    /// overlay overrides the module switch of an [`OVERLAY_OPT_IN`] mode.
     OptIn,
     /// No switch: registration alone enables it and it reads skill-dir state.
     SkillState,
@@ -251,6 +252,9 @@ const GUARD_SCHEMA: &str =
 const OPT_IN_SCHEMA: &str =
     "hooks-config.json {enabled:bool, modules:{<name>:{enabled:bool, ...options}}}; \
      both switches must be true";
+const OVERLAY_OPT_IN_SCHEMA: &str =
+    "hooks-config.json {enabled:bool, modules:{<name>:{enabled:bool, ...options}}}; \
+     daemon/hooks_toggles.json {schema_version:1, hooks:{<name>:bool}} overrides modules.<name>.enabled";
 const SKILL_STATE_SCHEMA: &str = "none: registration enables it; reads skill-dir state";
 
 const fn guard(name: &'static str, label: &'static str, desc: &'static str) -> HookMode {
@@ -292,8 +296,11 @@ const fn independent(
     }
 }
 
+/// Opt-in modes whose module switch the daemon overlay overrides, like a guard's.
+pub const OVERLAY_OPT_IN: [&str; 1] = [polymath_research::MODULE_NAME];
+
 /// Number of shim modes that `fleet-watch hooks install` can register.
-pub const HOOK_MODE_COUNT: usize = 15;
+pub const HOOK_MODE_COUNT: usize = 16;
 
 /// Every shim mode, guards first (Safety tab order), then independent hooks.
 pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
@@ -381,6 +388,16 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
         ConfigSource::OptIn,
         &[USER_PROMPT_SUBMIT],
     ),
+    HookMode {
+        config_schema: OVERLAY_OPT_IN_SCHEMA,
+        ..independent(
+            polymath_research::MODULE_NAME,
+            "Polymath Research",
+            "Names enabled Polymath Packs that match a prompt",
+            ConfigSource::OptIn,
+            &[USER_PROMPT_SUBMIT],
+        )
+    },
     independent(
         handoff_snapshot::MODULE_NAME,
         "Handoff Snapshot",

@@ -144,6 +144,18 @@ pub(super) fn discovery() -> impl Fn(P) -> Option<ProviderDiscovery> {
     }
 }
 
+/// Resolve CLI model aliases (Claude `opus`/`sonnet`/`haiku`, Antigravity shorthand).
+pub(crate) fn canonical_alias(provider: P, id: &str) -> &str {
+    match provider {
+        P::Claude if id.eq_ignore_ascii_case("opus") => "claude-opus-5-6",
+        P::Claude if id.eq_ignore_ascii_case("sonnet") => "claude-sonnet-5-6",
+        P::Claude if id.eq_ignore_ascii_case("haiku") => "claude-haiku-5-5",
+        P::Antigravity if fw_core::direct_cli_runner::is_helium(id) => "gemini-helium",
+        P::Antigravity if fw_core::direct_cli_runner::is_carbon(id) => "gemini-4-carbon",
+        _ => id,
+    }
+}
+
 /// Validate the model and effort sent to the CLI, including provider-specific levels.
 pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: Option<&str>) -> bool {
     let (id, level) = if provider == P::Antigravity {
@@ -152,14 +164,7 @@ pub(crate) fn offers_level(providers: &Value, provider: P, id: &str, level: Opti
         (id, level)
     };
     // Prefer exact metadata in each source so a CLI alias cannot bypass its own restrictions.
-    let base = match provider {
-        P::Claude if id.eq_ignore_ascii_case("opus") => "claude-opus-5-6",
-        P::Claude if id.eq_ignore_ascii_case("sonnet") => "claude-sonnet-5-6",
-        P::Claude if id.eq_ignore_ascii_case("haiku") => "claude-haiku-5-5",
-        P::Antigravity if fw_core::direct_cli_runner::is_helium(id) => "gemini-helium",
-        P::Antigravity if fw_core::direct_cli_runner::is_carbon(id) => "gemini-4-carbon",
-        _ => id,
-    };
+    let base = canonical_alias(provider, id);
     let configured = models::configured_id(providers, provider, id, base);
     if !models::catalog_allows(providers, provider, configured, level) {
         return false;

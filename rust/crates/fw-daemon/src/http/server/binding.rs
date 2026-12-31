@@ -203,7 +203,18 @@ impl LoopbackServer {
             self.provider_eval = Some(ProviderEvalStore::new(&daemon_dir));
         }
         if self.repo_updater.is_none() {
-            self.repo_updater = Some(Arc::new(RepoUpdater::new(&daemon_dir)));
+            let skill_bin = skill_dir.join("bin");
+            let install_dir = if skill_bin.is_dir() {
+                skill_bin
+            } else {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or(skill_bin)
+            };
+            self.repo_updater = Some(Arc::new(
+                RepoUpdater::new(&daemon_dir).with_install_dir(install_dir),
+            ));
         }
         if self.dispatch_ledger.is_none() {
             self.dispatch_ledger =

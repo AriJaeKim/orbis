@@ -14,8 +14,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 _sibling_imports = run_path(str(ROOT / "tools" / "checkout_imports.py"))["sibling_imports"]
-with _sibling_imports(globals(), "verify_suites", "verify_rust", "signed_junit_receipt", "protected_path_overlay",
+with _sibling_imports(globals(), "verify_suites", "verify_rust", "verify_mobile", "signed_junit_receipt", "protected_path_overlay",
                       "receipt_scope", "receipt_input"):
+    from . import verify_mobile
     from . import verify_rust
     from . import protected_path_overlay as overlay_guard
     from .receipt_scope import guardrail_report_contradicts_pass
@@ -328,7 +329,11 @@ def _guardrails(args, root, head_sha, env, child_env, prerequisites_ok):
     if args.signed_junit_receipt:
         cmd = json.loads(args.signed_junit_cmd_json) if args.signed_junit_cmd_json else [*PYTHON, "-m", "pytest", "--junitxml={junit}", "tests/test_sabotage_guards.py"]
         if not guardrails["signed_junit_merge_receipts"]:
-            out.append(_disabled_check("signed_junit_receipt", cmd))
+            out.append(dict(
+                name="signed_junit_receipt", argv=cmd, returncode=1, seconds=0.0,
+                ran=0, skipped=1, failed=1, status="disabled", executed=False,
+                error="signed_junit_receipt requested while signed_junit_merge_receipts is disabled",
+            ))
         elif not args.sabotage_diff_base:
             raise ValueError("--signed-junit-receipt requires --sabotage-diff-base")
         elif not prerequisites_ok or any(
@@ -418,9 +423,18 @@ def main(argv=None):
         for package in plan["selected_crates"]:
             commands["rust"].extend(["-p", package])
 
+    def run_mobile_step(step_name, argv, cwd, *, emit=suites.safe_print, deadline=None, abort=None, **_ignored):
+        lines = []
+        result = run(f"mobile_{step_name}", argv, cwd, env=core_env,
+                     emit=lambda line: (lines.append(line), emit(line)), deadline=deadline, abort=abort)
+        return result, "".join(lines)
+
     def launch(name, emit, abort):
         if name == "web_node":
             return run_web_node(ROOT, env=core_env, emit=emit, deadline=deadline, abort=abort)
+        if name == "mobile":
+            return verify_mobile.run_mobile_suite(ROOT, emit=emit, deadline=deadline, abort=abort,
+                                                  step_runner=run_mobile_step)
         cwd = desktop if name == "desktop_frontend" else ROOT
         return run(name, commands[name], cwd, env=core_env, emit=emit, deadline=deadline, abort=abort)
 

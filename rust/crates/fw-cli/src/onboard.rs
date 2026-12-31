@@ -72,21 +72,32 @@ pub(crate) fn run(args: &[String]) -> CliOutput {
 
 fn run_with(args: &[String], wait: Duration, retry: Duration) -> CliOutput {
     let as_json = has_json_flag(args);
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        return ok_out(HELP.into());
-    }
     let Some(action) = args.first().map(String::as_str) else {
         return CliOutput { exit_code: EXIT_INVALID_ARGS, stdout: String::new(), stderr: format!("{HELP}\n") };
     };
+    if matches!(action, "-h" | "--help") {
+        if let Some(extra) = args[1..].iter().find(|a| !matches!(a.as_str(), "-h" | "--help" | "--json")) {
+            return invalid_args(&format!("unknown option for onboard {action}: {extra}"), as_json);
+        }
+        return if as_json {
+            invalid_args("help is not available with --json", true)
+        } else {
+            ok_out(HELP.into())
+        };
+    }
     let Some(fields) = fields(action) else {
         return invalid_args(&format!("unknown onboard action '{action}' (try --help)"), as_json);
     };
     let mut values = serde_json::Map::new();
-    let (mut endpoint, mut skill_dir, mut dry_run) = (None, None, false);
+    let (mut endpoint, mut skill_dir, mut dry_run, mut saw_help) = (None, None, false, false);
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].as_str();
         let duplicate = match flag {
+            "-h" | "--help" => {
+                saw_help = true;
+                false
+            }
             "--json" => false,
             "--dry-run" if action == "verify" => std::mem::replace(&mut dry_run, true),
             _ => {
@@ -109,6 +120,13 @@ fn run_with(args: &[String], wait: Duration, retry: Duration) -> CliOutput {
             return invalid_args(&format!("duplicate argument '{flag}'"), as_json);
         }
         i += 1;
+    }
+    if saw_help {
+        return if as_json {
+            invalid_args("help is not available with --json", true)
+        } else {
+            ok_out(HELP.into())
+        };
     }
     if let Some((flag, _)) = fields.iter().find(|(_, field)| !values.contains_key(*field)) {
         return invalid_args(&format!("onboard {action} requires {flag}"), as_json);

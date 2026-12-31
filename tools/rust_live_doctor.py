@@ -48,6 +48,40 @@ with _sibling_imports(globals(),
         _reject_duplicate_keys, _reject_json_constant, validate_readiness_body)
 
 
+def resolve_daemon_url_from_local_api(home: Path, install_dir: Path | None = None) -> str:
+    """Resolve loopback daemon base URL from `local-api.json` when `--daemon-url` is omitted."""
+    candidates = [home / ".fleet-watch" / "daemon" / "local-api.json"]
+    if install_dir is not None:
+        sibling = install_dir.parent / "daemon" / "local-api.json"
+        if sibling not in candidates:
+            candidates.append(sibling)
+
+    found: Path | None = next((p for p in candidates if p.is_file()), None)
+    if found is None:
+        raise ConfigError(
+            "cannot resolve daemon URL: daemon/local-api.json not found; "
+            "pass --daemon-url or --probe-daemon URL"
+        )
+    data, read_err = _read_json_file(found)
+    if read_err is not None:
+        raise ConfigError(f"cannot read daemon/local-api.json: {read_err}")
+    if not isinstance(data, dict):
+        raise ConfigError("daemon/local-api.json must contain a JSON object")
+
+    raw_port = data.get("http_port")
+    if raw_port is None:
+        raise ConfigError(
+            "daemon HTTP API is disabled or unavailable (daemon/local-api.json has no http_port); "
+            "pass --daemon-url or --probe-daemon URL"
+        )
+    if type(raw_port) is not int or not (1 <= raw_port <= 65535):
+        raise ConfigError(
+            "daemon/local-api.json does not publish a valid loopback http_port (1..65535); "
+            "pass --daemon-url or --probe-daemon URL"
+        )
+    return f"http://127.0.0.1:{raw_port}"
+
+
 def run_doctor(
     *,
     home: Path,
@@ -145,7 +179,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--daemon-url",
         default=DEFAULT_DAEMON_URL,
-        help=f"Loopback daemon base URL used with --probe-daemon (default: {DEFAULT_DAEMON_URL}).",
+        help="Loopback daemon base URL used with --probe-daemon (default: resolved from daemon/local-api.json).",
     )
     parser.add_argument(
         "--probe-daemon",
@@ -219,13 +253,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         manifest = Path(args.manifest).expanduser()
 
-    probe_url: str | None = None
-    if args.probe_daemon is True:
-        probe_url = args.daemon_url
-    elif isinstance(args.probe_daemon, str):
-        probe_url = args.probe_daemon
-
     try:
+        probe_url: str | None = None
+        if args.probe_daemon is True:
+            probe_url = (
+                args.daemon_url
+                if args.daemon_url is not None
+                else resolve_daemon_url_from_local_api(home, install_dir=install_dir)
+            )
+        elif isinstance(args.probe_daemon, str):
+            probe_url = args.probe_daemon
+
         report, exit_code = run_doctor(
             home=home,
             install_dir=install_dir,

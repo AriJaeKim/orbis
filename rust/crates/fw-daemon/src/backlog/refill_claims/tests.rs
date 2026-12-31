@@ -298,3 +298,69 @@ fn orphaned_refill_claims_preserve_active_delegates_and_block_unknown_outcomes()
         assert_eq!(f.status(), if active { "in_progress" } else { "blocked" });
     }
 }
+
+#[test]
+fn refill_claims_timers_stay_stable_across_wall_clock_jumps() {
+    use fw_core::boot_clock::{BootClock, FakeBootClock};
+    const BOOT_MS: u64 = 50_000;
+    const WALL_MS: i64 = 1_780_000_000_000;
+    struct Restore(Option<Arc<FakeBootClock>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { schema::TEST_CLOCK.set(self.0.take()); }
+    }
+
+    for (step, ambiguous) in [(3_600_000_i64, false), (-3_600_000_i64, false), (3_600_000_i64, true), (-3_600_000_i64, true)] {
+        let clock = Arc::new(FakeBootClock::new(BOOT_MS, WALL_MS));
+        let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
+        let mut f = Fixture::claim();
+        f.delegate();
+        f.ledger
+            .0
+            .execute(
+                "UPDATE refill_claims SET owner_start=NULL,heartbeat_ms=?",
+                [WALL_MS],
+            )
+            .unwrap();
+        if ambiguous {
+            begin_refill_launch(f.store.state_dir(), &f.run).unwrap();
+        }
+        // Seed anchor at t=0.
+        let r0 = f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap())).unwrap();
+        assert!(r0.live.contains(&f.run));
+
+        // Jump UTC +/-1h while only 119_999 ms of boot time passed.
+        clock.advance(UNSTARTED_CLAIM_TIMEOUT_MS as u64 - 1);
+        clock.step_wall(step);
+        let stale_utc = DateTime::from_timestamp_millis(clock.wall_ms()).unwrap();
+        let r1 = f.ledger.write(|tx| reconcile(tx, &f.store, stale_utc)).unwrap();
+        assert!(r1.live.contains(&f.run), "step={step} ambiguous={ambiguous}");
+
+        // Advance 1 ms more (total 120_000 ms elapsed): reclaim/quarantine exactly once.
+        clock.advance(1);
+        let r2 = f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap();
+        assert!(!r2.live.contains(&f.run), "step={step} ambiguous={ambiguous}");
+        assert_eq!(f.status(), if ambiguous { "blocked" } else { "todo" });
+    }
+
+    // Dead-worker 30 s exit grace stays stable across +/-1h UTC steps.
+    for step in [3_600_000_i64, -3_600_000_i64] {
+        let clock = Arc::new(FakeBootClock::new(BOOT_MS, WALL_MS));
+        let _restore = Restore(schema::TEST_CLOCK.replace(Some(clock.clone())));
+        let mut f = Fixture::claim();
+        f.delegate();
+        f.ledger
+            .0
+            .execute(
+                "UPDATE refill_claims SET owner_start=NULL,worker_pid=?,worker_start=1,heartbeat_ms=?,dead_since_ms=?",
+                params![std::process::id(), WALL_MS, WALL_MS],
+            )
+            .unwrap();
+        assert!(f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(WALL_MS).unwrap())).unwrap().live.contains(&f.run));
+        clock.advance(WORKER_EXIT_GRACE_MS as u64 - 1);
+        clock.step_wall(step);
+        assert!(f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap().live.contains(&f.run));
+        clock.advance(1);
+        assert!(!f.ledger.write(|tx| reconcile(tx, &f.store, DateTime::from_timestamp_millis(clock.wall_ms()).unwrap())).unwrap().live.contains(&f.run));
+        assert_eq!(f.status(), "todo");
+    }
+}

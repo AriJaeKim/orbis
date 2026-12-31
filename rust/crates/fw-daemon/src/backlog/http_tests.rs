@@ -64,6 +64,13 @@ fn backlog_http_lifecycle() {
     ] {
         assert_eq!(call("GET", &format!("{base}?{query}"), "").status, 400);
     }
+    for cursor in [
+        "", "bogus", "0.P1.1", "2.P0.1", "1.P9.1", "3.P1.1", "2.P1.0",
+        "2.P1.-1", "2.P1.01", "2.P1.9223372036854775808", "2.P1.1.extra",
+        "0.P0.1&offset=0", "0.P0.1&cursor=0.P0.1",
+    ] {
+        assert_eq!(call("GET", &format!("{base}?cursor={cursor}"), "").status, 400);
+    }
     let summary = call("GET", "/v1/backlog/status-summary", "");
     assert_eq!(summary.status, 200);
     assert!(
@@ -120,6 +127,33 @@ fn backlog_http_lifecycle() {
     assert_eq!(body(&call("POST", "/v1/backlog/BL-0003/complete", &complete))["item"]["status"], "done");
     let claim_kind = r#"{"status":"done","receipt":{"kind":"completed_by_claim","at":"2026-12-01T00:00:00Z","reference":"x","note":"y"}}"#;
     assert_eq!(call("POST", "/v1/backlog/BL-0004/close", claim_kind).status, 400);
+
+    for (title, priority, status) in [
+        ("later", "P3", "todo"), ("orphan", "P3", "orphan_no_pr"),
+        ("urgent", "P0", "todo"), ("second", "P1", "todo"),
+    ] {
+        let data = json!({"repo":"org/fw","title":title,"priority":priority,"status":status});
+        assert_eq!(call("POST", base, &data.to_string()).status, 200);
+    }
+    for (limit, filter) in [(1, ""), (2, "&repo=org%2Ffw"), (1, "&status=todo")] {
+        let expected = body(&call("GET", &format!("{base}?limit=100{filter}"), ""));
+        let query = format!("limit={limit}{filter}");
+        let mut url = format!("{base}?{query}");
+        let mut seen = Vec::new();
+        loop {
+            let page = body(&call("GET", &url, ""));
+            assert_eq!(page["counts"], expected["counts"]);
+            seen.extend_from_slice(page["items"].as_array().unwrap());
+            assert!(seen.len() <= expected["items"].as_array().unwrap().len());
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                assert_eq!(page.get("next_cursor"), Some(&json!(null)));
+                break;
+            };
+            assert!(!page["items"].as_array().unwrap().is_empty());
+            url = format!("{base}?{query}&cursor={cursor}");
+        }
+        assert_eq!(json!(seen), expected["items"]);
+    }
 }
 
 #[test]

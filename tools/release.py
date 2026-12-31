@@ -23,15 +23,15 @@ PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'update_key.pub')
 LICENSE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'license_key.pub')
 LIVE_LANE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'live_lane_key.pub')  # trusted when present
 DEFAULT_OUT = os.path.join(PKG, 'releases')
-RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
-                'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md',
-                'docs/licenses/Apache-2.0-security-guidance.txt')
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]
 with _sibling_imports(globals(),
                       'release_profiles', 'release_manifest', 'release_archives', 'release_license', 'release_cli',
                       'release_gates', 'live_lane_receipt'):
+    from .release_manifest import NOTICE_FILES
+    RELEASE_DOCS = (*NOTICE_FILES, 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
+                    'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
     from .release_profiles import (MANIFEST, UU, ED, TOP, BINARIES, PROFILE_ORDER,
         DEFAULT_PROFILE, RELEASE_PROFILES, Stop, get_profile, profiles_manifest, manifest_filename,
         archive_filename, patch_filename, cmd_profiles)

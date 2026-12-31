@@ -761,3 +761,55 @@ test('a parent whose failure could not be saved is not resent after a restart', 
     assert.deepEqual(sent.slice(before), ['parent'], end + ': only the user sends it');
   }
 });
+
+for (const mode of ['offline', 'pause', 'delayed', 'route']) test('no stale busy probe: ' + mode, async () => {
+  const { box, calls, durable, clock, route } = routedBox();
+  let release = () => {};
+  if (mode === 'offline') box.setOnline(false);
+  if (mode === 'pause' || mode === 'delayed') {
+    durable.enqueue = () => new Promise<ReturnType<typeof randomUUID>>(resolve => { release = () => resolve(randomUUID()); });
+  }
+  await submit(box, 'later');
+  if (mode === 'pause') box.setOnline(false);
+  if (mode === 'delayed') clock.now += 5000;
+  box.setOnline(true);
+  release();
+  await flush();
+  if (mode === 'route') route.write = () => new Promise<void>(resolve => { release = resolve; });
+  calls[0].finish(busy, 409);
+  await flush();
+  if (mode === 'route') {
+    box.setOnline(false);
+    box.setOnline(true);
+    route.write = async () => {};
+    release();
+    await flush();
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(box.snapshot().queue.length, 1);
+  await box.resume();
+  await flush();
+  assert.equal(calls[1].path, prompt);
+  assert.equal(calls[0].body.prompt_id, calls[1].body.prompt_id);
+  calls[1].finish({ ok: true, reply: 'ok' });
+  await flush();
+});
+
+test('a failed revision remains recoverable alongside newer text', async () => {
+  const { a, disk, rows } = harness();
+  a.setOnline(false);
+  disk.full = true;
+  a.edit(' exact ', ['a', 'b']);
+  a.submit(a.snapshot().revision);
+  a.edit('newer');
+  await flush();
+  assert.equal(a.snapshot().draft, 'newer');
+  a.edit('');
+  a.copyToDraft(a.snapshot().notices[0].id);
+  assert.equal(a.snapshot().draft, ' exact ');
+  disk.full = false;
+  a.submit(a.snapshot().revision);
+  await flush();
+  assert.equal(rows.size, 1);
+  assert.deepEqual(a.snapshot().queue[0].uploadIds, ['a', 'b']);
+});

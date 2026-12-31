@@ -263,3 +263,40 @@ fn slot_refill_summary_drops_cached_plan_when_capacity_settings_change() {
     configure_refill(&dir, 2, None, Some(1), Some(90));
     assert!(!cached());
 }
+
+#[test]
+fn slot_refill_expired_cached_cpu_is_not_revived_by_delayed_refill() {
+    let root = crate::storage::tests::temp_root("refill-expired-cpu");
+    let dir = root.join("daemon");
+    seed_repos(&dir, 1);
+    configure_refill(&dir, 2, None, None, Some(90));
+    let (svc, runner) = service(&dir);
+    let telemetry = Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(40.0, 50.0));
+    let mut rt = SlotRefillRuntime::new(AutoPolicyStore::new(&dir));
+    rt.telemetry = Some(Arc::clone(&telemetry));
+    // Fallback sample_cpu must NOT revive an expired telemetry CPU reading.
+    rt.sample_cpu = || Some(25.0);
+
+    let mut calls = 0;
+    super::super::tick(
+        &mut rt,
+        &normal(),
+        Some(epoch_now()),
+        || {
+            calls += 1;
+            if calls == 1 {
+                // Planning already read cpu=50.0; expire it before delayed admission recheck.
+                telemetry.expire_cpu_sample_for_test();
+            }
+            Some(0)
+        },
+        Some(&svc),
+        || Some(40.0),
+    )
+    .unwrap();
+    assert!(calls >= 2);
+    assert!(runner.recorded_runs().is_empty());
+    let s = summary(&dir);
+    assert_eq!(s["dispatch_status"], "cpu_guard");
+    assert!(s["cpu_pct"].is_null(), "expected expired CPU to stay null, got {s}");
+}

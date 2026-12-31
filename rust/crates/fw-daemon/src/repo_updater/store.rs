@@ -23,6 +23,7 @@ impl RepoUpdater {
             install_dir: None,
             repo: DEFAULT_UPDATER_REPO.to_owned(),
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            channel: ReleaseChannel::Stable,
             transport,
             lock: Mutex::new(()),
             background_disabled: AtomicBool::new(initially_disabled),
@@ -52,6 +53,45 @@ impl RepoUpdater {
         self
     }
 
+    /// Select an explicit release channel (defaults to [`ReleaseChannel::Stable`]).
+    #[must_use]
+    pub fn with_channel(mut self, channel: ReleaseChannel) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    fn notice_cache_key(&self) -> String {
+        release_channel::cache_key(&self.releases_latest_url(), self.channel)
+    }
+
+    fn eligible_cached_notice(
+        &self,
+        state: &PersistedUpdaterState,
+        notices: &PersistedChannelNotices,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let key = self.notice_cache_key();
+        let (raw_version, checked_at, url) = if let Some(entry) = notices.notices.get(&key) {
+            (
+                entry.latest_version.as_deref(),
+                entry.last_checked_at.clone(),
+                entry.release_url.clone(),
+            )
+        } else if self.channel == ReleaseChannel::Stable && self.repo == DEFAULT_UPDATER_REPO {
+            // Backward-compatible read of legacy top-level stable notice fields.
+            (
+                state.latest_version.as_deref(),
+                state.last_checked_at.clone(),
+                state.release_url.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
+        match raw_version.filter(|v| release_channel::eligible_version(self.channel, v).is_ok()) {
+            Some(ver) => (Some(ver.to_owned()), checked_at, url),
+            None => (None, None, None),
+        }
+    }
+
     /// Path to `<state_dir>/updater-removed.json`.
     #[must_use]
     pub fn tombstone_path(&self) -> PathBuf {
@@ -62,6 +102,12 @@ impl RepoUpdater {
     #[must_use]
     pub fn state_path(&self) -> PathBuf {
         self.state_dir.join(UPDATER_STATE_FILE_NAME)
+    }
+
+    /// Path to `<state_dir>/updater-channel-notices.json`.
+    #[must_use]
+    pub fn channel_notices_path(&self) -> PathBuf {
+        self.state_dir.join(UPDATER_CHANNEL_NOTICES_FILE_NAME)
     }
 
     /// Canonical GitHub API URL used by `POST /v1/updater/check`.
@@ -124,7 +170,8 @@ impl RepoUpdater {
         let removed = tombstone.as_ref().is_some_and(|t| t.removed);
         self.background_disabled.store(removed, Ordering::Release);
         let state = read_state_at(&self.state_dir)?;
-        Ok(self.build_status(tombstone.as_ref(), &state))
+        let notices = read_channel_notices_at(&self.state_dir)?;
+        Ok(self.build_status(tombstone.as_ref(), &state, &notices))
     }
 
     /// Perform an explicit GitHub latest-release check.
@@ -165,15 +212,31 @@ impl RepoUpdater {
             }
         }
 
-        let parsed = parse_github_release(&response.body)?;
+        let parsed = parse_github_release_for_channel(&response.body, self.channel)?;
         let _guard = self.lock_guard();
         self.ensure_not_removed_locked()?;
         let mut state = read_state_at(&self.state_dir)?;
-        state.latest_version = Some(parsed.version);
-        state.last_checked_at = Some(now.to_rfc3339_opts(SecondsFormat::Secs, true));
-        state.release_url = parsed.html_url;
-        write_state_at(&self.state_dir, &state)?;
-        Ok(self.build_status(None, &state))
+        let mut notices = read_channel_notices_at(&self.state_dir)?;
+        let checked_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let key = self.notice_cache_key();
+        notices.notices.insert(
+            key,
+            CachedChannelNotice {
+                latest_version: Some(parsed.version.clone()),
+                last_checked_at: Some(checked_at.clone()),
+                release_url: parsed.html_url.clone(),
+            },
+        );
+        write_channel_notices_at(&self.state_dir, &notices)?;
+        // Only the default stable feed updates legacy top-level notice fields in
+        // updater-state.json, keeping the v1 file rollback-safe and isolated from dev/alt feeds.
+        if self.channel == ReleaseChannel::Stable && self.repo == DEFAULT_UPDATER_REPO {
+            state.latest_version = Some(parsed.version);
+            state.last_checked_at = Some(checked_at);
+            state.release_url = parsed.html_url;
+            write_state_at(&self.state_dir, &state)?;
+        }
+        Ok(self.build_status(None, &state, &notices))
     }
 
     fn ensure_not_removed_locked(&self) -> Result<(), RepoUpdaterError> {
@@ -245,6 +308,8 @@ impl RepoUpdater {
 
         let deleted_schedule_ids = clear_updater_schedules(&self.state_dir, schedules)?;
         let state = read_state_at(&self.state_dir).unwrap_or_default();
+        let notices = read_channel_notices_at(&self.state_dir).unwrap_or_default();
+        let (latest_version, last_checked_at, _) = self.eligible_cached_notice(&state, &notices);
         let rollback_sha = effective_rollback_sha(&state);
         let rollback_binary_sha256 = read_rollback_binary_sha256(self.install_dir.as_deref());
 
@@ -258,8 +323,8 @@ impl RepoUpdater {
             deleted_schedule_ids,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
-            latest_version: state.latest_version,
-            last_checked_at: state.last_checked_at,
+            latest_version,
+            last_checked_at,
             rollback_sha,
             rollback_binary_sha256,
         })
@@ -281,6 +346,8 @@ impl RepoUpdater {
         self.background_disabled.store(false, Ordering::Release);
 
         let state = read_state_at(&self.state_dir)?;
+        let notices = read_channel_notices_at(&self.state_dir)?;
+        let (latest_version, last_checked_at, _) = self.eligible_cached_notice(&state, &notices);
         let rollback_sha = effective_rollback_sha(&state);
         let rollback_binary_sha256 = read_rollback_binary_sha256(self.install_dir.as_deref());
 
@@ -291,8 +358,8 @@ impl RepoUpdater {
             removed: false,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
-            latest_version: state.latest_version,
-            last_checked_at: state.last_checked_at,
+            latest_version,
+            last_checked_at,
             rollback_sha,
             rollback_binary_sha256,
         })
@@ -328,6 +395,7 @@ impl RepoUpdater {
         &self,
         tombstone: Option<&UpdaterTombstone>,
         state: &PersistedUpdaterState,
+        notices: &PersistedChannelNotices,
     ) -> UpdaterStatus {
         let removed = tombstone.is_some_and(|t| t.removed);
         let removed_at = if removed {
@@ -335,8 +403,9 @@ impl RepoUpdater {
         } else {
             None
         };
-        let update_available = state
-            .latest_version
+        let (latest_version, last_checked_at, release_url) =
+            self.eligible_cached_notice(state, notices);
+        let update_available = latest_version
             .as_deref()
             .and_then(|latest| compute_update_available(&self.current_version, latest));
         UpdaterStatus {
@@ -345,13 +414,13 @@ impl RepoUpdater {
             removed,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
-            latest_version: state.latest_version.clone(),
-            last_checked_at: state.last_checked_at.clone(),
+            latest_version,
+            last_checked_at,
             rollback_sha: effective_rollback_sha(state),
             rollback_binary_sha256: read_rollback_binary_sha256(self.install_dir.as_deref()),
             removed_at,
             update_available,
-            release_url: state.release_url.clone(),
+            release_url,
         }
     }
 }
@@ -412,6 +481,46 @@ fn write_state_at(state_dir: &Path, state: &PersistedUpdaterState) -> Result<(),
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
     atomic(&state_dir.join(UPDATER_STATE_FILE_NAME), &bytes, None)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))
+}
+
+fn read_channel_notices_at(state_dir: &Path) -> Result<PersistedChannelNotices, RepoUpdaterError> {
+    verify_dir_no_reparse(state_dir)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
+    let path = state_dir.join(UPDATER_CHANNEL_NOTICES_FILE_NAME);
+    let exists = regular_exists_no_follow(&path)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
+    if !exists {
+        return Ok(PersistedChannelNotices::default());
+    }
+    let bytes = storage_read(&path, MAX_UPDATER_CHANNEL_NOTICES_FILE_BYTES)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
+    let limits = Limits {
+        max_bytes: MAX_UPDATER_CHANNEL_NOTICES_FILE_BYTES,
+        ..Limits::default()
+    };
+    let value = parse_strict(&bytes, limits)
+        .map_err(|_| RepoUpdaterError::StoreUnavailable("corrupt updater channel notices".into()))?;
+    let notices: PersistedChannelNotices = serde_json::from_value(value).map_err(|_| {
+        RepoUpdaterError::StoreUnavailable("invalid updater channel notices schema".into())
+    })?;
+    if notices.schema_version != UPDATER_STATE_SCHEMA_VERSION {
+        return Err(RepoUpdaterError::StoreUnavailable(
+            "unsupported updater channel notices schema_version".into(),
+        ));
+    }
+    Ok(notices)
+}
+
+fn write_channel_notices_at(
+    state_dir: &Path,
+    notices: &PersistedChannelNotices,
+) -> Result<(), RepoUpdaterError> {
+    ensure_dir_no_reparse(state_dir)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
+    let bytes = serde_json::to_vec_pretty(notices)
+        .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))?;
+    fw_core::daemon_fs::atomic_private(&state_dir.join(UPDATER_CHANNEL_NOTICES_FILE_NAME), &bytes)
         .map_err(|e| RepoUpdaterError::StoreUnavailable(e.to_string()))
 }
 

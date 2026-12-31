@@ -45,6 +45,11 @@ pub fn is_valid_hook_name(hook: &str) -> bool {
         && ALLOWED_HOOK_NAMES.contains(&hook)
 }
 
+/// A guard, or an opt-in hook that also reads the overlay.
+fn is_toggleable(hook: &str) -> bool {
+    is_valid_hook_name(hook) || hook_registry::OVERLAY_OPT_IN.contains(&hook)
+}
+
 /// JSON payload accepted by `POST /api/hooks/toggle`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +87,7 @@ pub struct HookModeStatus {
     pub kind: HookKind,
     pub config_source: ConfigSource,
     pub config_schema: String,
-    /// True only for guard overlays accepted by `POST /api/hooks/toggle`.
+    /// True only for the switches accepted by `POST /api/hooks/toggle`.
     pub toggleable: bool,
     /// Client name to the events registered for it.
     pub supported_events: BTreeMap<String, Vec<String>>,
@@ -247,13 +252,13 @@ pub(super) fn read_hooks_toggles_file(path: &Path) -> io::Result<Option<HooksTog
     // Ignore switches persisted by releases that still shipped these handlers.
     state.hooks.remove("auto_clear");
     state.hooks.remove("auto_restore");
-    // These modules read their own opt-in settings, never the guard overlay.
+    // These modules read their own opt-in settings, never the overlay.
     for mode in &hook_registry::HOOK_MODES {
-        if mode.kind == HookKind::Independent {
+        if !is_toggleable(mode.name) {
             state.hooks.remove(mode.name);
         }
     }
-    if !state.hooks.keys().all(|k| is_valid_hook_name(k)) {
+    if !state.hooks.keys().all(|k| is_toggleable(k)) {
         return Err(invalid("invalid hook key in hooks_toggles.json"));
     }
     Ok(Some(state))
@@ -347,10 +352,15 @@ fn mode_status(mode: &HookMode, inputs: &StatusInputs) -> HookModeStatus {
         ConfigSource::OptIn => match inputs.canonical {
             None => (None, None),
             Some(None) => (Some(false), Some(false)),
-            Some(Some(doc)) => (
-                Some(doc["modules"][key].is_object()),
-                Some(doc["enabled"] == true && doc["modules"][key]["enabled"] == true),
-            ),
+            Some(Some(doc)) => {
+                // Only a key in `OVERLAY_OPT_IN` survives the overlay reader.
+                let switch = inputs.overlay.and_then(|state| state.hooks.get(key).copied());
+                let on = switch.unwrap_or(doc["modules"][key]["enabled"] == true);
+                (
+                    Some(doc["modules"][key].is_object() || switch.is_some()),
+                    Some(doc["enabled"] == true && on),
+                )
+            }
         },
         ConfigSource::SkillState => (Some(true), Some(true)),
     };
@@ -362,7 +372,7 @@ fn mode_status(mode: &HookMode, inputs: &StatusInputs) -> HookModeStatus {
         kind: mode.kind,
         config_source: mode.config,
         config_schema: mode.config_schema.to_owned(),
-        toggleable: is_valid_hook_name(key),
+        toggleable: is_toggleable(key),
         supported_events: Client::ALL
             .into_iter()
             .filter(|c| mode.supports(*c))
@@ -510,6 +520,7 @@ pub(crate) fn respond_hooks_config(
         | "write_security_scan"
         | "rag_inject"
         | "lesson_prompt_inject"
+        | "polymath_research"
         | "handoff_snapshot"
         | "post_build_hygiene"
         | "child_checkpoint" => None,
@@ -622,7 +633,7 @@ pub(crate) fn respond_hooks_toggle(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
-    if !is_valid_hook_name(&req.hook) {
+    if !is_toggleable(&req.hook) {
         return error(400, "invalid_hook");
     }
     let Some(dir) = daemon_dir else {

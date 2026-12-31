@@ -45,6 +45,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         let minutes = json!({"type":"integer","minimum":10,"maximum":525600});
         let config = json!({"type":"object","additionalProperties":false,"properties":{
             "enabled":{"type":"boolean"},"roots":{"type":"array","maxItems":64,"items":{"type":"string"}},
+            "excluded_dirs":{"type":"array","maxItems":64,"items":{"type":"string"}},
             "interval_minutes":{"type":"integer","minimum":1,"maximum":525600},
             "worktree_min_age_minutes":minutes,"target_min_age_minutes":minutes,
             "low_disk_target_min_age_minutes":minutes,"min_free_gb":{"type":"integer","minimum":0}
@@ -229,6 +230,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<PairingDisconnected>(schemas),
         ),
         ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
+        ("POST", PAIRING_DEVICE) => write(
+            content::<PairingDeviceRequest>(schemas),
+            content::<PairingDeviceIssued>(schemas),
+        ),
         ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),

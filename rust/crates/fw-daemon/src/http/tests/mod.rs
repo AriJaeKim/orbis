@@ -45,6 +45,11 @@ include!("../peer_verify_tests.rs");
 include!("../onboarding_tests.rs");
 include!("../onboarding_verify_tests.rs");
 include!("peer_svid_estop.rs");
+include!("linked_renewal.rs");
+mod device_restart_tests {
+    use super::*;
+    include!("device_restart.rs");
+}
 include!("peer_reconciliation.rs");
 include!("../route_pipeline_tests.rs");
 include!("../../http_prune_test.rs");

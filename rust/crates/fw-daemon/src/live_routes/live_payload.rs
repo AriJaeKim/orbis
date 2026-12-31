@@ -26,6 +26,27 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
+/// What a list needs of one schedule. `ui:read` tokens reach this view, so the prompt and the
+/// monitor command stay behind `/v1/schedules/{id}`.
+fn compact_schedule(row: &mut Value) {
+    let Some(row) = row.as_object_mut() else {
+        return;
+    };
+    for private in ["prompt", "monitor", "stall"] {
+        row.remove(private);
+    }
+    if let Some(runs) = row.get_mut("run_history").and_then(Value::as_array_mut) {
+        // Clients offer "Run now" only when no occurrence is pending.
+        let latest = runs.len().saturating_sub(1);
+        let mut index = 0;
+        runs.retain(|run| {
+            let keep = index == latest || run["status"] == "pending";
+            index += 1;
+            keep
+        });
+    }
+}
+
 /// Resolved inputs of one snapshot. Borrowed, so a cache hit clones nothing.
 #[derive(Clone, Copy)]
 pub(super) struct LiveInputs<'a> {
@@ -141,6 +162,19 @@ impl LiveInputs<'_> {
         let pre_reset_burn = toggle_state.as_ref().map_or(Value::Null, |state| {
             burn_status(status, providers, state.as_ref(), now)
         });
+        let burn_goal_status = toggle_state
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|state| {
+                json!(crate::dispatch_eval::burn_goals::evaluate_burn_goals(
+                    &state.burn_goals,
+                    status,
+                    providers,
+                    now,
+                ))
+            })
+            .unwrap_or(Value::Null);
         let toggles_val = toggle_state
             .as_ref()
             .ok()
@@ -327,11 +361,15 @@ impl LiveInputs<'_> {
                     Ok(items) => {
                         let with_status = |status| items.iter().filter(|s| s.status == status).count();
                         let annotate = service.run_annotator();
-                        let rows = items.iter().map(|item| {
-                            let mut row = json!(item);
-                            annotate(&mut row);
-                            row
-                        }).collect::<Vec<_>>();
+                        let rows = items
+                            .iter()
+                            .map(|item| {
+                                let mut row = json!(item);
+                                annotate(&mut row);
+                                compact_schedule(&mut row);
+                                row
+                            })
+                            .collect::<Vec<_>>();
                         json!({
                             "available": true,
                             "executes": scheduler.executes,
@@ -376,6 +414,7 @@ impl LiveInputs<'_> {
         }
         payload.insert("toggles".into(), toggles_val);
         payload.insert("pre_reset_burn".into(), pre_reset_burn);
+        payload.insert("burn_goal_status".into(), burn_goal_status);
         payload.insert("rag".into(), rag);
         payload.insert("rag_contents".into(), rag_contents);
         payload.insert("rag_server".into(), rag_server);

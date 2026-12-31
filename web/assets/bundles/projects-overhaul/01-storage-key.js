@@ -14,7 +14,11 @@
     return Boolean(expected && String(p.name || "").trim() === expected);
   }
 
+  const isDemoMode = () => Boolean(window.fwDemoActive?.() || window.FW_DEMO);
+  const demoEpoch = () => globalThis.fwOssOnboarding?.generation ?? 0;
+
   function loadProjects() {
+    if (isDemoMode()) return DEFAULT_PROJECTS.slice();
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
@@ -31,11 +35,11 @@
     return DEFAULT_PROJECTS.slice();
   }
 
-  const isDemoMode = () => Boolean(window.fwDemoActive?.() || window.FW_DEMO);
   const isConnected = () => Boolean(window.location?.protocol?.startsWith("http") && !isDemoMode());
   let projectsHydrationInFlight = false;
   async function hydrateProjectsFromDaemonWorkspaces() {
     if (isDemoMode() || projects.length > 0 || projectsHydrationInFlight) return;
+    const epoch = demoEpoch();
     projectsHydrationInFlight = true;
     const fetchInit = { credentials: "same-origin", cache: "no-store" };
     const fetchWorkspaceJson = async (url) => {
@@ -94,6 +98,7 @@
           addUnique(leaf, "Discovered from active daemon threads.", leaf + " · Active Threads");
         }
       });
+      if (isDemoMode() || epoch !== demoEpoch()) return;
       if (discovered.length && projects.length === 0) {
         projects = discovered;
         saveProjects();
@@ -262,6 +267,7 @@
   const dirty = new Set(cachedProjects.filter(p => p.pendingSync).map(p => p.id));
   const snapshots = new Map(projects.map(p => [p.id, JSON.stringify(p)]));
   function cacheProjects() {
+    if (isDemoMode()) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(projects.map(p => dirty.has(p.id) ? { ...p, pendingSync: true } : p)));
     } catch (_) {}
@@ -269,6 +275,7 @@
   }
 
   async function requestProject(method, id, data) {
+    if (isDemoMode()) throw new Error("Read-only demo");
     const resp = await fetch("/v1/projects" + (id ? "/" + encodeURIComponent(id) : ""), {
       method, credentials: "same-origin", cache: "no-store",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(data)
@@ -289,11 +296,14 @@
   }
 
   async function persist(p) {
+    if (isDemoMode()) return p;
+    const epoch = demoEpoch();
     const { id, revision, mainThreadId, orchestrator_thread_id, ragProjectId, ...data } = p;
     const before = JSON.stringify(p);
     const { project } = revision
       ? await requestProject("PATCH", id, { ...data, expectedRevision: revision })
       : await requestProject("POST", "", { id, ...data });
+    if (isDemoMode() || epoch !== demoEpoch()) return p;
     if (JSON.stringify(p) === before) dirty.delete(id);
     Object.assign(p, { revision: project.revision, orchestrator_thread_id: project.orchestrator_thread_id,
       mainThreadId: project.orchestrator_thread_id || project.mainThreadId, ragProjectId: project.ragProjectId });
@@ -303,6 +313,7 @@
   }
 
   function saveProjects() {
+    if (isDemoMode()) return;
     for (const p of isConnected() ? projects : []) {
       const value = JSON.stringify(p);
       if (snapshots.get(p.id) === value) continue;

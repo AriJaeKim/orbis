@@ -5,7 +5,12 @@ use crate::provider_ingest::{
     HttpMethod, MAX_TRANSPORT_RESPONSE_BYTES, ProviderIngestTransport, TransportRequest,
 };
 
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTH_TIMEOUT_SECS: u64 = 2;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(HEALTH_TIMEOUT_SECS);
+const RUNTIME_HEALTH_TIMEOUT_MS: u64 = 350;
+#[cfg(not(test))]
+const CACHED_HEALTH_TIMEOUT_MS: u64 = 250;
+const OBSERVATION_TTL_SECS: u64 = 5;
 
 pub(super) fn endpoint(tier: GpuTier) -> &'static str {
     match tier {
@@ -41,8 +46,59 @@ pub(super) fn runtime_health(tier: GpuTier) -> &'static str {
     endpoint_health(
         tier,
         &crate::provider_ingest::LoopbackIngestTransport,
-        Duration::from_millis(350),
+        Duration::from_millis(RUNTIME_HEALTH_TIMEOUT_MS),
     )
+}
+
+type ObservationCache = Arc<Mutex<std::collections::HashMap<&'static str, Observation>>>;
+
+struct ColabProbeInFlightGuard {
+    cache: ObservationCache,
+    key: &'static str,
+}
+
+impl Drop for ColabProbeInFlightGuard {
+    fn drop(&mut self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.entry(self.key).or_default().in_flight = false;
+    }
+}
+
+fn cached_runtime_health_with<F>(cache: &ObservationCache, tier: GpuTier, probe_fn: F) -> &'static str
+where
+    F: FnOnce(GpuTier) -> &'static str + Send + 'static,
+{
+    let key = endpoint(tier);
+    let stale = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(key).or_default();
+        let stale = entry.last.map_or("unknown", |(_, result)| result);
+        if !entry.begin() {
+            return stale;
+        }
+        stale
+    };
+    let in_flight_guard = ColabProbeInFlightGuard {
+        cache: Arc::clone(cache),
+        key,
+    };
+    let cache_for_thread = Arc::clone(cache);
+    let _ = thread::Builder::new()
+        .name("colab-health".into())
+        .spawn(move || {
+            let _guard = in_flight_guard;
+            let result = probe_fn(tier);
+            let mut guard = cache_for_thread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entry(key).or_default().last = Some((Instant::now(), result));
+        });
+    stale
 }
 
 #[cfg(test)]
@@ -52,33 +108,15 @@ pub(crate) fn cached_runtime_health(_tier: GpuTier) -> &'static str {
 
 #[cfg(not(test))]
 pub(crate) fn cached_runtime_health(tier: GpuTier) -> &'static str {
-    static CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<&str, Observation>>> =
-        std::sync::LazyLock::new(Mutex::default);
-    let key = endpoint(tier);
-    let Ok(mut cache) = CACHE.lock() else {
-        return "unknown";
-    };
-    let entry = cache.entry(key).or_default();
-    let stale = entry.last.map_or("unknown", |(_, result)| result);
-    if !entry.begin() {
-        return stale;
-    }
-    drop(cache);
-    if thread::Builder::new().name("colab-health".into()).spawn(move || {
-        let result = endpoint_health(
+    static CACHE: std::sync::LazyLock<ObservationCache> =
+        std::sync::LazyLock::new(|| Arc::new(Mutex::default()));
+    cached_runtime_health_with(&CACHE, tier, |tier| {
+        endpoint_health(
             tier,
             &crate::provider_ingest::LoopbackIngestTransport,
-            Duration::from_millis(250),
-        );
-        if let Ok(mut cache) = CACHE.lock() {
-            let entry = cache.entry(key).or_default();
-            entry.last = Some((Instant::now(), result));
-            entry.in_flight = false;
-        }
-    }).is_err() && let Ok(mut cache) = CACHE.lock() {
-        cache.entry(key).or_default().in_flight = false;
-    }
-    stale
+            Duration::from_millis(CACHED_HEALTH_TIMEOUT_MS),
+        )
+    })
 }
 
 #[derive(Default)]
@@ -89,7 +127,11 @@ struct Observation {
 
 impl Observation {
     fn begin(&mut self) -> bool {
-        if self.in_flight || self.last.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) {
+        if self.in_flight
+            || self
+                .last
+                .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(OBSERVATION_TTL_SECS))
+        {
             return false;
         }
         self.in_flight = true;
@@ -183,5 +225,57 @@ mod tests {
         assert_eq!(health(&status, &healthy), "healthy");
         assert_eq!(health(&status, &Fake(200, b"{}")), "unverified");
         assert_eq!(health(&status, &Fake(503, healthy.1)), "unavailable");
+    }
+
+    #[test]
+    fn panicking_background_colab_probe_resets_in_flight_guard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cache: ObservationCache = Arc::new(Mutex::default());
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_flag = Arc::clone(&panicked);
+        assert_eq!(
+            cached_runtime_health_with(&cache, GpuTier::T4, move |_| {
+                panicked_flag.store(true, Ordering::SeqCst);
+                panic!("simulated colab probe panic");
+            }),
+            "unknown"
+        );
+
+        let key = endpoint(GpuTier::T4);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if panicked.load(Ordering::SeqCst)
+                && !cache.lock().unwrap().entry(key).or_default().in_flight
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panicked.load(Ordering::SeqCst));
+        assert!(!cache.lock().unwrap().entry(key).or_default().in_flight);
+
+        // Next call after panic unwind starts a fresh probe and records "healthy".
+        assert_eq!(
+            cached_runtime_health_with(&cache, GpuTier::T4, |_| "healthy"),
+            "unknown"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let guard = cache.lock().unwrap();
+            if guard
+                .get(key)
+                .and_then(|e| e.last)
+                .is_some_and(|(_, status)| status == "healthy")
+            {
+                break;
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cached_runtime_health_with(&cache, GpuTier::T4, |_| panic!("expected cache hit")),
+            "healthy"
+        );
     }
 }

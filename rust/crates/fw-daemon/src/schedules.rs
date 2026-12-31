@@ -34,9 +34,10 @@ mod validation;
 
 pub use config::{RamProbe, ScheduleConfig, ScheduleResourceLimits};
 pub use cron::ParsedCron;
+pub(crate) use dispatch::Handoff;
 pub use dispatch::{
     DispatchedOccurrenceOutcome, ObservedDispatch, RecordOnlyDispatcher, ScheduleDispatcher,
-    ScheduleTickReport,
+    ScheduleTickReport, Submission,
 };
 pub use execution::{LastTickStatus, SchedulerMode, SchedulerStatus};
 pub use monitor::{ScheduleMonitor, StoredMonitor};
@@ -58,7 +59,9 @@ pub use retry_ladder::ScheduleRetryState;
 pub(crate) use service::is_transient_cli_failure;
 pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
 pub use store::ScheduleStore;
-pub(crate) use store::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
+pub(crate) use store::{
+    RecoveredOrphan, live_schedule_claims, refirable_occurrence_roots, schedule_delegate_root,
+};
 pub use types::{
     ActionsMode, CompactScheduleRecord, CreateScheduleRequest, DueScheduleRun, ExecutionMode,
     RunRoute, ScheduleCadence, ScheduleCategory, ScheduleError, ScheduleRecord, ScheduleRouting,

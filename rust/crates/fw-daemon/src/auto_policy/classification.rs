@@ -71,13 +71,13 @@ impl AutoPolicy {
         store: &AutoPolicyStore,
         prompt: &str,
     ) -> Result<Decision, &'static str> {
-        use crate::decision_model::{MAX_PROMPT_BYTES, OnnxGliClassClassifier, Question};
+        use crate::decision_model::{
+            DECISION_INFERENCE_TIMEOUT, MAX_PROMPT_BYTES, OnnxGliClassClassifier, Question,
+        };
 
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err("model_prompt_too_large");
         }
-        let model = store.model.get_or_init(OnnxGliClassClassifier::configured);
-        model.availability()?;
         let labels = self.classifier_labels();
         let question = Question {
             question_id: "auto_category".into(),
@@ -85,9 +85,18 @@ impl AutoPolicy {
             allowed_labels: labels.iter().map(|(label, _)| label.clone()).collect(),
             escalate_label: super::CATEGORY_HIGH_RISK_SENSITIVE.into(),
         };
-        let reason = std::cell::Cell::new(None);
-        let decision = classify_category(&(model, &reason), question)
-            .map_err(|fallback| reason.get().unwrap_or(fallback))?;
+        let model = std::sync::Arc::clone(&store.model);
+        let decision = run_bounded_inference(
+            std::sync::Arc::clone(&store.inference_busy),
+            DECISION_INFERENCE_TIMEOUT,
+            move || {
+                let model = model.get_or_init(OnnxGliClassClassifier::configured);
+                model.availability()?;
+                let reason = std::cell::Cell::new(None);
+                classify_category(&(model, &reason), question)
+                    .map_err(|fallback| reason.get().unwrap_or(fallback))
+            },
+        )?;
         category_decision(decision, &labels)
     }
 
@@ -130,6 +139,88 @@ fn category_decision(
         .ok_or("prediction_unavailable")?;
     decision.label.clone_from(id);
     Ok(decision)
+}
+
+#[cfg(feature = "onnx-decision")]
+struct BusyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "onnx-decision")]
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(feature = "onnx-decision")]
+fn run_bounded_inference<T: Send + 'static>(
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
+    use std::sync::atomic::Ordering;
+
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err("prediction_busy");
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("fw-decision-infer".into())
+        .spawn({
+            let busy = std::sync::Arc::clone(&busy);
+            move || {
+                let guard = BusyGuard(busy);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or(Err("prediction_unavailable"));
+                // A caller may start another inference as soon as it receives the result.
+                drop(guard);
+                let _ = tx.send(result);
+            }
+        });
+    if spawned.is_err() {
+        busy.store(false, Ordering::Release);
+        return Err("prediction_unavailable");
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("prediction_timeout"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("prediction_unavailable"),
+    }
+}
+
+#[cfg(all(test, feature = "onnx-decision"))]
+#[test]
+fn bounded_inference_times_out_rejects_overlap_and_recovers() {
+    use std::sync::{Arc, atomic::AtomicBool, mpsc};
+    use std::time::Duration;
+
+    let busy = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(0);
+    let busy_for_slow = Arc::clone(&busy);
+    let handle = std::thread::spawn(move || {
+        run_bounded_inference(busy_for_slow, Duration::from_millis(40), move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            Ok("late")
+        })
+    });
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(handle.join().unwrap(), Err("prediction_timeout"));
+    assert_eq!(
+        run_bounded_inference(Arc::clone(&busy), Duration::from_millis(40), || Ok("second")),
+        Err("prediction_busy")
+    );
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while busy.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "busy flag did not clear");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        run_bounded_inference(Arc::clone(&busy), Duration::from_millis(200), || Ok("ok")),
+        Ok("ok")
+    );
+    assert!(!busy.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[cfg(feature = "onnx-decision")]

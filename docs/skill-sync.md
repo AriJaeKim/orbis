@@ -14,7 +14,7 @@ the command. Use `--host-home DIR` for a disposable absolute home and
 
 | Registration | Values for `--module` |
 | --- | --- |
-| UserPromptSubmit | usage_hook, lesson_prompt_inject, rag_inject |
+| UserPromptSubmit | usage_hook, lesson_prompt_inject, polymath_research, rag_inject |
 | PreToolUse | auto_refill, dispatch_gate_hook, guard_commands, guard_paths, guard_protected_branches, prompt_cache_guard, surgical_read_guard, write_security_scan |
 | SessionStart, UserPromptSubmit, PostToolUse | child_checkpoint |
 | Stop, PreCompact, PostToolUse, SessionStart | handoff_snapshot |

@@ -70,7 +70,7 @@ pub const APPROVAL_RESPOND: &str = "/v1/approvals/{id}/respond";
 pub const APPROVAL_CHECK: &str = "/v1/approvals/{id}/check";
 pub const AUTH_LOGIN: &str = "/v1/auth/login";
 pub const AUTH_LOGOUT: &str = "/v1/auth/logout";
-pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DISCONNECT, PAIRING_SESSIONS};
+pub use pairing::{DOCTOR, PAIRING_APPROVE, PAIRING_BEGIN, PAIRING_DEVICE, PAIRING_DISCONNECT, PAIRING_SESSIONS};
 const RAG_QUERY: &str = "/v1/rag/query";
 const CUSTOM_SCRIPTS: &str = "/v1/custom-scripts";
 const HOOK_TIMERS: &str = "/v1/hook-timers";
@@ -163,7 +163,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route(POST, PAIRING_BEGIN, Ui, "Ask to pair one browser origin with this daemon", false),
     route(POST, PAIRING_APPROVE, Ui, "Approve a pending pairing request and issue its origin-bound token", true),
     route(POST, PAIRING_DISCONNECT, Ui, "Revoke a paired browser token immediately", true),
-    route(GET, PAIRING_SESSIONS, Ui, "List paired browser origins and pending requests without tokens", true),
+    route(GET, PAIRING_SESSIONS, Ui, "List paired browser origins, owner devices and pending requests without tokens", true),
+    route(POST, PAIRING_DEVICE, Ui, "Exchange the daemon bearer token for a revocable device key that survives restarts", true),
     route(GET, DOCTOR, Ui, "Check provider CLIs, memory, disk and daemon readiness on this computer", true),
     route(GET, RAG_QUERY, Ui, "Search the retrieval index using query parameters", true),
     route(POST, RAG_QUERY, Ui, "Search the retrieval index using a JSON request", true),
@@ -221,6 +222,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/schedules", Ui, "Create a schedule", true),
     route("GET", "/v1/loops/catalog", Ui, "List available automation loops", true),
     route("GET", "/v1/models/catalog", Ui, "List available models", true),
+    route("POST", "/v1/models/refresh", Operator, "Refresh discovered provider model catalogs", true),
     route("GET", "/v1/models/registry", Operator, "Read the model registry", true),
     route("POST", "/v1/models/probe", Operator, "Probe a registered model", true),
     route("GET", "/v1/models/drift", Operator, "Read model drift telemetry", true),

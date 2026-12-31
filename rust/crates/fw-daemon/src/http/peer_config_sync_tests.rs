@@ -129,4 +129,254 @@
         let sync = &view["config_sync"];
         assert_eq!((&sync["status"], &sync["error"]), (&json!("stale"), &json!("config_sync_store_unavailable")));
         assert_eq!(super::peers::change(body, &b).err().unwrap().status, 404);
+        let outcomes = crate::operator_outcomes::read_outcomes(&root).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            (outcomes[0].action.as_str(), outcomes[0].outcome.as_str(), outcomes[0].committed),
+            ("peer.unlink", "partial", true)
+        );
+        assert_eq!(outcomes[0].refresh_error.as_deref(), Some("config_sync_store_unavailable"));
+        assert_eq!(
+            (outcomes[1].action.as_str(), outcomes[1].outcome.as_str(), outcomes[1].committed),
+            ("peer.unlink", "error", false)
+        );
+        assert_eq!(outcomes[1].reason.as_deref(), Some("role_cleanup_failed"));
+        assert_eq!(outcomes[1].refresh_error.as_deref(), Some("config_sync_store_unavailable"));
+        // Invalid peer link fails closed without leaking credentials.
+        let bad_link = br#"{"action":"link","url":"https://user:s3cr3t@peer.example.org:8444","pairing_code":"bad"}"#;
+        assert_eq!(super::peers::change(bad_link, &b).err().unwrap().status, 400);
+        let raw_log = std::fs::read_to_string(root.join(crate::operator_outcomes::OUTCOMES_FILE)).unwrap();
+        assert!(!raw_log.contains("s3cr3t"));
+        assert!(!raw_log.contains("peer.example.org"));
+        let outcomes = crate::operator_outcomes::read_outcomes(&root).unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!((outcomes[2].action.as_str(), outcomes[2].outcome.as_str()), ("peer.link", "error"));
+    }
+
+    #[test]
+    fn operator_audit_schedule_delete_ok_missing_and_audit_failure() {
+        let dir = crate::storage::tests::TempDir::new("op-audit-sched");
+        let access = ScheduleAccess::open(dir.path());
+        let service = access.service().unwrap();
+        let now = Utc::now();
+        let created = service
+            .store()
+            .create(
+                serde_json::from_value(json!({
+                    "name": "audit-test",
+                    "prompt": "TOP_SECRET_PROMPT_MATERIAL",
+                    "cadence": {"kind": "interval", "interval_secs": 3600}
+                }))
+                .unwrap(),
+                now.timestamp_millis(),
+            )
+            .unwrap();
+        let token = BearerToken::new(TOKEN).unwrap();
+        let call = |id: &str| {
+            let raw = format!(
+                "DELETE /v1/schedules/{id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            );
+            route_full(
+                raw.as_bytes(),
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                RouteServices { schedules: Some(&access), ..Default::default() },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                now,
+            )
+        };
+        assert_eq!(call(&created.id).status, 200);
+        assert_eq!(call(&created.id).status, 404);
+        let rows = crate::operator_outcomes::read_outcomes(dir.path()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].action.as_str(), rows[0].outcome.as_str(), rows[0].committed),
+            ("schedule.delete", "ok", true)
+        );
+        assert_eq!(
+            (rows[1].action.as_str(), rows[1].outcome.as_str(), rows[1].committed),
+            ("schedule.delete", "not_found", false)
+        );
+        let raw_log = std::fs::read_to_string(dir.path().join(crate::operator_outcomes::OUTCOMES_FILE)).unwrap();
+        assert!(!raw_log.contains("TOP_SECRET_PROMPT_MATERIAL"));
+
+        // Audit write failure after committed delete is visible and does not retry/fail delete.
+        let second = service
+            .store()
+            .create(
+                serde_json::from_value(json!({
+                    "name": "audit-fail",
+                    "prompt": "safe prompt",
+                    "cadence": {"kind": "interval", "interval_secs": 3600}
+                }))
+                .unwrap(),
+                now.timestamp_millis(),
+            )
+            .unwrap();
+        crate::operator_outcomes::FAIL_APPEND.set(true);
+        let resp = call(&second.id);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["audit_error"], crate::operator_outcomes::AUDIT_WRITE_FAILED_CODE);
+        assert!(service.store().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn operator_audit_peer_identity_rotation_success_and_refusal() {
+        let dir = crate::storage::tests::TempDir::new("op-audit-peer-id");
+        let toggles = ToggleStore::new(dir.path());
+        let token = BearerToken::new(TOKEN).unwrap();
+        let now = Utc::now();
+        let send = |path: &str, body: Value| {
+            let payload = serde_json::to_vec(&body).unwrap();
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            let mut req = raw.into_bytes();
+            req.extend_from_slice(&payload);
+            route_full(
+                &req,
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                RouteServices { toggles: Some(&toggles), ..Default::default() },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                now,
+            )
+        };
+        let k1_dir = crate::storage::tests::TempDir::new("op-audit-k1");
+        let k2_dir = crate::storage::tests::TempDir::new("op-audit-k2");
+        let key1 = hex::encode(
+            crate::peer_identity::keys::HostKeyStore::load_or_create(k1_dir.path(), "worker-a", 1)
+                .unwrap()
+                .public_key(),
+        );
+        let key2 = hex::encode(
+            crate::peer_identity::keys::HostKeyStore::load_or_create(k2_dir.path(), "worker-a", 2)
+                .unwrap()
+                .public_key(),
+        );
+        assert_eq!(
+            send("/v1/peers/identity/pin", json!({"peer_id": "worker-a", "public_key_hex": key1})).status,
+            200
+        );
+        assert_eq!(
+            send("/v1/peers/identity/rotate", json!({"peer_id": "worker-a", "new_public_key_hex": key2})).status,
+            200
+        );
+        assert_eq!(
+            send("/v1/peers/identity/rotate", json!({"peer_id": "worker-a", "new_public_key_hex": key2})).status,
+            409
+        );
+        let rows = crate::operator_outcomes::read_outcomes(dir.path()).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            (rows[0].action.as_str(), rows[0].outcome.as_str(), rows[0].committed),
+            ("peer_identity.pin", "ok", true)
+        );
+        assert_eq!(
+            (rows[1].action.as_str(), rows[1].outcome.as_str(), rows[1].committed),
+            ("peer_identity.rotate", "ok", true)
+        );
+        assert_eq!(
+            (rows[2].action.as_str(), rows[2].outcome.as_str(), rows[2].committed),
+            ("peer_identity.rotate", "error", false)
+        );
+        let raw_log = std::fs::read_to_string(dir.path().join(crate::operator_outcomes::OUTCOMES_FILE)).unwrap();
+        assert!(!raw_log.contains(&key1));
+        assert!(!raw_log.contains(&key2));
+    }
+
+    #[test]
+    fn operator_audit_partial_commits_and_refresh_failures_surface_cleanly() {
+        // 1. peer.unlink: forget_sync_peer persists removal, then unlink fails (404) -> partial, committed=true.
+        let (unlink_root, _, _) = session_harness();
+        let b = crate::workload_balancer::WorkloadBalancer::new(unlink_root.clone());
+        b.simulated_refused_link();
+        b.set_sync_role(Some("linked.example.org"), fw_core::config_sync::PeerRole::Main).unwrap();
+        // Remove the link out-of-band so forget_sync_peer removes the persisted role while unlink returns 404.
+        assert!(!b.unlink("linked.example.org").unwrap());
+        let unlink_body = br#"{"action":"unlink","node_id":"linked.example.org"}"#;
+        assert_eq!(super::peers::change(unlink_body, &b).err().unwrap().status, 404);
+        let rows = crate::operator_outcomes::read_outcomes(&unlink_root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].action.as_str(), rows[0].outcome.as_str(), rows[0].committed),
+            ("peer.unlink", "partial", true)
+        );
+        assert_eq!(rows[0].reason.as_deref(), Some("unlink_failed"));
+
+        // 2. peer.set_role: role change persists, then publish() fails (corrupt toggles.json) -> 200 stale, partial, committed=true + audit_error.
+        let (role_root, _, _) = session_harness();
+        let b_role = crate::workload_balancer::WorkloadBalancer::new(role_root.clone());
+        std::fs::write(role_root.join("toggles.json"), b"{corrupt").unwrap();
+        crate::operator_outcomes::FAIL_APPEND.set(true);
+        let role_body = br#"{"action":"set_role","role":"main"}"#;
+        let reply = super::peers::change(role_body, &b_role).unwrap();
+        let view: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(view["config_sync"]["status"], "stale");
+        assert_eq!(view["config_sync"]["error"], "toggles_unavailable");
+        assert_eq!(view["audit_error"], crate::operator_outcomes::AUDIT_WRITE_FAILED_CODE);
+        // Retry with writable audit log to verify committed=true, outcome="partial".
+        let _ = super::peers::change(role_body, &b_role).unwrap();
+        let role_rows = crate::operator_outcomes::read_outcomes(&role_root).unwrap();
+        assert_eq!(role_rows.len(), 1);
+        assert_eq!(
+            (role_rows[0].action.as_str(), role_rows[0].outcome.as_str(), role_rows[0].committed),
+            ("peer.set_role", "partial", true)
+        );
+        assert_eq!(role_rows[0].reason.as_deref(), Some("publish_failed"));
+        assert_eq!(role_rows[0].refresh_error.as_deref(), Some("toggles_unavailable"));
+
+        // 3. peer_identity (pin & discard): post-commit view refresh failure returns 200 committed=true + refresh_error + audit_error.
+        let id_dir = crate::storage::tests::TempDir::new("op-audit-id-refresh");
+        let toggles = ToggleStore::new(id_dir.path());
+        let token = BearerToken::new(TOKEN).unwrap();
+        let now = Utc::now();
+        let send = |path: &str, body: Value| {
+            let payload = serde_json::to_vec(&body).unwrap();
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            let mut req = raw.into_bytes();
+            req.extend_from_slice(&payload);
+            route_full(
+                &req,
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                RouteServices { toggles: Some(&toggles), ..Default::default() },
+                Some(&token),
+                &T3QuotaConfig::default(),
+                now,
+            )
+        };
+        let key_dir = crate::storage::tests::TempDir::new("op-audit-id-k");
+        let key = hex::encode(
+            crate::peer_identity::keys::HostKeyStore::load_or_create(key_dir.path(), "worker-b", 1)
+                .unwrap()
+                .public_key(),
+        );
+        super::peer_identity_routes::FAIL_NEXT_REFRESH.set(true);
+        crate::operator_outcomes::FAIL_APPEND.set(true);
+        let pin_resp = send("/v1/peers/identity/pin", json!({"peer_id": "worker-b", "public_key_hex": key}));
+        assert_eq!(pin_resp.status, 200);
+        let pin_body: Value = serde_json::from_slice(&pin_resp.body).unwrap();
+        assert_eq!(pin_body["committed"], true);
+        assert_eq!(pin_body["trusted_peers"], Value::Null);
+        assert_eq!(pin_body["refresh_error"], "view_refresh_failed");
+        assert_eq!(pin_body["audit_error"], crate::operator_outcomes::AUDIT_WRITE_FAILED_CODE);
+
+        assert_eq!(send("/v1/peers/identity/host", json!({"action": "init", "peer_id": "host-b"})).status, 200);
+        assert_eq!(send("/v1/peers/identity/host", json!({"action": "stage"})).status, 200);
+        super::peer_identity_routes::FAIL_NEXT_REFRESH.set(true);
+        crate::operator_outcomes::FAIL_APPEND.set(true);
+        let discard_resp = send("/v1/peers/identity/host", json!({"action": "discard"}));
+        assert_eq!(discard_resp.status, 200);
+        let discard_body: Value = serde_json::from_slice(&discard_resp.body).unwrap();
+        assert_eq!(discard_body["committed"], true);
+        assert_eq!(discard_body["identity"], Value::Null);
+        assert_eq!(discard_body["refresh_error"], "view_refresh_failed");
+        assert_eq!(discard_body["audit_error"], crate::operator_outcomes::AUDIT_WRITE_FAILED_CODE);
     }

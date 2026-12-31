@@ -215,7 +215,7 @@ the plan neither registers a server nor chooses an interpreter or frozen-executa
 ## What it does
 
 - Checks `<skill>/daemon/claude_meter.json` and `<skill>/daemon/status.json` as a bounded stable pair on every call, adds `age_s` to each window (from the view's `reading_at`, so a stale window keeps its age while its values stay null; null when the time is unknown or in the future, never 0) and `pace` (below), runs the
-  [saved usage view](SAVED_USAGE_VIEW.md) over them and returns only the allowlisted fields below.
+  [saved usage view](archive/legacy-python/SAVED_USAGE_VIEW.md) over them and returns only the allowlisted fields below.
 - With `--queue-file`, `queue_status` reads that one file on each call (read-only, at most 4 MB, parsed in memory
   by [queue_reader.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/mcp-read-only.md#L222)) and returns a filtered slice. It reads no other file for it.
 - `usage_history` reads `<skill>/config.json`, `<skill>/readings.csv` and `<skill>/window_ends.csv` on each call

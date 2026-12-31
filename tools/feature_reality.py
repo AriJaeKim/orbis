@@ -237,7 +237,7 @@ def web_tabs(tabs, script, page):
 
 
 def web_scripts(page):
-    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    scripts = feature_reality_callers.PageScripts(page).sources
     for path in atlas.web_assets(page) + atlas.lazy_assets(page) + atlas.dynamic_assets(page):
         source = atlas.web_asset(path).replace('import("/assets/', 'import("./assets/')
         # Resolve the generated module relative to the script that imports it.
@@ -402,6 +402,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     web = web_calls(page, scripts) | feature_reality_callers.web_callers(page, scripts)
     called = web.copy()
     called.update(feature_reality_callers.desktop_callers(graph))
+    called.update(feature_reality_callers.mobile_callers(mounted(ROOT / "mobile/src/App.tsx")))
     for source in graph.values():
         called.update(requests(source))
     for source in native_callers():

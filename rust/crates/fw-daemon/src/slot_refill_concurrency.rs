@@ -45,9 +45,10 @@ pub(crate) fn burn_requests_parallel(
         .any(|key| burn_raises_quota_cap(modes, toggles, key))
 }
 
+/// Provider-level `provider_pacing.burn_deadline_at` only (excludes `burn_goals`).
 /// A deadline belongs to one weekly window. Keep an elapsed deadline
 /// binding until the meter proves that the next window has started.
-pub(crate) fn burn_deadline(
+pub(crate) fn provider_pacing_burn_deadline(
     status: &Value,
     toggles: Option<&ToggleState>,
     provider: &str,
@@ -82,6 +83,29 @@ pub(crate) fn burn_deadline(
         .min()
 }
 
+/// A deadline belongs to one weekly window. Keep an elapsed deadline
+/// binding until the meter proves that the next window has started.
+pub(crate) fn burn_deadline(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let goal_deadline = crate::dispatch_eval::burn_goals::active_goal_deadline(
+        toggles,
+        status,
+        providers,
+        provider,
+        now,
+    );
+    let pacing_deadline = provider_pacing_burn_deadline(status, toggles, provider, now);
+    match (pacing_deadline, goal_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Whether RAM or CPU is inside the step-down band below its gate. An unknown reading is not.
 pub(crate) fn host_constrained(
     policy: &SlotRefillPolicy,
@@ -110,9 +134,12 @@ pub(crate) fn stream_concurrency(
     let catch_up = crate::dispatch_eval::usage::catch_up_burn_active(
         status, modes, providers, toggles, provider, now,
     );
+    let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal_opt(
+        toggles, status, providers, provider, None, now,
+    );
     // An operator's burn deadline outranks the saved modes. Catch Up is only a mode.
     if !host_constrained
-        && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
+        && burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now)
     {
         return StreamConcurrency::Parallel;
     }
@@ -121,7 +148,7 @@ pub(crate) fn stream_concurrency(
     if any(PacingConcurrency::Serial) {
         return StreamConcurrency::Serial;
     }
-    if catch_up && !host_constrained {
+    if (catch_up || goal_active) && !host_constrained {
         return StreamConcurrency::Parallel;
     }
     let burn = burn_requests_parallel(modes, toggles, provider);

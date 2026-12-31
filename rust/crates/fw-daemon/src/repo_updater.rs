@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
+    release_channel::{self, ReleaseChannel},
     schedules::{SCHEDULES_FILE_NAME, ScheduleAccess, ScheduleRecord, ScheduleStore},
     storage::{
         atomic, ensure_dir_no_reparse, read as storage_read, regular_exists_no_follow,
@@ -30,6 +31,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fmt,
     io::Read,
     path::{Path, PathBuf},
@@ -65,8 +67,12 @@ pub const GITHUB_HTML_URL_PREFIX: &str = "https://github.com/";
 
 /// Tombstone file written inside `<state_dir>` when the user removes the updater.
 pub const UPDATER_TOMBSTONE_FILE_NAME: &str = "updater-removed.json";
-/// Persisted check metadata file inside `<state_dir>`.
+/// Persisted check metadata file inside `<state_dir>` (strict v1 schema for rollback safety).
 pub const UPDATER_STATE_FILE_NAME: &str = "updater-state.json";
+/// Persisted per-channel release notice cache inside `<state_dir>`, stored
+/// separately from [`UPDATER_STATE_FILE_NAME`] so base v1 builds with
+/// `deny_unknown_fields` remain rollback-compatible.
+pub const UPDATER_CHANNEL_NOTICES_FILE_NAME: &str = "updater-channel-notices.json";
 /// Pending binary swap journal written by [`crate::updater`] inside the install dir.
 const UPDATER_PENDING_JOURNAL_FILE_NAME: &str = ".fw-update-pending.json";
 const UPDATER_PENDING_JOURNAL_LIMIT_BYTES: usize = 512;
@@ -79,6 +85,8 @@ pub const MAX_UPDATER_BODY_BYTES: usize = 1024;
 pub const MAX_TOMBSTONE_FILE_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `<state_dir>/updater-state.json` file size (16 KiB).
 pub const MAX_UPDATER_STATE_FILE_BYTES: usize = 16 * 1024;
+/// Upper bound on persisted `<state_dir>/updater-channel-notices.json` file size (16 KiB).
+pub const MAX_UPDATER_CHANNEL_NOTICES_FILE_BYTES: usize = 16 * 1024;
 /// Upper bound on GitHub Releases API response bodies (512 KiB).
 pub const MAX_GITHUB_RESPONSE_BYTES: usize = 512 * 1024;
 /// Extra trailing bytes reserved for curl's `\n%{http_code}` trailer.
@@ -124,7 +132,37 @@ pub struct UpdaterTombstone {
     pub removed_at: String,
 }
 
+/// Cached release notice isolated by feed URL and explicit release channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedChannelNotice {
+    latest_version: Option<String>,
+    last_checked_at: Option<String>,
+    release_url: Option<String>,
+}
+
+/// Persisted per-channel release notice cache stored at `<state_dir>/updater-channel-notices.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedChannelNotices {
+    schema_version: u8,
+    #[serde(default)]
+    notices: BTreeMap<String, CachedChannelNotice>,
+}
+
+impl Default for PersistedChannelNotices {
+    fn default() -> Self {
+        Self {
+            schema_version: UPDATER_STATE_SCHEMA_VERSION,
+            notices: BTreeMap::new(),
+        }
+    }
+}
+
 /// Persisted release-check metadata stored at `<state_dir>/updater-state.json`.
+///
+/// Kept strictly compatible with schema v1 (`deny_unknown_fields`) so older
+/// binaries can roll back without failing to deserialize this file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedUpdaterState {
@@ -325,41 +363,19 @@ fn validate_release_html_url(url: &str) -> bool {
             .all(|b| b.is_ascii() && !b.is_ascii_control() && !b.is_ascii_whitespace())
 }
 
-fn normalize_version_tag(tag_name: &str) -> String {
-    let stripped = tag_name
-        .strip_prefix('v')
-        .or_else(|| tag_name.strip_prefix('V'))
-        .unwrap_or(tag_name);
-    if Version::parse(stripped).is_ok() {
-        stripped.to_owned()
-    } else {
-        tag_name.to_owned()
-    }
-}
-
-/// Compare `current_version` and `latest_version` using semver precedence.
-/// Returns `None` when either version is not valid semver.
-#[must_use]
-pub fn compute_update_available(current_version: &str, latest_version: &str) -> Option<bool> {
-    let cur = Version::parse(
-        current_version
-            .strip_prefix('v')
-            .or_else(|| current_version.strip_prefix('V'))
-            .unwrap_or(current_version),
-    )
-    .ok()?;
-    let latest = Version::parse(
-        latest_version
-            .strip_prefix('v')
-            .or_else(|| latest_version.strip_prefix('V'))
-            .unwrap_or(latest_version),
-    )
-    .ok()?;
-    Some(latest.cmp_precedence(&cur).is_gt())
-}
-
-/// Parse and validate a GitHub `/releases/latest` JSON body.
+/// Parse and validate a GitHub `/releases/latest` JSON body under [`ReleaseChannel::Stable`].
 pub fn parse_github_release(body: &[u8]) -> Result<ParsedGitHubRelease, RepoUpdaterError> {
+    parse_github_release_for_channel(body, ReleaseChannel::Stable)
+}
+
+/// Parse and validate a GitHub `/releases/latest` JSON body under an explicit [`ReleaseChannel`].
+///
+/// Rejects malformed boolean flags (`draft`, `prerelease`), drafts on every channel,
+/// and prereleases, invalid SemVer versions, or development tags on [`ReleaseChannel::Stable`].
+pub fn parse_github_release_for_channel(
+    body: &[u8],
+    channel: ReleaseChannel,
+) -> Result<ParsedGitHubRelease, RepoUpdaterError> {
     let limits = Limits {
         max_bytes: MAX_GITHUB_RESPONSE_BYTES,
         ..Limits::default()
@@ -371,11 +387,24 @@ pub fn parse_github_release(body: &[u8]) -> Result<ParsedGitHubRelease, RepoUpda
             "expected JSON object".into(),
         ));
     };
-    if obj.get("draft").and_then(Value::as_bool) == Some(true) {
-        return Err(RepoUpdaterError::InvalidReleasePayload(
-            "draft releases are not eligible".into(),
-        ));
-    }
+    let draft = match obj.get("draft") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(RepoUpdaterError::InvalidReleasePayload(
+                "malformed draft flag".into(),
+            ));
+        }
+    };
+    let prerelease = match obj.get("prerelease") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(RepoUpdaterError::InvalidReleasePayload(
+                "malformed prerelease flag".into(),
+            ));
+        }
+    };
     let tag_name = obj
         .get("tag_name")
         .and_then(Value::as_str)
@@ -391,7 +420,9 @@ pub fn parse_github_release(body: &[u8]) -> Result<ParsedGitHubRelease, RepoUpda
             RepoUpdaterError::InvalidReleasePayload("missing or invalid tag_name".into())
         })?
         .to_owned();
-    let version = normalize_version_tag(&tag_name);
+    let version = release_channel::eligible_github_release(channel, &tag_name, draft, prerelease)
+        .map_err(|reason| RepoUpdaterError::InvalidReleasePayload(reason.into()))?
+        .to_string();
     let html_url = obj
         .get("html_url")
         .and_then(Value::as_str)
@@ -452,6 +483,15 @@ fn drain_bounded_bytes<R: Read + Send + 'static>(
 
 #[cfg(test)]
 mod transport_tests;
+
+/// Compare `current_version` and `latest_version` using semver precedence.
+/// Returns `None` when either version is not valid semver.
+#[must_use]
+pub fn compute_update_available(current_version: &str, latest_version: &str) -> Option<bool> {
+    let cur = Version::parse(release_channel::strip_version_prefix(current_version)).ok()?;
+    let latest = Version::parse(release_channel::strip_version_prefix(latest_version)).ok()?;
+    Some(latest.cmp_precedence(&cur).is_gt())
+}
 
 #[cfg(test)]
 mod tests;

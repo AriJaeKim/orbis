@@ -89,7 +89,8 @@ impl ScheduleStore {
                 (item.tool_calls_attempted, item.no_change),
             ));
         }
-        let publications = self.mutate_and_persist(|staged| {
+        let publications = self.mutate_snapshot(|snapshot| {
+            let staged = &mut snapshot.records;
             let mut changed = false;
             let mut publications = Vec::new();
             for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary, (tool_calls_attempted, no_change)) in
@@ -125,6 +126,12 @@ impl ScheduleStore {
                     changed = true;
                 }
             }
+            if changed && let Some(path) = self.path.as_deref() && !publications.is_empty() {
+                self.stage_outputs(path, &publications)?;
+                for (_, occ, _) in &publications {
+                    snapshot.staged_outputs.insert(occ.clone());
+                }
+            }
             Ok((changed, publications))
         })?;
         // The receipt is durable before any output becomes visible. Recheck
@@ -135,36 +142,7 @@ impl ScheduleStore {
         if publications.is_empty() {
             return Ok(Vec::new());
         }
-        let mut failed = Vec::new();
-        let result = self.mutate_and_persist(|staged| {
-            for (id, occ, output) in &publications {
-                if !staged
-                    .get(id)
-                    .is_some_and(|r| r.run_history.iter().any(|e| e.occurrence_id == *occ))
-                {
-                    continue;
-                }
-                if let Err(err) = output_path(path, id, occ).and_then(|file| {
-                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-                    output.write(&file)
-                }) {
-                    eprintln!("schedule output write failed ({id}/{occ}): {err}");
-                    failed.push((id.clone(), occ.clone(), (*output).clone()));
-                }
-                #[cfg(test)]
-                if std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_some() {
-                    std::process::exit(43);
-                }
-            }
-            Ok((false, ()))
-        });
-        if result.is_err() {
-            return Ok(publications
-                .into_iter()
-                .map(|(id, occ, out)| (id, occ, out.clone()))
-                .collect());
-        }
-        Ok(failed)
+        Ok(self.publish_outputs(path, &publications))
     }
 }
 #[path = "schedules/dispatch_fence.rs"]
@@ -182,6 +160,7 @@ impl ScheduleService {
                     for item in &outcomes {
                         retries.manual_occurrences.remove(&item.occurrence_id);
                         retries.manual_claims.remove(&item.occurrence_id);
+                        retries.manual_lease_ids.remove(&item.occurrence_id);
                         retries.forget_busy(&item.occurrence_id);
                     }
                     retries.pending_outputs.extend(failed_outputs);
@@ -196,6 +175,12 @@ impl ScheduleService {
                         .extend(outcomes.into_iter().zip(outputs));
                 }
             }
+        }
+        if self.store.path.is_some()
+            && (self.failover.get().is_none() || self.check_lease().is_ok())
+            && let Err(err) = self.store.finish_staged_outputs()
+        {
+            report.store_error.get_or_insert_with(|| format_error_outcome(&err));
         }
         let pending_out = std::mem::take(&mut self.lock_retries().pending_outputs);
         let Some(path) = self.store.path.as_deref() else { return };
@@ -439,8 +424,9 @@ impl ScheduleService {
                 if let Some(b) = self.failover.get() {
                     // Only reuse a stamp this attempt actually replicated. A standalone busy
                     // attempt has no claim on a stamp transferred from a later owner.
-                    if !reserved.get() || !b.holds_reservation("schedules", &run.schedule_id, run.scheduled_for_ms) {
-                        let claim = dispatch_fence::reserve_attempt(b, run, epoch, reserved.get())
+                    let lease_id = self.lease_reservation_id(run);
+                    if !reserved.get() || !b.holds_reservation("schedules", &lease_id, run.scheduled_for_ms) {
+                        let claim = dispatch_fence::reserve_attempt(b, &lease_id, run, epoch, reserved.get())
                             .map_err(|error| dispatch_fence::reservation_refusal(&attempt, error))?;
                         reserved.set(claim == crate::failover_leases::Reservation::Replicated);
                     }
@@ -462,6 +448,7 @@ impl ScheduleService {
                     return attempt.launch(|| ObservedDispatch {
                         result: crate::backlog::enqueue_scheduled(dir, run),
                         tool_calls_attempted: None,
+                        submission: Default::default(),
                     });
                 }
                 if let Some(id) = run.core_id.as_deref() {
@@ -507,7 +494,11 @@ impl ScheduleService {
             let run = &settled;
             if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
-                    let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };
+                    let _ = if attempt.not_submitted() {
+                        ticket.release()
+                    } else {
+                        ticket.unknown()
+                    };
                 }
                 self.discard_fenced(&run.occurrence_id);
                 report.failed += 1;
@@ -525,7 +516,7 @@ impl ScheduleService {
                     ticket,
                     &dispatched,
                     effective_mode,
-                    attempt.withheld() || !attempt.launched(),
+                    attempt.withheld() || attempt.not_submitted(),
                 )
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
@@ -734,6 +725,7 @@ impl ScheduleService {
                     let mut retries = self.lock_retries();
                     for item in &outcomes {
                         retries.manual_occurrences.remove(&item.occurrence_id);
+                        retries.manual_lease_ids.remove(&item.occurrence_id);
                     }
                     if !failed_outputs.is_empty() {
                         report
@@ -772,7 +764,7 @@ pub(super) fn admission_timeout(mode: ExecutionMode) -> &'static str {
 
 #[path = "schedules/artifacts.rs"]
 mod artifacts;
-pub(super) use artifacts::{Output, output_path};
+pub(super) use artifacts::{Output, output_path, remove_staged};
 use artifacts::*;
 #[path = "schedules/stored_outputs.rs"]
 mod stored_outputs;

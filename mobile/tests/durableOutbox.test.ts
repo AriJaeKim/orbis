@@ -653,3 +653,25 @@ test('a refused steer whose route cannot be saved releases the pause, so Retry s
   await until(() => sent.length === 3);
   assert.equal(sent[2], sent[1]);
 });
+
+test('failed draft transfer rolls back the insert and preserves both revisions on restart', async t => {
+  const f = fixture(t, async () => assert.fail('drafts must not send'));
+  const storage = await f.open();
+  const host = await storage.add(input());
+  const { outbox } = (await storage.active())!;
+  const draft = { id: outbox.drafts.id(), threadId: 'shared', text: ' exact ', uploadIds: ['one', 'two'] };
+  await outbox.drafts.save(draft);
+  const db = await f.sqlite.openDatabaseAsync('orbis.host.' + host.uuid + '.db');
+  await db.execAsync("CREATE TRIGGER full BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  await assert.rejects(outbox.enqueue(prompt, draft.id), /disk full/);
+  await db.execAsync('DROP TRIGGER full');
+  await db.closeAsync();
+  const newer = { id: outbox.drafts.id(), threadId: 'shared', text: 'later' };
+  await outbox.drafts.save(newer);
+  const reopened = (await (await f.open()).active())!.outbox;
+  assert.deepEqual(await reopened.list(), []);
+  assert.deepEqual(await reopened.drafts.list(), [newer, draft]);
+  const id = await reopened.enqueue({ ...prompt, prompt: draft.text, uploadIds: draft.uploadIds }, draft.id);
+  assert.deepEqual(await reopened.drafts.list(), [newer]);
+  assert.deepEqual((await reopened.list()).map(row => row.clientRequestId), [id]);
+});

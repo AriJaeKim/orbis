@@ -319,12 +319,12 @@ impl ThreadStore {
     ) -> Result<BookmarkRestoreBundle, StoreError> {
         let id = &plan.thread_id;
         let key = ThreadKey::parse(id)?;
-        let _lock = self.thread_lock()?;
+        let _lock = self.lock_and_recover()?;
         let path = self.thread_path(id)?;
         let thread = self.load_thread(id, &path)?;
         thread.verified_history()?;
-        let profile = self.thread_profile(&key)?;
-        let global = self.context_policy()?;
+        let profile = self.thread_profile_locked(&key)?;
+        let global = self.context_policy_locked()?;
         if plan
             .expected
             .as_ref()

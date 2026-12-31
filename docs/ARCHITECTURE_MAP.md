@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 317 paths / 404 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 318 paths / 405 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -259,6 +259,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/packs | `/v1/packs/{id}/waivers` | PUT |
 | /v1/pairing | `/v1/pairing/approve` | POST |
 | /v1/pairing | `/v1/pairing/begin` | POST |
+| /v1/pairing | `/v1/pairing/device` | POST |
 | /v1/pairing | `/v1/pairing/disconnect` | POST |
 | /v1/pairing | `/v1/pairing/sessions` | GET |
 | /v1/peers | `/v1/peers/estop` | POST |
@@ -400,14 +401,20 @@ The second command reads `docs/openapi.v1.json` and writes the web route table a
 clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use `V1Requests` and
 `V1Responses` by operation name. Callers still validate incoming data at runtime.
 
+`POST /v1/peers/reconcile` aliases `POST /v1/peers?scope=reconcile` before preflight.
+Sign the actual request target. Both use the legacy reply signature target and require a
+verified link, explicit service sharing and a shared project. Binary range probes compare
+SHA-256 fingerprints. Per-key winners for signed JUnit receipts and mutation canaries
+stay in the metadata replica and never change local policy.
+
 ## CLI & MCP Surface
 
 | Binary | Under rust/crates | Commands or options |
 | --- | --- | --- |
-| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `onboard`, `compact-output` |
+| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `colab`, `backlog`, `onboard`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-slot`, `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--supervise`, `--version`, `--web`, `--web-index` |
 | fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--eager-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
-| fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module`: `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `post_build_hygiene`, `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` |
+| fw-hook-shim | fw-hooks/src/main.rs → registry.rs | clients: `claude`, `codex`, `antigravity`; `--module`: `guard_protected_branches`, `guard_paths`, `guard_commands`, `prompt_cache_guard`, `surgical_read_guard`, `write_security_scan`, `usage_hook`, `usage_statusline`, `dispatch_gate_hook`, `auto_refill`, `post_build_hygiene`, `rag_inject`, `lesson_prompt_inject`, `polymath_research`, `handoff_snapshot`, `child_checkpoint` |
 | fw-golden | fw-daemon/src/bin/fw-golden.rs | `golden::main` |
 | fw-golden-worker | fw-daemon/src/bin/fw-golden-worker.rs | `golden::worker_main` |
 
@@ -453,10 +460,18 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 ### Dashboard assets in document order
 
 - `assets/boot_requests.js`
+- `assets/bundles/network.js`
 - `assets/connect_guide.js`
+- `assets/bundles/visible-timers.js`
+- `assets/bundles/press-hold.js`
+- `assets/bundles/boot-appearance.js`
+- `assets/bundles/scale-boot.js`
 - `assets/state_classes.js`
+- `assets/bundles/provider-help.js`
+- `assets/bundles/chat-context.js`
 - `assets/peer_nodes.js`
 - `assets/project_pools.js`
+- `assets/bundles/add-provider-mode.js`
 - `assets/bundles/overview-panels.js`
 - `assets/pace_goal.js`
 - `assets/generated/pacing-modes.js`
@@ -521,8 +536,11 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 - `assets/project_orchestrator.js`
 - `assets/bundles/projects-overhaul.js`
 - `assets/bundles/ux-polish-wave.js`
+- `assets/bundles/sub-thread-status.js`
 - `assets/bundles/thread-inspector.js`
 - `assets/bundles/import-export.js`
+- `assets/bundles/scale-controls.js`
+- `assets/bundles/control-tip.js`
 - `assets/model_sheet_catalog.js`
 - `assets/model_sheet_gestures.js`
 - `assets/model_sheet.js`
@@ -535,7 +553,11 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 - `assets/default_overview.js`
 - `assets/orbis_ux_fixes.js`
 - `assets/safe_attach_menu.js`
+- `assets/bundles/mode-tailored-composer.js`
+- `assets/bundles/t3-markdown-renderer.js`
 - `assets/bundles/steer-queue.js`
+- `assets/bundles/main-console-route.js`
+- `assets/bundles/side-chat.js`
 - `assets/bundles/fleet-mesh.js`
 - `assets/bundles/console-polish.js`
 - `assets/bundles/composer-extras.js`
@@ -544,17 +566,35 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 - `assets/slash_score.js`
 - `assets/command_palette.js`
 - `assets/orch_thinking_pipeline.js`
+- `assets/bundles/server-origins.js`
 - `assets/bundles/wave-de-controls.js`
 - `assets/bundles/wave-abc-logo.js`
 - `assets/bundles/custom-config.js`
 - `assets/bundles/auto-mode-pr4-ui.js`
+- `assets/bundles/ui-polish-pass2.js`
 - `assets/bundles/pass3-orbit-timeline.js`
+- `assets/bundles/pass4-phone-polish.js`
+- `assets/bundles/final-boot-reveal.js`
 - `assets/tools_mic_attach.js`
+- `assets/bundles/message-bubbles.js`
+- `assets/bundles/pq-tls-settings.js`
+- `assets/bundles/phone-settings.js`
+- `assets/bundles/desktop-drawers-resizer.js`
+- `assets/bundles/polish-batch.js`
 - `assets/header_and_gestures_polish.js`
+- `assets/bundles/four-item-micropass.js`
+- `assets/bundles/kpi-compact-observer.js`
 - `assets/eight_item_polish.js`
 - `assets/settings_sections.js`
+- `assets/bundles/studio-wallpaper-controls.js`
 - `assets/bundles/live-wallpaper.js`
+- `assets/bundles/auto-reload-watcher.js`
 - `assets/t3_visuals_and_secrets.js`
+- `assets/bundles/orch-reply-disclosure.js`
+- `assets/bundles/user-core-editor.js`
+- `assets/bundles/environment-profiles.js`
+- `assets/bundles/settings-search.js`
+- `assets/bundles/parallel-lanes.js`
 - `assets/monitor_visibility_gate.js`
 - `assets/delivery_panel.js`
 - `assets/ops_panels.js`
@@ -727,7 +767,7 @@ Settings groups in document order.
 | Install / Connect Your Own Core |
 | Model + Effort Routing |
 | Connect a page to Orbis |
-| Connected browsers |
+| Connected browsers and phones |
 | Check this computer |
 | Pick a project folder & start |
 | Model catalog & runtime checks |
@@ -946,7 +986,7 @@ Direct assignments across all scripts, including anonymous blocks. Prefix each w
 
 - Desktop starts at `desktop/src/main.tsx` → `App.tsx`. Top-level directories include `__tests__`, `components`, `generated`, `panelWorkbench`, `settings`, `styles`, `timeline`.
 - Native entry at `desktop/src-tauri/src/main.rs`. Follow `lib.rs` and `daemon_client.rs` for daemon calls.
-- Tauri IPC registers 78 `#[tauri::command]` handlers across `daemon_start.rs` (1), `human_ipc.rs` (8), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (9), `mailbox_ipc.rs` (5), `media_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
+- Tauri IPC registers 79 `#[tauri::command]` handlers across `daemon_client/event_channel.rs` (1), `daemon_start.rs` (1), `human_ipc.rs` (8), `lib.rs` (39), `license_diag.rs` (4), `lifecycle_ipc.rs` (9), `mailbox_ipc.rs` (5), `media_ipc.rs` (5), `release_ipc.rs` (4), `updates.rs` (2), `window_shell.rs` (1), plus `panel_ipc.rs` (`daemon_panel_request`, 82 allowlisted `PANEL_ROUTES`).
 - Android APK build entrypoints include `android/build_apk.py`, `android/fw-app/build_fw_apk.py`. Each shell has its own AndroidManifest.xml.
 - The iOS WebView shell starts at `ios/FleetWatchApp/Sources/FleetWatchApp.swift` and embeds the web UI in WKWebView.
 - Expo Mobile starts at `mobile/index.ts` → `mobile/src/App.tsx`. Build profiles live in `mobile/eas.json`.
@@ -989,6 +1029,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
 | `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
 | `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
+| `blackboard.sqlite3` | state_dir | CanonicalSqlite | `collab_blackboard` |
 | `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
 | `build_hygiene.json` | state_dir | CanonicalJson | `build_hygiene` |
 | `build_hygiene.lock` | state_dir | LockOrLog | `build_hygiene` |
@@ -1009,6 +1050,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
 | `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
 | `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `device-credentials/auth.lock` | state_dir | LockOrLog | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.enc` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.key` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
@@ -1034,6 +1078,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
 | `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
 | `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
+| `polymath-research-dedup.json` | state_dir | CanonicalJson | `fw_hooks::polymath_research` |
+| `polymath-research-dedup.lock` | state_dir | LockOrLog | `fw_hooks::polymath_research` |
 | `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |
@@ -1090,6 +1136,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `vault/master.key` | state_dir | CanonicalJson | `fw_auth::key_vault` |
+| `vault/master.key.lock` | state_dir | LockOrLog | `fw_auth::key_vault` |
 | `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.

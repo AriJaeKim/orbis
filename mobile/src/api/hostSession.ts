@@ -3,7 +3,7 @@ import { durableOutbox } from '../storage/durableOutbox';
 import { type Access, serial } from '../storage/sql';
 import type { HostProfile, HostSession, WatchOptions } from '../storage/types';
 import { validateConnection } from './connection';
-import { InvalidDaemonResponse } from './contracts';
+import { DEVICE_KEY, InvalidDaemonResponse } from './contracts';
 import { createDaemonClient, DaemonError, type DaemonFetch } from './daemonClient';
 import { type Frame, streamOnce } from './eventStream';
 
@@ -22,18 +22,44 @@ function pause(ms: number, signal: AbortSignal) {
   });
 }
 
+export function unauthorized(error: unknown) {
+  return error instanceof DaemonError && error.status === 401;
+}
+
 export function bindHost(
   profile: HostProfile, token: string, transport: DaemonFetch, uuid: () => string,
   lifetime: AbortSignal, access: Access, settle: Access, markConnected: () => Promise<HostProfile>,
+  deviceName: string, saveKey: (key: string) => Promise<void>,
 ): HostSession {
   const connection = validateConnection({ serverUrl: profile.url, token, allowPrivateHttp: profile.allowPrivateHttp });
-  const client = createDaemonClient(connection, transport, undefined, lifetime);
+  let credential = connection.token;
+  // Every request reads the current credential, so a new device key takes effect mid-session.
+  const send: DaemonFetch = (url, init) => transport(url, {
+    ...init, headers: { ...init.headers, Authorization: 'Bearer ' + credential },
+  });
+  const client = createDaemonClient(connection, send, undefined, lifetime);
   const cache = cacheDb(access);
   let scheduleRetry: (() => void) | undefined;
   const outbox = durableOutbox(access, settle, client, profile.url, uuid, () => scheduleRetry?.());
   const synchronize = serial();
+  const exchange = serial();
   let watching = false;
   let connectedProfile = profile;
+
+  // The pairing token ends with the daemon that issued it. Failure leaves it in use, and the
+  // next connection tries again. A daemon older than 0.9.0 has no such route.
+  // Each new key ends the one before it, so exchanges run one at a time. A reconnect waits for the
+  // running exchange, which `stop` does not cancel: the daemon may already have issued its key.
+  const keepPaired = (stop: AbortSignal) => exchange(async () => {
+    const asked = credential;
+    if (stop.aborted || DEVICE_KEY.test(asked)) return;
+    try {
+      const key = await client.issueDeviceKey(profile.uuid, deviceName);
+      if (credential !== asked) return;
+      await saveKey(key);
+      credential = key;
+    } catch { /* The pairing token still works until the daemon restarts. */ }
+  });
 
   async function reconcile(signal: AbortSignal, reset = false, eventId?: string, changedId?: string) {
     const previous = await cache.snapshot();
@@ -48,7 +74,7 @@ export function bindHost(
       let page;
       try { page = await client.fetchThreadPage(thread.id, undefined, signal); }
       catch (error) {
-        if (signal.aborted || !(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
+        if (signal.aborted || unauthorized(error) || !(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
         // Keep the last tail until a later sync, even if updated_at hasn't moved.
         thread.tailStale = true;
         continue;
@@ -109,10 +135,11 @@ export function bindHost(
         try {
           const { lastEventId } = await cache.snapshot();
           let reset = false;
-          await streamOnce(connection, transport, lastEventId, signal, async () => {
+          await streamOnce(connection, send, lastEventId, signal, async () => {
             await synchronize(() => reconcile(signal));
             if (signal.aborted) return;
             onChange();
+            void keepPaired(signal);
             if (!autoFlush) return;
             // A prompt can run for minutes. Keep consuming the event stream.
             scheduleRetry = () => {
@@ -132,6 +159,7 @@ export function bindHost(
           if (!signal.aborted) onChange(new DaemonError('Event stream disconnected.'));
         } catch (error) {
           if (!signal.aborted) onChange(error);
+          if (unauthorized(error)) return;
         } finally {
           scheduleRetry = undefined;
           clearTimeout(timer);

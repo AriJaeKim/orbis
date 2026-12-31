@@ -106,7 +106,13 @@
           if (disposed || currentView !== "orbit") return;
           setStageView(window.FwOrbisTraceOrbit ? "orbit" : "timeline", false);
         };
-        window.fwLoadScript?.("fwOrbisTraceOrbitScript").then(showLoaded, showLoaded);
+        const styleLoad = Promise.all([
+          window.fwLoadStyle?.("fwOrbisTraceOrbitCss")?.catch?.(() => {}),
+          window.fwLoadStyle?.("fwOrbisTraceOrbitCssB")?.catch?.(() => {}),
+        ]);
+        const scriptLoad = window.fwLoadScript?.("fwOrbisTraceOrbitScript");
+        if (!scriptLoad) return;
+        Promise.all([styleLoad, scriptLoad]).then(showLoaded, showLoaded);
         return;
       }
       try {

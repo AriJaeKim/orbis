@@ -2,6 +2,72 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.9.0] - 2026-12-31
+
+**Before you upgrade:** The daemon now offers stable releases only. Drafts, prereleases and tags marked `dev`, `rc`, `beta`, `nightly` or similar no longer appear as updates. The new collab blackboard is storage only, with no API or caller until `0.10.0`.
+
+### Daemon/Core
+
+- `/v1/models` caches results for a limited time and shares concurrent loads. `POST /v1/models/refresh` requests fresh data. Orbis also caches `ModelRegistry` reads and `/v1/local-llm/status`, and guards RAG and Colab probes against panics. (#855)
+- Warm `/v1/projects` summary scans run without the lock. `/v1/live` sends compact schedules, hides prompts from `ui:read` clients and accounts for alert bands in ETag checks before returning 304. Schedule overflow drops the oldest entries first. The Markdown renderer blocks attribute injection. (#858)
+- **Windows Local LLM:** With default Local LLM settings on Windows, the Local LLM status and Start button use the installed Colibri profile (`qwen4-35b-a3b-colibri`). An incomplete installation reports `colibri_unavailable` and Start stays disabled. Custom settings and `QWEN4_BACKEND=llama` keep llama.cpp. (#418)
+- **Token Economics pricing:** Models with prompt-size price tiers are priced per call. A total that combines several calls above the lowest tier keeps the provider-reported cost or stays unpriced. Orbis no longer guesses a tier for it. (#845)
+- **Backlog paging:** `GET /v1/backlog` accepts `cursor` and returns `next_cursor`. Pages seek by rank, priority and sequence instead of skipping rows. Offset paging still works, and the web panel still uses it. Pruning uses indexed boundaries. (#836)
+- **RAG:** FTS5 queries are bounded and can be interrupted. BM25 order is kept. Incremental merges are tuned, managed vector shards use WAL, and RAG stats read one SQLite snapshot. (#845, #837, #830)
+- **Collab blackboard (storage only):** `blackboard.sqlite3` is a SQLite WAL store with row caps, TTL expiry and a SimHash loop breaker for repeated posts. Database maintenance covers it. No `/v1` route, MCP tool or client uses it yet. (#846)
+- **Rollback safety:** Context policies, the prompt journal and onboarding grants are protected across rollbacks. Context-policy v3 upgrades are journaled, recover after an interruption and fail closed on a stale or unknown journal. A policy with a newer schema is left unchanged. (#853)
+- **Schedules:** Schedules apply the step-down ladder and keep it across restarts. Shared step-down releases are kept, and idle disabled ladder locks are skipped. Schedule previews use the correct offsets and cron day matching, and late failures are recorded. Schedule admission, output writes, provider outage budgets and PR watch handle failures more safely. (#813, #815, #809, #848)
+- **Dispatch and quotas:** Classifier and doctor probes have time limits. Exhausted quota readings are kept, active delegates are retained, and dispatch filters models by capability. Captioned media stays off text-only routes. Restricted CLI effort levels need a fresh quota forecast. (#844, #821)
+- **Refill and claims:** Automatic burn refill runs only when live quotas allow it and reports actual admissions. Claim Git probes are fenced, refill timers are stable, delivery-ledger integrity is checked, stale CPU deltas expire, and JSON help returns the correct exit code. Pro routing offload targets are honored, and per-model burn overrides are reported. (#828, #847, #818)
+- **Auto and Coach:** Auto reports deterministic domains, and GLiClass suggestions need a probability margin. Coach lesson activation needs verified pins. Coach SQLite rows are immutable, with replay guards and matching deduplication. Coach overrides are filtered. (#825, #831, #829, #849)
+- **Polymath research hook:** The opt-in `polymath_research` hook names enabled Polymath Packs that match a prompt, once per session. It replaces the need for a scheduled Polymath loop, which stays available and off by default.
+- **Compression:** HTTP and ZIP compression use zlib-rs. Response compressors are reused. (#835, #830)
+- **Turn tracking:** Orbis rechecks the newest active turn, counts late activity and respects UTF-8 boundaries. (#826)
+
+### Security/Auth
+
+- Exports and logs redact `orb_v1.` tokens and `pairing_code` values. Operators can set `ORBIS_HOST_CPU_CEILINGS` and `ORBIS_HYGIENE_EXCLUDED_DIRS`. `rust_live_doctor` checks the HTTP port and `install.ps1` verifies downloads. (#859)
+- Encrypted mobile device keys survive restarts, expire after 90 idle days and can be revoked individually. Peers renew sessions with Ed25519 signatures. Browsers verify saved sessions and show when a connection cannot be confirmed. (#860)
+- **Update channel:** Update notices and signed program-slot selection share one stable-channel policy. It rejects drafts, prereleases, invalid SemVer and development tags. Notices are cached per channel in `updater-channel-notices.json`. (#850)
+- **Operator audits and installers:** Operator outcomes are recorded durably, with filtered audit text. The Windows and POSIX installers were hardened, and the Windows installer broadcasts `PATH` changes. (#850)
+- **Credential masking:** Redaction masks obfuscated, encoded and incomplete credentials. Write scans inspect install scripts, npm lifecycle scripts and hook edits. (#831)
+- **Hooks and guards:** Hook waits are bounded and follow timeout policies. Guard configuration errors are reported. Hook installs are serialized. Config sync ignores stale cycle outcomes and leaves toggles unchanged when sync state cannot be saved. The Git guard inspects commands run through `git for-each-repo`. (#849, #827, #810, #806)
+- **Threat patterns:** Skills guard, threat patterns and the provenance ledger share one pattern registry. (#594)
+- **Trace history:** Stored traces no longer keep home directory paths. (#845)
+- **Colab CLI login:** `fleet-watch colab login` uses a Google Desktop OAuth client with S256 PKCE on a loopback port. It stores tokens in the owner-only file `~/.orbis-colab/oauth.json`. `colab status` and `colab teardown` check account idle through the daemon. (#851)
+
+### Orchestration/Peers
+
+- Set Burn Time Goals per provider or model in the dashboard. Dispatch and slot refill use `by_deadline` to target a deadline or `to_on_pace` to return usage to pace. (#857)
+- **Peer reconciliation:** Dense ranges are compared by SHA-256 fingerprints, and matching halves are skipped. Peers that reject the probe fall back to sketches. `POST /v1/peers/reconcile` is an alias of `POST /v1/peers?scope=reconcile`. Records are validated per key. The signed JUnit receipt and mutation canary toggles reconcile as read-only metadata and never change local policy. (#843)
+- **Research proposals:** `POST /v1/backlog/propose` stages proposals for review. They join the runnable backlog only after review. (#812)
+- **Cross-client delegation:** Delegate launch and model IDs match across Web and Desktop. (#852)
+- **CI self-healing:** Budget settlement, log classification and repair diff checks were hardened. (#823)
+
+### Web/Desktop
+
+- **Desktop event stream:** Desktop receives daemon events through a Tauri `Channel` instead of polling. It reconnects with backoff from the last applied event and reloads threads and delegates after a reset or lag. (#840, #852)
+- **Desktop state directory:** Desktop resolves the state directory the same way as the daemon. Dev builds have less debug info. (#840)
+- **Rich media on Desktop:** Desktop renders media, HTML previews and artifact cards. RichText keeps emphasis across code, links and lines. (#802, #807, #808)
+- **Thread clearing:** Web and Desktop threads offer Clear & Restore and Clear Context. (#725)
+- **Home:** Web and Desktop have Home cockpits with quick access. Home shows live active prompt counts, uses aligned five-hour reserve limits and keeps focus across polls. Desktop shows Keep free (5h) % and warns above 50%. (#817, #819, #833, #832, #824)
+- **Themes:** All four interface styles derive from the active theme palette on Web and Desktop. (#814, #816)
+- **Web event stream:** Browser tabs share one dashboard event stream. (#834)
+- **Global Agent Rules:** A 401 on load or save keeps unsaved edits. After sign-in, the panel asks you to save again or reloads. (#852)
+- **Web fixes:** The slash composer, demo isolation, unread state and CSS boot path were hardened. The ESTOP banner shows when it should, and SSE resumes correctly. Dashboard styles and scripts moved into ordered bundles. (#838, #852, #854)
+
+### Mobile
+
+- **Drafts:** Unsent drafts, including uploaded file IDs, are saved in local SQLite for each host. They survive restarts and host switches. If a message cannot be queued, the thread keeps a recovery notice with its text. (#839)
+- **Delivery:** Queued messages stay with their host. Reconnecting starts a new delivery epoch, so a delayed message cannot steer a later turn. (#839)
+- **Android:** Interrupted APK updates are recovered, WebView renderer retries are bounded and lifecycle callbacks are guarded. (#839)
+
+### Tooling/CI
+
+- **Release checks:** CI checks native notice packaging, catalog proofs, mobile and APK builds, and versions. (#841)
+- **Test runs:** `tools/verify.py` runs the Web and Android Node tests. PRs validate fresh references, and Windows smoke tests run in parallel. (#380, #442)
+- **Docs:** Added a Diataxis documentation index and archived retired Python notes. The feature catalog covers the changes above. README and the release checklist list 19 CLI commands and 79 desktop IPC commands. (#842, #805, #822)
+
 ## [0.8.2] - 2026-12-29
 
 **Before you upgrade:** `0.8.2` reads `0.8.1` state without a migration. This build cannot confirm an owner on the computer, so secret prompts (`request_secret`) fail at once with `503 owner_confirmation_unavailable`, and T3 approvals and questions must still be answered in T3. The command guards block or ask about more commands. Before going back to `0.8.1`, follow the [rollback steps](docs/RELEASE_CHECKLIST.md#5-rollback-procedure): `0.8.1` ignores the limits saved by Set up this computer.

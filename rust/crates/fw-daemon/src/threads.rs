@@ -32,6 +32,9 @@ mod restart_lineage;
 mod scheduled;
 mod permission_ceiling;
 mod store;
+pub(crate) use store::MigratedProfileSnapshot;
+#[cfg(test)]
+pub(crate) use store::{V3_MAX_PROFILES_OVERRIDE, V3_UPGRADE_FAIL_AT, V3UpgradeFailAt};
 pub(crate) mod structured_output;
 mod patch;
 mod tail;

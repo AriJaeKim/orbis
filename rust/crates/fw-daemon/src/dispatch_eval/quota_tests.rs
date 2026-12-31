@@ -224,3 +224,55 @@ fn reported_limit_requires_an_unambiguous_reset_and_only_holds_schedules() {
     status["meters"]["codex"]["limit_reached"] = json!("workspace_limit_reached");
     assert_eq!(schedule_quota_reset_ms(&status, "codex", now), None);
 }
+
+#[test]
+fn known_quota_exhausted_survives_missing_or_unusable_companion_window() {
+    let at = now();
+    let ts = at.to_rfc3339();
+    // Exhausted 5h with missing/null/invalid weekly still reads as exhausted.
+    for weekly in [Value::Null, json!({"pct": "bad"}), json!({"reset_invalid": true})] {
+        let status = json!({
+            "meters": {
+                "claude": {
+                    "ok": true, "stale": false, "as_of": ts,
+                    "five_hour": {"pct": QUOTA_EXHAUSTED_PCT},
+                    "seven_day": weekly,
+                }
+            }
+        });
+        assert!(known_quota_exhausted(&status, ProviderKind::Claude, at));
+    }
+    // Exhausted weekly with missing/unusable 5h still reads as exhausted.
+    for session in [Value::Null, json!({"reset_invalid": true})] {
+        let status = json!({
+            "meters": {
+                "codex": {
+                    "ok": true, "stale": false, "as_of": ts,
+                    "five_hour": session,
+                    "weekly": {"pct": QUOTA_EXHAUSTED_PCT, "window_min": 10080},
+                }
+            }
+        });
+        assert!(known_quota_exhausted(&status, ProviderKind::Codex, at));
+    }
+    // Explicit limit_reached stays exhausted even when companion windows are absent.
+    let limited = json!({
+        "meters": {
+            "claude": {"ok": true, "stale": false, "as_of": ts, "limit_reached": true}
+        }
+    });
+    assert!(known_quota_exhausted(&limited, ProviderKind::Claude, at));
+    // Healthy partial window, stale, demo, or ok:false must not report exhausted.
+    let partial_healthy = json!({
+        "meters": {
+            "claude": {
+                "ok": true, "stale": false, "as_of": ts,
+                "five_hour": {"pct": 20.0},
+            }
+        }
+    });
+    assert!(!known_quota_exhausted(&partial_healthy, ProviderKind::Claude, at));
+    let mut stale = limited.clone();
+    stale["meters"]["claude"]["stale"] = json!(true);
+    assert!(!known_quota_exhausted(&stale, ProviderKind::Claude, at));
+}

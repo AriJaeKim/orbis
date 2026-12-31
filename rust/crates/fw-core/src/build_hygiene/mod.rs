@@ -74,13 +74,18 @@ fn sibling(path: &Path, purpose: &str) -> io::Result<PathBuf> {
     )))
 }
 
-fn inspect(path: &Path, minutes: u64, target: bool) -> io::Result<Inventory> {
+fn inspect(
+    path: &Path,
+    minutes: u64,
+    target: bool,
+    excluded_dirs: &[String],
+) -> io::Result<Inventory> {
     let mut inventory = Inventory::default();
     let mut pending = vec![path.to_owned()];
-    checked(path)?;
+    checked(path, excluded_dirs)?;
     while let Some(item) = pending.pop() {
         let meta = fs::symlink_metadata(&item)?;
-        check_entry(&item, &meta)?;
+        check_entry(&item, &meta, excluded_dirs)?;
         old_enough(&meta, minutes)?;
         let name = item.file_name().ok_or_else(|| reject("missing name"))?;
         if item != path
@@ -186,7 +191,7 @@ pub fn sweep<P>(
                     continue;
                 }
             };
-            match checked(&path) {
+            match checked(&path, &config.excluded_dirs) {
                 Ok(meta) if !meta.is_dir() => continue,
                 Err(error) => {
                     report.skip(&path, error);
@@ -201,12 +206,19 @@ pub fn sweep<P>(
                 continue;
             };
             if scope != Scope::Worktrees {
-                rust_targets::clean_old_rust_targets(&path, age, &stopped, &mut report);
+                rust_targets::clean_old_rust_targets(
+                    &path,
+                    age,
+                    &config.excluded_dirs,
+                    &stopped,
+                    &mut report,
+                );
             }
             if scope != Scope::Targets
                 && let Err(error) = worktrees::clean_old_worktrees(
                     &path,
                     config.worktree_min_age_minutes,
+                    &config.excluded_dirs,
                     &stopped,
                     &mut report,
                 )

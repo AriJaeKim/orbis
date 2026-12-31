@@ -364,3 +364,55 @@ fn releases_thread_store_mutex_before_backlog_read_and_allows_concurrent_access(
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Move every file under `dir` out of the window in which a stamp is not trusted.
+fn age_files(dir: &Path) {
+    const SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
+    for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+        if entry.file_type().unwrap().is_dir() {
+            age_files(&entry.path());
+        } else {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())
+                .unwrap();
+            file.set_modified(std::time::SystemTime::now() - SETTLED)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_second_count_reads_no_listed_thread_body() {
+    let temp = crate::storage::tests::TempDir::new("project-counts-warm");
+    let dir = temp.path();
+    let store = ThreadStore::open(dir).unwrap();
+    seed_threads(&store);
+    age_files(dir);
+    let mutex = Mutex::new(store.clone());
+    let rows = sample_rows();
+    let count = || compute_with_lock_and_reader(dir, Some(&mutex), &rows, || Ok(Vec::new()));
+    let first = count();
+    let cold = store.listed_bodies_read();
+    assert!(cold > 0, "a cold count reads the records");
+    assert_eq!(count(), first);
+    assert_eq!(
+        store.listed_bodies_read(),
+        cold,
+        "an unchanged count must reuse every row"
+    );
+
+    // A changed record is read again, and only that one.
+    store
+        .patch_thread(
+            "thr_orbis_extra",
+            crate::threads::ThreadPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before = store.listed_bodies_read();
+    assert_ne!(count(), first);
+    assert_eq!(store.listed_bodies_read(), before + 1);
+}

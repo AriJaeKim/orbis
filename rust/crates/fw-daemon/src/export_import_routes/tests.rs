@@ -409,4 +409,62 @@
         assert_eq!(unconfigured.status, 503);
     }
 
+    #[test]
+    fn redact_text_and_secret_keys_cover_bearer_refresh_pairing_cookie_and_tokens() {
+        let mut ctr = ExportCounter::default();
+        let auth = redact_text("Authorization: Bearer secret-bearer-tok-98765", &mut ctr);
+        assert!(!auth.contains("secret-bearer-tok-98765"), "leaked bearer: {auth}");
+        assert!(ctr.redactions >= 1);
+
+        let refresh = redact_text("refresh_token=ref-secret-value-123456", &mut ctr);
+        assert!(!refresh.contains("ref-secret-value-123456"), "leaked refresh_token: {refresh}");
+
+        let pairing = redact_text("pairing_code=847291 pair_code: 918273", &mut ctr);
+        assert!(!pairing.contains("847291"), "leaked pairing_code: {pairing}");
+        assert!(!pairing.contains("918273"), "leaked pair_code: {pairing}");
+
+        let cookie = redact_text("Cookie: sid=cookie-secret-999999", &mut ctr);
+        assert!(!cookie.contains("cookie-secret-999999"), "leaked cookie: {cookie}");
+
+        for key in ["pairing_code", "pair_code", "cookie", "refresh_token"] {
+            assert!(is_secret_key(key), "expected secret key: {key}");
+        }
+        let scrubbed_obj = scrub_value(
+            json!({
+                "pairing_code": "123456",
+                "pair_code": "654321",
+                "cookie": "sid=opaque",
+                "refresh_token": "rt-opaque",
+            }),
+            &mut ctr,
+            0,
+        );
+        for key in ["pairing_code", "pair_code", "cookie", "refresh_token"] {
+            assert_eq!(scrubbed_obj[key], "[redacted]", "key={key}");
+        }
+
+        let orb_tok = format!("{}0123456789abcdef0123456789abcdef", fw_contract::capabilities::SCOPED_TOKEN_PREFIX);
+        let aws_akia = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_asia = ["ASIA", "1234567890ABCDEF"].concat();
+        let gocspx = ["GOCSPX-", "AbCdEfGhIjKlMnOpQr"].concat();
+        for tok in [&orb_tok, &aws_akia, &aws_asia, &gocspx] {
+            assert!(looks_like_secret_token(tok), "missed token prefix: {tok}");
+            let redacted = redact_text(&format!("leak {tok} end"), &mut ctr);
+            assert!(!redacted.contains(tok.as_str()), "token leaked in redact_text: {redacted}");
+        }
+    }
+
+    #[test]
+    fn redact_bearer_tab_and_spaced_windows_home_paths() {
+        let mut ctr = ExportCounter::default();
+        let tabbed = redact_bearer_tokens("Authorization: Bearer\ttabbed-secret-token-77", &mut ctr);
+        assert!(!tabbed.contains("tabbed-secret-token-77"), "leaked tabbed bearer: {tabbed}");
+        assert!(tabbed.contains("[redacted]"), "{tabbed}");
+
+        let spaced_path = ["C:\\", "Users\\", "Jane Doe\\x"].concat();
+        let redacted_path = redact_personal_paths(&format!("opened {spaced_path} ok"), "", "", &mut ctr);
+        assert!(!redacted_path.contains("Jane"), "leaked first name: {redacted_path}");
+        assert!(!redacted_path.contains("Doe"), "leaked last name: {redacted_path}");
+    }
+
 include!("diagnostics_tests.rs");

@@ -226,7 +226,9 @@ fn lease_now(db: &Connection, _label: DateTime<Utc>) -> Result<DateTime<Utc>> {
 /// Keep the same anchor while leases are live unless the schema moves all
 /// deadlines together. The transaction uses one tick for sweep and mutation.
 pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    if schema::clock_due(tx)? || !tx.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])? {
+    let has_active = tx.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])?
+        || tx.prepare("SELECT 1 FROM refill_claims")?.exists([])?;
+    if !has_active || schema::clock_due(tx)? {
         schema::follow_clock(tx)?;
     }
     let now = lease_now(tx, label)?;

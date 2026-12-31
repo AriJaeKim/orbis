@@ -73,6 +73,8 @@ struct Memory {
     breakers: BTreeMap<String, Breaker>,
     /// Threads whose held prompt is also on disk.
     held: BTreeSet<String>,
+    /// Scopes whose persisted budget row could not be decoded. Always fail closed.
+    corrupt: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -106,11 +108,12 @@ impl ProviderOutages {
     pub(crate) fn open(dir: &Path, now_ms: i64) -> (Self, Vec<(String, String)>) {
         let store = Store::new(dir);
         let loaded = store.load(now_ms.saturating_sub(BUDGET_RETENTION_MS));
-        let load_failed = loaded.is_err();
-        if load_failed {
+        let store_failed = loaded.is_err();
+        if store_failed {
             eprintln!("warning: provider outage store unavailable; recovery state is in memory only");
         }
         let loaded = loaded.unwrap_or_default();
+        let load_failed = store_failed || loaded.skipped_budgets > 0;
         let held: BTreeSet<String> = loaded.held.iter().map(|(id, _)| id.clone()).collect();
         // Only held prompts continue after a restart. Other replays ended with the process.
         let stopped = |row: &BudgetRow| row.owner_kind != "thread" || !held.contains(&row.owner_id);
@@ -120,7 +123,12 @@ impl ProviderOutages {
             }
             (row.scope_id.clone(), row)
         }).collect();
-        let memory = Memory { budgets, breakers: loaded.breakers.into_iter().collect(), held };
+        let memory = Memory {
+            budgets,
+            breakers: loaded.breakers.into_iter().collect(),
+            held,
+            corrupt: loaded.corrupt_scopes,
+        };
         let outages = Self {
             store,
             updates: Mutex::default(),
@@ -144,7 +152,7 @@ impl ProviderOutages {
     fn note<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         match &result {
             Ok(_) if !self.load_failed => self.degraded.store(false, Ordering::Relaxed),
-            Err(Error::Unavailable) => self.degraded.store(true, Ordering::Relaxed),
+            Err(Error::Unavailable | Error::Corrupt) => self.degraded.store(true, Ordering::Relaxed),
             _ => {}
         }
         result
@@ -154,7 +162,13 @@ impl ProviderOutages {
     pub(crate) fn failed(&self, outage: Outage<'_>, now_ms: i64) -> Option<i64> {
         let _updates = lock(&self.updates);
         self.fail_route(outage.route, now_ms);
-        let known = lock(&self.memory).budgets.get(outage.scope_id).cloned();
+        let known = {
+            let memory = lock(&self.memory);
+            if memory.corrupt.contains(outage.scope_id) {
+                return None;
+            }
+            memory.budgets.get(outage.scope_id).cloned()
+        };
         let (owner_kind, owner_id) = outage.owner.parts();
         let row = |budget| BudgetRow {
             scope_id: outage.scope_id.to_owned(),
@@ -175,6 +189,13 @@ impl ProviderOutages {
                 let mut row = next(None);
                 row.budget = row.budget.park();
                 row
+            }
+            // A corrupt persisted row must fail closed; never invent a fresh retry budget.
+            Err(Error::Corrupt) => {
+                let mut memory = lock(&self.memory);
+                memory.budgets.remove(outage.scope_id);
+                memory.corrupt.insert(outage.scope_id.to_owned());
+                return None;
             }
             Err(Error::Unavailable) => next(None),
         };
@@ -204,13 +225,17 @@ impl ProviderOutages {
     /// A wait that would end after the budget's deadline parks the budget instead.
     pub(crate) fn admit(&self, route: &str, scope_id: &str, now_ms: i64) -> Admission {
         let _updates = lock(&self.updates);
-        let (budget, known) = {
+        let (budget, known, corrupt) = {
             let memory = lock(&self.memory);
             (
                 memory.budgets.get(scope_id).map(|row| row.budget.clone()),
                 memory.breakers.get(route).cloned(),
+                memory.corrupt.contains(scope_id),
             )
         };
+        if corrupt {
+            return Admission::Parked;
+        }
         let Some(budget) = budget.filter(|b| !b.parked && now_ms <= b.deadline_at_ms) else {
             self.park_locked(scope_id, now_ms);
             return Admission::Parked;
@@ -239,7 +264,7 @@ impl ProviderOutages {
         }));
         let breaker = match saved {
             Ok(breaker) => breaker,
-            Err(Error::Contended) => {
+            Err(Error::Contended | Error::Corrupt) => {
                 return Admission::Wait(now_ms.saturating_add(CONTENDED_WAIT_MS));
             }
             Err(Error::Unavailable) => {
@@ -320,7 +345,7 @@ impl ProviderOutages {
             .filter(|row| row.owner_kind == kind && row.owner_id == id)
             .max_by_key(|row| row.updated_at_ms);
         let Some(BudgetRow { budget, .. }) = row else {
-            return self.load_failed.then_some(View {
+            return (self.load_failed || !memory.corrupt.is_empty()).then_some(View {
                 state: "unknown",
                 attempts_used: None,
                 max_attempts: MAX_OUTAGE_REPLAYS,

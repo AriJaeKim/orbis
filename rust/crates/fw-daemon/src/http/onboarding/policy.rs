@@ -19,7 +19,7 @@ use std::{io, path::Path};
 const DIR: &str = "onboarding";
 const FILE: &str = "policy.json";
 const MAX_POLICY_BYTES: usize = 1024 * 1024;
-pub(super) const MAX_RECEIPTS: usize = 16;
+pub(in crate::http) const MAX_RECEIPTS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

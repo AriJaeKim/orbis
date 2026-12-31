@@ -188,13 +188,64 @@ pub(super) fn respond_schedules(
                 Err(err) => map_schedule_error(err),
             }
         }
-        (Resource::Schedule(id), "DELETE") => match service.store().delete(id) {
-            Ok(removed) => json_response(
-                200,
-                &json!({"schema_version": SCHEMA_VERSION, "deleted": true, "id": removed.id}),
-            ),
-            Err(err) => map_schedule_error(err),
-        },
+        (Resource::Schedule(id), "DELETE") => {
+            let corr = crate::operator_outcomes::new_correlation_id();
+            let audit_dir = service.store().state_dir();
+            match service.store().delete(id) {
+                Ok(removed) => {
+                    let audit_error = audit_dir.and_then(|dir| {
+                        crate::operator_outcomes::record_or_warn(
+                            dir,
+                            crate::operator_outcomes::build_record(
+                                now,
+                                "schedule.delete",
+                                crate::operator_outcomes::ACTOR_OWNER,
+                                &removed.id,
+                                &corr,
+                                "ok",
+                                true,
+                                None,
+                                None,
+                                None,
+                            ),
+                        )
+                    });
+                    let mut body = json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "deleted": true,
+                        "id": removed.id,
+                    });
+                    if let Some(code) = audit_error {
+                        body["audit_error"] = json!(code);
+                    }
+                    json_response(200, &body)
+                }
+                Err(err) => {
+                    let (outcome, err_code) = match &err {
+                        crate::schedules::ScheduleError::NotFound(_) => ("not_found", "not_found"),
+                        _ => ("error", "schedule_delete_failed"),
+                    };
+                    if let Some(dir) = audit_dir {
+                        let _ = crate::operator_outcomes::record_or_warn(
+                            dir,
+                            crate::operator_outcomes::build_record(
+                                now,
+                                "schedule.delete",
+                                crate::operator_outcomes::ACTOR_OWNER,
+                                id,
+                                &corr,
+                                outcome,
+                                false,
+                                Some(err_code),
+                                None,
+                                None,
+                            ),
+                        );
+                    }
+                    map_schedule_error(err)
+                }
+            }
+        }
         (Resource::ScheduleNotepad(id), _) => {
             schedule_notepad_routes::respond_schedule_notepad(id, head, service.store(), now_ms)
         }
@@ -236,6 +287,7 @@ pub(super) fn respond_schedules(
 
 use crate::dispatch_eval::FallbackRoute;
 use crate::runner::{CompletionEvent, CompletionSink};
+use crate::schedules::Handoff;
 use crate::web_host_routes::{HarnessPromptExecutor, ResolvedPromptRequest};
 
 #[derive(Clone, Default)]

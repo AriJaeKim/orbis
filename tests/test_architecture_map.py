@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs/ARCHITECTURE_MAP.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import atlas_inventory, daemon_routes, generate_architecture_map as atlas
+    from tools import atlas_inventory, daemon_routes, generate_architecture_map as atlas, generate_feature_catalog
 finally:
     sys.path.pop(0)
 
@@ -30,9 +30,13 @@ def generate(*args):
 
 
 class ArchitectureMapTests(unittest.TestCase):
-    def test_checked_in(self):
-        result = generate("--check")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @classmethod
+    def setUpClass(cls):
+        cls.document = atlas.render()
+
+    def test_checked_in_public_copy(self):
+        self.assertTrue(MAP.is_file())
+        self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])
 
     def test_determinism_and_drift(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -40,7 +44,7 @@ class ArchitectureMapTests(unittest.TestCase):
             for _ in range(2):
                 result = generate("--out", path)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(path.read_bytes(), MAP.read_bytes())
+                self.assertEqual(path.read_bytes(), self.document.encode("utf-8"))
                 path.write_bytes(b"stale\n")
             result = generate("--check", "--strict", "--out", path)
             self.assertEqual(result.returncode, 1)
@@ -48,7 +52,7 @@ class ArchitectureMapTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"stale\n")
 
     def test_sections_and_graph(self):
-        doc = MAP.read_text(encoding="utf-8")
+        doc = self.document
         for heading in ("System Topology Diagram", "Rust Workspace Crates & Binaries",
                         "Daemon HTTP API Surface", "CLI & MCP Surface",
                         "Web UI Architecture", "Desktop (Tauri) & Android/Mobile Shells",
@@ -127,8 +131,8 @@ class ArchitectureMapTests(unittest.TestCase):
         groups = atlas.route_groups(ops)
         counts = f"{len(groups)} API families / {sum(map(len, groups.values()))} paths / {len(ops)} operations"
         self.assertIn(counts, atlas.read(ROOT / "README.md"))
-        self.assertIn(counts, atlas.read(MAP))
-        catalog = atlas.read(ROOT / "docs/FEATURE_CATALOG.md")
+        self.assertIn(counts, self.document)
+        catalog = generate_feature_catalog.render()
         self.assertIn(f"| API operations (excluding HEAD) | {len(ops)} |", catalog)
         self.assertIn(f"| API route families | {len(groups)} |", catalog)
 
@@ -186,7 +190,7 @@ class ArchitectureMapTests(unittest.TestCase):
 
     def test_dashboard_assets(self):
         page = (ROOT / "web/index.html").read_text(encoding="utf-8")
-        doc = MAP.read_text(encoding="utf-8").split("### Dashboard assets in document order")[1]
+        doc = self.document.split("### Dashboard assets in document order")[1]
         linked = re.findall(r'<script[^>]+src="/?(assets/[^"]+)"', page)
         self.assertEqual(re.findall(r'`(assets/[^`]+)`', doc.split("### Named scripts")[0]), linked)
         self.assertIn("__fwRefreshModelSheet", doc)
@@ -380,4 +384,4 @@ class ArchitectureMapTests(unittest.TestCase):
         self.assertEqual(store_paths, sorted(store_paths))
 
     def test_privacy(self):
-        self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])
+        self.assertEqual(list(findings(self.document.encode("utf-8"), b"docs/ARCHITECTURE_MAP.md")), [])

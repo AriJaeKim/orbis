@@ -398,4 +398,46 @@ mod tests {
             json!({"existing":7,"provider_pacing_modes":{"other":"hold","codex":"hold"}})
         );
     }
+
+    #[test]
+    fn config_sync_keeps_burn_goals_local_and_preserves_them_on_v08_snapshot() {
+        let main = store(json!({
+            "provider_pacing": {"codex": {"mode": "hold"}},
+            "burn_goals": {
+                "codex": {
+                    "enabled": true,
+                    "mode": "by_deadline",
+                    "target_reset_at": "2026-12-31T23:59:00Z",
+                    "target_pct": 95.0,
+                    "note": "main host goal"
+                }
+            }
+        }));
+        let peer = store(json!({
+            "burn_goals": {
+                "claude": {
+                    "enabled": true,
+                    "mode": "to_on_pace",
+                    "target_pct": 80.0,
+                    "note": "D:/private/local-note"
+                },
+                "gemini": {
+                    "enabled": true,
+                    "mode": "to_on_pace",
+                    "target_pct": 90.0
+                }
+            }
+        }));
+        let before_goals = peer.load().unwrap().burn_goals;
+        let snapshot = SyncableConfigSnapshot::project(&main.load().unwrap());
+        let wire = json!(snapshot);
+        assert!(wire.get("burn_goals").is_none(), "burn_goals must stay off the wire for v0.8.x compatibility");
+        assert!(shareable(&wire));
+        assert_eq!(SyncableConfigSnapshot::decode(&wire), Some(snapshot.clone()));
+
+        peer.apply_synced(&snapshot, 2).unwrap();
+        let synced = peer.load().unwrap();
+        assert_eq!(synced.burn_goals, before_goals, "syncing a v0.8.x snapshot without burn_goals must preserve local burn_goals untouched");
+        assert_eq!(synced.provider_pacing["codex"].mode.as_deref(), Some("hold"));
+    }
 }

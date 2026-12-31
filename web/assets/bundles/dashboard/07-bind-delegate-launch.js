@@ -60,6 +60,7 @@
   }
 
   let _delSyncQueue = Promise.resolve();
+  let _lastConfirmedDelegation = null;
   function setDelegationSyncBadge(label, ok) {
     const tag = $("settingsDelegationSyncTag");
     if (!tag) return;
@@ -68,12 +69,19 @@
   }
   function applySavedDelegation(saved) {
     if (saved && typeof saved === "object" && DELEGATION_MODES[saved.mode]) {
-      state.delegation.always = saved.always_delegate === true;
-      state.delegation.mode = saved.mode;
-      state.delegation.enabled = saved.mode !== "off" && saved.enabled !== false;
-      if (saved.mode !== "off") state.delegation.lastActiveMode = saved.mode;
-      if (typeof saved.max_streams === "string" && saved.max_streams) state.delegation.maxStreams = normalizeStreams(saved.max_streams) ?? "auto";
-      if (typeof saved.agent_count === "string" && saved.agent_count) state.delegation.agentCount = normalizeAgentCount(saved.agent_count);
+      _lastConfirmedDelegation = {
+        mode: saved.mode,
+        enabled: saved.mode !== "off" && saved.enabled !== false,
+        always_delegate: saved.always_delegate === true,
+        ...(typeof saved.max_streams === "string" && saved.max_streams ? { max_streams: saved.max_streams } : {}),
+        ...(typeof saved.agent_count === "string" && saved.agent_count ? { agent_count: saved.agent_count } : {}),
+      };
+      state.delegation.always = _lastConfirmedDelegation.always_delegate;
+      state.delegation.mode = _lastConfirmedDelegation.mode;
+      state.delegation.enabled = _lastConfirmedDelegation.enabled;
+      if (_lastConfirmedDelegation.mode !== "off") state.delegation.lastActiveMode = _lastConfirmedDelegation.mode;
+      if (_lastConfirmedDelegation.max_streams) state.delegation.maxStreams = normalizeStreams(_lastConfirmedDelegation.max_streams) ?? "auto";
+      if (_lastConfirmedDelegation.agent_count) state.delegation.agentCount = normalizeAgentCount(_lastConfirmedDelegation.agent_count);
       savePass3State();
       try {
         localStorage.setItem("fw_orch_delegate_mode_v1", state.delegation.mode);
@@ -106,7 +114,14 @@
         applySavedDelegation(saved);
         setDelegationSyncBadge("Synced", true);
       } catch (_) {
-        if (job === _delSyncQueue) setDelegationSyncBadge("Local only", false);
+        if (job === _delSyncQueue) {
+          if (_lastConfirmedDelegation) {
+            applySavedDelegation(_lastConfirmedDelegation);
+            setDelegationSyncBadge("Reverted", false);
+          } else {
+            setDelegationSyncBadge("Local only", false);
+          }
+        }
       }
     });
     _delSyncQueue = job;

@@ -14,12 +14,19 @@ pub use profile::*;
 pub(crate) use routes::respond;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
+};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const FILE: &str = "model_registry.json";
 const RECENT_HOURS: i64 = 24;
+const MAX_REGISTRY_CACHE_ENTRIES: usize = 64;
+const MODEL_REGISTRY_CACHE_TTL_SECS: u64 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -74,12 +81,88 @@ pub struct Model {
     samples: Vec<Observation>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     schema_version: u32,
     models: Vec<Model>,
     attempts: Vec<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+struct CachedRegistryDoc {
+    stamp: FileStamp,
+    cached_at: Instant,
+    doc: Arc<Document>,
+}
+
+static MODEL_REGISTRY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRegistryDoc>>> = OnceLock::new();
+#[cfg(test)]
+static REGISTRY_DISK_PARSES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn record_disk_parse(path: &Path) {
+    let map = REGISTRY_DISK_PARSES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard.entry(path.to_path_buf()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn disk_parses_for(path: &Path) -> usize {
+    let map = REGISTRY_DISK_PARSES.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(path).copied().unwrap_or(0)
+}
+
+fn registry_cache() -> &'static Mutex<HashMap<PathBuf, CachedRegistryDoc>> {
+    MODEL_REGISTRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_cached_doc(path: &Path) {
+    let mut cache = registry_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(path);
+}
+
+fn store_cached_doc(path: PathBuf, stamp: FileStamp, cached_at: Instant, doc: Arc<Document>) {
+    let mut cache = registry_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES && !cache.contains_key(&path) {
+        let ttl = Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS);
+        cache.retain(|_, entry| cached_at.saturating_duration_since(entry.cached_at) < ttl);
+        if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.cached_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(
+        path,
+        CachedRegistryDoc {
+            stamp,
+            cached_at,
+            doc,
+        },
+    );
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -242,28 +325,89 @@ impl ModelRegistry {
         self.runner = Some(runner);
         self
     }
-    fn load(&self) -> Result<Document> {
+    fn load_from_disk(&self) -> Result<(Document, Option<FileStamp>)> {
         let path = self.dir.join(FILE);
         storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
         if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
-            return Ok(Document {
+            invalidate_cached_doc(&path);
+            return Ok((
+                Document {
+                    schema_version: VERSION,
+                    models: vec![],
+                    attempts: vec![],
+                },
+                None,
+            ));
+        }
+        let stamp = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| FileStamp::from_metadata(&meta));
+        let bytes = storage::read(&path, MAX_BYTES).map_err(|_| {
+            invalidate_cached_doc(&path);
+            Error::Unavailable
+        })?;
+        #[cfg(test)]
+        record_disk_parse(&path);
+        let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| {
+            invalidate_cached_doc(&path);
+            Error::Unavailable
+        })?;
+        if let Err(err) = doc.validate() {
+            invalidate_cached_doc(&path);
+            return Err(err);
+        }
+        doc.mark_sundowned();
+        Ok((doc, stamp))
+    }
+
+    fn load_cached(&self) -> Result<Arc<Document>> {
+        self.load_cached_at(Instant::now())
+    }
+
+    fn load_cached_at(&self, now: Instant) -> Result<Arc<Document>> {
+        let path = self.dir.join(FILE);
+        storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
+        if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
+            invalidate_cached_doc(&path);
+            return Ok(Arc::new(Document {
                 schema_version: VERSION,
                 models: vec![],
                 attempts: vec![],
-            });
+            }));
         }
-        let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
-        let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        doc.validate()?;
-        doc.mark_sundowned();
+        let stamp = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| FileStamp::from_metadata(&meta));
+        let ttl = Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS);
+        if let Some(current_stamp) = stamp {
+            let cache = registry_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get(&path)
+                && entry.stamp == current_stamp
+                && now.saturating_duration_since(entry.cached_at) < ttl
+            {
+                return Ok(Arc::clone(&entry.doc));
+            }
+        }
+        let (doc, loaded_stamp) = self.load_from_disk()?;
+        let doc = Arc::new(doc);
+        if let Some(final_stamp) = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| FileStamp::from_metadata(&meta))
+            .filter(|s| loaded_stamp == Some(*s))
+        {
+            store_cached_doc(path, final_stamp, now, Arc::clone(&doc));
+        }
         Ok(doc)
     }
+
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
         storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
         let _lock = storage::lock(&self.dir.join("model_registry.lock"))
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Unavailable)?;
-        let mut doc = self.load()?;
+        let (mut doc, _) = self.load_from_disk()?;
         let encode = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
         let prior = encode(&doc)?;
         let result = change(&mut doc)?;
@@ -272,16 +416,29 @@ impl ModelRegistry {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Unavailable);
         }
-        if bytes != prior {
+        let changed = bytes != prior;
+        if changed {
             storage::atomic(&self.dir.join(FILE), &bytes, None).map_err(|_| Error::Unavailable)?
+        }
+        if changed {
+            let path = self.dir.join(FILE);
+            invalidate_cached_doc(&path);
+            doc.mark_sundowned();
+            if let Some(stamp) = std::fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|meta| FileStamp::from_metadata(&meta))
+            {
+                store_cached_doc(path, stamp, Instant::now(), Arc::new(doc));
+            }
         }
         Ok(result)
     }
     pub fn list(&self) -> Result<Vec<Model>> {
-        Ok(self.load()?.models)
+        Ok(self.load_cached()?.models.clone())
     }
     pub(crate) fn summary(&self, now: DateTime<Utc>) -> Option<Value> {
-        let models = self.list().ok()?;
+        let doc = self.load_cached().ok()?;
+        let models = &doc.models;
         let recent = models
             .iter()
             .filter(|m| {

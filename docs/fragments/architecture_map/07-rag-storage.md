@@ -36,6 +36,7 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `approval_inbox.lock` | state_dir | LockOrLog | `approval_inbox` |
 | `backlog.sqlite3` | state_dir | CanonicalSqlite | `backlog` |
 | `balance_input.json` | state_dir | ProjectionReadOnly | `balance_input` |
+| `blackboard.sqlite3` | state_dir | CanonicalSqlite | `collab_blackboard` |
 | `blind-review-receipts.json` | state_dir | CanonicalJson | `review_process_routes::receipts` |
 | `build_hygiene.json` | state_dir | CanonicalJson | `build_hygiene` |
 | `build_hygiene.lock` | state_dir | LockOrLog | `build_hygiene` |
@@ -56,6 +57,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
 | `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
 | `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `device-credentials/auth.lock` | state_dir | LockOrLog | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.enc` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.key` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
@@ -81,6 +85,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
 | `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
 | `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
+| `polymath-research-dedup.json` | state_dir | CanonicalJson | `fw_hooks::polymath_research` |
+| `polymath-research-dedup.lock` | state_dir | LockOrLog | `fw_hooks::polymath_research` |
 | `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |
@@ -137,6 +143,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `vault/master.key` | state_dir | CanonicalJson | `fw_auth::key_vault` |
+| `vault/master.key.lock` | state_dir | LockOrLog | `fw_auth::key_vault` |
 | `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.

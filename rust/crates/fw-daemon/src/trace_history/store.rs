@@ -113,12 +113,16 @@ pub(super) fn save_policy(db: &Connection, policy: &TraceRetentionPolicy) -> rus
     Ok(())
 }
 
-/// Redact, then bound. Redaction runs on the whole text so a cut cannot split a secret.
+fn scrub_text(raw: &str) -> String {
+    let secrets_clean = redact_multiline(raw);
+    let home = crate::ports::paths::default_home_dir();
+    let home = home.as_ref().map(|p| p.to_string_lossy());
+    fw_core::redact::scrub_home_paths_cow(&secrets_clean, home.as_deref()).into_owned()
+}
+
+/// Redact, then bound. Redaction runs on the whole text so a cut cannot split a secret or path.
 pub(super) fn field(raw: &str) -> String {
-    let clean: String = redact_multiline(raw)
-        .chars()
-        .take(MAX_FIELD_CHARS)
-        .collect();
+    let clean: String = scrub_text(raw).chars().take(MAX_FIELD_CHARS).collect();
     if clean.is_empty() {
         UNKNOWN.to_owned()
     } else {
@@ -153,7 +157,7 @@ pub(super) fn record(
         + ROW_OVERHEAD;
     // The row must fit the limit on its own, or retention would drop it at once.
     let output = record.output.map(|raw| {
-        let mut clean = redact_multiline(raw);
+        let mut clean = scrub_text(raw);
         let room = policy.max_bytes.saturating_sub(fixed);
         clean.truncate(char_floor(
             &clean,

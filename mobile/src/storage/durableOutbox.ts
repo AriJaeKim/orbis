@@ -145,12 +145,26 @@ export function durableOutbox(access: Access, settle: Access, client: DaemonClie
   }
 
   return {
-    enqueue({ threadId, prompt, uploadIds, deliveryMode = 'prompt', expectedRequestId }) {
+    drafts: {
+      id: uuid,
+      list: () => access(async db => (await db.getAllAsync<{ payload: string }>(
+        'SELECT payload FROM drafts ORDER BY rowid DESC')).map(row => JSON.parse(row.payload))),
+      save: draft => access(async db => {
+        if (draft.text || draft.uploadIds?.length) {
+          await db.runAsync('INSERT OR REPLACE INTO drafts VALUES (?,?,?)',
+            draft.id, draft.threadId, JSON.stringify(draft));
+        } else await db.runAsync('DELETE FROM drafts WHERE id=? AND threadId=?', draft.id, draft.threadId);
+      }),
+    },
+    enqueue({ threadId, prompt, uploadIds, deliveryMode = 'prompt', expectedRequestId }, draftId) {
       if (!threadId.trim() || !prompt.trim()) return Promise.reject(new Error('Empty thread or prompt.'));
       const id = uuid();
       const payload = JSON.stringify({ threadId, prompt, uploadIds, deliveryMode, expectedRequestId });
       return access(async db => {
-        await db.runAsync("INSERT INTO durable_outbox VALUES (?,?,?,'pending',NULL)", id, payload, Date.now());
+        await transaction(db, async () => {
+          await db.runAsync("INSERT INTO durable_outbox VALUES (?,?,?,'pending',NULL)", id, payload, Date.now());
+          if (draftId) await db.runAsync('DELETE FROM drafts WHERE id=? AND threadId=?', draftId, threadId);
+        });
         return id;
       });
     },

@@ -101,6 +101,26 @@
       ]
     },
     {
+      "id": "stable-release-channel",
+      "status": "Live & Wired",
+      "summary": "**Stable update channel** · {status}. Update notices and signed program-slot selection use one [release-channel policy](../rust/crates/fw-daemon/src/release_channel.rs). Production uses only the stable channel. It rejects drafts, GitHub prereleases, invalid SemVer, SemVer prerelease versions and tags with development markers such as `dev`, `nightly`, `rc`, `beta` or `preview` before ranking or display. Notices are cached per repository and channel in `updater-channel-notices.json`, and a cached notice is shown only while it is still eligible. A dev channel exists in code, but no setting selects it.",
+      "title": "Stable update channel",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/repo_updater.rs",
+          "release_channel::eligible_github_release(channel"
+        ],
+        [
+          "rust/crates/fw-daemon/src/repo_updater/store.rs",
+          "release_channel::eligible_version(self.channel, v)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/service/slots.rs",
+          "newest_for_channel(verified, ReleaseChannel::Stable)"
+        ]
+      ]
+    },
+    {
       "id": "windows-install-rollback",
       "status": "Live & Wired",
       "summary": "**Windows install rollback** · {status}. [install.ps1](../install.ps1) checks the archive for all required binaries before replacing files. If a copy fails, it attempts to restore backups and remove new files in reverse order. It reports rollback failures and stops the install.",

@@ -24,6 +24,7 @@ use crate::{
         verify_dir_no_reparse, verify_file_no_reparse,
     },
 };
+use fw_contract::environment::RuntimeEnvironment;
 use fw_http_proto::{MAX_HEADERS, MAX_REQUEST_BYTES, Response, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +62,9 @@ const IO_DEADLINE: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const READ_POLL_SLICE: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 16 * 1024;
+
+/// Decides whether an `Authorization` header may use this surface.
+type Accept<'a> = &'a dyn Fn(Option<&str>) -> bool;
 
 /// Windows DOS device names that cannot safely be used as bare filenames.
 const RESERVED_WINDOWS_NAMES: [&str; 22] = [

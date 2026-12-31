@@ -1,0 +1,3 @@
+#fwControlTip{position:fixed;inset:auto;margin:0;max-width:min(320px,calc(100vw - 16px));box-sizing:border-box;padding:6px 10px;
+  border:1px solid var(--line-strong);border-radius:7px;background:var(--bg-raised);color:var(--ink);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);font:13px/1.4 system-ui;
+  overflow-wrap:anywhere;z-index:2147483647;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,0.35)}

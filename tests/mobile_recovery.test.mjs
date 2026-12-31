@@ -554,3 +554,49 @@ test("Overview distinguishes open from recent PRs and queue totals from previews
   assert.match(elements.ragQueryText.textContent, /0 open PRs/);
   assert.match(elements.backlogSummaryText.textContent, /0 staged · 0 queued/);
 });
+
+test("live polls revalidate, and an unchanged snapshot keeps the last data", async t => {
+  const sent = [];
+  let next;
+  const live = (status, data, tag) => ({ ...response(status, data), headers: { get: () => tag } });
+  const ctx = setup(t, async (url, init) => { sent.push([url, init.headers?.["If-None-Match"]]); return next; });
+  const poll = async (answer, url = "/v1/live") => { next = answer; return ctx.fwPanelRead(url); };
+  const known = () => sent.at(-1)[1];
+
+  const first = await poll(live(200, { n: 1 }, 'W/"a"'));
+  assert.equal(known(), undefined);
+  const unchanged = await poll(live(304));
+  assert.equal(known(), 'W/"a"');
+  assert.equal(unchanged.data, first.data);
+  assert.equal(unchanged.tag, 'W/"a"');
+  assert.equal((await poll(live(200, { n: 2 }, 'W/"b"'))).data.n, 2);
+
+  // A forced refresh and every other route stay unconditional.
+  for (const url of ["/v1/live?refresh=1", "/v1/threads?limit=1"]) {
+    await poll(live(200, {}, 'W/"other"'), url);
+    assert.equal(known(), undefined, url);
+  }
+  await poll(live(304));
+  assert.equal(known(), 'W/"b"');
+  ctx.fwPanelReadsInvalidate();
+  await poll(live(200, { n: 3 }, 'W/"c"'));
+  assert.equal(known(), undefined, "a mutation drops the baseline");
+  // Without a baseline a 304 has nothing to return.
+  ctx.fwPanelReadsInvalidate();
+  await assert.rejects(poll(live(304)), /HTTP 304/);
+});
+
+test("a 401 never replays a Request whose body was already sent", async t => {
+  const calls = [];
+  const ctx = setup(t, async input => {
+    calls.push(typeof input === "string" ? input : input.url);
+    return response(input === "/" ? 200 : 401);
+  });
+  ctx.document.getElementById = () => null;
+  ctx.Request = class { constructor(url, bodyUsed) { this.url = url; this.bodyUsed = bodyUsed; } };
+  const posts = () => calls.filter(url => url === "/v1/prompt").length;
+  assert.equal((await ctx.fetch(new ctx.Request("/v1/prompt", true))).status, 401);
+  assert.equal(posts(), 1);
+  await ctx.fetch(new ctx.Request("/v1/prompt", false));
+  assert.equal(posts(), 3);
+});

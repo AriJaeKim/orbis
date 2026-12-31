@@ -107,9 +107,9 @@ pub(super) fn validate(request: &ResolvedPromptRequest) -> Result<(), PromptErro
     if request.prompt.len() > crate::runner::MAX_PROMPT_BYTES
         || crate::frozen_context::split_cli(&request.history).1.len() > MAX_PROMPT_HISTORY_ITEMS
         || request.attachments.len() > MAX_PROMPT_ATTACHMENTS
+        || classify_attachments(&request.attachments).has_raw_media
         || request.attachments.iter().any(|a| {
-            is_image_attachment(a)
-                || a.get("data_url").is_some()
+            a.get("data_url").is_some()
                 || a.get("saved_path").and_then(Value::as_str).is_none()
         })
         || request

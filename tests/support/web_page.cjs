@@ -35,4 +35,22 @@ function dashboardPage(read = readWeb) {
       : `<script${id(attrs)}>${inlineScript(name)}</script>`);
 }
 
-module.exports = { bundle, dashboardPage, rawPage };
+// Scan the assembled dashboard without changing offsets in non-ASCII script text.
+function scriptBlocks(html) {
+  const tags = html.replace(/[A-Z]/g, c => c.toLowerCase());
+  const blocks = [];
+  let pos = 0;
+  while ((pos = tags.indexOf("<script", pos)) !== -1) {
+    pos += 7;
+    if (!/[\s/>]/.test(tags[pos])) continue;
+    const open = tags.indexOf(">", pos);
+    if (open < 0) break;
+    const close = tags.indexOf("</script>", open + 1);
+    if (close < 0) break;
+    blocks.push([html.slice(pos, open), html.slice(open + 1, close)]);
+    pos = close + 9;
+  }
+  return blocks;
+}
+
+module.exports = { bundle, dashboardPage, rawPage, scriptBlocks };

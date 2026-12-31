@@ -104,7 +104,7 @@ pub(super) fn managed_settings(
                     _ => json!({}),
                 });
             path = rest;
-            if key == "burn_mode_models" {
+            if matches!(key, "burn_mode_models" | "burn_goals") {
                 break;
             } // Model IDs may contain dots.
             if matches!(key, "providers" | "provider_pacing")

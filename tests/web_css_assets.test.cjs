@@ -117,9 +117,12 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
     ["fwT3VisualsAndSecretsScript", "t3_visuals_and_secrets.js"],
   ];
   let previous = -1;
+  let previousCss = -1;
+  const headEnd = html.indexOf("</head>");
   for (const [id, file] of assets) {
     const attr = id ? ` id="${id}"` : "";
-    const tag = file.endsWith(".css")
+    const isCss = file.endsWith(".css");
+    const tag = isCss
       ? id === "fwModelSheetAndMobileFixCss"
         ? `<link${attr} rel="stylesheet" href="/assets/${file}">`
         : `<link${attr} rel="stylesheet" href="assets/${file}">`
@@ -127,8 +130,15 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
         ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
         : `<script${attr} src="assets/${file}"></script>`;
     assert.equal(html.split(tag).length, 2, tag);
-    assert.ok(html.indexOf(tag) > previous, tag);
-    previous = html.indexOf(tag);
+    const pos = html.indexOf(tag);
+    if (isCss) {
+      assert.ok(pos < headEnd, tag + " must stay in <head>");
+      assert.ok(pos > previousCss, tag);
+      previousCss = pos;
+    } else {
+      assert.ok(pos > previous, tag);
+      previous = pos;
+    }
     if (id) assert.equal(html.split(attr).length, 2, id);
     assert.ok(embeddedAssetsRs.includes(`"${file}"`), file);
     const body = readFileSync(join(ROOT, "web", "assets", file), "utf8");
@@ -137,5 +147,24 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
     if (lines.at(-1) === "") lines.pop();
     assert.ok(body.trim() && lines.length <= 400, file);
     assert.ok(lines.every(line => line.length <= 200), file);
+  }
+});
+
+test("BL-0790 keeps all stylesheets and inline styles in <head> and lazy-loads tour and trace orbit CSS", () => {
+  const headEnd = html.indexOf("</head>");
+  assert.ok(headEnd > 0, "</head> missing");
+  const head = html.slice(0, headEnd);
+  const body = html.slice(headEnd);
+  assert.equal((body.match(/<link\b[^>]*rel=["']stylesheet["']/gi) || []).length, 0, "no body stylesheet links");
+  assert.equal((body.match(/<style\b/gi) || []).length, 0, "no body inline style blocks");
+  for (const [id, href] of [
+    ["fwTourStyle", "/assets/bundles/tour.css"],
+    ["fwOrbisTraceOrbitCss", "assets/styles/orbis-trace-orbit-a.css"],
+    ["fwOrbisTraceOrbitCssB", "assets/styles/orbis-trace-orbit-b.css"],
+  ]) {
+    assert.ok(
+      head.includes(`<link id="${id}" rel="lazy-style" href="${href}">`),
+      `${id} must be rel="lazy-style" in <head>`,
+    );
   }
 });

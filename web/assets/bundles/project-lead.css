@@ -1,0 +1,7 @@
+
+.fw-proj-row.fw-project-lead,.fw-chats-thread-item.fw-project-lead {
+  border:1px solid var(--accent,#66baff);border-inline-start-width:4px;
+  background:color-mix(in srgb,var(--accent,#66baff) 14%,var(--surface,#151b26));
+  border-radius:12px;font-weight:650;
+}
+.fw-project-lead .tag,.fw-project-lead .fw-proj-row-sub {color:var(--accent,#66baff);font-weight:700}

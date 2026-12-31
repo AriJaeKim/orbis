@@ -174,11 +174,11 @@ export function describeCatchingUpStatus(input: {
     };
   }
 
-  if (cachedAtMs !== null && source?.kind === "snapshot") {
+  if (source?.kind === "snapshot") {
     return {
       visible: true,
       variant: "cached",
-      label: "Cached snapshot",
+      label: cachedAtMs !== null ? "Cached snapshot" : "Saved snapshot",
       detail: agePhrase,
       ageLabel,
     };

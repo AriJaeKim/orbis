@@ -1,0 +1,4 @@
+
+#fwMessageBubblesRow[hidden], #orchMessageBubble[hidden] { display: none !important; }
+#fwMessageBubblesRow { flex-wrap: wrap; }
+#fwMessageBubblesRow > div { flex: 1 1 12rem; }

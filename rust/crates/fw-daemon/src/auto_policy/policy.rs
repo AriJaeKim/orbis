@@ -284,6 +284,8 @@ pub struct AutoPolicyStore {
     breaker: Arc<Mutex<ConsecutiveDenialBreaker>>,
     #[cfg(feature = "onnx-decision")]
     pub(crate) model: Arc<std::sync::OnceLock<crate::decision_model::OnnxGliClassClassifier>>,
+    #[cfg(feature = "onnx-decision")]
+    pub(crate) inference_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AutoPolicyStore {
@@ -298,6 +300,8 @@ impl AutoPolicyStore {
             breaker: Arc::default(),
             #[cfg(feature = "onnx-decision")]
             model: Arc::default(),
+            #[cfg(feature = "onnx-decision")]
+            inference_busy: Arc::default(),
         }
     }
 
@@ -319,23 +323,26 @@ impl AutoPolicyStore {
         session: &str,
         prompt: &str,
         input: Option<DelegatePolicyInput<'_>>,
-        verify_active_session: impl FnOnce() -> Result<(), (u16, &'static str)>,
+        verify_active_session: impl Fn() -> Result<(), (u16, &'static str)>,
     ) -> Result<(AutoRoutePolicy, AutoPolicy, ClassifyPromptResponse), (u16, &'static str)> {
-        let mut breaker = self
-            .breaker
-            .lock()
-            .map_err(|_| (503, "auto_policy_unavailable"))?;
         let policy = self.load().map_err(|_| (503, "auto_policy_unavailable"))?;
         if policy.auto_delegate_mode == AutoDelegateMode::Off {
             return Err((409, "auto_delegate_disabled"));
         }
-        // Verify under the breaker lock so archive/delete cleanup cannot race
-        // with a decision that would put a removed session back into the table.
-        verify_active_session()?;
-        breaker.check(session, AUTO_DELEGATE_ACTOR)?;
         let (paths, risk_text) = input.as_ref()
             .map_or((&[][..], prompt), |context| (context.task.paths(), context.risk_text));
         let launch_confirmation = self.security.requires_confirmation(risk_text, paths)?;
+        {
+            let breaker = self
+                .breaker
+                .lock()
+                .map_err(|_| (503, "auto_policy_unavailable"))?;
+            // Reject inactive sessions or tripped breakers before running advisory inference.
+            verify_active_session()?;
+            breaker.check(session, AUTO_DELEGATE_ACTOR)?;
+        }
+        // Advisory inference runs outside the breaker mutex so a slow prediction
+        // cannot block other sessions or session resets.
         let classified = policy.classify_for_dispatch(Some(self), prompt, risk_text, paths);
         let response = classified.response.clone();
         let mut routing = AutoRoutePolicy::from_classification(&policy, classified, None);
@@ -343,6 +350,14 @@ impl AutoPolicyStore {
         if let Some(context) = &input {
             routing.apply_delegate_constraints(context.task.has_ml_context(), context.task);
         }
+        let mut breaker = self
+            .breaker
+            .lock()
+            .map_err(|_| (503, "auto_policy_unavailable"))?;
+        // Re-verify under the breaker lock so archive/delete cleanup cannot race
+        // with a decision that would put a removed session back into the table.
+        verify_active_session()?;
+        breaker.check(session, AUTO_DELEGATE_ACTOR)?;
         if self.security.forbid_unsafe_auto_approve() && routing.needs_delegate_approval() {
             use crate::approval_inbox::{ApprovalError, ApprovalInboxStore};
             let digest = ApprovalInboxStore::review_digest(prompt);

@@ -30,30 +30,35 @@ export const PROVIDER_FAMILIES: readonly { value: ProviderFamily; label: string 
 const CODEX_MODELS = [
   { value: "auto", label: "Auto" },
   { value: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
-  { value: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
-  { value: "gpt-5.2-codex", label: "GPT-5.2 Codex" },
+  { value: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+  { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+  { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+  { value: "gpt-6-luna", label: "GPT-6 Luna" },
 ] as const;
 
 export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value: string; label: string }[]>> = {
   auto: [{ value: "auto", label: "Auto" }],
   claude: [
     { value: "auto", label: "Auto" },
+    { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
+    { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
     { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
-    { value: "claude-opus-4-6", label: "Opus 4.6" },
-    { value: "claude-sonnet-4-6", label: "Sonnet 4.6" },
-    { value: "claude-haiku-4-5", label: "Haiku 4.5" },
+    { value: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   ],
   codex: CODEX_MODELS,
   codex_api: CODEX_MODELS,
   gemini: [
     { value: "auto", label: "Auto" },
-    { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-    { value: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+    { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+    { value: "gemini-helium", label: "Gemini Helium" },
+    { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
+    CARBON,
   ],
   antigravity: [
     { value: "auto", label: "Auto" },
-    { value: "gemini-helium", label: "Gemini Helium" },
     { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+    { value: "gemini-helium", label: "Gemini Helium" },
+    { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
     CARBON,
   ],
   openrouter: [

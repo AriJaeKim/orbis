@@ -1,20 +1,22 @@
-//! Bounded LRU per-session deduplication for `lesson_prompt_inject`.
+//! Bounded LRU per-session deduplication for the prompt advisories.
 //!
 //! Persists across one-shot `fw-hook-shim` process invocations at
 //! `<skill_dir>/daemon/lesson-inject-dedup.json` under a sidecar lock with atomic writes.
+//! `polymath_research` keeps its pack IDs in a file of its own in the same format.
 
 use super::{
-    lesson_line, strict_limits, validate_id, verify_dir_no_reparse, MatchedLesson, DAEMON_DIR,
-    EXPECTED_SCHEMA_VERSION, MAX_NODE_CHARS,
+    strict_limits, validate_id, verify_dir_no_reparse, DAEMON_DIR, EXPECTED_SCHEMA_VERSION,
+    MAX_NODE_CHARS,
 };
 use crate::core_compat::json::{parse_strict, to_python_json_compact};
 use crate::core_compat::storage::{
-    abspath, atomic_write_bytes, read_bytes_bounded, ReadState,
+    abspath, atomic_write_bytes, lock_sidecar, read_bytes_bounded, ReadState,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// Maximum tracked sessions in the bounded session deduplication LRU.
 pub const MAX_DEDUP_SESSIONS: usize = 256;
@@ -25,23 +27,6 @@ pub(super) const MAX_DEDUP_FILE_BYTES: usize = 256 * 1024;
 pub(super) const DEDUP_STORE_FILE: &str = "lesson-inject-dedup.json";
 pub(super) const DEDUP_LOCK_FILE: &str = "lesson-inject-dedup.lock";
 
-/// Only lessons the model can read in full count as injected. A spill preview or byte fit can
-/// drop or cut them, and a cut lesson is offered again.
-pub(super) fn represented(
-    envelope: &Value,
-    matches: &[MatchedLesson],
-    mut ids: Vec<String>,
-) -> Vec<String> {
-    let context = envelope["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default();
-    ids.retain(|id| {
-        matches.iter().find(|m| m.lesson.id == *id).is_some_and(|m| {
-            let line = lesson_line(m);
-            context.lines().any(|shown| shown == line)
-        })
-    });
-    ids
-}
-
 /// Bounded LRU tracking lesson IDs already injected per session (zero duplicates across turns
 /// and across one-shot `fw-hook-shim` process invocations).
 #[derive(Debug, Default)]
@@ -51,8 +36,11 @@ pub struct SessionDedup {
 }
 
 impl SessionDedup {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            injected: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
     }
 
     pub fn already_injected(&self, session_id: &str, lesson_id: &str) -> bool {
@@ -154,7 +142,10 @@ impl SessionDedup {
     }
 }
 
-pub(super) fn durable_dedup_paths(skill_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+fn durable_dedup_paths(
+    skill_dir: &Path,
+    (store, lock): (&str, &str),
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
     if skill_dir
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -173,14 +164,10 @@ pub(super) fn durable_dedup_paths(skill_dir: &Path) -> Option<(PathBuf, PathBuf,
     if !verify_dir_no_reparse(&daemon) {
         return None;
     }
-    Some((
-        root,
-        daemon.join(DEDUP_STORE_FILE),
-        daemon.join(DEDUP_LOCK_FILE),
-    ))
+    Some((root, daemon.join(store), daemon.join(lock)))
 }
 
-pub(super) fn load_durable_dedup(root: &Path, store_path: &Path) -> SessionDedup {
+fn load_durable_dedup(root: &Path, store_path: &Path) -> SessionDedup {
     let (raw, state) = read_bytes_bounded(store_path, Some(root), MAX_DEDUP_FILE_BYTES);
     if state != ReadState::Ok {
         return SessionDedup::new();
@@ -190,7 +177,7 @@ pub(super) fn load_durable_dedup(root: &Path, store_path: &Path) -> SessionDedup
         .unwrap_or_default()
 }
 
-pub(super) fn save_durable_dedup(store_path: &Path, dedup: &mut SessionDedup) {
+fn save_durable_dedup(store_path: &Path, dedup: &mut SessionDedup) {
     let bytes = dedup.serialize_bounded_json_bytes(MAX_DEDUP_FILE_BYTES);
     if bytes.len() <= MAX_DEDUP_FILE_BYTES {
         let _ = atomic_write_bytes(store_path, &bytes, true, 4, 15);
@@ -200,4 +187,30 @@ pub(super) fn save_durable_dedup(store_path: &Path, dedup: &mut SessionDedup) {
 pub(super) fn global_dedup() -> &'static Mutex<SessionDedup> {
     static DEDUP: OnceLock<Mutex<SessionDedup>> = OnceLock::new();
     DEDUP.get_or_init(|| Mutex::new(SessionDedup::new()))
+}
+
+/// Run `evaluate` with the sessions stored under `skill_dir`, and save them when it returns
+/// output. Without a directory or its lock, `fallback` holds the sessions of this process.
+pub(crate) fn with_session_dedup(
+    skill_dir: Option<&Path>,
+    files: (&str, &str),
+    fallback: &Mutex<SessionDedup>,
+    evaluate: impl FnOnce(&mut SessionDedup) -> Option<Value>,
+) -> Option<Value> {
+    if let Some((root, store, lock)) = skill_dir.and_then(|dir| durable_dedup_paths(dir, files)) {
+        if let Ok(_lock) =
+            lock_sidecar(&lock, Duration::from_millis(250), Duration::from_millis(10))
+        {
+            let mut durable = load_durable_dedup(&root, &store);
+            let result = evaluate(&mut durable);
+            if result.is_some() {
+                save_durable_dedup(&store, &mut durable);
+            }
+            return result;
+        }
+    }
+    let mut guard = fallback
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    evaluate(&mut guard)
 }

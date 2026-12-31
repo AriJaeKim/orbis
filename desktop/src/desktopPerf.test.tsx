@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const tauriMocks = vi.hoisted(() => ({
   isTauri: vi.fn<() => boolean>(() => true),
-  invoke: vi.fn<(cmd: string) => Promise<unknown>>(),
+  invoke: vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class { onmessage: ((msg: unknown) => void) | null = null; },
   isTauri: tauriMocks.isTauri,
   invoke: tauriMocks.invoke,
 }));
@@ -72,9 +73,9 @@ async function settle() {
 
 const calls = (cmd: string) => tauriMocks.invoke.mock.calls.filter(([name]) => name === cmd).length;
 
-function serveDaemon(overrides: Record<string, () => Promise<unknown>> = {}) {
-  tauriMocks.invoke.mockImplementation(async (cmd: string) => {
-    if (overrides[cmd]) return overrides[cmd]();
+function serveDaemon(overrides: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> = {}) {
+  tauriMocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    if (overrides[cmd]) return overrides[cmd](args);
     switch (cmd) {
       case "get_daemon_live_view":
         return {
@@ -94,8 +95,8 @@ function serveDaemon(overrides: Record<string, () => Promise<unknown>> = {}) {
         return { schema_version: 1, has_more: false, next_cursor: null, threads: [] };
       case "daemon_list_delegates":
         return [];
-      case "daemon_poll_events":
-        return new Promise(() => {});
+      case "daemon_stream_events":
+        return undefined;
       default:
         return null;
     }
@@ -127,11 +128,7 @@ async function openThread() {
 
 const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
 
-/// A poll that returns like the native one does. A stopped stream closes only after its pending poll settles.
 const POLL_MS = 5;
-const poll = (frames: unknown[] = []) => new Promise((resolve) => {
-  setTimeout(() => resolve({ frames, last_event_id: frames.length ? "1" : null, eof: false }), POLL_MS);
-});
 
 beforeEach(() => {
   hidden = false;
@@ -184,12 +181,12 @@ describe("hidden window", () => {
     const idle = tauriMocks.invoke.mock.calls.length;
     await advance(TEN_MINUTES_MS);
     expect(tauriMocks.invoke.mock.calls.length).toBe(idle);
-    expect(calls("daemon_poll_events")).toBe(0);
+    expect(calls("daemon_stream_events")).toBe(0);
 
     setHidden(false);
     await settle();
     expect(calls("get_daemon_live_view")).toBeGreaterThan(initial);
-    expect(calls("daemon_poll_events")).toBeGreaterThan(0);
+    expect(calls("daemon_stream_events")).toBeGreaterThan(0);
 
     setHidden(true);
     await settle();
@@ -202,7 +199,6 @@ describe("hidden window", () => {
     const replies: (() => void)[] = [];
     serveDaemon({
       ...ONE_THREAD,
-      daemon_poll_events: () => poll(),
       daemon_web_prompt: () => new Promise((resolve) => { replies.push(() => resolve({ ok: true })); }),
     });
     render(<App />);
@@ -229,14 +225,19 @@ describe("hidden window", () => {
   });
 
   it("keeps the stream open while the selected thread is still streaming", async () => {
-    let sent = false;
+    let channel: { onmessage: ((msg: unknown) => void) | null } | null = null;
     const data = JSON.stringify({ type: "thread_message_delta", thread_id: THREAD.id, message_id: "m1", delta: "Partial reply" });
     serveDaemon({
       ...ONE_THREAD,
-      daemon_poll_events: () => {
-        const frames = sent ? [] : [{ event: "message", id: "1", data }];
-        sent = true;
-        return poll(frames);
+      daemon_stream_events: async (args) => {
+        channel = args?.onEvent as { onmessage: ((msg: unknown) => void) | null };
+        setTimeout(() => channel?.onmessage?.({
+          type: "batch",
+          frames: [{ event: "message", id: "1", data }],
+          last_event_id: "1",
+          eof: false,
+        }), POLL_MS);
+        return undefined;
       },
     });
     render(<App />);
@@ -246,9 +247,9 @@ describe("hidden window", () => {
     setHidden(true);
     await nextTask();
     expect(calls("daemon_close_events")).toBe(0);
-    const polled = calls("daemon_poll_events");
+    expect(calls("daemon_stream_events")).toBe(1);
     await nextTask();
-    expect(calls("daemon_poll_events")).toBeGreaterThan(polled);
+    expect(calls("daemon_close_events")).toBe(0);
   });
 
   it("arms no reconnect retry while hidden", async () => {

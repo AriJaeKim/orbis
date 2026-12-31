@@ -427,6 +427,12 @@ pub(super) fn handle_match(
             if category.is_some_and(|cat| lesson.category != cat) {
                 continue;
             }
+            if [&lesson.claim, &lesson.category, &lesson.op]
+                .iter()
+                .any(|text| !fw_core::coach_sqlite::lesson_text_allowed(text))
+            {
+                continue;
+            }
             let counts = lesson_keyword_counts(lesson);
             let mut matched = Vec::new();
             let mut score = 0usize;

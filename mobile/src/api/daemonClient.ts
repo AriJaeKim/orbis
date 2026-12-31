@@ -10,7 +10,8 @@ import {
   type WorkspaceFileResult,
 } from './threadMedia';
 import {
-  daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseGrants, parsePeers,
+  daemonErrorCode, InvalidDaemonResponse, parseBacklog, parseBacklogMutation, parseBalance, parseDeviceKey, parseGrants,
+  parsePeers,
   isPromptReplay, parsePrompt, parseResources, parseScheduleRun, parseSchedules, parseStatus, parseSteer, parseThreadPage,
   parseThreadListPage, parseThreads, type ThreadSummary,
 } from './contracts';
@@ -415,6 +416,9 @@ export function createDaemonClient(connection: Connection, transport: DaemonFetc
     webThreadUrl: (threadId?: string) => buildWebThreadUrl(serverUrl, threadId),
     fetchStatus: (signal?: AbortSignal) => V1_CLIENT.getStatus((_, path) => request(path, parseStatus, { signal })),
     fetchPeers: (signal?: AbortSignal) => V1_CLIENT.getPeers((_: 'GET', path: string) => request(path, parsePeers, { signal })),
+    /** Exchange the pairing token for this phone's own key, which survives daemon restarts. */
+    issueDeviceKey: (clientId: string, name: string, signal?: AbortSignal) => V1_CLIENT.postPairingDevice(
+      (method, path) => request(path, parseDeviceKey, { method, signal, body: { client_id: clientId, name } })),
     fetchCompleteThreads: (signal?: AbortSignal) => fetchThreads(signal, undefined, true),
     fetchThreads,
     fetchThreadPage,

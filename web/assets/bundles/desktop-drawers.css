@@ -1,0 +1,54 @@
+
+.fw-drawer-resizer { display: none; }
+@media (min-width: 1024px) {
+  html body.fw-drawer-resizing,
+  html body.fw-drawer-resizing * {
+    user-select: none !important;
+    cursor: col-resize !important;
+  }
+  html body #tab-overview .fw-chats-shell:not(.is-sidebar-collapsed) {
+    grid-template-columns: var(--fw-left-drawer-w, 276px) minmax(0, 1fr) !important;
+  }
+  html body #tab-overview .fw-chats-shell.is-drawer-resizing {
+    transition: none !important;
+  }
+  html body #fwChatsSidebar {
+    position: relative !important;
+  }
+  html body #fwRightDrawer,
+  html body .inbox-drawer {
+    position: relative !important;
+    width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
+    max-width: min(var(--fw-right-drawer-w, 440px), calc(100vw - 48px)) !important;
+  }
+  html body .fw-drawer-resizer {
+    display: block;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 30;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+  }
+  html body .fw-drawer-resizer-left { right: 0; }
+  html body .fw-drawer-resizer-right { left: 0; }
+  html body .fw-drawer-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: transparent;
+    transition: background-color 140ms ease;
+    pointer-events: none;
+  }
+  html body .fw-drawer-resizer-left::after { right: 0; }
+  html body .fw-drawer-resizer-right::after { left: 0; }
+  html body .fw-drawer-resizer:hover::after,
+  html body .fw-drawer-resizer.is-dragging::after,
+  html body .fw-drawer-resizer:focus-visible::after {
+    background: var(--u-accent, var(--accent, #60a5fa));
+  }
+}

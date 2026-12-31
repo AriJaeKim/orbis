@@ -164,7 +164,7 @@
         ],
         [
           "rust/crates/fw-daemon/src/schedule_output.rs",
-          "dispatch_fence::reserve_attempt(b, run"
+          "dispatch_fence::reserve_attempt(b, &lease_id, run"
         ],
         [
           "rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs",
@@ -253,6 +253,34 @@
         [
           "rust/crates/fw-daemon/src/http/session_routes/delegate_pages.rs",
           "extend_delegates("
+        ]
+      ]
+    },
+    {
+      "id": "peer-metadata-reconciliation",
+      "status": "Live & Wired",
+      "summary": "**Peer metadata reconciliation** · {status}. Linked computers that share a project reconcile read-only backlog metadata over signed `POST /v1/peers/reconcile`, an alias of `POST /v1/peers?scope=reconcile`. Service sharing and a shared project are required. When a range is too dense for one sketch, the initiator requests SHA-256 fingerprints of both halves and skips halves that match, within 8,192 rounds. Peers whose endpoint rejects the probe fall back to sketches. Each record is validated by key. The reserved `orbis.toggle.v1` namespace accepts only the signed JUnit merge receipt and mutation/drift canary toggles, with boolean or tombstone values. Toggle winners stay in the metadata replica and never change local policy. See [ranges.rs](../rust/crates/fw-daemon/src/peer_reconcile/ranges.rs).",
+      "title": "Peer metadata reconciliation",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-daemon/src/http/head.rs",
+          "head.query = Some(\"scope=reconcile\");"
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/peer_reconciliation.rs",
+          "add_shared_toggles(&mut rows"
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile.rs",
+          "ranges::fingerprints(self, frame)"
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile.rs",
+          "preferences::valid("
+        ],
+        [
+          "rust/crates/fw-daemon/src/peer_reconcile/ranges.rs",
+          "exchange(&range.probe())"
         ]
       ]
     },

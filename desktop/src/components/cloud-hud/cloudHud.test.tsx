@@ -48,7 +48,7 @@ import {
 
 const VALID_AUTH_RECEIPT: HostAuthReceipt = {
   authenticated: true,
-  actorId: "owner-ariel",
+  actorId: "owner-example",
   confirmedAtIso: "2026-12-06T23:00:00Z",
   requestId: "req-auth-1",
 };

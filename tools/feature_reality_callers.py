@@ -26,10 +26,24 @@ DYNAMIC = "\0"
 MAX_VARIANTS = 64
 
 
-class _AuthScript(HTMLParser):
-    linked = False
+class PageScripts(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.linked = False
+        self.sources = []
+        self.in_script = False
+        self.feed(page)
+        self.close()
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.sources.append(data)
+
+    def handle_endtag(self, tag):
+        self.in_script = False
 
     def handle_starttag(self, tag, attrs):
+        self.in_script = tag == "script"
         attr = dict(attrs)
         if (tag == "script" and attr.get("type", "") in {"", "module", "text/javascript", "application/javascript"}
                 and attr.get("src") in {AUTH, "./" + AUTH, "/" + AUTH}):
@@ -329,8 +343,7 @@ def _route_callback(body):
 
 def web_callers(page, scripts, web=WEB):
     """Scan the catalog's script blocks independently, adding only a linked auth gate."""
-    auth = _AuthScript()
-    auth.feed(page)
+    auth = PageScripts(page)
     blocks = list(scripts)
     if auth.linked and (web / AUTH).is_file():
         blocks.append((web / AUTH).read_text(encoding="utf-8"))
@@ -402,3 +415,16 @@ def desktop_callers(graph):
             scan.walk(_parse(source), {"fetch": FETCH})
             paths.update(scan.paths)
     return paths
+
+
+def mobile_callers(graph):
+    """Routes the Expo app requests through a daemon-client method that another mounted file calls."""
+    client = next((file for file in graph if file.name == "daemonClient.ts"), None)
+    routes = next((source for file, source in graph.items() if file.as_posix().endswith(CLIENT + ".ts")), "")
+    paths = dict(re.findall(r'^  (\w+): "(' + ROUTE.pattern + r')",$', routes, re.M))
+    method = r"\b(\w+): \([^)]*\) =>\s*V1_CLIENT\.(\w+)\(\s*\([^)]*\) => request\("
+    return {
+        paths[operation] for name, operation in re.findall(method, graph.get(client, ""))
+        if operation in paths and any(
+            re.search(rf"\.{name}\(", source) for file, source in graph.items() if file != client)
+    }

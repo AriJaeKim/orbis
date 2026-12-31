@@ -88,7 +88,6 @@
     "POST /v1/hooks/guard-rules",
     "POST /v1/hooks/safety",
     "POST /v1/import/service",
-    "POST /v1/models/refresh",
     "POST /v1/models/registry",
     "POST /v1/models/registry/probe",
     "POST /v1/packs",

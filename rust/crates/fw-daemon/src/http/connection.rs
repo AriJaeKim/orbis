@@ -141,13 +141,9 @@ impl LoopbackServer {
                         reject_from_head(&mut stream, &response);
                         return;
                     }
-                    let stream_session = || match (root, scoped.as_ref()) {
-                        (Some(root), Some(BearerToken {
-                            browser: auth::Browser::Session(hash), environment, ..
-                        })) => {
-                            Some(crate::auth_store::StreamSession::new(root, *environment, *hash))
-                        }
-                        _ => None,
+                    let stream_session = || {
+                        let caller = scoped.as_ref()?;
+                        crate::auth_store::StreamSession::for_caller(root?, caller.environment, &caller.browser)
                     };
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = match crate::sse::stream_cursor(head.last_event_id, head.query) {

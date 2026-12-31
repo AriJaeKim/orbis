@@ -2,6 +2,7 @@
 //! Never forward a local session, or aggregate remote rows into the outbound report.
 use super::*;
 pub(super) mod backlog_claim;
+mod audit;
 pub(super) mod preflight;
 #[cfg(test)]
 mod tests;
@@ -117,6 +118,11 @@ enum Change {
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
     let mut role_error = None;
+    let mut publish_error = None;
+    let corr = crate::operator_outcomes::new_correlation_id();
+    let now = Utc::now();
+    let ctx = audit::PeerAuditCtx { state_dir: b.state_dir(), now, corr: &corr };
+    let mut pending_audit: Option<audit::PendingPeerAudit> = None;
     let revoked = match parse_json_body_with_limit(body, 8192)? {
         Change::Estop { node_id, reason } => {
             let endpoint = b.sync_links().ok_or_else(|| error(503, "peer_store_unavailable"))?
@@ -133,50 +139,80 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
                 "schema_version": SCHEMA_VERSION, "draining": true, "notified": notified
             })));
         }
-        Change::Link {
-            url,
-            username,
-            password,
-            pairing_code,
-        } => {
+        Change::Link { url, username, password, pairing_code } => {
+            let target = crate::operator_outcomes::opaque_target(&url);
             let credentials = match (username, password, pairing_code) {
                 (Some(user), Some(password), None) =>
                     json!({"scope":"peer","username":user,"password":password}),
                 (None, None, Some(code)) if code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()) =>
                     json!({"scope":"peer","pairing_code":code}),
-                _ => return Err(error(400, "invalid_peer_credentials")),
+                _ => {
+                    audit::record_failed(ctx, "peer.link", &target, "error", "invalid_peer_credentials", None, None);
+                    return Err(error(400, "invalid_peer_credentials"));
+                }
             };
-            b.connect(&url, &credentials)?;
+            if let Err(resp) = b.connect(&url, &credentials) {
+                audit::record_failed(ctx, "peer.link", &target, "error", audit::response_error_code(&resp), None, None);
+                return Err(resp);
+            }
+            pending_audit = Some(audit::PendingPeerAudit::new("peer.link", target, "ok", None, None));
             None
         }
         Change::Unlink { node_id } => {
             // Clear the role first. A damaged role file must not stop the owner from
             // revoking access, so that failure is reported with the result.
-            role_error = b.forget_sync_peer(&node_id).err();
-            Some(b.unlink(&node_id)?)
+            let (role_removed, role_err) = match b.forget_sync_peer_outcome(&node_id) {
+                Ok(removed) => (removed, None),
+                Err(code) => (false, Some(code)),
+            };
+            role_error = role_err;
+            match b.unlink(&node_id) {
+                Ok(revoked) => {
+                    let (outcome, reason) = if role_error.is_some() { ("partial", Some("role_cleanup_failed")) } else { ("ok", None) };
+                    pending_audit = Some(audit::PendingPeerAudit::new("peer.unlink", node_id, outcome, reason, role_error));
+                    Some(revoked)
+                }
+                Err(resp) => {
+                    let err_code = audit::response_error_code(&resp);
+                    if role_removed {
+                        audit::record_outcome(ctx, "peer.unlink", &node_id, "partial", true, Some(err_code), Some("unlink_failed"), None);
+                    } else {
+                        audit::record_failed(ctx, "peer.unlink", &node_id, "error", err_code, role_error.map(|_| "role_cleanup_failed"), role_error);
+                    }
+                    return Err(resp);
+                }
+            }
         }
         Change::SetRole { node_id, role } => {
-            b.set_sync_role(node_id.as_deref(), role).map_err(sync_error)?;
+            let target = node_id.clone().unwrap_or_else(|| "local".to_owned());
+            match b.set_sync_role_staged(node_id.as_deref(), role) {
+                Ok(()) => {
+                    pending_audit = Some(audit::PendingPeerAudit::new("peer.set_role", target, "ok", Some(audit::role_label(role)), None));
+                }
+                Err((true, code)) => {
+                    publish_error = Some(code);
+                    pending_audit = Some(audit::PendingPeerAudit::new("peer.set_role", target, "partial", Some("publish_failed"), Some(code)));
+                }
+                Err((false, code)) => {
+                    audit::record_failed(ctx, "peer.set_role", &target, "error", code, None, None);
+                    return Err(sync_error(code));
+                }
+            }
             None
         }
-        Change::Reconcile { node_id, project } => {
-            return reconciliation::initiate(b, &node_id, &project);
-        }
-        Change::SyncConfig => {
-            b.sync_config();
-            None
-        }
+        Change::Reconcile { node_id, project } => return reconciliation::initiate(b, &node_id, &project),
+        Change::SyncConfig => { b.sync_config(); None }
     };
     let mut peers = b.views();
     let mut config_sync = b.config_sync_view(&mut peers);
-    if let Some(code) = role_error {
+    if let Some(code) = role_error.or(publish_error) {
         config_sync["status"] = json!("stale");
         config_sync["error"] = json!(code);
     }
-    Ok(json_response(
-        200,
-        &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,"revoked":revoked}),
-    ))
+    let audit_error = pending_audit.and_then(|entry| entry.record_committed(b.state_dir(), now, &corr));
+    let mut payload = json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,"revoked":revoked});
+    if let Some(code) = audit_error { payload["audit_error"] = json!(code); }
+    Ok(json_response(200, &payload))
 }
 
 fn sync_error(code: &'static str) -> Response {

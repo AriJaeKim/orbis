@@ -167,6 +167,22 @@ export type PairingBeginRequest = {
   origin: string;
   remember?: boolean;
 };
+export type PairingDevice = {
+  created_at: number;
+  device_id: string;
+  expires_at: number;
+  fixed_expiry?: boolean;
+  last_used_at: number;
+  name: string;
+};
+export type PairingDeviceIssued = {
+  device: PairingDevice;
+  token: string;
+};
+export type PairingDeviceRequest = {
+  client_id: string;
+  name: string;
+};
 export type PairingDisconnectRequest = {
   session_id?: string | null;
 };
@@ -187,6 +203,7 @@ export type PairingSession = {
   session_id: string;
 };
 export type PairingSessions = {
+  devices?: Array<PairingDevice>;
   pending: Array<PairingGrant>;
   sessions: Array<PairingSession>;
 };
@@ -283,6 +300,7 @@ export type Unrepairable = {
 export type HygieneV1Requests = {
   patchHygieneConfig: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;
@@ -299,6 +317,7 @@ export type HygieneV1Requests = {
 export type HygieneV1Responses = {
   patchHygieneConfig: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;
@@ -329,6 +348,7 @@ export type HygieneV1Responses = {
   getHygieneStatus: {
   config?: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;
@@ -405,6 +425,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postPairingApprove); },
     async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
       return request("POST", V1_ROUTES.postPairingBegin); },
+    async postPairingDevice<T>(request: Request<"POST", typeof V1_ROUTES.postPairingDevice, T>) {
+      return request("POST", V1_ROUTES.postPairingDevice); },
     async postPairingDisconnect<T>(request: Request<"POST", typeof V1_ROUTES.postPairingDisconnect, T>) {
       return request("POST", V1_ROUTES.postPairingDisconnect); },
     async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {

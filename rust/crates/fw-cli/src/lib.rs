@@ -21,6 +21,7 @@ mod hooks_doctor;
 mod token_efficiency;
 mod ops;
 mod backlog;
+mod colab;
 mod onboard;
 pub mod json_strict;
 pub mod license;
@@ -172,6 +173,7 @@ fn global_help() -> String {
            hooks        Install or preview client hook registrations\n\
            update       Inspect update state or verify an update\n\
            harness      Check native harness status or submit a prompt\n\
+           colab        Manage Colab OAuth, inspect status and verify teardown\n\
            backlog      Claim, renew, release or complete a shared task lease\n\
            onboard      Set up this computer for linked read-only work\n\
            ops          Query or trigger daemon operational routes (cutover, dispatch, t3, local-llm, thread-output)\n\
@@ -779,7 +781,7 @@ fn run_doctor_cmd(args: &[String]) -> CliOutput {
 pub fn run_args(args: &[String]) -> CliOutput {
     if args.is_empty() {
         return invalid_args(
-            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, backlog, onboard, compact-output, version)",
+            "missing subcommand (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, harness, backlog, colab, onboard, compact-output, version)",
             false,
         );
     }
@@ -811,12 +813,13 @@ pub fn run_args(args: &[String]) -> CliOutput {
         "hooks" => hooks::run(&args[1..]),
         "harness" => harness::run(&args[1..]),
         "ops" => ops::run(&args[1..]),
+        "colab" => colab::run(&args[1..]),
         "backlog" => backlog::run(&args[1..]),
         "onboard" => onboard::run(&args[1..]),
         "compact-output" => compact_output::run(&args[1..]),
         other => invalid_args(
             &format!("unknown subcommand '{other}' (expected: status, pace, watch, providers, license, update, diagnostics, auth, doctor, hooks, \
-              harness, ops, backlog, onboard, compact-output, version)"),
+              harness, ops, backlog, colab, onboard, compact-output, version)"),
             has_json_flag(args),
         ),
     }

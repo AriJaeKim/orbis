@@ -115,3 +115,47 @@ test("Ctrl+K still finds threads", (t) => {
   assert.match(w.fwCmdList.textContent, /Compact the logs/);
 });
 
+test("Shift+Enter in the slash palette inserts a newline without running actions or sending", (t) => {
+  for (const cmd of ["/new", "/compact"]) {
+    const w = fixture(t);
+    let actions = 0;
+    let inputs = 0;
+    w.fwStartNewChat = () => { actions += 1; };
+    const ta = w.composerTextarea;
+    ta.addEventListener("input", () => { inputs += 1; });
+    ta.value = "follow up";
+    ta.setSelectionRange(0, 0);
+    w.press(ta, "/");
+    w.type(cmd);
+    assert.equal(w.press(w.fwCmdInput, "Enter", { shiftKey: true, isComposing: true }), true);
+    assert.equal(w.fwCmdPalette.open, true);
+    assert.equal(w.press(w.fwCmdInput, "Enter", { shiftKey: true }), false);
+    assert.equal(w.fwCmdPalette.hidden, true);
+    assert.equal(ta.value, cmd + "\nfollow up");
+    assert.equal(ta.selectionStart, cmd.length + 1);
+    assert.equal(ta.selectionEnd, cmd.length + 1);
+    assert.equal(inputs, 1);
+    assert.equal(actions, 0);
+    assert.deepEqual([...w.sent], []);
+  }
+});
+
+test("plain Enter in the slash palette still executes /new or sends /compact once", (t) => {
+  const w1 = fixture(t);
+  let actions = 0;
+  w1.fwStartNewChat = () => { actions += 1; };
+  w1.composerTextarea.value = "";
+  w1.press(w1.composerTextarea, "/");
+  w1.type("/new");
+  w1.press(w1.fwCmdInput, "Enter");
+  assert.equal(actions, 1);
+  assert.deepEqual([...w1.sent], []);
+
+  const w2 = fixture(t);
+  w2.composerTextarea.value = "";
+  w2.press(w2.composerTextarea, "/");
+  w2.type("/compact");
+  w2.press(w2.fwCmdInput, "Enter");
+  assert.deepEqual([...w2.sent], ["/compact"]);
+});
+

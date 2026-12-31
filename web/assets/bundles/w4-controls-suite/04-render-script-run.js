@@ -138,6 +138,7 @@
     mountRuleBuilder: mountRuleBuilder,
     createModelCheckboxDropdown: createModelCheckboxDropdown,
     mountProviderPacing: mountProviderPacing,
+    mountBurnTimeGoals: mountBurnTimeGoals,
     createInstallScriptControl: createInstallScriptControl,
     runProviderScript: runProviderScript,
     renderScriptRun: renderScriptRun,

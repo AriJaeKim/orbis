@@ -77,6 +77,7 @@ pub struct StreamSession {
     root: PathBuf,
     environment: RuntimeEnvironment,
     hash: Hash,
+    device: bool,
     next_check: Instant,
 }
 
@@ -88,8 +89,25 @@ impl StreamSession {
             root: root.to_owned(),
             environment,
             hash,
+            device: false,
             next_check: Instant::now(),
         }
+    }
+
+    /// The check for a stream opened by a browser session or a device. Other callers hold a
+    /// credential that cannot end before the daemon does.
+    pub fn for_caller(
+        root: &Path,
+        environment: RuntimeEnvironment,
+        caller: &crate::browser::Browser,
+    ) -> Option<Self> {
+        use crate::browser::Browser;
+        let (hash, device) = match caller {
+            Browser::Session(hash) => (hash, false),
+            Browser::Device(hash) => (hash, true),
+            _ => return None,
+        };
+        Some(Self { device, ..Self::new(root, environment, *hash) })
     }
 
     pub fn remaining(&self) -> Duration {
@@ -100,10 +118,15 @@ impl StreamSession {
         if !self.remaining().is_zero() {
             return false;
         }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        if self.device {
+            self.next_check = Instant::now() + Self::CHECK_INTERVAL;
+            return !device_credentials::is_current(&self.root, self.environment, &self.hash, now)
+                .unwrap_or(false);
+        }
         let Ok(state) = HUB.state(&self.root) else {
             return true;
         };
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
         self.next_check = Instant::now() + Self::CHECK_INTERVAL;
         state
             .session_index(self.environment, &self.hash, Some(now), false)

@@ -65,6 +65,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         let root = crate::execution_journal::schedule_root(&run.occurrence_id);
         crate::schedules::ObservedDispatch {
             tool_calls_attempted: evidence.tool_calls(&root, result.is_err()),
+            submission: evidence.submission(&root),
             result,
         }
     }
@@ -199,8 +200,7 @@ impl PromptExecutorScheduleDispatcher {
         // Server-verified role from the stored routing; names never grant the exemption.
         let is_orchestrator = !calibration && run.execution_role().is_orchestrator();
         if let Some(context) = compute {
-            evidence.opaque();
-            return self.dispatch_compute(run, req, context, is_orchestrator);
+            return self.dispatch_compute(run, req, context, is_orchestrator, evidence.untraced());
         }
         let force_direct = calibration || run.core_id.is_some();
         let direct = force_direct || run.execution_mode == crate::schedules::ExecutionMode::Direct;
@@ -270,13 +270,24 @@ impl PromptExecutorScheduleDispatcher {
                     req.model = crate::dispatch_eval::schedule_default(
                         kind, providers, status, &policy, req.effort.as_deref(), true,
                     )?;
+                    if let Some(model) = req.model.as_deref() {
+                        admission::check_cloud_pin(
+                            &Snapshot { status, providers },
+                            kind,
+                            Some(model),
+                            req.effort.as_deref(),
+                            &policy,
+                            run.compute.unwrap_or_default(),
+                            is_orchestrator,
+                            (self.now_fn)(),
+                        )?;
+                    }
                 }
             }
         }
         if !direct {
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
-            evidence.opaque();
             let dispatched = route.dispatch(
                 run,
                 &req,
@@ -287,6 +298,7 @@ impl PromptExecutorScheduleDispatcher {
                     status: &status,
                     providers: &providers,
                 },
+                evidence.untraced(),
             );
             return match dispatched {
                 Err(err)
@@ -547,7 +559,9 @@ mod tests {
             .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
         let run = test_run("codex", "Summarize today's commits");
 
-        let err = dispatcher.dispatch(&run).expect_err("all providers exhausted");
+        let seen = dispatcher.dispatch_observed(&run);
+        assert_eq!(seen.submission, crate::schedules::Submission::NotSubmitted);
+        let err = seen.result.expect_err("all providers exhausted");
         assert!(
             err.contains("quota_exhausted"),
             "expected quota_exhausted, got: {err}"
@@ -594,9 +608,9 @@ mod tests {
             ..Default::default()
         });
 
-        let err = dispatcher
-            .dispatch(&run)
-            .expect_err("blind review must not fall back to auto");
+        let seen = dispatcher.dispatch_observed(&run);
+        assert_eq!(seen.submission, crate::schedules::Submission::NotSubmitted);
+        let err = seen.result.expect_err("blind review must not fall back to auto");
         assert!(
             err.contains("hard_cap") || err.contains("quota_exhausted"),
             "expected quota refusal, got: {err}"
@@ -682,9 +696,9 @@ mod tests {
             .dispatch(&run_for("codex", "gpt-6.2-sol"))
             .expect_err("corrupt toggles must fail closed for non-orchestrator schedules");
         assert_eq!(codex_err, "scheduled_thread_provider_unavailable");
-        let err = dispatcher
-            .dispatch(&run_for("claude", "claude-opus-5-5"))
-            .expect_err("corrupt toggles must fail closed");
+        let seen = dispatcher.dispatch_observed(&run_for("claude", "claude-opus-5-5"));
+        assert_eq!(seen.submission, crate::schedules::Submission::NotSubmitted);
+        let err = seen.result.expect_err("corrupt toggles must fail closed");
         assert!(err.contains("claude_ml_context_excluded"), "got: {err}");
         assert!(exec.recorded.lock().unwrap().is_empty());
     }
@@ -756,6 +770,9 @@ mod tests {
                 .with_now_fn(test_now)
                 .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
             dispatcher.executor = executor;
+            let seen = dispatcher.dispatch_observed(&test_run("qwen4", "Summarize today's commits"));
+            let refused = seen.submission == crate::schedules::Submission::NotSubmitted;
+            assert_eq!(refused, expected.is_some(), "{name}: only a refusal proves nothing was sent");
             let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatcher));
             let request = serde_json::from_value(json!({
                 "name": name, "prompt": "Summarize today's commits", "provider": "qwen4",
@@ -771,6 +788,6 @@ mod tests {
             assert_eq!(run.tool_calls_attempted, expected, "{name}: {:?}", run.summary);
             assert_eq!(row.retry.is_some(), expected.is_some(), "{name}");
         }
-        assert_eq!(transport.0.load(Ordering::SeqCst), 1, "the harness reached its server");
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2, "the harness reached its server");
     }
 }
