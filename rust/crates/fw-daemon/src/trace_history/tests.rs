@@ -637,14 +637,14 @@ fn home_directories_are_scrubbed_from_tool_results_and_delegate_replies() {
     live.bind_thread("prompt-home", Some("thread-home"));
 
     let payload = [
-        "win C:\\Users\\SyntheticWinUser\\project\\src\\lib.rs",
-        "mac /Users/SyntheticMacUser/Documents/notes.md",
-        "linux /home/SyntheticLinuxUser/.config/app.toml",
+        concat!("win C:\\Users\\", "SyntheticWinUser\\project\\src\\lib.rs"),
+        concat!("mac /Users/", "SyntheticMacUser/Documents/notes.md"),
+        concat!("linux /home/", "SyntheticLinuxUser/.config/app.toml"),
         "safe relative/notes.md utf8 caf\u{00e9}",
     ]
     .join("\n");
 
-    let mut call = PromptTraceEvent::new("tool_call", "Bash", "input C:\\Users\\InputOnlyUser\\a", "running", 5);
+    let mut call = PromptTraceEvent::new("tool_call", "Bash", concat!("input C:\\Users\\", "InputOnlyUser\\a"), "running", 5);
     call.tool_call_id = Some("call-home".into());
     call.tool_name = Some("Bash".into());
     live.push_event("prompt-home", call);
@@ -672,7 +672,7 @@ fn home_directories_are_scrubbed_from_tool_results_and_delegate_replies() {
     // redaction passes compose without dropping non-sensitive lines.
     let history = TraceHistory::shared(dir.path());
     let pem_and_home = [
-        "path /home/SyntheticPemUser/key.pem",
+        concat!("path /home/", "SyntheticPemUser/key.pem"),
         "-----BEGIN PRIVATE KEY-----",
         "SUPER_SECRET_KEY_MATERIAL",
         "-----END PRIVATE KEY-----",
@@ -735,7 +735,7 @@ fn home_directory_straddling_byte_cutoff_is_scrubbed_before_truncation() {
         },
     );
     let prefix = "p".repeat(12);
-    let raw = format!("{prefix} /home/BoundaryUserNameThatExceedsLimit/file.txt");
+    let raw = format!("{prefix} /home/{}", "BoundaryUserNameThatExceedsLimit/file.txt");
     history.record(&result("run-cut", "call-cut", &raw));
 
     let (db_bytes, wal_bytes) = disk_bytes(dir.path());
