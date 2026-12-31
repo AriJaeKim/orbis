@@ -692,10 +692,10 @@ impl LoopbackServer {
                 && let Some(encoded) = serving.encoded
             {
                 let fields = self.status_fields(estop_store, head.tls_group);
-                let (response, body) = encoded.response(&head, fields);
-                let bytes = if response.status == 200 { &body[..] } else { &[] };
-                write_parts(&mut stream, response, bytes);
-                return;
+                return write_wire(&mut stream, &head, encoded.response(&head, fields));
+            }
+            if res == Resource::Live {
+                return write_wire(&mut stream, &head, self.live_response(&head, snap));
             }
             let removal = if let (Resource::Worktree(id), "DELETE") = (res, head.method) {
                 match self.worktree_activity.remove(id) {

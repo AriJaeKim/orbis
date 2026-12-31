@@ -5,7 +5,7 @@ use super::live_cache::{LiveBody, LiveQuery, View};
 use super::live_payload::LiveInputs;
 use super::services::{BuildState, Hit, LiveServices, SnapshotRequest};
 use crate::{
-    http::{Head, Response, SCHEMA_VERSION, Snapshot, error, json_response},
+    http::{Head, Response, SCHEMA_VERSION, Snapshot, WireResponse, error, json_response},
     schedules::ScheduleAccess,
     toggles::ToggleStore,
 };
@@ -117,7 +117,7 @@ impl Projection {
         }
     }
 
-    fn respond(&self, body: &LiveBody, head: &Head<'_>, view: View) -> Response {
+    fn respond(&self, body: &LiveBody, head: &Head<'_>, view: View) -> WireResponse {
         let view = if self.summary { View::Summary } else { view };
         if self.fields.is_empty() {
             return body.respond(head, view);
@@ -125,21 +125,22 @@ impl Projection {
         // Project the identity representation. Compression and validators must apply
         // to the selected bytes, never to the shared snapshot.
         let identity = Head {
+            method: "GET",
             accept: None,
             accept_encoding: None,
             if_none_match: None,
             ..*head
         };
         let response = body.respond(&identity, view);
-        let Ok(mut value) = serde_json::from_slice(&response.body) else {
-            return error(500, "invalid_live_snapshot");
+        let Ok(mut value) = serde_json::from_slice(response.body()) else {
+            return error(500, "invalid_live_snapshot").into();
         };
         self.select(&mut value);
         fw_http_proto::tagged_json(
             head,
             serde_json::to_vec(&value).expect("JSON value"),
             "no-store",
-        )
+        ).into()
     }
 }
 
@@ -197,17 +198,17 @@ pub(crate) fn respond_live(
     schedules: Option<&ScheduleAccess>,
     policy_dir: Option<&Path>,
     now: DateTime<Utc>,
-) -> Response {
+) -> WireResponse {
     let (projection, rest) = match Projection::parse(head.query, LIVE_FIELDS) {
         Ok(options) => options,
-        Err(response) => return response,
+        Err(response) => return response.into(),
     };
     if crate::demo::is_demo_snapshot(snap.status) || crate::demo::is_demo_query(head.query) {
         for pair in rest.split('&') {
             if !crate::demo::is_demo_query(Some(pair))
                 && let Err(response) = LiveQuery::parse(Some(pair))
             {
-                return response;
+                return response.into();
             }
         }
         let mut value = json!({
@@ -222,11 +223,11 @@ pub(crate) fn respond_live(
         }
         projection.select(&mut value);
         crate::demo::label(&mut value);
-        return json_response(200, &value);
+        return json_response(200, &value).into();
     }
     let LiveQuery { refresh, view } = match LiveQuery::parse(Some(&rest)) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return resp.into(),
     };
 
     let respond = |body: &LiveBody| projection.respond(body, head, view);
@@ -304,7 +305,7 @@ pub(crate) fn respond_live(
         drop(guard);
         let outcome = result.wait(deadline.saturating_duration_since(Instant::now()));
         if matches!(outcome, BuildState::Pending) || Instant::now() >= deadline {
-            return error(503, "live_snapshot_timeout");
+            return error(503, "live_snapshot_timeout").into();
         }
         let current = inputs.fingerprint();
         if let BuildState::Complete(body) = outcome
@@ -379,7 +380,7 @@ mod tests {
             None,
             None,
             Utc::now(),
-        )
+        ).into_owned()
     }
 
     fn parse(response: &Response) -> Value {

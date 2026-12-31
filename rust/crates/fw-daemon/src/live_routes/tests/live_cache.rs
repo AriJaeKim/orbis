@@ -97,7 +97,7 @@ fn active_prompt_changes_invalidate_a_warm_snapshot() {
             None,
             None,
             Utc::now(),
-        );
+        ).into_owned();
         assert_eq!(parse(&response)["active_prompts"], count);
         assert_eq!(live.snapshot_cache_stats(), stats);
     }
@@ -675,7 +675,7 @@ fn live_cache_invalidates_without_refresh_when_policy_changes() {
             None,
             Some(&policy_dir),
             Utc::now(),
-        )
+        ).into_owned()
     };
 
     let warm = parse(&poll());

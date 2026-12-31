@@ -425,6 +425,19 @@ pub(super) fn write_media(
     let _ = stream.shutdown(Shutdown::Write);
 }
 
+pub(super) fn write_wire(stream: &mut crate::tls::HttpStream, head: &Head, reply: WireResponse) {
+    match reply {
+        WireResponse::Shared { headers, body } => write_parts(stream, headers, &body),
+        WireResponse::Owned(mut response) => {
+            encode_api_json(head, &mut response);
+            if head.method == "HEAD" {
+                response.body.clear();
+            }
+            write_response(stream, response);
+        }
+    }
+}
+
 pub(super) fn write_response(stream: &mut crate::tls::HttpStream, mut response: Response) {
     let body = Zeroizing::new(std::mem::take(&mut response.body));
     write_parts(stream, response, &body);

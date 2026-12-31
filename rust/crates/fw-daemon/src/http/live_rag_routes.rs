@@ -2,6 +2,21 @@
 
 use super::*;
 
+impl LoopbackServer {
+    pub(super) fn live_response(&self, head: &Head, snap: &Snapshot) -> WireResponse {
+        let rw = self.rw_options.as_ref();
+        let live = self.live_services.as_ref();
+        let daemon_dir = rw.map(|r| r.daemon_dir.as_path())
+            .or_else(|| live.and_then(|s| s.daemon_dir.as_deref()))
+            .or_else(|| self.custom_providers.as_ref().map(CustomProviderStore::state_dir));
+        crate::live_routes::respond_live(
+            head, snap, self.toggles.as_ref(), live, self.web_host.active_prompt_count(),
+            daemon_dir, rw.map(|r| r.skill_dir.as_path()), self.coach_lessons_path.as_deref(),
+            Some(&self.schedules), self.rag_policy.as_ref().map(RagPolicyStore::state_dir), Utc::now(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     res: Resource<'_>,
@@ -38,7 +53,7 @@ pub(super) fn respond(
             schedules,
             policy_dir,
             now,
-        ),
+        ).into_owned(),
         Resource::FleetPeers => {
             crate::live_routes::respond_fleet_peers(head, toggles, live_services)
         }

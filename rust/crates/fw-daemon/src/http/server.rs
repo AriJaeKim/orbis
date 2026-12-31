@@ -7,11 +7,15 @@ use super::*;
 pub(super) struct ActiveSlotGuard(
     Arc<AtomicUsize>,
     pub(super) Option<crate::runtime::admission::Permit>,
+    pub(super) Option<Arc<dispatch_pool::Capacity>>,
 );
 
 impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Some(capacity) = &self.2 {
+            capacity.notify();
+        }
     }
 }
 
@@ -22,7 +26,7 @@ pub(super) fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Opti
             return None;
         }
         match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter), None)),
+            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter), None, None)),
             Err(observed) => cur = observed,
         }
     }

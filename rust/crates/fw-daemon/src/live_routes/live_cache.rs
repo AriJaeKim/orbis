@@ -1,5 +1,5 @@
 //! Wire representations of one `/v1/live` snapshot. Each is hashed and compressed at most once.
-use crate::http::{Head, Response, error, etag, none_match, tagged_bytes};
+use crate::http::{Head, Response, WireResponse, error, etag, none_match, tagged_headers, tagged_shared};
 use crate::web_host_routes::{Coding, negotiate};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
@@ -70,7 +70,7 @@ type Key = (View, &'static str, Option<Coding>);
 
 #[derive(Debug)]
 struct Variant {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     /// The coding actually applied: none when the encoder failed.
     coding: Option<Coding>,
     tag: String,
@@ -165,7 +165,7 @@ impl LiveBody {
             View::Summary => self.summary_tag.clone(),
             View::Full => self.full_tag(group),
         };
-        let variant = Arc::new(Variant { bytes, coding, tag });
+        let variant = Arc::new(Variant { bytes: bytes.into(), coding, tag });
         if variants.len() < MAX_VARIANTS && !self.shedding.load(Ordering::Acquire) {
             variants.push((key, Arc::clone(&variant)));
         }
@@ -180,7 +180,7 @@ impl LiveBody {
         )
     }
 
-    pub(super) fn respond(&self, head: &Head<'_>, view: View) -> Response {
+    pub(super) fn respond(&self, head: &Head<'_>, view: View) -> WireResponse {
         let (len, group) = match view {
             View::Full => (self.full.len(), head.tls_group),
             View::Summary => (self.summary.len(), ""),
@@ -195,12 +195,12 @@ impl LiveBody {
                 View::Summary => self.summary_tag.clone(),
             };
             if none_match(known, &tag) {
-                return tagged_bytes(head, &[], None, &tag, "no-store");
+                return tagged_headers(head, 0, None, &tag, "no-store").into();
             }
         }
         let variant = self.variant((view, group, coding));
         let coding = variant.coding.map(Coding::name);
-        tagged_bytes(head, &variant.bytes, coding, &variant.tag, "no-store")
+        tagged_shared(head, &variant.bytes, coding, &variant.tag, "no-store")
     }
 }
 
@@ -358,7 +358,7 @@ mod pressure_tests {
         assert_eq!(Arc::strong_count(&reader), 1);
         assert_eq!(reader.bytes, body.variant(KEY).bytes);
         assert_eq!(reader.tag, body.variant(KEY).tag);
-        assert_eq!(summary.bytes, body.summary);
+        assert_eq!(summary.bytes.as_ref(), body.summary.as_slice());
         assert!(lock(&body.variants).is_empty());
     }
 
@@ -414,6 +414,33 @@ mod pressure_tests {
         let req = crate::live_routes::tests::http_get("/v1/live", &headers);
         let head = fw_http_proto::parse_head(&req).unwrap();
         let _busy = lock(&body.variants);
-        assert_eq!(body.respond(&head, View::Summary).status, 304);
+        assert_eq!(body.respond(&head, View::Summary).into_owned().status, 304);
     }
+}
+
+#[test]
+fn retained_variants_share_the_same_allocation_across_hot_reads() {
+    let mut payload = Map::new();
+    payload.insert("status".into(), json!({"messages": "warm ".repeat(2048)}));
+    let body = LiveBody::new(payload, Arc::default());
+    for view in [View::Full, View::Summary] {
+        for coding in ["identity", "gzip", "zstd"] {
+            let raw = format!("GET /v1/live HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {coding}\r\n\r\n");
+            let mut head = fw_http_proto::parse_head(raw.as_bytes()).unwrap();
+            let WireResponse::Shared { headers, body: first } = body.respond(&head, view) else {
+                panic!("expected cached bytes");
+            };
+            assert_eq!(headers.header("Content-Encoding"), (coding != "identity").then_some(coding));
+            let second = body.respond(&head, view);
+            assert_eq!(first.as_ptr(), second.body().as_ptr());
+            assert_eq!(Arc::strong_count(&first), 3);
+            head.if_none_match = headers.header("ETag");
+            assert!(body.respond(&head, view).body().is_empty());
+            head.if_none_match = None;
+            head.method = "HEAD";
+            assert!(body.respond(&head, view).body().is_empty());
+            assert_eq!(Arc::strong_count(&first), 3);
+        }
+    }
+    assert_eq!(lock(&body.variants).len(), 6);
 }
