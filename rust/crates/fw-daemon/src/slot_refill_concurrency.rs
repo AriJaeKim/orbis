@@ -54,32 +54,45 @@ pub(crate) fn burn_deadline(
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     use crate::dispatch_eval::{MeterReading, ProviderKind, read_cloud_meter};
+    let goal_deadline = crate::dispatch_eval::burn_goals::active_goal_deadline(
+        toggles,
+        status,
+        &Value::Null,
+        provider,
+        now,
+    );
     let aliases = provider_name_aliases(provider);
     let settings = &toggles?.provider_pacing;
     let deadlines = aliases
         .iter()
         .filter_map(|&key| settings.get(key)?.burn_deadline_at);
-    let first = deadlines.clone().min()?;
-    if first > now {
-        return Some(first);
+    let pacing_deadline = (|| {
+        let first = deadlines.clone().min()?;
+        if first > now {
+            return Some(first);
+        }
+        let kind = ProviderKind::ALL
+            .into_iter()
+            .find(|k| k.has_weekly_quota() && aliases.contains(&k.as_str()))?;
+        let MeterReading::Known {
+            weekly: Some(weekly),
+            ..
+        } = read_cloud_meter(status, kind, now)
+        else {
+            return Some(first);
+        };
+        let Some(left) = weekly.reset_in_s else {
+            return Some(first);
+        };
+        let elapsed = fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES * 60.0 - left;
+        deadlines
+            .filter(|at| *at > now || (now - *at).num_milliseconds() as f64 / 1000.0 < elapsed)
+            .min()
+    })();
+    match (pacing_deadline, goal_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
-    let kind = ProviderKind::ALL
-        .into_iter()
-        .find(|k| k.has_weekly_quota() && aliases.contains(&k.as_str()))?;
-    let MeterReading::Known {
-        weekly: Some(weekly),
-        ..
-    } = read_cloud_meter(status, kind, now)
-    else {
-        return Some(first);
-    };
-    let Some(left) = weekly.reset_in_s else {
-        return Some(first);
-    };
-    let elapsed = fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES * 60.0 - left;
-    deadlines
-        .filter(|at| *at > now || (now - *at).num_milliseconds() as f64 / 1000.0 < elapsed)
-        .min()
 }
 
 /// Whether RAM or CPU is inside the step-down band below its gate. An unknown reading is not.
@@ -110,6 +123,9 @@ pub(crate) fn stream_concurrency(
     let catch_up = crate::dispatch_eval::usage::catch_up_burn_active(
         status, modes, providers, toggles, provider, now,
     );
+    let goal_active = crate::dispatch_eval::burn_goals::has_active_burn_goal_opt(
+        toggles, status, providers, provider, None, now,
+    );
     // An operator's burn deadline outranks the saved modes. Catch Up is only a mode.
     if !host_constrained
         && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
@@ -121,7 +137,7 @@ pub(crate) fn stream_concurrency(
     if any(PacingConcurrency::Serial) {
         return StreamConcurrency::Serial;
     }
-    if catch_up && !host_constrained {
+    if (catch_up || goal_active) && !host_constrained {
         return StreamConcurrency::Parallel;
     }
     let burn = burn_requests_parallel(modes, toggles, provider);

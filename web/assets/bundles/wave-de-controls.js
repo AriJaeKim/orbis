@@ -307,6 +307,7 @@
           providers: (ld && ld.providers) || null,
           token_economics: (ld && ld.token_economics) || null,
           burn_mode: tog.burn_mode || null,
+          burn_goals: tog.burn_goals || (tog.toggles && tog.toggles.burn_goals) || null,
           custom_pace_profiles: customPace,
           maximize_token_mode: {
             master_enabled: document.getElementById("maxuMasterToggle")?.getAttribute("aria-checked") === "true",
@@ -334,6 +335,8 @@
         pacing: (ld && ld.pacing) || null,
         provider_pacing_toggles: tog.provider_pacing || null,
         burn_mode: tog.burn_mode || null,
+        burn_goals: tog.burn_goals || (tog.toggles && tog.toggles.burn_goals) || null,
+        burn_goal_status: (ld && ld.burn_goal_status) || null,
         team_gate: (ld && ld.team_gate) || null,
         custom_pace_profiles: customPace,
         quota_windows: {

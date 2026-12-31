@@ -48,6 +48,8 @@ struct DispatchPlan {
     /// Configured model overrides, including resolved legacy IDs. These are
     /// preferences only. The provider burn plan still controls admissions.
     model_burn_modes: Value,
+    burn_goals: std::collections::BTreeMap<String, crate::toggles::BurnTimeGoal>,
+    burn_goal_status: std::collections::BTreeMap<String, crate::dispatch_eval::burn_goals::BurnGoalStatus>,
     isolation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     loopback_endpoint: Option<&'static str>,
@@ -115,6 +117,8 @@ impl DispatchPlan {
         Self {
             schema_version: SCHEMA_VERSION,
             model_burn_modes: Value::Null,
+            burn_goals: std::collections::BTreeMap::new(),
+            burn_goal_status: std::collections::BTreeMap::new(),
             action,
             worker_role,
             oss_reuse_check: None,
@@ -388,6 +392,18 @@ pub(super) fn respond_dispatch_evaluate(
         }
         let mut plan = DispatchPlan::new(decision, &policy, &task, input.text_only);
         plan.model_burn_modes = snap.status["model_burn_modes"].clone();
+        let active_burn_goals = if toggles.is_some() {
+            settings.burn_goals.clone()
+        } else {
+            crate::dispatch_eval::burn_goals::goals_from_status(snap.status)
+        };
+        plan.burn_goal_status = crate::dispatch_eval::burn_goals::evaluate_burn_goals(
+            &active_burn_goals,
+            snap.status,
+            snap.providers,
+            now,
+        );
+        plan.burn_goals = active_burn_goals;
         plan.oss_reuse_check = reuse;
         plan.loopback_endpoint = endpoint;
         if matches!(plan.action, Action::Delegate) && let Err(denial) = admission {

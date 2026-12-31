@@ -320,7 +320,10 @@ impl<'a> Selector<'a> {
             .then_some(name)
             .and_then(crate::runner::targets::ml_model);
         let provider_burn = self.status["provider_burn_modes"][name] == true
-            || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider);
+            || crate::web_host_routes::provider_is_burn_mode(self.status, self.providers, provider)
+            || meter.is_some_and(|(_, now)| {
+                burn_goals::provider_goal_active_in_status(self.status, self.providers, provider, now)
+            });
         let bps = |pct: f64| (pct.clamp(0.0, 100.0) * 100.0).round() as u32;
         let catch_up = meter.is_some_and(|(_, now)| {
             usage::catch_up_burn_active(self.status, self.status, self.providers, None, name, now)
@@ -417,7 +420,20 @@ impl<'a> Selector<'a> {
                     catch_up: Reverse(catch_up),
                     capability_fit: Reverse(bps(capability * 100.0)),
                     ml_secondary: ml_default.is_some_and(|preferred| preferred != canonical),
-                    burn: Reverse(self.burn(id, auto_burn, provider_burn)),
+                    burn: Reverse(self.burn(
+                        id,
+                        auto_burn,
+                        provider_burn,
+                        meter.is_some_and(|(_, now)| {
+                            burn_goals::model_goal_active_in_status(
+                                self.status,
+                                self.providers,
+                                provider,
+                                id,
+                                now,
+                            )
+                        }),
+                    )),
                     headroom,
                     effort_support,
                 };
@@ -431,9 +447,12 @@ impl<'a> Selector<'a> {
             .min_by_key(RankedChoice::key)
     }
 
-    fn burn(&self, id: &str, auto_burn: bool, inherited: bool) -> u8 {
+    fn burn(&self, id: &str, auto_burn: bool, inherited: bool, model_goal: bool) -> u8 {
         if !super::burn_model_allowed(id) {
             return 0;
+        }
+        if model_goal {
+            return 2;
         }
         let explicit = model_burn_override(&self.status["model_burn_modes"], id);
         if explicit == Some(true) {

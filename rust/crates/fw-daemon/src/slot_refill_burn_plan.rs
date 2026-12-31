@@ -55,7 +55,11 @@ pub(super) fn reading(
         .clone()
         .filter_map(|p| p.hard_cap_pct)
         .reduce(f64::min)
-        .unwrap_or(eval::WORKER_CAP_PCT);
+        .unwrap_or(eval::WORKER_CAP_PCT)
+        .min(
+            eval::burn_goals::active_goal_target_cap(t, status, providers, key, now)
+                .unwrap_or(eval::WORKER_CAP_PCT),
+        );
     let reserve = settings
         .filter_map(|p| p.reserve_5h_pct)
         .fold(0.0, f64::max);
@@ -268,6 +272,7 @@ fn burn_active(
 ) -> bool {
     let key = kind.as_str();
     burn_deadline(status, Some(t), key, now).is_some_and(|at| at > now)
+        || eval::burn_goals::has_active_burn_goal(&t.burn_goals, status, providers, key, None, now)
         || eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
         || (enabled(t, key) && eval::pre_reset_burn_active_with_toggles(
             status, Some(t), kind, &eval::read_cloud_meter(status, kind, now), now,
@@ -282,7 +287,16 @@ pub(super) fn auto(
     now: DateTime<Utc>,
 ) -> bool {
     let aliases = crate::web_host_routes::provider_name_aliases(key);
-    enabled(t, key) || burn_deadline(status, Some(t), key, now).is_some()
+    enabled(t, key)
+        || burn_deadline(status, Some(t), key, now).is_some()
+        || eval::burn_goals::has_active_burn_goal(
+            &t.burn_goals,
+            status,
+            &Value::Null,
+            key,
+            None,
+            now,
+        )
         || aliases.iter().all(|&n| {
             matches!(
                 modes["provider_pacing_modes"][n].as_str(),
@@ -654,8 +668,10 @@ impl Batch {
         jobs: impl FnOnce() -> Option<usize>,
     ) -> Result<(), &'static str> {
         if locked.is_some_and(|s| {
-            s.provider_pacing != old.provider_pacing || s.providers != old.providers
+            s.provider_pacing != old.provider_pacing
+                || s.providers != old.providers
                 || s.burn_mode_models != old.burn_mode_models
+                || s.burn_goals != old.burn_goals
         }) {
             return Err("provider_held");
         }

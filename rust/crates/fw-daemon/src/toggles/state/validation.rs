@@ -66,6 +66,7 @@ impl ToggleState {
                 return Err(ToggleError::InvalidInput("invalid_model_id"));
             }
         }
+        burn_goals::validate_burn_goals_map(&self.burn_goals)?;
         self.fleet_sharing.validate()?;
         if let Some(ref provider) = self.default_schedule_provider
             && !validate_schedule_provider(provider)
@@ -258,6 +259,9 @@ impl TogglePatch {
                     return Err(ToggleError::InvalidInput("invalid_model_id"));
                 }
             }
+        }
+        if let Some(burn_goals) = &self.burn_goals {
+            burn_goals::validate_burn_goals_patch(burn_goals)?;
         }
         if let Some(ref provider) = self.default_schedule_provider
             && !provider.is_empty()

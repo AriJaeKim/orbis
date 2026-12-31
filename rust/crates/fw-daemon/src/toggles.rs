@@ -25,6 +25,7 @@ use std::{
 #[cfg(test)]
 use crate::storage::atomic;
 mod approval;
+mod burn_goals;
 mod config_hub;
 mod context_mirror;
 pub(crate) use context_mirror::ContextWrite;
@@ -40,6 +41,11 @@ mod tests;
 pub use approval::{
     AdversarialReviewSignOff, MultiFamilyApprovalConfig, MultiFamilyApprovalDecision,
     MultiFamilyApprovalPatch, canonical_agent_family, evaluate_multi_family_approval,
+};
+pub use burn_goals::{
+    BurnGoalMode, BurnTimeGoal, BurnTimeGoalPatch, DEFAULT_BURN_GOAL_TARGET_PCT, MAX_BURN_GOALS,
+    MAX_BURN_GOAL_NOTE_LEN, MAX_BURN_GOAL_TARGET_PCT, MIN_BURN_GOAL_TARGET_PCT,
+    validate_burn_goal_key,
 };
 #[cfg(test)]
 pub(crate) use config_hub::DISK_READS;

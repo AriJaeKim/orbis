@@ -344,6 +344,9 @@
     block.insertAdjacentElement("afterend", sec);
     if (!W4 || typeof W4.mountProviderPacing !== "function") { host.appendChild(el("p", "section-sub", "Pace controls unavailable.")); return; }
     let initial = {};
+    let initialBurnGoals = {};
+    let initialBurnGoalStatus = {};
+    let paceModels = [];
     let resetBurn = null;
     let registeredIds = [];
     if (!FWX_W4_DEMO) {
@@ -357,7 +360,13 @@
         const data = settings.ok && await settings.json();
         initial = data?.provider_pacing || data?.toggles?.provider_pacing;
         if (!data || data.ok === false || !initial || typeof initial !== "object" || Array.isArray(initial)) throw Error();
-        if (pacing.ok) resetBurn = (await pacing.json()).pacing?.pre_reset_burn;
+        initialBurnGoals = data?.burn_goals || data?.toggles?.burn_goals || {};
+        paceModels = Array.isArray(data?.pace_models) ? data.pace_models : [];
+        if (pacing.ok) {
+          const pacingBody = await pacing.json();
+          resetBurn = pacingBody.pacing?.pre_reset_burn;
+          initialBurnGoalStatus = pacingBody.pacing?.burn_goal_status || {};
+        }
         if (providersRes && providersRes.ok) {
           const provJson = await providersRes.json().catch(() => null);
           const raw = provJson?.providers;
@@ -376,10 +385,20 @@
       }
     }
     const pacingControls = W4.mountProviderPacing(host, initial, null, resetBurn, registeredIds);
+    const burnGoalsHost = el("div");
+    burnGoalsHost.id = "fwW4BurnGoals";
+    sec.append(burnGoalsHost);
+    const burnGoalsControl = typeof W4.mountBurnTimeGoals === "function"
+      ? W4.mountBurnTimeGoals(burnGoalsHost, initialBurnGoals, initialBurnGoalStatus, paceModels)
+      : null;
     window.addEventListener("fw:live-connected", (event) => {
       pacingControls.updateResetBurn(event.detail?.pre_reset_burn);
+      if (burnGoalsControl) burnGoalsControl.update(event.detail?.toggles?.burn_goals, event.detail?.burn_goal_status);
     });
-    window.addEventListener("fw:live-disconnected", () => pacingControls.updateResetBurn(null));
+    window.addEventListener("fw:live-disconnected", () => {
+      pacingControls.updateResetBurn(null);
+      if (burnGoalsControl) burnGoalsControl.update(null, null);
+    });
   }
 
   /* ═════════ 6. QUICK CONNECT install command + Run as Script ═════════ */
