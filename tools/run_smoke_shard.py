@@ -65,6 +65,7 @@ PURE = (
     "test_model_sheet_css.py",
     "test_oss_metadata.py",
     "test_oss_privacy_guard.py",
+    "test_perf_v0100_harness.py",
     "test_phone_dashboard_projection.py",
     "test_phone_dashboard_ui.py",
     "test_phone_meter_wire.py",
