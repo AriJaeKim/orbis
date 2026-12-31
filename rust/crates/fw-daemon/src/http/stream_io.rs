@@ -10,7 +10,12 @@ pub(super) fn spawn_response_worker(
 ) -> io::Result<std::thread::JoinHandle<()>> {
     use fw_core::trace_context::{Hop, Span, current};
     let parent = current();
+    // Let socket tests use the same loopback TLS trust as synchronous peer calls.
+    #[cfg(test)]
+    let client = crate::tailnet_dispatch::TEST_CLIENT.take();
     std::thread::Builder::new().name(name.into()).spawn(move || {
+        #[cfg(test)]
+        crate::tailnet_dispatch::TEST_CLIENT.set(client);
         let _trace = Span::start(Hop::Daemon, parent);
         work();
     })
@@ -120,12 +125,24 @@ impl LoopbackServer {
         stream: &mut crate::tls::HttpStream,
         conn_slot: ActiveSlotGuard,
         raw: Vec<u8>,
+        peer_poll: bool,
     ) {
         let Some(balancer) = self.workload_balancer.clone() else {
             write_response(stream, error(503, "balance_unavailable"));
             return;
         };
         let live = self.live_services.clone();
+        // Polls may occupy only one worker. Acquire this first so a burst of
+        // rejected polls cannot transiently block placements, leases or stops.
+        let poll = if peer_poll {
+            let Some(permit) = try_acquire_slot(&self.active_peer_polls, 1) else {
+                write_response(stream, error(429, "peer_dispatch_busy"));
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
@@ -137,7 +154,7 @@ impl LoopbackServer {
             return;
         };
         if spawn_response_worker("fw-peer-change", move || {
-            let _guards = (conn_slot, slot);
+            let _guards = (conn_slot, slot, poll);
             let response = parse_head(&raw).map(|head| {
                 let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
                     peers::remote_result(&balancer, id)

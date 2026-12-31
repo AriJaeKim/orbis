@@ -7,6 +7,7 @@ use crate::threads::ToolCallRecord;
 mod accounting;
 mod history;
 mod marks;
+mod waiters;
 pub(super) use accounting::{CompletedPrompt, SentPrompt};
 pub(super) use marks::TurnMarks;
 pub use accounting::PromptAccounting;
@@ -31,6 +32,7 @@ pub struct PromptTraceSnapshot {
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceEntry {
+    generation: u64,
     reported_model: bool,
     replay_blocked: bool,
     // Kept outside `events`, whose ring drops early calls once a reply streams.
@@ -57,9 +59,11 @@ pub(super) struct PromptTraceEntry {
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceInner {
     entries: BTreeMap<String, PromptTraceEntry>,
+    waiters: BTreeMap<String, waiters::Readers>,
     /// Digests of the last completed prompt, keyed by thread.
     baselines: BTreeMap<String, accounting::ThreadBaseline>,
     seq_counter: u64,
+    generation_counter: u64,
 }
 
 /// Names one process lifetime of the buffer. Sequences restart with it.
@@ -76,9 +80,25 @@ impl Default for Epoch {
 #[derive(Debug, Default)]
 pub struct PromptTraceStore {
     inner: Mutex<PromptTraceInner>,
-    changed: Condvar,
     history: history::HistoryLink,
     epoch: Epoch,
+}
+
+impl PromptTraceInner {
+    fn entry(&mut self, id: &str) -> &mut PromptTraceEntry {
+        if !self.entries.contains_key(id) && self.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
+            && let Some(evicted) = self.entries.iter()
+                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&evicted);
+            self.notify(&evicted);
+        }
+        self.entries.entry(id.to_owned()).or_insert_with(|| {
+            self.generation_counter += 1;
+            PromptTraceEntry { generation: self.generation_counter, ..Default::default() }
+        })
+    }
 }
 
 impl PromptTraceStore {
@@ -113,16 +133,7 @@ impl PromptTraceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.seq_counter = inner.seq_counter.saturating_add(1);
         let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        let entry = inner.entry(prompt_id);
         entry.tool_call_count = entry.tool_call_count.saturating_add(u64::from(event.kind == "tool_call"));
         entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
         tool_calls::record(&mut entry.tool_calls, &event);
@@ -155,9 +166,8 @@ impl PromptTraceStore {
         if ended {
             entry.done = true;
         }
-        drop(inner);
-        // Wake readers first; the disk write happens outside the buffer lock.
-        self.changed.notify_all();
+        inner.notify(prompt_id);
+        drop(inner); // Persist outside the buffer lock.
         if let Some(event) = persisted {
             self.history.persist(prompt_id, &event);
         }
@@ -235,16 +245,7 @@ impl PromptTraceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if defer {
-            if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-                && let Some(evict_key) = inner
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                    .map(|(k, _)| k.clone())
-            {
-                inner.entries.remove(&evict_key);
-            }
-            inner.entries.entry(prompt_id.to_owned()).or_default().defer_terminal = true;
+            inner.entry(prompt_id).defer_terminal = true;
         } else if let Some(entry) = inner.entries.get_mut(prompt_id) {
             entry.defer_terminal = false;
         }
@@ -273,22 +274,12 @@ impl PromptTraceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.seq_counter = inner.seq_counter.saturating_add(1);
         let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        let entry = inner.entry(prompt_id);
         if entry.attempts.len() < MAX_PROMPT_TRACE_EVENTS_PER_PROMPT {
             entry.attempts.push(sanitized);
         }
         entry.updated_seq = seq;
-        drop(inner);
-        self.changed.notify_all();
+        inner.notify(prompt_id);
     }
 
     /// Record structured pre-execution RAG stage metadata `{rag_engine, rag_hits, rag_latency_ms, rag_status}`
@@ -344,16 +335,7 @@ impl PromptTraceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.seq_counter = inner.seq_counter.saturating_add(1);
         let seq = inner.seq_counter;
-        if !inner.entries.contains_key(prompt_id) && inner.entries.len() >= MAX_PROMPT_TRACE_PROMPTS
-            && let Some(evict_key) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (!entry.done, entry.updated_seq))
-                .map(|(k, _)| k.clone())
-        {
-            inner.entries.remove(&evict_key);
-        }
-        let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        let entry = inner.entry(prompt_id);
         if entry.events.len() >= MAX_PROMPT_TRACE_EVENTS_PER_PROMPT {
             entry.events.pop_front();
             entry.base_seq = entry.base_seq.saturating_add(1);
@@ -362,8 +344,7 @@ impl PromptTraceStore {
         entry.rag_trace = Some(sanitized_detail);
         entry.events.push_back(event);
         entry.updated_seq = seq;
-        drop(inner);
-        self.changed.notify_all();
+        inner.notify(prompt_id);
     }
 
     /// Read buffered trace events for `prompt_id`, optionally skipping up to `after` sequence index.
@@ -447,6 +428,7 @@ impl PromptTraceStore {
         &self,
         prompt_id: &str,
         cursor: &mut usize,
+        generation: &mut Option<u64>,
         resumed: bool,
         stale: Option<&str>,
     ) -> (Option<String>, PromptTraceSnapshot) {
@@ -454,8 +436,12 @@ impl PromptTraceStore {
         let entry = inner.entries.get(prompt_id);
         let (oldest, current) =
             entry.map_or((0, 0), |e| (e.base_seq, e.base_seq.saturating_add(e.events.len())));
+        let observed = entry.map(|e| e.generation);
+        let replaced = generation.is_some() && observed.is_some() && *generation != observed;
+        *generation = observed;
         let reason = match stale {
             Some(reason) => Some(reason),
+            None if replaced => Some("prompt_replaced"),
             None if *cursor > current => Some("cursor_ahead"),
             None if *cursor < oldest && (resumed || *cursor > 0) => Some("cursor_evicted"),
             None => None,
@@ -495,9 +481,11 @@ impl PromptTraceStore {
             return;
         }
 
+        let waiter = self.watch(prompt_id);
         let started = Instant::now();
         let resumed = after.is_some() || last_event_id.is_some();
         let (mut cursor, mut stale) = self.resume_point(after, last_event_id.as_deref());
+        let mut generation = None;
         let mut last_send = Instant::now();
 
         loop {
@@ -507,7 +495,8 @@ impl PromptTraceStore {
             {
                 break;
             }
-            let (gap, snap) = self.read_resumed(prompt_id, &mut cursor, resumed, stale.take());
+            let (gap, snap) =
+                self.read_resumed(prompt_id, &mut cursor, &mut generation, resumed, stale.take());
             if let Some(frame) = gap
                 && (stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err())
             {
@@ -548,18 +537,7 @@ impl PromptTraceStore {
             let wait_for = PROMPT_TRACE_SSE_HEARTBEAT
                 .saturating_sub(last_send.elapsed())
                 .min(Duration::from_millis(500));
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current_next = inner
-                .entries
-                .get(prompt_id)
-                .map_or(0, |e| e.base_seq.saturating_add(e.events.len()));
-            let current_done = inner.entries.get(prompt_id).is_some_and(|e| e.done);
-            if current_next <= cursor && !current_done {
-                let _ = self.changed.wait_timeout(inner, wait_for);
-            }
+            waiter.wait(generation, cursor, wait_for);
         }
     }
 }
