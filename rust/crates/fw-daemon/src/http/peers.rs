@@ -200,7 +200,13 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
             }
             None
         }
-        Change::Reconcile { node_id, project } => return reconciliation::initiate(b, &node_id, &project),
+        Change::Reconcile { node_id, project } => {
+            if !b.reconcile_route_ready(&node_id) {
+                b.refresh_links();
+                return Err(error(503, "peer_route_unavailable"));
+            }
+            return reconciliation::initiate(b, &node_id, &project);
+        }
         Change::SyncConfig => { b.sync_config(); None }
     };
     let mut peers = b.views();

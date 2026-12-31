@@ -6,6 +6,7 @@
 //! protection (`replay`) into a single verification entry point.
 
 pub mod config;
+mod domain;
 pub(crate) mod headers;
 pub mod keys;
 pub mod replay;
@@ -105,7 +106,7 @@ pub fn verify_incoming_envelope(
         &envelope.key_id,
         now_secs,
     )?;
-    envelope.verify(request, local_peer_id, &public_key)?;
+    domain::verify(envelope, request, local_peer_id, &public_key)?;
 
     PeerTrustStore::with_current_key(
         root,

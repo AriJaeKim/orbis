@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -38,6 +38,8 @@ mod backlog_log_tests;
 mod backlog_review_tests;
 #[cfg(test)]
 mod backlog_takeover_tests;
+#[cfg(test)]
+mod partition_tests;
 use backlog_log::ClaimLog;
 
 /// A standby waits this long after it received a lease before it takes over.
@@ -110,7 +112,7 @@ impl Lease {
             && self.witness.as_deref().is_none_or(valid_id)
             && (self.draining || self.successor.is_none())
             && self.claims.iter().all(|(k, v)| valid_id(k) && *v >= 0)
-            && self.backlog.as_ref().is_none_or(ClaimLog::valid)
+            && self.backlog.as_ref().is_none_or(|log| log.term <= self.epoch && log.valid())
     }
 
     /// Reservations only grow, so the union of two histories is safe.
@@ -137,6 +139,9 @@ impl Lease {
         (self.epoch > prior.epoch || (self.epoch == prior.epoch && replaces_drain))
             && self.members == prior.members
             && ClaimLog::covers(self.backlog.as_ref(), prior.backlog.as_ref())
+            && (self.owner_node == prior.owner_node || prior.backlog.as_ref().is_none_or(|old| {
+                self.backlog.as_ref().is_some_and(|new| new.term > old.term)
+            }))
             && prior
                 .claims
                 .iter()
@@ -288,6 +293,12 @@ pub(crate) enum ReservationError {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoteKind {
+    Refresh,
+    Claim,
+}
+
 pub(crate) struct Fence {
     #[cfg(test)]
     after_vote: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
@@ -301,11 +312,18 @@ pub(crate) struct Fence {
     /// Serializes leader claim operations. Taken before `outgoing`.
     backlog_ops: Mutex<()>,
     ready: Mutex<Option<Authority>>,
+    // Even a newer vote with an incompatible log revokes this process's authority.
+    // Restart clears both the floor and all votes.
+    observed_epoch: AtomicU64,
+    observed_term: AtomicU64,
     clock: Arc<dyn BootClock>,
     clock_steps: Mutex<ClockStepDetector>,
     seen: Mutex<Option<Seen>>,
     witness: Option<Arc<dyn witness::WitnessClient>>,
     witness_seen: Mutex<Option<WitnessSeen>>,
+    // At most one validated record. A deleted witness starts a fresh wait,
+    // but losing its tag must not erase reservations already observed.
+    last_witness: Mutex<Option<Lease>>,
     /// The group whose witness record `record_claim_history` has seen to, and the
     /// boot time before which it does not try again after a failure.
     witness_recorded: Mutex<(Option<String>, u64)>,
@@ -325,12 +343,15 @@ impl Fence {
             outgoing: Mutex::new(()),
             backlog_ops: Mutex::default(),
             ready: Mutex::new(None),
+            observed_epoch: AtomicU64::new(0),
+            observed_term: AtomicU64::new(0),
             clock: Arc::new(SystemBootClock),
             clock_steps: Mutex::default(),
             seen: Mutex::new(None),
             // Tests must not reach a store configured on the developer's computer.
             witness: if cfg!(test) { None } else { witness::from_env() },
             witness_seen: Mutex::new(None),
+            last_witness: Mutex::new(None),
             witness_recorded: Mutex::default(),
         }
     }
@@ -364,7 +385,9 @@ impl Fence {
     fn live_authority(&self, slot: &mut Option<Authority>) -> Option<Authority> {
         let ready = (*slot)?;
         let elapsed = self.boot_ms().and_then(|now| now.checked_sub(ready.started_ms));
-        if elapsed.is_none_or(|age| age >= DEAD_MAN_MS) {
+        if elapsed.is_none_or(|age| age >= DEAD_MAN_MS)
+            || ready.epoch < self.observed_epoch.load(Ordering::Acquire)
+        {
             *slot = None;
             return None;
         }
@@ -384,8 +407,22 @@ impl Fence {
         self.age_at(node, lease, self.authority()?)
     }
 
+    fn note_vote(&self, lease: &Lease) {
+        self.observed_epoch.fetch_max(lease.epoch, Ordering::AcqRel);
+        if let Some(log) = &lease.backlog {
+            self.observed_term.fetch_max(log.term, Ordering::AcqRel);
+        }
+    }
+
+    fn superseded(&self, lease: &Lease) -> bool {
+        lease.epoch < self.observed_epoch.load(Ordering::Acquire)
+            || lease.backlog.as_ref().map_or(0, |log| log.term) < self.observed_term.load(Ordering::Acquire)
+    }
+
     fn age_at(&self, node: &str, lease: &Lease, ready: Authority) -> Option<u64> {
-        if lease.draining || lease.owner_node != node || lease.epoch != ready.epoch {
+        if lease.draining || lease.owner_node != node || lease.epoch != ready.epoch
+            || self.superseded(lease)
+        {
             return None;
         }
         self.boot_ms()?.checked_sub(ready.started_ms)
@@ -467,6 +504,7 @@ impl Fence {
         if lease.excluded.is_none() {
             // The whole group is linked again. A later outage starts its own wait.
             *self.witness_seen.lock().ok()? = None;
+            *self.last_witness.lock().ok()? = None;
         }
         self.lease_now(lease)?;
         Some(state)
@@ -568,7 +606,7 @@ impl WorkloadBalancer {
         }
         // Replication can write locally, to the witness or to a peer before failing.
         let mut failure = Unavailable;
-        f.replicate(&group, &state, next, || failure = Unknown).ok_or(failure)?;
+        f.replicate(&group, &state, next, VoteKind::Claim, || failure = Unknown).ok_or(failure)?;
         if self.lease_links().as_ref() != Some(&group) || !self.holds_reservation(scope, id, stamp) {
             return Err(Unknown);
         }

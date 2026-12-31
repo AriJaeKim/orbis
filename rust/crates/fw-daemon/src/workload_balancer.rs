@@ -5,6 +5,7 @@ mod claims;
 mod host_limits;
 pub(crate) mod linked;
 mod peer_health;
+mod routes;
 use crate::{
     http::{Head, Response, SCHEMA_VERSION, error, json_response, parse_json_body_with_limit},
     live_routes::LiveServices,
@@ -285,6 +286,7 @@ struct PeerCache {
     links: BTreeMap<String, PeerEndpoint>,
     reports: BTreeMap<String, linked::Report>,
     observations: BTreeMap<String, PeerObservation>,
+    routes: BTreeMap<String, Arc<routes::Route>>,
     backoff: peer_health::PeerBackoffTracker,
     link_refresh: Refresh,
     fleet_refresh: Refresh,
@@ -460,91 +462,6 @@ impl WorkloadBalancer {
         recent.push_back((Instant::now(), id.to_owned()));
     }
 
-    fn refresh(&self, endpoints: Vec<PeerEndpoint>, linked: bool) {
-        if endpoints.is_empty() {
-            return;
-        }
-        let mut cache = self
-            .peers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        let due: Vec<PeerEndpoint> = endpoints
-            .into_iter()
-            .filter(|ep| cache.backoff.is_due(&ep.name, now))
-            .collect();
-        if due.is_empty() {
-            return;
-        }
-        let state = cache.refresh_state(linked);
-        if state.running || state.last.is_some_and(|at| at.elapsed() < PEER_REFRESH_INTERVAL) {
-            return;
-        }
-        state.running = true;
-        state.last = Some(now);
-        let shared_cache = Arc::clone(&self.peers);
-        let store = crate::toggles::ToggleStore::new(&self.state_dir);
-        struct RefreshResetGuard(Arc<Mutex<PeerCache>>, bool);
-        impl Drop for RefreshResetGuard {
-            fn drop(&mut self) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .refresh_state(self.1).running = false;
-            }
-        }
-        if std::thread::Builder::new()
-            .name("fw-delegation-peer-sampler".into())
-            .spawn(move || {
-                let _reset = RefreshResetGuard(Arc::clone(&shared_cache), linked);
-                for endpoint in due {
-                    let name = endpoint.name.clone();
-                    if endpoint.session.is_some() {
-                        let history = shared_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .agent_history(&endpoint);
-                        let tag = history.as_ref().map(|h| h.tag.as_str());
-                        let reply = crate::tailnet_dispatch::report(&store, &endpoint, tag);
-                        let mut cache = shared_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.observe_report(endpoint, reply, history);
-                        if cache.observations.contains_key(&name) {
-                            cache.backoff.record_success(&name);
-                        } else {
-                            cache.backoff.record_failure(&name, Instant::now());
-                        }
-                        continue;
-                    }
-                    let capacity = crate::tailnet_dispatch::probe(&store, &endpoint);
-                    let mut cache = shared_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.links.contains_key(&name) {
-                        continue; // A link superseded this Tailscale sample while the probe ran.
-                    }
-                    cache.observations.remove(&name);
-                    if let Some(capacity) = capacity {
-                        cache.backoff.record_success(&name);
-                        cache.observations.insert(
-                            name,
-                            PeerObservation { endpoint, capacity, at: Instant::now() },
-                        );
-                    } else {
-                        cache.backoff.record_failure(&name, Instant::now());
-                    }
-                    cache
-                        .observations
-                        .retain(|_, sample| sample.at.elapsed() < MAX_PEER_SAMPLE_AGE);
-                }
-            })
-            .is_err()
-        {
-            state.running = false;
-        }
-    }
-
     pub(crate) fn snapshot(
         &self,
         live: Option<&LiveServices>,
@@ -570,7 +487,9 @@ impl WorkloadBalancer {
         let mut derp_peers = BTreeMap::new();
         let may_send = scope == PlacementScope::Local || crate::http::onboarding::policy::may_send(&self.state_dir);
         if scope != PlacementScope::Local {
-            if let Some(backend) = live.and_then(|live| live.fleet_peers.as_ref()) {
+            let mut hints = BTreeMap::new();
+            let backend = live.and_then(|live| live.fleet_peers.as_ref());
+            if let Some(backend) = backend {
                 for peer in backend
                     .list_peers()
                     .into_iter()
@@ -583,7 +502,12 @@ impl WorkloadBalancer {
                         .map(|dns| dns.trim_end_matches('.').to_ascii_lowercase())
                         .filter(|name| tailnet_name(name))
                     {
-                        derp_peers.insert(name.clone(), peer.is_derp_relayed());
+                        let kind = routes::PathKind::from_peer(&peer);
+                        if hints.get(&name).is_some_and(|best| *best <= kind) {
+                            continue;
+                        }
+                        hints.insert(name.clone(), kind);
+                        endpoints.remove(&name);
                         let endpoint = policy
                             .peers
                             .get(&name)
@@ -607,6 +531,17 @@ impl WorkloadBalancer {
                 observed_peers.entry(name.clone()).or_insert(false);
             }
             self.add_links(&mut endpoints, &mut observed_peers);
+            {
+                let mut cache = self.peers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if backend.is_some() {
+                    cache.update_routes(&endpoints, hints);
+                }
+                for (name, endpoint) in &endpoints {
+                    if cache.routes.contains_key(name) {
+                        derp_peers.insert(name.clone(), cache.probe_order(endpoint).relayed());
+                    }
+                }
+            }
             let (links, fleet) = endpoints.values().cloned().partition(|e| e.session.is_some());
             self.refresh(links, true);
             self.refresh(fleet, false);

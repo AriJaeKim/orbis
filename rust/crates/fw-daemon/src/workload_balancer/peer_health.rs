@@ -69,6 +69,10 @@ impl PeakEwma {
 type History = BTreeMap<String, PeakEwma>;
 static LATENCIES: LazyLock<Mutex<History>> = LazyLock::new(Mutex::default);
 
+pub(super) fn forget_latency(name: &str) {
+    LATENCIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+}
+
 fn observe(history: &mut History, id: &str, elapsed: Duration, now: Instant) {
     if elapsed.is_zero() || id.is_empty() {
         return;
@@ -270,6 +274,10 @@ impl PeerBackoffTracker {
             .is_none_or(|entry| now >= entry.next_probe_at)
     }
 
+    pub(super) fn reset(&mut self, name: &str) {
+        self.entries.remove(name);
+    }
+
     pub(crate) fn record_success(&mut self, name: &str) {
         finish_probe(name);
         self.entries.remove(name);
@@ -277,6 +285,7 @@ impl PeerBackoffTracker {
 
     pub(crate) fn record_failure(&mut self, name: &str, now: Instant) -> Duration {
         EXCHANGE_START.take();
+        forget_latency(name);
         if !self.entries.contains_key(name)
             && self.entries.len() >= MAX_BACKOFF_ENTRIES
             && let Some(oldest) = self

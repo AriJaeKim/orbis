@@ -68,7 +68,7 @@ fn a_returning_owner_with_a_newer_lease_still_waits_for_the_owner_on_record() {
     let mut next = old.clone();
     next.owner_node.clone_from(&state.local.node_id);
     let mut waited_ms = 0;
-    while b.b.fence.vote(&state, next.clone(), || {}).is_none() {
+    while b.b.fence.vote(&state, next.clone(), || {}, || Some(())).is_none() {
         assert!(waited_ms <= 4 * TTL_SECS * MS_PER_SEC, "never voted");
         advance(&a, &b, POLL_MS);
         waited_ms += POLL_MS;
