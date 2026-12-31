@@ -208,17 +208,21 @@ fn text_is_redacted_flattened_and_bounded() {
         let doc = json!({"enabled":true,"limits":{"output_bytes":output_bytes},
             "modules":{MODULE_NAME:{"enabled":true,"limit":16,"max_chars":max_chars}}});
         fs::write(dir.join(HOOKS_CONFIG_FILE), doc.to_string()).unwrap();
-        let out = stdout(&dir, &event(None, PROMPT));
+        // Each configuration represents a separate turn. Inspect the charged
+        // output directly instead of asking the same hook to emit it twice.
+        let session = format!("limits-{max_chars}-{output_bytes}");
+        let out = stdout(&dir, &event(Some(&session), PROMPT));
         assert!(
             !out.is_empty() && out.trim_end().len() <= output_bytes,
             "{max_chars} {output_bytes}: {}",
             out.len()
         );
-        let text = context(&dir, None, PROMPT).unwrap();
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let text = doc["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
         assert!(text.chars().count() <= max_chars, "{max_chars}");
     }
     write_config(&dir, true, true);
-    let text = context(&dir, None, PROMPT).unwrap();
+    let text = context(&dir, Some("default-limits"), PROMPT).unwrap();
     assert!(text.matches("\n- ").count() <= DEFAULT_LIMIT, "{text}");
     fs::remove_dir_all(dir).unwrap();
 }

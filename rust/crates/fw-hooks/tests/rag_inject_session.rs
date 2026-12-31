@@ -554,6 +554,7 @@ fn expired_backlog_and_recent_warnings_never_turn_into_a_stop() {
     let now = chrono::Utc::now().timestamp();
     for record in [
         json!({"ts":now,"line":"WARN near quota"}),
+        json!({"ts":now,"line":"USAGE SESSION WARN stop at 99%"}),
         json!({"ts":now-5,"resets_at":now-1,"line":"STOP expired"}),
         json!({"ts":now-5,"line":"USAGE SESSION STOP 99%"}),
         json!({"ts":now,"active":false,"line":"HOLD inactive"}),
@@ -630,7 +631,7 @@ fn omitted_nominal_retries_and_truncated_advisory_advances_once() {
         "session_pct":117.5,"weekly_pct":108.0,"weekly_elapsed_pct":101.0})
         .to_string(),
     );
-    let notice = format!("ESTOP {}", "x".repeat(675));
+    let notice = format!("ESTOP {}", "x".repeat(695));
     let mut log = format!(
         "{}\n",
         json!({"ts":chrono::Utc::now().timestamp(),"line":notice})

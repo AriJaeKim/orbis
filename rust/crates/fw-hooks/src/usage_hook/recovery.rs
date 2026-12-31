@@ -21,7 +21,15 @@ fn recent_stop(raw: &[u8], now: f64, status: &Map<String, Value>) -> Option<Stri
     }
     let line = doc["line"].as_str()?;
     let kind = doc["kind"].as_str().unwrap_or_default();
-    if !delivery::hard(line) && !delivery::hard(kind) {
+    // A warning may describe a future stop threshold without issuing a stop.
+    let warning = |s: &str| s.eq_ignore_ascii_case("warn") || s.eq_ignore_ascii_case("warning");
+    if warning(kind)
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|s| !s.is_empty() && !matches!(*s, "USAGE" | "SESSION" | "WEEKLY"))
+            .is_some_and(warning)
+        || (!delivery::hard(line) && !delivery::hard(kind))
+    {
         return None;
     }
     // A newer nominal reading supersedes a threshold crossing in that window.

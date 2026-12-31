@@ -410,10 +410,16 @@ where
     let mut me = existing_me.unwrap_or_default();
     // Even a failed or partial SessionStart must invalidate pre-compaction RAG
     // history. Keep a copy with no other cursor changes for that case.
-    let mut reset_session = None;
-    if force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some() {
-        reset_session = Some(me.clone());
-    }
+    let reset_session = if force_refresh && !me.is_empty() {
+        me.remove(crate::rag_inject::MODULE_NAME);
+        // An alert acknowledged before compaction must remain retryable if
+        // only the short safety directive fits during the restart.
+        me.remove("alert");
+        me.remove("err");
+        Some(me.clone())
+    } else {
+        None
+    };
     let off: u64;
 
     // RAG can create a session before the usage hook records its first cursor.
