@@ -4,6 +4,23 @@
 use crate::bm25::{Bm25Document, Bm25Index, stemmed_unicode_tokens};
 use crate::simhash::{SIMHASH_NEAR_DUP_MAX_BITS, hamming_distance, is_near_duplicate};
 
+const MIN_DISTINCT_TOKENS: usize = 4;
+
+/// Short claims have too few shingles to distinguish edits such as claim-0 vs claim-1.
+pub fn claims_match(left: &str, right: &str, hash: u64, other: u64) -> bool {
+    if !is_near_duplicate(hash, other, SIMHASH_NEAR_DUP_MAX_BITS) {
+        return false;
+    }
+    let left = left.to_lowercase();
+    let right = right.to_lowercase();
+    let enough = |text: &str| {
+        let mut seen = std::collections::BTreeSet::new();
+        text.split_whitespace()
+            .any(|word| seen.insert(word) && seen.len() >= MIN_DISTINCT_TOKENS)
+    };
+    left.split_whitespace().eq(right.split_whitespace()) || (enough(&left) && enough(&right))
+}
+
 pub fn shares_node(nodes: &[String], others: &[String]) -> bool {
     nodes
         .iter()
@@ -20,11 +37,12 @@ pub fn find_duplicate<'a>(
     let mut corpus = Vec::new();
     let mut borderline = false;
     for (id, text, other, same_category) in existing {
-        if is_near_duplicate(hash, other, SIMHASH_NEAR_DUP_MAX_BITS) {
+        if claims_match(claim, text, hash, other) {
             return Some(id);
         }
         if same_category {
-            let eligible = hamming_distance(hash, other) <= 18;
+            let eligible =
+                (SIMHASH_NEAR_DUP_MAX_BITS + 1..=18).contains(&hamming_distance(hash, other));
             borderline |= eligible;
             corpus.push((id, text, eligible));
         }
@@ -35,7 +53,7 @@ pub fn find_duplicate<'a>(
     let mut query = stemmed_unicode_tokens(claim);
     query.sort_unstable();
     query.dedup();
-    if query.len() < 4 {
+    if query.len() < MIN_DISTINCT_TOKENS {
         return None;
     }
     let docs: Vec<_> = corpus
@@ -51,14 +69,43 @@ pub fn find_duplicate<'a>(
         .find_map(|hit| {
             let (id, _, eligible) = corpus[hit.doc_index];
             let shared = hit.matched_terms.len();
-            (eligible && shared >= 4 && shared * 100 >= 85 * query.len().max(sizes[hit.doc_index]))
-                .then_some(id)
+            (eligible
+                && shared >= MIN_DISTINCT_TOKENS
+                && shared * 100 >= 85 * query.len().max(sizes[hit.doc_index]))
+            .then_some(id)
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simhash::simhash64;
+
+    #[test]
+    fn short_claims_require_normalized_equality_even_with_identical_hashes() {
+        for i in 0..10 {
+            let claim = format!("claim-{i}");
+            for j in 0..10 {
+                let other = format!(" CLAIM-{j}\n");
+                for hash in [simhash64(&other), simhash64(&claim)] {
+                    assert_eq!(
+                        find_duplicate(
+                            &claim,
+                            simhash64(&claim),
+                            [("id", other.as_str(), hash, true)]
+                        ),
+                        (i == j).then_some("id")
+                    );
+                }
+            }
+        }
+        assert!(claims_match("one TWO", " ONE\n two ", 0, 0));
+        let short = "one two three ONE";
+        let long = "one two three four";
+        assert!(!claims_match(short, long, 0, 0));
+        assert!(!claims_match(long, short, 0, 0));
+        assert!(claims_match(long, "one two three five", 0, 0xfff));
+    }
 
     #[test]
     fn simhash_band_requires_four_distinct_tokens_and_symmetric_overlap() {
@@ -68,7 +115,7 @@ mod tests {
         };
         let query = "one two three four five six seven";
         let high = "two three four five six seven eight";
-        assert!(matches(12, false, query, "unrelated"));
+        assert!(matches(12, false, query, high));
         for bits in [13, 18] {
             assert!(matches(bits, true, query, high));
             assert!(!matches(bits, false, query, high));

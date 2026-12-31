@@ -14,8 +14,8 @@ use super::{
 };
 use crate::strict_json::redact_secrets;
 use crate::tools::{BadArguments, ToolOutput};
-use fw_core::lesson_dedup::{find_duplicate, shares_node};
-use fw_core::simhash::{hamming_distance, is_near_duplicate, simhash64, SIMHASH_NEAR_DUP_MAX_BITS};
+use fw_core::lesson_dedup::{claims_match, find_duplicate, shares_node};
+use fw_core::simhash::{hamming_distance, simhash64};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -247,7 +247,7 @@ fn near_duplicates(
         let inter = target_set.intersection(&other_set).count();
         let union = target_set.union(&other_set).count();
         let hash = simhash64(&lesson.claim);
-        let near = is_near_duplicate(target_hash, hash, SIMHASH_NEAR_DUP_MAX_BITS);
+        let near = claims_match(&target.claim, &lesson.claim, target_hash, hash);
         let sim = if near {
             1.0 - f64::from(hamming_distance(target_hash, hash)) / 64.0
         } else if union != 0 {
@@ -405,12 +405,10 @@ pub(super) fn handle_propose(
                 return None;
             }
             // Preserve MCP's Unicode case-folded exact key as well.
-            let other = if same && l.key == key {
-                hash
-            } else {
-                simhash64(&l.claim)
-            };
-            Some((l.id.as_str(), l.claim.as_str(), other, same))
+            if same && l.key == key {
+                return Some((l.id.as_str(), claim, hash, same));
+            }
+            Some((l.id.as_str(), l.claim.as_str(), simhash64(&l.claim), same))
         });
         find_duplicate(claim, hash, scoped).map(str::to_owned)
     };

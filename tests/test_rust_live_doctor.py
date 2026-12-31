@@ -442,20 +442,20 @@ class RustLiveDoctorTests(unittest.TestCase):
         token = "sk-ant-secret123"
         metadata_host = "169.254.169.254"
         location = f"http://{metadata_host}/latest/meta-data?token={token}"
-        connect = socket.create_connection
+        # Exercise HTTP redirect handling without racing a server thread against the probe deadline.
+        response = f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+        sock = mock.Mock(spec=socket.socket)
+        sock.makefile.return_value = io.BufferedReader(io.BytesIO(response.encode("ascii")))
+        with mock.patch("socket.create_connection", return_value=sock) as connect:
+            code, out, _ = _run_cli(
+                ["--home", str(home), "--install-dir", str(install_dir),
+                 "--probe-daemon", "http://127.0.0.1:8765", "--json"]
+            )
 
-        with _ReadyServer(302, b"", location=location) as srv:
-            def connect_to_server(address, *args, **kwargs):
-                self.assertEqual(address, ("127.0.0.1", srv.port))
-                return connect(address, *args, **kwargs)
-
-            with mock.patch("socket.create_connection", side_effect=connect_to_server):
-                code, out, _ = _run_cli(
-                    ["--home", str(home), "--install-dir", str(install_dir),
-                     "--probe-daemon", srv.url, "--json"]
-                )
-
-            self.assertEqual(srv.paths_seen, ["/v1/ready"])
+        connect.assert_called_once()
+        self.assertEqual(connect.call_args.args[0], ("127.0.0.1", 8765))
+        sock.sendall.assert_called_once()
+        self.assertTrue(sock.sendall.call_args.args[0].startswith(b"GET /v1/ready HTTP/"))
 
         self.assertNotIn(token, out)
         self.assertEqual(code, 1)

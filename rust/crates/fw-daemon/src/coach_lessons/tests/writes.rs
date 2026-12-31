@@ -649,15 +649,14 @@ fn dedup_ignores_punctuation_invisible_chars_nodes_dedup_and_pending_l2_conflict
             },
         )
     };
-    // The operator pair remains distinguishable. Short language labels illustrate
-    // a false positive of the unconditional 12-bit suppression threshold.
-    for claim in ["Allow x > 5", "Allow x < 5", "Use C++"] {
+    // Short language labels remain distinct even inside the SimHash threshold.
+    for claim in ["Allow x > 5", "Allow x < 5", "Use C++", "Use C#"] {
         propose(claim).unwrap_or_else(|e| panic!("distinct claim {claim:?} collided: {e:?}"));
     }
     use fw_core::simhash::{SIMHASH_NEAR_DUP_MAX_BITS, hamming_distance, simhash64};
     let bits = hamming_distance(simhash64("Use C++"), simhash64("Use C#"));
     assert!((1..=SIMHASH_NEAR_DUP_MAX_BITS).contains(&bits));
-    assert_eq!(propose("Use C#"), Err(CoachWriteError::DuplicateLesson));
+    assert_eq!(propose(" use  C# "), Err(CoachWriteError::DuplicateLesson));
 
     // Conflicting pending_l2 entry with same id as lessons entry fails closed on write.
     let conflict_path = root.join("conflict.json");
