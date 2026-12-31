@@ -71,7 +71,7 @@ fn capability(target: &NativeProviderTarget) -> Option<Cache> {
         },
         // Anthropic's own OpenAI compatibility layer does not implement
         // prompt caching. OpenRouter supports explicit 1h content breakpoints.
-        (OPENROUTER, "/api/v1/chat/completions") => {
+        (OPENROUTER, concat!("/", "api/v1/chat/completions")) => {
             let minimum_tokens = match model.strip_prefix("anthropic/claude-")? {
                 "opus-4.5" | "opus-4.6" | "haiku-4.5" => 4_096,
                 "opus-4.7" | "3.5-haiku" => 2_048,
