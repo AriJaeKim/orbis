@@ -161,3 +161,45 @@ fn a_stalled_stop_cannot_queue_another_or_exceed_the_total_cap() {
     drop(dispatch);
     assert_eq!(server.active_connections(), 0);
 }
+
+#[test]
+fn parked_limit_overflow_and_shutdown_release_all_slots() {
+    use crate::http::stream_io::socket_test::{BOUND, GET, closed, connect, reply};
+    let dir = crate::storage::tests::TempDir::new("parked-estop");
+    let server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
+        .unwrap()
+        .with_toggle_store(ToggleStore::new(dir.path()));
+    let (server, dispatch) = start(server);
+    let get = GET.replace("Host:", &format!("Authorization: Bearer {TOKEN}\r\nHost:"));
+    let open = |reuse| {
+        let mut client = connect(server.local_addr().unwrap());
+        client.write_all(get.as_bytes()).unwrap();
+        reply(&mut client, 200, reuse);
+        client
+    };
+    let mut sockets: Vec<_> = (0..24).map(|_| open(true)).collect();
+    assert_eq!(server.active_connections(), 24);
+    closed(&mut open(false));
+    let mut first = sockets.pop().unwrap();
+    first.write_all(get.replace("keep-alive", "close").as_bytes()).unwrap();
+    reply(&mut first, 200, false);
+    closed(&mut first);
+    sockets.push(open(true));
+    // Hold back the body until the reserved worker owns the stop permit.
+    let stop = request("POST", "/v1/estop", &format!("Bearer {TOKEN}"));
+    let stop = stop.replace("Length: 0", "Length: 2\r\nContent-Type: application/json");
+    let mut client = send(server.local_addr().unwrap(), &stop);
+    wait_for(|| server.active_estops.load(Ordering::Acquire) == 1);
+    wait_for(|| server.active_connections() == 25);
+    client.write_all(b"{}").unwrap();
+    reply(&mut client, 200, false);
+    closed(&mut client);
+    assert!(crate::estop::active(dir.path()));
+    wait_for(|| server.active_connections() == 24);
+    assert_eq!(server.active_estops.load(Ordering::Acquire), 0);
+    let stop = Instant::now();
+    drop(dispatch);
+    for client in &mut sockets { closed(client); }
+    assert_eq!(server.active_connections(), 0);
+    assert!(stop.elapsed() <= BOUND, "{:?}", stop.elapsed());
+}

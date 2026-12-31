@@ -271,3 +271,34 @@ fn shared_live_summary_has_identical_plain_and_tls_wire_bytes() {
     );
     assert_eq!(server.active_connections(), 0);
 }
+
+#[test]
+fn parked_tcp_fin_has_no_response_or_extra_span() {
+    use crate::http::stream_io::socket_test::{GET, reply};
+    let (server, dispatch) = start(LoopbackServer::bind(0, None).unwrap());
+    let mut client = send(server.local_addr().unwrap(), GET);
+    reply(&mut client, 200, true);
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    drop(dispatch);
+    assert_eq!(server.dispatch_test.request_spans.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn parked_tls_close_notify_has_no_response_or_extra_span() {
+    use crate::http::stream_io::socket_test::{GET, reply};
+    let dir = crate::storage::tests::TempDir::new("parked-close");
+    let (server, addr, config) = tls_server(dir.path());
+    let (server, dispatch) = start(server);
+    let conn = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+    let mut client = rustls::StreamOwned::new(conn, send(addr, ""));
+    let get = GET.replace("Host:", &format!("Authorization: Bearer {TOKEN}\r\nHost:"));
+    client.write_all(get.as_bytes()).unwrap();
+    client.flush().unwrap();
+    reply(&mut client, 200, true);
+    client.conn.send_close_notify();
+    client.flush().unwrap();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    drop(dispatch);
+    assert_eq!(server.dispatch_test.request_spans.load(Ordering::Relaxed), 1);
+}

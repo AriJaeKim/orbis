@@ -28,6 +28,8 @@ impl LoopbackServer {
         // Any request may carry a password or a secret, so its bytes are wiped when it ends.
         let mut raw = Zeroizing::new(raw);
         let _trace = Span::start(Hop::Daemon, TraceContext::from_headers(&raw));
+        #[cfg(test)]
+        self.dispatch_test.request_spans.fetch_add(1, Ordering::Relaxed);
         let mut parsed = parse_head(&raw);
         if let Ok(head) = &mut parsed {
             head.secure_cookie |= secure;

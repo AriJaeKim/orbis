@@ -5,14 +5,36 @@ use super::*;
 /// Frees its slot on drop. A connection slot also carries the admission permit, so the
 /// permit follows the request into its worker thread.
 pub(super) struct ActiveSlotGuard(
-    Arc<AtomicUsize>,
+    Slot,
     pub(super) Option<crate::runtime::admission::Permit>,
     pub(super) Option<Arc<dispatch_pool::Capacity>>,
 );
 
+// The reader and handler may briefly share the connection, never the
+// per-request admission permit. Only the last owner notifies the listener.
+enum Slot {
+    Owned(Arc<AtomicUsize>),
+    Shared(Arc<ActiveSlotGuard>),
+}
+
+impl ActiveSlotGuard {
+    pub(super) fn share_connection(&mut self) -> Self {
+        let shared = match &self.0 {
+            Slot::Shared(slot) => slot.clone(),
+            Slot::Owned(counter) => {
+                let slot = Arc::new(Self(Slot::Owned(counter.clone()), None, self.2.take()));
+                self.0 = Slot::Shared(slot.clone());
+                slot
+            }
+        };
+        Self(Slot::Shared(shared), None, None)
+    }
+}
+
 impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let Slot::Owned(counter) = &self.0 else { return };
+        counter.fetch_sub(1, Ordering::AcqRel);
         if let Some(capacity) = &self.2 {
             capacity.notify();
         }
@@ -26,7 +48,7 @@ pub(super) fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Opti
             return None;
         }
         match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter), None, None)),
+            Ok(_) => return Some(ActiveSlotGuard(Slot::Owned(counter.clone()), None, None)),
             Err(observed) => cur = observed,
         }
     }

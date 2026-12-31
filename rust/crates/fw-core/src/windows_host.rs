@@ -127,6 +127,100 @@ pub fn curl_program() -> PathBuf {
 }
 
 #[cfg(windows)]
+pub use socket_wake::SocketWake;
+
+#[cfg(windows)]
+mod socket_wake {
+    use std::{
+        io, net::TcpStream,
+        os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
+        ptr::{null, null_mut},
+        time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
+    };
+
+    // The pinned windows-sys build includes threading but not the Winsock module.
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAEventSelect(socket: usize, event: HANDLE, events: i32) -> i32;
+    }
+    const FD_READ: i32 = 1;
+    const FD_CLOSE: i32 = 32;
+
+    fn event() -> io::Result<OwnedHandle> {
+        // SAFETY: unnamed manual-reset event, no inherited handles.
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful CreateEventW transferred sole ownership.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    struct Registration<'a> {
+        socket: &'a TcpStream,
+        ready: OwnedHandle,
+        attached: bool,
+    }
+
+    impl Registration<'_> {
+        fn detach(&mut self) -> bool {
+            if !self.attached {
+                return true;
+            }
+            // SAFETY: socket and event outlive the association. With a zero
+            // event mask Winsock ignores the event handle.
+            let raw = self.socket.as_raw_socket() as usize;
+            self.attached = unsafe { WSAEventSelect(raw, null_mut(), 0) } != 0;
+            !self.attached && self.socket.set_nonblocking(false).is_ok()
+        }
+    }
+
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            self.detach();
+        }
+    }
+
+    /// One-shot shutdown signal shared by the idle sockets of one dispatcher.
+    /// A shutdown on a duplicate Winsock handle cannot cancel a pending recv.
+    pub struct SocketWake(OwnedHandle);
+
+    impl SocketWake {
+        pub fn new() -> io::Result<Self> {
+            event().map(Self)
+        }
+
+        pub fn signal(&self) {
+            // SAFETY: the event is owned until the last waiter exits.
+            unsafe { SetEvent(self.0.as_raw_handle()) };
+        }
+
+        /// Temporarily take over readiness on a blocking socket with no other
+        /// I/O in flight. On false the caller must retire the connection.
+        pub fn readable(&self, socket: &TcpStream, timeout: Duration) -> bool {
+            let Ok(ready) = event() else { return false };
+            let handles = [self.0.as_raw_handle(), ready.as_raw_handle()];
+            let mut registration = Registration { socket, ready, attached: false };
+            let raw = socket.as_raw_socket() as usize;
+            // SAFETY: both handles remain valid until the registration drops.
+            if unsafe { WSAEventSelect(raw, registration.ready.as_raw_handle(), FD_READ | FD_CLOSE) } != 0 {
+                return false;
+            }
+            registration.attached = true;
+            let ms = timeout.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: the array holds exactly two live handles. The stop event
+            // comes first, so it wins even when a client sends during shutdown.
+            let code = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) };
+            registration.detach() && code == WAIT_OBJECT_0 + 1
+        }
+    }
+}
+
+#[cfg(windows)]
 mod native {
     use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::PathBuf, sync::OnceLock};
     use windows_sys::Win32::{

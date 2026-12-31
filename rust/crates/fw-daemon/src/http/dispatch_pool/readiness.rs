@@ -74,6 +74,7 @@ impl Capacity {
 struct Listening<'a> {
     server: &'a LoopbackServer,
     capacity: &'a Capacity,
+    wake: &'a ParkWake,
     listener: &'a TcpListener,
     index: usize,
     sockets: Vec<Weak<TcpStream>>,
@@ -83,6 +84,7 @@ impl Drop for Listening<'_> {
     fn drop(&mut self) {
         // An accept error or panic must also release the sibling before scope joins.
         self.capacity.listening.lock().unwrap()[self.index] = false;
+        self.wake.signal();
         self.capacity.shutdown(self.server);
         let _ = self.listener.set_nonblocking(true);
         for socket in self.sockets.iter().filter_map(Weak::upgrade) {
@@ -138,6 +140,7 @@ impl LoopbackServer {
         thread::scope(|scope| {
             let mut active = Listening {
                 server: self,
+                wake: &tx.wake,
                 capacity,
                 listener,
                 index: usize::from(tls.is_some()),

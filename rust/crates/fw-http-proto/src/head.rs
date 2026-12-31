@@ -64,6 +64,19 @@ pub struct Head<'a> {
 /// been read yet. Body-length enforcement happens in `preflight_head` after
 /// route lookup, Bearer authentication, and method checks.
 pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
+    parse_head_with_persistence(raw).map(|(head, _)| head)
+}
+
+/// An explicit close or upgrade wins across all Connection fields. Preserve
+/// the distinction for endpoints whose clients still use EOF framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Persistence {
+    Close,
+    Default,
+    KeepAlive,
+}
+
+pub fn parse_head_with_persistence(raw: &[u8]) -> Result<(Head<'_>, Persistence), Response> {
     let end = raw.windows(HEAD_END.len()).position(|w| w == HEAD_END);
     let end = match end {
         Some(e) if e + HEAD_END.len() > MAX_REQUEST_BYTES => {
@@ -94,6 +107,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             error(400, "malformed_request_line")
         });
     }
+    let mut close = false;
+    let mut keep_alive = false;
     let mut host = None;
     let mut origin = None;
     let mut range = None;
@@ -124,7 +139,18 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
             return Err(error(400, "malformed_header"));
         }
         let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("host") {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                } else {
+                    // Unknown hop-by-hop options also disable reuse.
+                    close = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("expect") {
+            close = true;
+        } else if name.eq_ignore_ascii_case("host") {
             if host.replace(value).is_some() {
                 return Err(error(400, "duplicate_host"));
             }
@@ -222,7 +248,14 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
-    Ok(Head {
+    let persistence = if close || (version == "HTTP/1.0" && !keep_alive) {
+        Persistence::Close
+    } else if keep_alive {
+        Persistence::KeepAlive
+    } else {
+        Persistence::Default
+    };
+    let head = Head {
         tls_group: "unknown",
         secure_cookie: forwarded_https(host, forwarded_proto),
         host,
@@ -245,7 +278,8 @@ pub fn parse_head(raw: &[u8]) -> Result<Head<'_>, Response> {
         content_length,
         body_start,
         body,
-    })
+    };
+    Ok((head, persistence))
 }
 
 /// Parses a complete request (used by `sse::authorize_stream_request`).
@@ -275,7 +309,38 @@ pub fn parse(raw: &[u8]) -> Result<Head<'_>, Response> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_head;
+    use super::{Persistence, parse_head, parse_head_with_persistence};
+
+    #[test]
+    fn connection_policy_is_per_request_and_close_wins() {
+        for (version, extra, expected) in [
+            ("1.1", "", Persistence::Default),
+            ("1.0", "", Persistence::Close),
+            ("1.0", "connection: Keep-Alive\r\n", Persistence::KeepAlive),
+            ("1.1", "Connection: keep-alive, CLOSE\r\n", Persistence::Close),
+            ("1.1", "Connection: close\r\nConnection: keep-alive\r\n", Persistence::Close),
+            ("1.1", "Connection: Upgrade\r\n", Persistence::Close),
+            ("1.1", "Upgrade: websocket\r\n", Persistence::Close),
+        ] {
+            let raw = format!("GET / HTTP/{version}\r\nHost: localhost\r\n{extra}\r\n");
+            let (_, policy) = parse_head_with_persistence(raw.as_bytes()).unwrap();
+            assert_eq!(policy, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_framing_cannot_opt_into_keep_alive() {
+        for extra in [
+            "Content-Length: 0\r\nContent-Length: 0",
+            "Content-Length: 0\r\nTransfer-Encoding: chunked",
+            "Content-Length: +1",
+            "Content-Length : 1",
+            "Transfer-Encoding: identity",
+        ] {
+            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{extra}\r\n\r\n");
+            assert!(parse_head_with_persistence(raw.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn range_headers_preserve_single_values_and_reject_ambiguity() {
