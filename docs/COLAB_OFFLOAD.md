@@ -1,5 +1,17 @@
 # Colab and local LLM offload
 
+## Headless CLI
+
+Use a Google Desktop OAuth client with access to `https://www.googleapis.com/auth/colaboratory`. Supply `COLAB_CLIENT_ID` and `COLAB_CLIENT_SECRET` in the process environment for login and refresh. Keep credentials out of arguments, logs and shell history.
+
+- `fleet-watch colab login` prints a Google consent URL. Open it in a browser on the same host within five minutes. The CLI listens on an ephemeral IPv4 loopback port, checks state and exchanges the code with S256 PKCE. Login requires the returned scope and an offline refresh token.
+- `fleet-watch colab refresh` uses the same client and preserves the previous refresh token if Google omits a replacement. A failed exchange leaves the cache intact.
+- `fleet-watch colab status` shows local token expiry and the authenticated daemon runtime view. Cached means unexpired locally. It does not prove Google still accepts the grant.
+- `fleet-watch colab logout` removes the local cache. Revoke the grant separately in Google Account settings. Logout leaves runtimes running.
+- `fleet-watch colab teardown RUNTIME_ID LEASE_ID` requests one managed worker stop. `fleet-watch colab teardown` only checks the account. Both require fresh proof of zero sessions, zero assignments and 0.00 CU/hr. If a stop is pending, retry verification without arguments. A surviving worker or standing T4 prevents account-wide success. Neither command clears a lock.
+
+The CLI atomically stores tokens in the owner-only file `~/.orbis-colab/oauth.json`. Storage failures abort the operation. The token cache is local to the CLI. The daemon still uses its configured warm-server pilot account for runtime operations and live metering. Verify that account independently. CLI login does not switch the pilot account or authorize spending.
+
 ## Orbis 0.4 runtime pool
 
 The daemon owns runtime admission. The Colab controls show each profile's ID, loopback endpoint, health, job, busy state, reservation and CU/hr. **Runtime limit** defaults to 1. Set it to 2 to 5 to opt into concurrent profiles. The limit counts standing and worker runtimes together. Lowering it blocks new admissions until capacity returns. It never evicts a runtime.

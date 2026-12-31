@@ -614,3 +614,57 @@ fn local_colab_controller_daily_ledger_fails_closed_on_malformed_and_resets_stal
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn verify_only_requires_fresh_idle_evidence_and_never_stops() {
+    struct Probe(Option<f64>);
+    impl ColabProcessRunner for Probe {
+        fn idle_balance(&self, _: &str) -> Option<f64> {
+            self.0
+        }
+        fn run(&self, _: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+            panic!("verification must not stop anything")
+        }
+    }
+    let root = crate::storage::tests::temp_root("colab-idle");
+    let (s, p) = empty_snap();
+    for (balance, expected) in [
+        (None, 503),
+        (Some(f64::NAN), 503),
+        (Some(-1.0), 503),
+        (Some(8.5), 200),
+    ] {
+        let ctrl: Arc<dyn ColabController> = Arc::new(LocalColabController::new(
+            &root,
+            root.join("toggles.json"),
+            Arc::new(Probe(balance)),
+        ));
+        let post = |body: &str| {
+            route_with_colab(
+                &req_bytes(
+                    "POST",
+                    COLAB_STOP_PATH,
+                    Some(&format!("Bearer {TEST_TOKEN}")),
+                    body,
+                ),
+                &Snapshot {
+                    status: &s,
+                    providers: &p,
+                },
+                Some(&ctrl),
+                Some(&test_token()),
+                Utc::now(),
+            )
+        };
+        assert_eq!(post(r#"{"verify_only":false}"#).status, 400);
+        assert_eq!(post(r#"{"verify_only":true,"force":true}"#).status, 400);
+        let reply = post(r#"{"verify_only":true}"#);
+        assert_eq!(reply.status, expected);
+        if expected == 200 {
+            assert_eq!(
+                parse_body(&reply),
+                json!({"teardown_verified":true,"sessions":0,"active_assignments":0,"cu_per_hour":0})
+            );
+        }
+    }
+}

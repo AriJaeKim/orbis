@@ -263,8 +263,7 @@ pub(crate) fn respond_colab_start(
 
 /// Handle `POST /v1/colab/stop`.
 ///
-/// Triggers clean Colab runtime shutdown via [`ColabController`]. Rejects any
-/// unexpected non-empty body fail-closed.
+/// Stop a runtime or verify account inactivity without changing any locks.
 pub(crate) fn respond_colab_stop(
     head: &Head<'_>,
     controller: Option<&Arc<dyn ColabController>>,
@@ -280,6 +279,21 @@ pub(crate) fn respond_colab_stop(
     struct Target {
         runtime_id: String,
         lease_id: String,
+    }
+    // Never let an invalid verification request fall through to an untargeted stop.
+    if parse_strict_json::<Value>(head.body).ok() == Some(json!({"verify_only": true})) {
+        let Some(controller) = controller else {
+            return colab_no_controller();
+        };
+        return match controller.verify_idle() {
+            Ok(()) => json_response(
+                200,
+                &json!({
+                    "teardown_verified": true, "sessions": 0, "active_assignments": 0, "cu_per_hour": 0
+                }),
+            ),
+            Err(err) => map_colab_error(err),
+        };
     }
     let target = if head.body.iter().all(u8::is_ascii_whitespace) {
         None
