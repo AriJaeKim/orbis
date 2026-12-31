@@ -101,7 +101,7 @@ def manifest_report(path):
         raise ValueError("Put Android SDK cmdline-tools (apkanalyzer) on PATH")
     if launcher.lower().endswith(".bat"):
         jar = Path(launcher).parent.parent / "lib" / "apkanalyzer-classpath.jar"
-        return subprocess.run(["java", "-classpath", str(jar), "com.android.tools.apk.analyzer.ApkAnalyzerCli",
+        return subprocess.run(["java", f"-Dcom.android.sdklib.toolsdir={Path(launcher).parent.parent}", "-classpath", str(jar), "com.android.tools.apk.analyzer.ApkAnalyzerCli",
                                "manifest", "print", str(path)], check=True,
                               stdout=subprocess.PIPE, encoding="utf-8", timeout=120).stdout
     return subprocess.run(["apkanalyzer", "manifest", "print", str(path)], check=True,

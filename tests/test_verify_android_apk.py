@@ -80,7 +80,7 @@ class AndroidRelease(unittest.TestCase):
         path = Path("signed & staged.apk")
         apk.manifest_report(path)
         self.assertEqual(run.call_args.args[0], [
-            "java", "-classpath", str(Path("sdk/lib/apkanalyzer-classpath.jar")),
+            "java", "-Dcom.android.sdklib.toolsdir=sdk", "-classpath", str(Path("sdk/lib/apkanalyzer-classpath.jar")),
             "com.android.tools.apk.analyzer.ApkAnalyzerCli", "manifest", "print", str(path)])
 
     @patch.object(apk, "verify")
