@@ -33,6 +33,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         | Resource::ThreadInterrupt(_) => &[WorkerDelegate],
         Resource::Threads | Resource::Schedules | Resource::Schedule(_)
         | Resource::Worktrees | Resource::Worktree(_) if !read => &[WorkerDelegate],
+        Resource::Blackboard | Resource::BlackboardAck => &[McpTool],
         Resource::DispatchEvaluate | Resource::BacklogLease => &[McpTool, WorkerDelegate],
         Resource::Backlog | Resource::BacklogSummary | Resource::Pacing | Resource::Projects
         | Resource::Providers | Resource::Status | Resource::UiTheme if read => &[UiRead, McpTool],
@@ -252,7 +253,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
-                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
+                | Resource::Blackboard | Resource::BlackboardAck | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
                 | Resource::Project(_) | Resource::ProjectRules(_)

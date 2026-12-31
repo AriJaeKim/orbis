@@ -76,6 +76,7 @@ mod status_cache;
 mod stream_io;
 mod t3_attachments;
 mod trace_history_routes;
+mod blackboard_routes;
 mod transport;
 mod verify_routes;
 mod web_delivery;

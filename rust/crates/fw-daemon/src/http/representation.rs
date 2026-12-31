@@ -169,7 +169,7 @@ pub(super) fn representation_for(
         | Resource::WorktreeDiff(_)
         | Resource::Reviews
         | Resource::Review(_)
-        | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
+        | Resource::Blackboard | Resource::BlackboardAck | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
         | Resource::FeatureRequest(_)
         | Resource::ModelRefresh
         | Resource::DispatchEvaluate

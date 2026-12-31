@@ -173,6 +173,9 @@ pub(super) fn respond_preflighted(
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
         return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry);
     }
+    if matches!(res, Resource::Blackboard | Resource::BlackboardAck) {
+        return blackboard_routes::respond(res, head, panel_dir(), now.timestamp_millis(), event_bus);
+    }
     if matches!(res, Resource::Traces | Resource::Trace(_) | Resource::TracePolicy) {
         return trace_history_routes::respond(res, head, web_host, panel_dir());
     }

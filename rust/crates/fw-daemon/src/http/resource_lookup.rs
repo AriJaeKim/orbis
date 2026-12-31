@@ -289,6 +289,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/worktrees/prune" => Some(Resource::WorktreePrune),
         "/v1/worktrees" => Some(Resource::Worktrees),
         "/v1/feature-requests" => Some(Resource::FeatureRequests),
+        "/v1/blackboard" => Some(Resource::Blackboard),
+        "/v1/blackboard/ack" => Some(Resource::BlackboardAck),
         "/v1/backlog" => Some(Resource::Backlog),
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
         // These writes share the close route's POST-only policy and body limit.

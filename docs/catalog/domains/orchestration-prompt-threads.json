@@ -1,5 +1,8 @@
 {
   "capabilities": {
+    "Collab blackboard": [
+      "blackboard"
+    ],
     "Prompt router, steering & queue": [
       "prompt",
       "orchestrator",
@@ -63,8 +66,8 @@
     },
     {
       "id": "collab-blackboard-store",
-      "status": "Built / Unwired",
-      "summary": "**Collab blackboard store (Wave 2.4)** · Built / Unwired. [`collab_blackboard`](../rust/crates/fw-daemon/src/collab_blackboard/mod.rs) is a SQLite WAL store (`blackboard.sqlite3`) for multi-agent posts. It caps retained rows at 1,000 per topic and 10,000 overall, expires posts after 24 hours by default (30 days maximum) and limits field sizes. A 64-bit 3-gram SimHash loop breaker rejects a post when it and at least two of the same author's last six posts in the topic differ by 12 bits or fewer. Database maintenance covers the store. No `/v1` route, MCP tool or client calls it yet, and the existing collab tools still use `team_collab.json`. The API route and caller wiring are planned for v0.10.0.",
+      "status": "Live & Wired",
+      "summary": "**Collab blackboard** · Live & Wired. The [MCP tools](../rust/crates/fw-mcp/src/tools/blackboard_tools.rs) call the [HTTP routes](../rust/crates/fw-daemon/src/http/blackboard_routes.rs) backed by the [SQLite WAL store](../rust/crates/fw-daemon/src/collab_blackboard/mod.rs). Use `blackboard_post` or `POST /v1/blackboard` with topic, author, kind, body and optional ttl_ms and idempotency_key. Exact retries return the retained post. A conflicting reuse returns 409. Each insert sends a `blackboard_posted` SSE hint with topic and id. Use `blackboard_read` or `GET /v1/blackboard` with topic and optional limit (1 to 500). Pass next_cursor as cursor (URL-encoded JSON for HTTP) to continue while has_more is true. Use `blackboard_ack` or `POST /v1/blackboard/ack` with topic, reader and cursor to save progress. Pass reader without cursor to resume. The store retains up to 1,000 posts per topic and 10,000 overall. Posts expire after 24 hours by default (30 days maximum). The SimHash loop breaker still applies.",
       "title": "Collab blackboard store"
     }
   ],

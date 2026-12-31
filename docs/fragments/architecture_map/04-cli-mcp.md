@@ -12,6 +12,7 @@
 | Module under fw-mcp/src/tools | Tools (some configuration-dependent) |
 | --- | --- |
 | backlog_tools.rs | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release` |
+| blackboard_tools.rs | `blackboard_ack`, `blackboard_post`, `blackboard_read` |
 | collab_tools.rs | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` |
 | delegate_tools.rs | `delegate_task`, `project_rules`, `task_cancel`, `task_list`, `task_status` |
 | device_tools.rs | `device_action`, `device_list`, `device_screenshot` |
