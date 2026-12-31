@@ -5,26 +5,49 @@ import type { DaemonClient } from '../api/daemonClient';
 import type { Grants } from '../api/contracts';
 import type { HostController, HostState } from '../components/hostController';
 import { HostManager } from '../components/HostManager';
-import { Button, Card, Copy, Field, Page, errorText, styles, type ThemeName } from '../ui';
+import { Button, Copy, DisclosureRow, Field, NOT_CONNECTED, Page, errorText, styles, type ThemeName } from '../ui';
+import { FleetScreen } from './FleetScreen';
+import { MonitorScreen } from './MonitorScreen';
 
 export function SettingsScreen({ hosts, controller, test, loadSaved, theme, setTheme }: {
   hosts: HostState; controller: HostController;
   test: (connection: Connection) => Promise<void>; loadSaved: () => Promise<Connection | null>;
   theme: ThemeName; setTheme: (theme: ThemeName) => void;
 }) {
-  const { active } = hosts;
-  return <Page title="Settings">
-    <HostManager state={hosts} {...{ controller, test, loadSaved }} />
-    <Card title="Appearance">
+  const { active, foreground } = hosts;
+  const usage = useRef<() => Promise<void>>(null);
+  const fleet = useRef<() => Promise<void>>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  async function refresh() {
+    setRefreshing(true);
+    try {
+      await Promise.all([controller.refresh(), usage.current?.(), fleet.current?.()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+  const disconnected = <Copy tone="muted">{NOT_CONNECTED}</Copy>;
+  return <Page title="System" busy={refreshing} refresh={active && foreground ? refresh : undefined}>
+    <DisclosureRow title="Usage">
+      {active ? <MonitorScreen key={active.key} view={active} active={foreground} refresh={usage} /> : disconnected}
+    </DisclosureRow>
+    <DisclosureRow title="Fleet">
+      {active ? <FleetScreen key={active.key} view={active} active={foreground} refresh={fleet} /> : disconnected}
+    </DisclosureRow>
+    <DisclosureRow title="Hosts & Appearance" initiallyOpen={!active}>
+      <HostManager state={hosts} {...{ controller, test, loadSaved }} />
+      <Copy tone="muted">Appearance</Copy>
       <View style={styles.row}>
         <Button label="Obsidian" selected={theme === 'dark'} onPress={() => setTheme('dark')} />
         <Button label="Alabaster" selected={theme === 'light'} onPress={() => setTheme('light')} />
         <Button label="High Contrast" selected={theme === 'high-contrast'} onPress={() => setTheme('high-contrast')} />
         <Button label="XREAL HUD" selected={theme === 'xreal-hud'} onPress={() => setTheme('xreal-hud')} />
       </View>
-    </Card>
-    {/* Keyed by session, so text loaded from one host can never be saved to another. */}
-    {active && <GrantsEditor key={active.key} client={active.client} />}
+    </DisclosureRow>
+    {/* Preserve edits on collapse, but never carry a draft into a different session. */}
+    <DisclosureRow key={active?.key} title="Standing Grants" keepMounted>
+      {active ? <GrantsEditor key={active.key} client={active.client} /> : disconnected}
+    </DisclosureRow>
   </Page>;
 }
 
@@ -77,7 +100,7 @@ function GrantsEditor({ client }: { client: DaemonClient }) {
     return () => { generation.current += 1; lock.current = false; };
   }, [client]);
 
-  return <Card title="Standing Grants">
+  return <>
     {!!notice && <Copy tone={notice.failed ? 'error' : undefined}>{notice.text}</Copy>}
     {original?.status === 'tampered' && <Copy tone="error">
       The daemon could not verify this document. Check it on the daemon host.
@@ -99,5 +122,5 @@ function GrantsEditor({ client }: { client: DaemonClient }) {
           { text: 'Update grants', onPress: () => void sync({ original, content }) },
         ])} />}
     </View>
-  </Card>;
+  </>;
 }

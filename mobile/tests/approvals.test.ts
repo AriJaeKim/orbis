@@ -1,3 +1,4 @@
+import { approvalSummary } from '../src/screens/approvalSummary';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { humanApprovals, OwnerError, type OwnerTransport } from '../src/api/humanApprovals';
@@ -354,4 +355,22 @@ test('secret submission cannot be queued or survive background in controller sta
   assert.deepEqual(f.cancelled, [f.calls.at(-1)![0]]);
   await activate();
   assert.equal(f.calls.filter(([, , opts]) => opts.method === 'POST').length, 1);
+});
+
+test('Now shows zero only for a fully loaded empty inbox with no outstanding checks', () => {
+  const empty = { epoch: 1, pending: [], cards: [], secrets: [] };
+  assert.equal(approvalSummary(empty, 0), '0 pending approvals');
+  assert.equal(approvalSummary(empty, 1), null);
+  assert.equal(approvalSummary({ ...empty, cards: [card] }, 0), null);
+  assert.equal(approvalSummary({ ...empty, secrets: [secret] }, 0), null);
+  const pending = [{ ...list.pending[0], category: 'action', requested_at: 'now', requested_by: 'agent', revision: '1' }];
+  assert.equal(approvalSummary({ ...empty, pending }, 0), null);
+  assert.equal(approvalSummary({ ...empty, pending: undefined }, 0), 'Approvals unavailable');
+  assert.equal(approvalSummary({ ...empty, secrets: undefined }, 0), 'Approvals unavailable');
+  assert.equal(approvalSummary({ ...empty, loading: true }, 0), 'Loading approvals…');
+  assert.equal(approvalSummary({ ...empty, stopped: true }, 0), null);
+  assert.equal(approvalSummary({ ...empty, truncated: true }, 0), null);
+  assert.equal(approvalSummary({ ...empty, section: 't3_unavailable' }, 0), null);
+  assert.equal(approvalSummary({ ...empty, issue: 'offline' }, 0), null);
+  assert.equal(approvalSummary({ ...empty, secretIssue: 'owner_session_required' }, 0), null);
 });
