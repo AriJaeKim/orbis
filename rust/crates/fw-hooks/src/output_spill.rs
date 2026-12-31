@@ -7,11 +7,13 @@
 //! context and break prompt-cache prefixes. When output exceeds `max_chars` (default 10,000),
 //! this module redacts the full text first (exact-value scrubbing then regex redaction inside a
 //! single fail-closed boundary), writes only redacted output to an exclusively created spill file,
-//! and returns a bounded non-overlapping head+tail preview pointing at the spill path.
+//! and returns a bounded head, failure and tail preview pointing at the spill path.
 //! Unix requests mode 0600 and O_NOFOLLOW. Windows uses FILE_FLAG_OPEN_REPARSE_POINT
 //! and relies on inherited permissions. Disk errors never fail the hook.
 
 #![forbid(unsafe_code)]
+
+mod preview;
 
 use crate::core_compat::json::{parse_strict, JsonLimits, NonFinitePolicy};
 use fw_core::redact::{
@@ -455,7 +457,7 @@ fn resolve_spill_base(cfg: &HookSpillConfig, skill_dir: Option<&Path>) -> PathBu
 }
 
 /// Redact and spill `text` to a new spill file when its Unicode scalar length exceeds
-/// `cfg.max_chars`, returning a head+tail preview plus the saved path notice.
+/// `cfg.max_chars`, returning a compact preview plus the saved path notice.
 ///
 /// Under cap, empty, or disabled: returns `text` unchanged. Never spills raw unredacted secrets,
 /// and never panics or fails on disk I/O errors.
@@ -537,30 +539,7 @@ pub fn spill_if_oversized_with_secrets(
         let short = if saved_path.is_some() { "[output truncated; saved]" } else { "[spill write failed]" };
         return short.chars().take(max_chars).collect();
     };
-    let head = cfg.preview_head.min(total);
-    let tail = cfg.preview_tail.min(total.saturating_sub(head));
-    let labels = usize::from(head > 0) * "\n--- head ---\n".len()
-        + usize::from(tail > 0) * "\n--- tail ---\n".len();
-    let room = room.saturating_sub(labels);
-    let head = head.min(room.saturating_sub(tail.min(room / 2)));
-    let tail = tail.min(room - head);
-    let mut parts = vec![header];
-    if head > 0 {
-        let head_str: String = redacted.chars().take(head).collect();
-        if !head_str.is_empty() {
-            parts.push("--- head ---".to_owned());
-            parts.push(head_str);
-        }
-    }
-    if tail > 0 {
-        let skip = total - tail;
-        let tail_str: String = redacted.chars().skip(skip).collect();
-        if !tail_str.is_empty() {
-            parts.push("--- tail ---".to_owned());
-            parts.push(tail_str);
-        }
-    }
-    parts.join("\n")
+    preview::render(header, &redacted, total, room, cfg)
 }
 
 /// Fit the final JSON string (including quotes and escaping) without

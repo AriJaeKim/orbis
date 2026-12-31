@@ -11,7 +11,7 @@ use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
 use crate::core_compat::storage::{abspath, read_bytes_bounded};
-use crate::inject::cap_utf8;
+use crate::inject::{self, cap_utf8};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
 use std::fmt;
@@ -179,6 +179,7 @@ pub struct RagInjectConfig {
     pub enabled: bool,
     pub skill_dir: Option<PathBuf>,
     pub timeout_ms: u64,
+    pub dedup_ttl: Duration,
     pub max_bytes: usize,
     pub limit: usize,
     pub min_prompt_chars: usize,
@@ -192,6 +193,7 @@ impl Default for RagInjectConfig {
             enabled: false,
             skill_dir: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            dedup_ttl: Duration::from_secs(1_800),
             max_bytes: DEFAULT_MAX_CONTEXT_BYTES,
             limit: DEFAULT_HIT_LIMIT,
             min_prompt_chars: MIN_PROMPT_CHARS,
@@ -307,6 +309,14 @@ pub fn parse_config_value(doc: &Value, cli_skill_dir: Option<&Path>) -> RagInjec
         if ms >= MIN_TIMEOUT_MS {
             cfg.timeout_ms = ms.min(MAX_TIMEOUT_MS);
         }
+    }
+
+    if let Some(ttl) = opts
+        .get("dedup_ttl_s")
+        .and_then(crate::core_compat::json::finite_number)
+        .filter(|t| (0.0..=inject::MAX_DEDUP_TTL_S).contains(t))
+    {
+        cfg.dedup_ttl = Duration::from_secs_f64(ttl);
     }
 
     if let Some(max_b) = opts
@@ -503,11 +513,25 @@ pub fn load_local_api(skill_dir: &Path) -> Option<LocalApiEndpoint> {
     Some(LocalApiEndpoint { addr, token })
 }
 
-/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
+/// Preview an envelope. Only the I/O entry point can confirm delivery and commit history.
 ///
 /// Fails open (returns `None`) on disabled config, wrong hook event, trivial/short prompt,
 /// missing/non-loopback `local-api.json`, offline daemon, timeout, or empty hit set.
 pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
+    prepare_event(event, cfg, &session::repo_scope(event)).map(|p| p.envelope)
+}
+
+struct Prepared<'a> {
+    envelope: Value,
+    history: Option<session::History<'a>>,
+    lines: Vec<String>,
+}
+
+fn prepare_event<'a>(
+    event: &'a Value,
+    cfg: &RagInjectConfig,
+    scope: &'a str,
+) -> Option<Prepared<'a>> {
     if !cfg.enabled {
         return None;
     }
@@ -527,13 +551,17 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
     let endpoint = load_local_api(skill_dir)?;
     let query = trim_query_bytes(&prompt, MAX_PROMPT_QUERY_BYTES);
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS));
-    let context = query_and_format_context(&endpoint, &query, cfg, timeout)?;
-    if context.is_empty() {
+    let mut lines = query_lines(&endpoint, &query, cfg, timeout)?;
+    let session_id = obj.get("session_id").and_then(Value::as_str);
+    let history = session::History::open(skill_dir, session_id, scope, cfg.dedup_ttl);
+    if let Some(state) = &history {
+        state.filter(&mut lines);
+    }
+    if lines.is_empty() {
         return None;
     }
-
-    let mut envelope = build_hook_envelope(context);
-    let session_id = obj.get("session_id").and_then(Value::as_str);
+    let context = format!("{CONTEXT_HEADER}\n{}", lines.join("\n"));
+    let mut envelope = build_hook_envelope(cap_utf8(&context, cfg.max_bytes.min(MAX_CONTEXT_BYTES)));
     crate::output_spill::spill_hook_envelope_context(
         &mut envelope,
         session_id,
@@ -543,7 +571,11 @@ pub fn evaluate_event(event: &Value, cfg: &RagInjectConfig) -> Option<Value> {
     let overhead = to_python_json_compact(&build_hook_envelope(String::new())).len() + 1 - 2;
     let budget = cfg.max_bytes.min(MAX_CONTEXT_BYTES).checked_sub(overhead)?;
     crate::output_spill::fit_context(&mut envelope, budget)?;
-    Some(envelope)
+    Some(Prepared {
+        envelope,
+        history,
+        lines,
+    })
 }
 
 fn extract_prompt(event: &Map<String, Value>) -> Option<String> {
@@ -567,12 +599,12 @@ fn build_hook_envelope(additional_context: String) -> Value {
     })
 }
 
-fn query_and_format_context(
+fn query_lines(
     endpoint: &LocalApiEndpoint,
     query: &str,
     cfg: &RagInjectConfig,
     timeout: Duration,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     if !endpoint.addr.ip().is_loopback() {
         return None;
     }
@@ -602,22 +634,7 @@ fn query_and_format_context(
         }
     }
 
-    if lines.is_empty() {
-        return None;
-    }
-
-    let mut out = String::from(CONTEXT_HEADER);
-    for line in lines {
-        out.push('\n');
-        out.push_str(&line);
-    }
-
-    let capped = cap_utf8(&out, cfg.max_bytes.min(MAX_CONTEXT_BYTES));
-    if capped.is_empty() {
-        None
-    } else {
-        Some(capped)
-    }
+    (!lines.is_empty()).then_some(lines)
 }
 
 fn collect_thread_lines(resp: &Value, limit: usize, out: &mut Vec<String>) {
@@ -734,6 +751,7 @@ fn percent_encode(input: &str) -> String {
 }
 
 mod loopback;
+mod session;
 pub(crate) use loopback::loopback_request;
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to `stdout`
@@ -742,7 +760,7 @@ pub fn run_io(
     config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     stdin: impl Read,
-    mut stdout: impl Write,
+    stdout: impl Write,
 ) {
     let cfg = load_config(config_path, skill_dir);
     if !cfg.enabled {
@@ -750,17 +768,13 @@ pub fn run_io(
     }
     let mut raw = Vec::new();
     let _ = stdin.take(MAX_STDIN_BYTES as u64).read_to_end(&mut raw);
-    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES)).ok().and_then(crate::event::decode) else {
+    let Some((wire, event)) = parse_strict(&raw, strict_limits(MAX_STDIN_BYTES))
+        .ok()
+        .and_then(crate::event::decode)
+    else {
         return;
     };
-    let skill = cfg.skill_dir.as_deref();
-    let evaluate = || evaluate_event(&event, &cfg);
-    if let Some(envelope) = crate::inject::once_per_prompt(&event, skill, MODULE_NAME, evaluate) {
-        let encoded = to_python_json_compact(&wire.reply(envelope));
-        let _ = stdout.write_all(encoded.as_bytes());
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
-    }
+    session::deliver(&cfg, wire, event, stdout);
 }
 
 /// Binary entry point. Advisory `UserPromptSubmit` hook: always fails open and exits 0.

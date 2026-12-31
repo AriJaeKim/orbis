@@ -40,7 +40,7 @@ const ESC_TWO_BYTE_END: u8 = 0x7E;
 const UTF8_SYMBOL_LEAD_BYTE: u8 = 0xE2;
 
 mod truncation;
-pub use truncation::{DEFAULT_ERROR_CONTEXT_LINES, MAX_ERROR_CONTEXT_LINES};
+pub use truncation::{DEFAULT_ERROR_CONTEXT_LINES, MAX_ERROR_CONTEXT_LINES, failure_slices, is_failure_line};
 
 /// Configuration for [`compact_output_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

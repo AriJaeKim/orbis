@@ -329,6 +329,8 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     let secret_owned = leaked_secret.to_owned();
     let home_owned = leaked_home.to_owned();
     let auth_owned = expected_auth.clone();
+    // Only the document changes between the two substantive prompts.
+    let doc_lines = AtomicUsize::new(95);
     let (port, seen, handle) = spawn_mock_daemon(4, Duration::ZERO, move |route, auth| {
         assert_eq!(auth, auth_owned);
         if route == RAG_THREADS_SEARCH_PATH {
@@ -356,7 +358,7 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
                             "path": home_owned,
                             "source": "repo",
                             "kind": "rust",
-                            "lines": 95
+                            "lines": doc_lines.fetch_add(1, Ordering::SeqCst)
                         }
                     ]
                 }),
@@ -415,7 +417,9 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     }
     input["lastUserInput"] = json!("Find the RAG pipeline specification for the deployment");
     let next = invoke(&input);
-    assert!(next["injectSteps"][0]["systemMessage"]["systemMessage"].is_string());
+    let delta = next["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(delta.contains("96 lines"));
+    assert!(!delta.contains("[thread]"));
     assert_eq!(seen.load(Ordering::SeqCst), 4);
     handle.join().expect("mock daemon join");
 
@@ -430,6 +434,9 @@ fn substantive_prompt_injects_bounded_redacted_tail_context_via_binary() {
     assert!(!ctx.contains(leaked_secret), "secret leaked in hook context");
     assert!(!ctx.contains(leaked_home), "home path leaked in hook context");
 }
+
+#[path = "rag_inject_session.rs"]
+mod session;
 
 #[test]
 fn bounded_output_caps_large_rag_responses() {

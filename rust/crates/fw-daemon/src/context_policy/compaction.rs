@@ -142,17 +142,7 @@ pub(crate) fn tool_receipt(
             errors.push(line.to_owned());
         }
         if receipt.get("first_failure").is_none()
-            && (lower.starts_with("error")
-                || lower.starts_with("fatal")
-                || lower.starts_with("failed")
-                || lower.ends_with("failed")
-                || lower.contains(" failed:")
-                || lower.contains("... failed")
-                || lower.starts_with("failure:")
-                || lower.contains("assertionerror")
-                || lower.contains("panicked at")
-                || lower.starts_with("fail ")
-                || lower.contains(": error"))
+            && fw_core::output_compactor::is_failure_line(line)
         {
             receipt["first_failure"] = json!(line);
         }

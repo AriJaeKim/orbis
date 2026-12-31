@@ -89,7 +89,7 @@ fn install_cmd(doc: &Map<String, Value>, key: &str) -> String {
 }
 
 // Reserve a slot for the current cursor even on clock rollback or timestamp ties.
-fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
+pub(crate) fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
     let seen = |v: &Value| number(v.get("seen"), Some(0.0));
     sessions.retain(|_, v| seen(v).is_some_and(|t| now - t <= KEEP_S));
     if sessions.len() >= MAX_SESSIONS {
@@ -264,7 +264,7 @@ fn py_str_or(value: Option<&Value>, default: &str) -> String {
     }
 }
 
-fn now_unix() -> f64 {
+pub(crate) fn now_unix() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -377,7 +377,8 @@ where
     let mut me: Map<String, Value>;
     let off: u64;
 
-    let first_look = existing_me.is_none();
+    // RAG can create a session before the usage hook records its first cursor.
+    let first_look = existing_me.as_ref().is_none_or(|me| !me.contains_key("off"));
     if let Some(prev) = existing_me {
         me = prev;
         let saved_off = me.get("off").and_then(strict_u64);
@@ -471,6 +472,8 @@ where
         me.insert("warned".to_owned(), json!(now));
     }
 
+    // RAG history is independent of the usage compaction and dedup switches.
+    let rag_refreshed = force_refresh && me.remove(crate::rag_inject::MODULE_NAME).is_some();
     let refreshed = force_refresh
         && cfg.compact
         && cfg.dedup
@@ -496,6 +499,7 @@ where
     let prev_id = me.get("id").and_then(Value::as_str);
     let last_seen = number(me.get("seen"), Some(0.0));
     let dirty = sess.len() >= MAX_SESSIONS
+        || rag_refreshed
         || refreshed
         || !out.is_empty()
         || prev_off_int != Some(off)
@@ -555,6 +559,13 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     // An anonymous event cannot establish continuity with a previous caller.
     let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
     let raw_text = compute_cfg_refresh(skill, &sid, cfg, force_refresh);
+    if event == "SessionStart" {
+        let conversation = data
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&sid);
+        inject::forget_prompt(skill, crate::rag_inject::MODULE_NAME, conversation, None);
+    }
     if !EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
         return;
     }
