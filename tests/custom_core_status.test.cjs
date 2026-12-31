@@ -73,10 +73,13 @@ test("custom core: another port exposes liveness without credentials or a verifi
     assert.match(tag.textContent, /Reachable$/);
     assert.doesNotMatch(tag.className, /\bok\b/);
   }
-  for (const status of [els.coreCustomStatus, els.settingsCoreCustomStatus]) {
-    assert.match(status.textContent, /7843.*reachable.*identity unverified.*own daemon/i);
-    assert.doesNotMatch(status.className, /is-error|is-ok/);
-  }
+  assert.deepEqual(els.coreCustomStatus, {}, "the old sheet is not a second status owner");
+  assert.match(els.settingsCoreCustomStatus.textContent, /7843.*reachable.*identity unverified.*own daemon/i);
+  assert.doesNotMatch(els.settingsCoreCustomStatus.className, /is-error|is-ok/);
+  delete els.settingsCoreCustomStatus;
+  await verify();
+  assert.match(els.coreCustomStatus.textContent, /7843.*reachable.*identity unverified.*own daemon/i);
+  assert.doesNotMatch(els.coreCustomStatus.className, /is-error|is-ok/);
 
   reply = { ok: true, service: "another-service" };
   await verify();

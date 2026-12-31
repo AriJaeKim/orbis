@@ -127,6 +127,7 @@
     const host = target || document.getElementById("tab-monitor");
     if (!host) return null;
     const existing = document.getElementById("fwOpsPanels");
+    if (existing && existing === mounted?.section && existing.parentNode === host) return mounted;
     if (existing) { existing.dispose?.(); existing.remove(); }
 
     const state = { expSettings: null };
@@ -424,25 +425,24 @@
       delegatesCard.card, harnessCard.card, experimentsCard.card, reviewsCard.card, diagCard.card
     );
     host.append(section);
-
     let refreshing;
     function refreshAll() {
       return refreshing ??= Promise.allSettled([loadTelemetry(), loadWake(), loadPrs(), loadDelegates(), loadHarnesses(), loadExperiments()])
         .finally(() => { refreshing = null; });
     }
     section.dispose = window.FwMonitorVisibilityGate?.watchPanel(host, refreshAll, REFRESH_INTERVAL_MS);
-    return Object.freeze({
+    mounted = Object.freeze({
       section, refreshAll, loadTelemetry, loadWake, loadPrs,
       loadDelegates, loadHarnesses, loadExperiments, lookupReview, createReview, exportDiagnostics
     });
+    return mounted;
   }
   let mounted;
   function refreshPrivate() {
     if (mounted) return Promise.allSettled([mounted.loadWake(), mounted.loadHarnesses(), mounted.loadExperiments()]);
   }
   window.fwOpsPanels = Object.freeze({ mount, refreshPrivate });
-  function boot() { const mon = document.getElementById("tab-monitor"); if (mon) mounted = mount(mon); }
   if (typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => mount(), { once: true }); else mount();
   }
 })();

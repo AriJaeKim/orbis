@@ -43,7 +43,7 @@
       });
     });
     // Customize FW Modal / Drawer (composer button + Overview Providers header shortcut)
-    $("customizeFwBtn").addEventListener("click", () => {
+    $("customizeFwBtn")?.addEventListener("click", () => {
       openCustomizeFw("blocks");
     });
     if ($("overviewCustomizeProvidersBtn")) {
@@ -51,13 +51,13 @@
         openCustomizeFw("providers");
       });
     }
-    $("closeCustomizeFwBtn").addEventListener("click", closeCustomizeFw);
-    $("doneCustomizeFwBtn").addEventListener("click", closeCustomizeFw);
-    $("customizeFwBackdrop").addEventListener("click", (e) => {
+    $("closeCustomizeFwBtn")?.addEventListener("click", closeCustomizeFw);
+    $("doneCustomizeFwBtn")?.addEventListener("click", closeCustomizeFw);
+    $("customizeFwBackdrop")?.addEventListener("click", (e) => {
       if (e.target === $("customizeFwBackdrop")) closeCustomizeFw();
     });
     document.addEventListener("keydown", (e) => {
-      if (dismissOnEscape(e, $("customizeFwBackdrop"))) {
+      if ($("customizeFwBackdrop") && dismissOnEscape(e, $("customizeFwBackdrop"))) {
         closeCustomizeFw();
       }
     });
@@ -327,7 +327,7 @@
     wireQuickJumpAndCmd("customizeFwBackdrop", closeCustomizeFw);
     wireQuickJumpAndCmd("settingsQuickJumpGroup", closeSettings);
 
-    $("resetCustomizeFwBtn").addEventListener("click", resetCustomizationToDefaults);
+    $("resetCustomizeFwBtn")?.addEventListener("click", resetCustomizationToDefaults);
     if ($("settingsResetCustomizeBtn")) {
       $("settingsResetCustomizeBtn").addEventListener("click", resetCustomizationToDefaults);
     }
@@ -341,7 +341,7 @@
     });
 
     // Pipeline refresh queue (live)
-    $("runGateBtn").addEventListener("click", () => {
+    $("runGateBtn")?.addEventListener("click", () => {
       fetchLive(true);
     });
 

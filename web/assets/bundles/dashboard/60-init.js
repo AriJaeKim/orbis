@@ -232,10 +232,12 @@
     });
 
     initLocalLlmControls();
-    fetchLive(false).finally(() => scheduleNextLivePoll());
-    fetchLiveTailscaleStatus();
-    fetchLiveRegressionSummary();
-    if (!document.hidden) refreshOrchLiveStatus?.("boot");
+    if (!document.hidden) {
+      fetchLive(false).finally(() => scheduleNextLivePoll());
+      fetchLiveTailscaleStatus();
+      fetchLiveRegressionSummary();
+      refreshOrchLiveStatus?.("boot");
+    }
 
     if (liveTailscaleTimerId) fwStopInterval(liveTailscaleTimerId);
     liveTailscaleTimerId = fwVisibleInterval(() => {
@@ -261,7 +263,11 @@
       if (!document.hidden) fetchLive(false).finally(scheduleNextLivePoll);
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) scheduleNextLivePoll();
+      if (document.hidden) {
+        scheduleNextLivePoll();
+        liveRenderFp.applied = null;
+        liveRenderFp.snapshot = null;
+      }
     });
   }
 

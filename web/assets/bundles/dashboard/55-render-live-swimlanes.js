@@ -69,7 +69,7 @@
     // Populate compact Empirical CORE Queue ETA strip (visible in both By Project & By Provider)
     const etaStrip = $("liveSwimlaneEtaStrip");
     const etaBody = $("liveSwimlaneEtaBody");
-    if (etaStrip && etaBody) {
+    if (etaStrip && etaBody && !$("workCoreQueueList")) {
       const rows = [];
       effRunList.forEach((rEst) => {
         const hasRem = rEst.rem_p50_s != null && rEst.rem_p80_s != null;

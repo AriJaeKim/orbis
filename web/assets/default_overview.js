@@ -47,9 +47,17 @@
     }, true);
   }
 
+  let lastTraces;
   function renderInlineTraces(traces) {
-    if (!tracesList) return;
+    if (document.hidden || !tracesList) return;
     const arr = Array.isArray(traces) ? traces : [];
+    // A stream can update the same array in place. Compare only visible fields.
+    const visible = arr.slice(0, 6);
+    if (lastTraces?.count === arr.length && visible.every((row, i) => {
+      const old = lastTraces.rows[i];
+      return old.kind === row.kind && old.summary === row.summary && old.status === row.status;
+    })) return;
+    lastTraces = { count: arr.length, rows: visible.map(({ kind, summary, status }) => ({ kind, summary, status })) };
     tracesList.textContent = "";
     if (tracesMeta) {
       tracesMeta.textContent = arr.length > 0 ? (arr.length + " active") : "Live and ready";
@@ -69,7 +77,7 @@
       if (low === "file_change") return "EDIT";
       return low.toUpperCase().slice(0, 6) || "STEP";
     };
-    arr.slice(0, 6).forEach((t) => {
+    visible.forEach((t) => {
       const row = document.createElement("div");
       row.className = "pc-trace-row";
       const badge = document.createElement("span");
@@ -162,32 +170,52 @@
     syncClarifyNote();
   }
 
+  let tracesPending = false;
   let overviewCollapseTimer = 0;
   let overviewCollapseRaf = 0;
   function scheduleDefaultModeOverviewCollapse(withTraces) {
-    if (autoCollapsing || overviewCollapseTimer || overviewCollapseRaf) return;
+    tracesPending ||= withTraces;
+    if (document.hidden || autoCollapsing || overviewCollapseTimer || overviewCollapseRaf) return;
     overviewCollapseTimer = window.setTimeout(() => {
       overviewCollapseTimer = 0;
       overviewCollapseRaf = requestAnimationFrame(() => {
         overviewCollapseRaf = 0;
+        if (document.hidden) return;
         applyDefaultModeOverviewCollapse();
-        if (withTraces) refreshInlineTraces();
+        if (tracesPending) refreshInlineTraces();
+        tracesPending = false;
       });
     }, OVERVIEW_MUTATION_BATCH_MS);
   }
 
-  applyDefaultModeOverviewCollapse();
-  refreshInlineTraces();
-  window.setTimeout(() => { applyDefaultModeOverviewCollapse(); refreshInlineTraces(); }, 0);
-  new MutationObserver(() => {
-    syncClarifyNote();
-    if (document.documentElement.getAttribute("data-mode") === "default") {
+  if (!document.hidden) {
+    applyDefaultModeOverviewCollapse();
+    refreshInlineTraces();
+    scheduleDefaultModeOverviewCollapse(false);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (overviewCollapseTimer) window.clearTimeout(overviewCollapseTimer);
+      if (overviewCollapseRaf) window.cancelAnimationFrame(overviewCollapseRaf);
+      overviewCollapseTimer = overviewCollapseRaf = 0;
+    } else {
       scheduleDefaultModeOverviewCollapse(true);
     }
-  }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-mode"] });
-  const simpleMachinesEl = document.getElementById("simpleFleetMachines");
-  if (simpleMachinesEl) {
-    new MutationObserver(() => scheduleDefaultModeOverviewCollapse(false)).observe(simpleMachinesEl, { childList: true });
+  });
+  const observe = window.FWOperatorPanel?.observe;
+  const machines = document.getElementById("simpleFleetMachines");
+  const mode = { attributes: true, attributeFilter: ["data-mode"] };
+  const modeChanged = () => {
+    if (!document.hidden) syncClarifyNote();
+    scheduleDefaultModeOverviewCollapse(true);
+  };
+  if (observe) {
+    observe(document.documentElement, mode, modeChanged);
+    if (machines) observe(machines, { childList: true }, () => scheduleDefaultModeOverviewCollapse(false));
+  } else if (typeof MutationObserver === "function") {
+    const observer = new MutationObserver(modeChanged);
+    observer.observe(document.documentElement, mode);
+    if (machines) observer.observe(machines, { childList: true });
   }
   fwVisibleInterval(refreshInlineTraces, INLINE_TRACES_POLL_MS, 60000);
 })();

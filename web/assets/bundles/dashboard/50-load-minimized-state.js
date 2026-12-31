@@ -250,6 +250,7 @@
   }
 
   function shouldSkipBackgroundHydrate() {
+    if (document.hidden) return true;
     if (document.querySelector("dialog[open]")) return true;
     const ae = document.activeElement;
     if (!ae || !ae.tagName) return false;

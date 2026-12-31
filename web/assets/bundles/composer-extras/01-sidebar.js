@@ -17,7 +17,9 @@
   }
   setChatsTabClass();
   if (tabOverview) {
-    new MutationObserver(scheduleChatsTabClass).observe(tabOverview, { attributes: true, attributeFilter: ["class"] });
+    const options = { attributes: true, attributeFilter: ["class"] };
+    if (window.FWOperatorPanel?.observe) window.FWOperatorPanel.observe(tabOverview, options, scheduleChatsTabClass);
+    else if (typeof MutationObserver === "function") new MutationObserver(scheduleChatsTabClass).observe(tabOverview, options);
   }
 
   let _sidebarOrigParent = null;
@@ -269,7 +271,8 @@
   let activeRightTab = "inbox";
 
   function selectRightDrawerTab(tab) {
-    const next = (tab === "files" || tab === "git") ? tab : "inbox";
+    const json = tab === "json" && rightDrawerEl?.querySelector?.('[data-rdrawer-pane="json"]');
+    const next = (tab === "files" || tab === "git" || json) ? tab : "inbox";
     activeRightTab = next;
     if (rightTabsWrap) {
       rightTabsWrap.querySelectorAll(".fw-rdrawer-tab").forEach((btn) => {
@@ -294,7 +297,9 @@
     rightTabsWrap.addEventListener("click", (ev) => {
       const btn = ev.target && ev.target.closest ? ev.target.closest(".fw-rdrawer-tab") : null;
       if (!btn) return;
-      selectRightDrawerTab(btn.getAttribute("data-rdrawer-tab") || "inbox");
+      const tab = btn.getAttribute("data-rdrawer-tab");
+      if (tab === "json" && window.fwOpenJsonInspector) window.fwOpenJsonInspector();
+      else selectRightDrawerTab(tab || "inbox");
     });
   }
 
@@ -391,7 +396,9 @@
           restoreFromOverlay(sidebar, _sbOrig);
         }
       };
-      new MutationObserver(syncHandleHost).observe(orchDlgForHandles, { attributes: true, attributeFilter: ["open"] });
+      const options = { attributes: true, attributeFilter: ["open"] };
+      if (window.FWOperatorPanel?.observe) window.FWOperatorPanel.observe(orchDlgForHandles, options, syncHandleHost);
+      else if (typeof MutationObserver === "function") new MutationObserver(syncHandleHost).observe(orchDlgForHandles, options);
       syncHandleHost();
     }
 

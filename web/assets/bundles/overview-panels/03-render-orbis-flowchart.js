@@ -59,6 +59,7 @@
   }
 
   window.renderOrbisFlowchart = function renderOrbisFlowchart(containerEl, liveData, isDemo = false) {
+    if (!containerEl) return;
     let view = views.get(containerEl);
     if (!view || view.root.parentNode !== containerEl) {
       view = makeView(containerEl);

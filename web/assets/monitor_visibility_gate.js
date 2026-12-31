@@ -182,11 +182,16 @@
           if (!document.hidden) refresh();
         }
       };
-      const observer = new MutationObserver(sync);
-      observer.observe(host, { attributes: true, attributeFilter: ["class"] });
+      const options = { attributes: true, attributeFilter: ["class"] };
+      let stop = globalThis.FWOperatorPanel?.observe?.(host, options, sync);
+      if (!stop && typeof MutationObserver === "function") {
+        const observer = new MutationObserver(sync);
+        observer.observe(host, options);
+        stop = () => observer.disconnect();
+      }
       sync();
       return () => {
-        observer.disconnect();
+        stop?.();
         if (timer) fwStopInterval(timer);
       };
     },

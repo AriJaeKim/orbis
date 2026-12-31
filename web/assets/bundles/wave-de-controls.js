@@ -429,9 +429,13 @@
   }
 
   function openJsonInspector(subKey) {
-    if (!dlg) return;
+    const drawer = jiPre?.closest?.('#fwRightDrawer [data-rdrawer-pane="json"]');
+    if (!drawer && !dlg) return;
     const target = SUBSYSTEMS.some((s) => s.key === subKey) ? subKey : activeSubsystem;
-    if (!dlg.open) {
+    if (drawer) {
+      if (!window.__fwOpenRightDrawer) return;
+      window.__fwOpenRightDrawer("json");
+    } else if (!dlg.open) {
       try { dlg.showModal(); } catch (_) { dlg.open = true; }
     }
     loadSubsystemJson(target);
@@ -467,8 +471,10 @@
     });
   }
 
-  if (jiCloseBtn && dlg) {
+  if (jiCloseBtn) {
     jiCloseBtn.addEventListener("click", () => {
+      if (jiCloseBtn.closest?.('#fwRightDrawer [data-rdrawer-pane="json"]')) return window.__fwCloseRightDrawer?.();
+      if (!dlg) return;
       try { dlg.close(); } catch (_) { dlg.open = false; }
     });
   }
