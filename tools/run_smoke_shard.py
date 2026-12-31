@@ -22,6 +22,7 @@ PURE = (
     "test_android_launch_choice.py",
     "test_android_linkcheck.py",
     "test_android_meter_lifecycle.py",
+    "test_android_native_ui.py",
     "test_android_phone_meter.py",
     "test_android_phone_meter_transport.py",
     "test_android_rules_parity.py",
