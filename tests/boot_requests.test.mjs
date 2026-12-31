@@ -342,3 +342,30 @@ test("a lazy script runs once, and a failed load can be tried again", async () =
   await assert.rejects(window.fwLoadScript("missing"), /No lazy script missing/);
   window.close();
 });
+
+test("a lazy stylesheet loads once, and a failed load can be tried again", async () => {
+  const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
+  const dom = new JSDOM('<head><link id="tourCss" rel="lazy-style" href="/assets/bundles/tour.css?v=1"></head>',
+    { url: BASE, runScripts: "outside-only" });
+  const { window } = dom;
+  window.fetch = async () => new Response("{}");
+  window.eval(source.replace(/import\([^)]*\)/, "new Promise(() => {})"));
+  const styles = () => [...window.document.querySelectorAll('link[rel="stylesheet"]')];
+  assert.equal(styles().length, 0, "nothing loads before it is asked for");
+
+  const failed = window.fwLoadStyle("tourCss");
+  assert.equal(window.fwLoadStyle("tourCss"), failed);
+  assert.deepEqual(styles().map(link => link.href), [BASE + "assets/bundles/tour.css?v=1"]);
+  styles()[0].onerror();
+  await assert.rejects(failed, /Could not load tourCss/);
+  assert.equal(styles().length, 0);
+
+  const loaded = window.fwLoadStyle("tourCss");
+  assert.notEqual(loaded, failed);
+  styles()[0].onload();
+  await loaded;
+  assert.equal(window.fwLoadStyle("tourCss"), loaded);
+  assert.equal(styles().length, 1);
+  await assert.rejects(window.fwLoadStyle("missing"), /No lazy stylesheet missing/);
+  window.close();
+});

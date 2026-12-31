@@ -90,7 +90,7 @@ function prompter(fetch) {
       fwProjPrompterStatus: status, fwProjDetGoalInput: goal, fwProjPrompterLog: {} })[id]
   };
   const window = {
-    FW_DEMO: !fetch, location: { protocol: "https:" }, __fwPullToRefreshInstalled: true,
+    FW_DEMO: false, location: { protocol: fetch ? "https:" : "file:" }, __fwPullToRefreshInstalled: true,
     addEventListener() {}, dispatchEvent() {}, switchTab() {},
     fwProjectOrchestrator: { preview(_, id) { previews.push(id); } },
     fwReplySettings: { mountProject() {} },
@@ -102,7 +102,7 @@ function prompter(fetch) {
   };
   const localStorage = { getItem: key => key === "fw.projects.v1" ? JSON.stringify(projects) : null };
   vm.runInNewContext(require("./support/web_page.cjs").bundle("projects-overhaul.js"),
-    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {},
+    { window, document, localStorage, liveQueueData: null, requestAnimationFrame() {}, setTimeout: () => 0,
       fetch, Event, crypto: { randomUUID: () => "copy" } });
   const open = window.FW_PROJECTS_API.open;
   open("a");

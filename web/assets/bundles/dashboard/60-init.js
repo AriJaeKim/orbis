@@ -162,7 +162,7 @@
     switchTab(savedTab);
 
     prefsHydrating = false;
-    if (savedPrefs) {
+    if (savedPrefs && !fwDemoActive()) {
       saveLivePrefs();
     }
 

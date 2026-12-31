@@ -230,11 +230,36 @@
     return load;
   }
 
-  const api = { createCoalescer, install, whenShown, loadScript, shareRoutes, SHARED_PATHS, REPLAY_MS };
+  // Loads the stylesheet named by <link rel="lazy-style" id="..."> once. The daemon puts the
+  // content version in that link. A failed load can be tried again.
+  const styleLoads = new Map();
+  function loadStyle(id) {
+    if (styleLoads.has(id)) return styleLoads.get(id);
+    const load = new Promise((resolve, reject) => {
+      const href = root.document.getElementById(id)?.href;
+      if (!href) throw new Error("No lazy stylesheet " + id);
+      const link = root.document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = href;
+      if (link.dataset) link.dataset.lazyStyleId = id;
+      link.onload = () => resolve();
+      link.onerror = () => {
+        link.remove();
+        reject(new Error("Could not load " + id));
+      };
+      root.document.head.appendChild(link);
+    });
+    styleLoads.set(id, load);
+    load.catch(() => styleLoads.delete(id));
+    return load;
+  }
+
+  const api = { createCoalescer, install, whenShown, loadScript, loadStyle, shareRoutes, SHARED_PATHS, REPLAY_MS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document) {
     root.fwWhenShown = whenShown;
     root.fwLoadScript = loadScript;
+    root.fwLoadStyle = loadStyle;
     install(root);
     import("./generated/v1-routes.js").then(({ V1_ROUTES }) => shareRoutes(V1_ROUTES)).catch(() => {});
   }

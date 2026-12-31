@@ -60,6 +60,7 @@
   }
 
   function writeLivePrefsCookie(jsonStr) {
+    if (fwDemoActive()) return;
     try {
       const isHttps = !!(window.location && window.location.protocol === "https:");
       const attrs = "; path=/; max-age=" + LIVE_PREFS_COOKIE_MAX_AGE + "; SameSite=Lax" + (isHttps ? "; Secure" : "");
@@ -82,7 +83,7 @@
     }
     if (!parsed) {
       parsed = readLivePrefsCookie();
-      if (parsed) {
+      if (parsed && !fwDemoActive()) {
         try {
           window.localStorage.setItem(LIVE_PREFS_STORAGE_KEY, JSON.stringify(parsed));
         } catch (_) {}
@@ -95,7 +96,7 @@
   }
 
   function saveLivePrefs() {
-    if (prefsHydrating) return;
+    if (prefsHydrating || fwDemoActive()) return;
     try {
       const minObj = (typeof minimizedMap === "object" && minimizedMap) ? minimizedMap : {};
       const minIds = Object.keys(minObj).filter((k) => !!minObj[k]);

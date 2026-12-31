@@ -42,11 +42,12 @@ function makeDom() {
 
 test("web/index.html loads thread_media and core asset scripts via root-absolute /assets/ URLs", () => {
   const page = require("./support/web_page.cjs").rawPage();
+  const head = page.slice(0, page.indexOf("</head>"));
+  assert.match(head, /<link rel="stylesheet" href="\/assets\/styles\/thread_media\.css">/);
   const start = page.indexOf('<script src="/assets/backlog_panel.js" defer></script>');
   const end = page.indexOf('<script src="/assets/bundles/dashboard.js"></script>', start);
   assert.ok(start >= 0 && end > start);
   const block = page.slice(start, end);
-  assert.match(block, /<link rel="stylesheet" href="\/assets\/styles\/thread_media\.css">/);
   assert.match(block, /<script src="\/assets\/thread_media\.js"><\/script>/);
   assert.doesNotMatch(block, /(?:src|href)="assets\//);
 });
