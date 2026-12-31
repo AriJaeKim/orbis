@@ -18,6 +18,14 @@ SOURCES = [APP / f"OrbisPush{name}.java" for name in ("Payload", "Receiver", "Re
 
 # Keep the fake OS outside the app. A fresh receiver instance handles each broadcast.
 DOUBLES = {
+    "android.util.Log": """
+        public class Log {
+            public static int errors;
+            public static int e(String tag, String message) {
+                assert tag.equals("OrbisPush") && message.equals("Could not fully persist push revocation");
+                return ++errors;
+            }
+        }""",
     "android.os.Build": "public class Build { public static class VERSION { public static int SDK_INT = 33; } }",
     "android.os.BadParcelableException": "public class BadParcelableException extends RuntimeException {}",
     "android.content.BroadcastReceiver": """
@@ -42,10 +50,14 @@ DOUBLES = {
             public SharedPreferences edit() { return this; }
             public SharedPreferences clear() { values.clear(); return this; }
             public SharedPreferences putString(String k, String v) { values.put(k,v); return this; }
-            public boolean commit() { return true; }
+            public boolean fail;
+            public boolean commit() { return !fail; }
         }""",
     "android.content.Intent": """
         public class Intent {
+            public static final int FLAG_ACTIVITY_CLEAR_TOP=1, FLAG_ACTIVITY_SINGLE_TOP=2;
+            public int flags;
+            public Intent addFlags(int f) { flags |= f; return this; }
             public String action, dest;
             public Map<String,Object> extras = new HashMap<>();
             public Intent() {}
@@ -64,6 +76,9 @@ DOUBLES = {
             public static final int MODE_PRIVATE = 0;
             public final Map<String,SharedPreferences> disk = new HashMap<>();
             public final NotificationManager manager = new NotificationManager();
+            public java.io.File getNoBackupFilesDir() {
+                return new java.io.File(System.getProperty("probe.dir"));
+            }
             public Intent sent;
             public boolean shared;
             public android.content.pm.PackageManager getPackageManager() {
@@ -115,6 +130,8 @@ DOUBLES = {
                 assert tag.equals(n.tap.target.getStringExtra("event_id"));
                 assert n.tap.target.dest.equals("com.fleetwatch.app.MainActivity");
                 assert n.tap.target.extras.size()==1 && n.once;
+                assert n.tap.target.flags==(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                assert n.tap.target.action.equals("com.fleetwatch.app.OPEN_ALERT."+tag);
                 last=n; count++;
             }
         }""",
@@ -238,6 +255,27 @@ public class PushProbe {
         message("stale","approval");
         assert URL.equals(endpoint(c)) && c.manager.count==0;
     }
+    static void failedCommit(String kind) {
+        start();
+        c.getSharedPreferences("orbis_push_registration", 0).fail=true;
+        if (kind.equals("local")) assert !unregister(c);
+        else send(action(kind));
+        assert android.util.Log.errors==1;
+        assert !accepts(c,token) && endpoint(c)==null;
+        System.out.println(token);
+    }
+    static void restart(String old) {
+        // A fresh process sees the last successful disk image, including the stale endpoint.
+        token=old;
+        c.getSharedPreferences("orbis_push_registration", 0).edit().putString("distributor",DIST)
+                .putString("token",old).putString("endpoint",URL).commit();
+        assert !accepts(c,old) && endpoint(c)==null;
+        send(action("NEW_ENDPOINT").putExtra("endpoint",URL));
+        message("stale","estop");
+        assert c.manager.count==0 && c.sent==null;
+        start();
+        assert !token.equals(old);
+    }
     public static void main(String[] args) {
         if (args[0].equals("parse")) {
             assert OrbisPushPayload.parse(null)==null;
@@ -246,6 +284,8 @@ public class PushProbe {
                 System.out.println(p==null ? "-" : p.eventId+":"+p.severity);
             }
         } else if (args[0].equals("delivery")) delivery();
+        else if (args[0].equals("fail")) failedCommit(args[1]);
+        else if (args[0].equals("restart")) restart(args[1]);
         else revoke(args[0]);
     }
 }
@@ -271,7 +311,8 @@ class PushJvmTests(unittest.TestCase):
             raise AssertionError(proc.stderr)
 
     def probe(self, *args):
-        proc = subprocess.run([JDK[1], "-ea", "-cp", self.temp.name, "com.fleetwatch.app.PushProbe", *args],
+        proc = subprocess.run([JDK[1], "-ea", "-Dprobe.dir=" + self.temp.name, "-cp", self.temp.name,
+                               "com.fleetwatch.app.PushProbe", *args],
                               capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.splitlines()
@@ -307,6 +348,12 @@ class PushJvmTests(unittest.TestCase):
 
     def test_retry_dedup_and_bounded_history(self):
         self.probe("delivery")
+
+    def test_failed_revocation_commit_survives_process_restart(self):
+        for action in ("REGISTRATION_FAILED", "UNREGISTERED", "local"):
+            with self.subTest(action=action):
+                old, = self.probe("fail", action)
+                self.probe("restart", old)
 
     def test_revocation_invalidates_endpoint_and_token(self):
         for action in ("REGISTRATION_FAILED", "UNREGISTERED", "local"):

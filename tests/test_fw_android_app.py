@@ -209,7 +209,8 @@ class FwAndroidVerifierTests(unittest.TestCase):
         fixture = CLI.with_name("FileChooserTest.java").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(prefix="fw-picker-") as tmp:
             source = Path(tmp) / "FileChooserTest.java"
-            source.write_text(fixture.replace("// WEBVIEW_OVERRIDE", "@Override\n" + method.group())
+            source.write_text(fixture.replace("MainActivity", "PhoneDashboard").replace(
+                                  "// WEBVIEW_OVERRIDE", "@Override\n" + method.group())
                               + helper[helper.index("final class FileChooserHelper"):], encoding="utf-8")
             for command in ([JDK[0], "--release", "11", "-encoding", "UTF-8", "-d", tmp, str(source)],
                             [self.java, "-cp", tmp, "FileChooserTest"]):
@@ -652,7 +653,10 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("private android.window.OnBackInvokedCallback backInvokedCallback;", main)
         self.assertIn("backInvokedCallback = this::onBackPressed;", main)
         self.assertIn("unregisterOnBackInvokedCallback(backInvokedCallback);", main)
-        self.assertIn("if (webView != null) webView.onResume();", main)
+        launcher, phone = main.split("public static final class PhoneDashboard extends MainActivity")
+        self.assertNotRegex(launcher[launcher.index("public class MainActivity"):],
+                            r"\b(?:CookieManager|WebView|WebViewLifecycle|WebShellClient)\b|android\.webkit")
+        self.assertIn("if (webView != null) webView.onResume();", phone)
         self.assertIn("if (webView != null) webView.onPause();", main)
         self.assertIn("WebViewLifecycle.destroy(webView);", main)
         self.assertIn("webView = null;", main)
@@ -661,16 +665,13 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
             1,
             "CookieManager.flush should run in onStop() only, not duplicated in onPause()",
         )
-        on_start = main[main.index("protected void onStart()"):main.index("protected void onResume()")]
-        on_resume = main[main.index("protected void onResume()"):main.index("protected void onPause()")]
-        on_pause = main[main.index("protected void onPause()"):main.index("protected void onStop()")]
-        on_stop = main[main.index("protected void onStop()"):main.index("protected void onDestroy()")]
+        on_start, stop = phone[phone.index("protected void onStart()"):].split("protected void onStop()")
+        on_stop = stop[:stop.index("protected void onDestroy()")]
         self.assertIn("if (webView != null) webView.onResume();", on_start)
-        self.assertNotIn("webView.onResume()", on_resume)
-        self.assertNotIn("webView.onPause()", on_pause)
         self.assertIn("if (webView != null) webView.onPause();", on_stop)
-        self.assertNotIn("CookieManager.getInstance()::flush", on_pause)
         self.assertIn("CookieManager.getInstance()::flush", on_stop)
+        self.assertNotIn("protected void onPause()", phone)
+        self.assertNotIn("protected void onResume()", phone)
 
         bubble_on_start = bubble[bubble.index("protected void onStart()"):bubble.index("protected void onStop()")]
         bubble_on_stop = bubble[bubble.index("protected void onStop()"):bubble.index("protected void onDestroy()")]
@@ -738,18 +739,28 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
             assert section is not None
             self.assertEqual([(e.get("domain"), e.get("path")) for e in section.findall("exclude")], expected_domains)
             self.assertEqual(section.findall("include"), [], part)
-        receivers = app.findall("receiver")
-        self.assertEqual(len(receivers), 1)
-        self.assertEqual(receivers[0].get(ns + "exported"), "false")
+        receivers = {r.get(ns + "name"): r for r in app.findall("receiver")}
+        self.assertEqual(set(receivers), {".InstallResultReceiver", ".OrbisPushReceiver"})
+        self.assertEqual(receivers[".InstallResultReceiver"].get(ns + "exported"), "false")
+        push = receivers[".OrbisPushReceiver"]
+        self.assertEqual(push.get(ns + "exported"), "true")
+        self.assertIsNone(push.get(ns + "process"))
+        actions = [a.get(ns + "name") for a in push.findall("intent-filter/action")]
+        self.assertCountEqual(actions, ["org.unifiedpush.android.connector." + name for name in
+                                       ("MESSAGE", "NEW_ENDPOINT", "REGISTRATION_FAILED", "UNREGISTERED")])
+        self.assertIsNotNone(root.find("./queries/intent/action"
+                                       f"[@{ns}name='org.unifiedpush.android.distributor.REGISTER']"))
 
         main_java = (FW_APP / "src" / "com" / "fleetwatch" / "app" / "MainActivity.java").read_text(encoding="utf-8")
         self.assertIn("hasActiveVpnTransport(MainActivity.this)", main_java)
         self.assertIn("shouldInterceptRequest(", main_java)
         self.assertIn("NetworkCapabilities.TRANSPORT_VPN", main_java)
-        self.assertIn("cm.getAllNetworks()", main_java)
-        self.assertIn("cm.getLinkProperties(", main_java)
-        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(", main_java)
-        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatRoute(", main_java)
+        transport = (VERIFIER.parent / "nativeui/NativeTransport.java").read_text(encoding="utf-8")
+        self.assertIn("NativeTransport.hasActiveVpnTransport(context)", main_java)
+        self.assertIn("cm.getAllNetworks()", transport)
+        self.assertIn("cm.getLinkProperties(", transport)
+        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(", transport)
+        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatRoute(", transport)
         self.assertIn("setAllowContentAccess(false)", main_java)
         self.assertNotIn("setAllowContentAccess(true)", main_java)
         self.assertIn("BubblePage.isAllowedSubresource(", main_java)

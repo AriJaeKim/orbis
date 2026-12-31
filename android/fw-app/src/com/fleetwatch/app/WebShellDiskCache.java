@@ -97,7 +97,7 @@ final class WebShellDiskCache {
         return path.startsWith("/assets/") || EXTRAS.contains(path);
     }
 
-    /** A HELLO pins a particular generation. Without HELLO the last complete local set is usable.
+    /** A HELLO pins a particular generation. Without HELLO revalidate before reusing a generation.
      * No HEAD, conditional GET, or index ETag can bless a different asset list. */
     Page open(String bundleHash, int apiVersion) throws IOException {
         require(apiVersion == 1 && (bundleHash == null || bundleHash.matches("[a-f0-9]{64}")));
@@ -123,7 +123,22 @@ final class WebShellDiskCache {
             for (Path child : children(directory)) {
                 if (!child.equals(current) && !child.equals(pointer)) remove(child);
             }
-            if (previous != null && (bundleHash == null || bundleHash.equals(previous.manifest.bundleHash))) {
+            byte[] json = null;
+            WebShell.Manifest manifest = null;
+            if (previous == null || !previous.manifest.bundleHash.equals(bundleHash)) {
+                // WebShell.http bounds connect/read time. Never mask HTTP, TLS or validation errors.
+                try {
+                    json = get(WebShell.MANIFEST_PATH, WebShell.MAX_MANIFEST_BYTES).body;
+                } catch (java.net.UnknownHostException | java.net.SocketTimeoutException
+                        | java.net.SocketException offline) {
+                    if (previous == null || bundleHash != null) throw offline;
+                }
+                if (json != null) {
+                    manifest = parse(json);
+                    require(bundleHash == null || manifest.bundleHash.equals(bundleHash));
+                }
+            }
+            if (previous != null && (manifest == null || previous.manifest.bundleHash.equals(manifest.bundleHash))) {
                 Files.setLastModifiedTime(pointer, FileTime.fromMillis(System.currentTimeMillis()));
                 return previous;
             }
@@ -134,7 +149,7 @@ final class WebShellDiskCache {
             boolean committed = false;
             try {
                 Budget budget = new Budget();
-                String digest = stage(stage, budget, previous, bundleHash);
+                String digest = stage(stage, budget, previous, json, manifest);
                 Page verified = restore(stage, digest);
                 budget.write(next, utf8("{\"generation\":\"" + id + "\",\"sha256\":\"" + digest + "\"}"));
                 Files.move(stage, generation, StandardCopyOption.ATOMIC_MOVE);
@@ -159,10 +174,8 @@ final class WebShellDiskCache {
         return reply;
     }
 
-    private String stage(Path dir, Budget budget, Page previous, String expected) throws IOException {
-        byte[] json = get(WebShell.MANIFEST_PATH, WebShell.MAX_MANIFEST_BYTES).body;
-        WebShell.Manifest manifest = parse(json);
-        require(expected == null || manifest.bundleHash.equals(expected));
+    private String stage(Path dir, Budget budget, Page previous, byte[] json,
+                         WebShell.Manifest manifest) throws IOException {
         WebShell.Reply page = get("/", MAX_FILE_BYTES);
         require(sha(page.body).equals(manifest.indexSha256));
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();

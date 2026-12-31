@@ -27,7 +27,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 /** One view per host/account. Replace on scope change. All public updates run on the UI thread. */
 public final class NativeShellView extends LinearLayout {
     public enum Destination {
-        APPROVALS, THREADS, SUBAGENTS, TASKS, SCHEDULES, USAGE, FLEET, SETTINGS, GRANTS
+        APPROVALS, CRITICAL_ALERTS, THREADS, SUBAGENTS, TASKS, SCHEDULES, USAGE, FLEET, SETTINGS, GRANTS
     }
 
     /** Navigation only. The owner checks live scope, step-up and authorization before any write. */
@@ -36,6 +36,8 @@ public final class NativeShellView extends LinearLayout {
         void requestEstopConfirmation();
         void open(Destination destination);
         void openFullWebDashboard();
+        void openPhoneDashboard();
+        void chooseDistributor();
     }
 
     private static final int BACKGROUND = Color.parseColor("#080A0E");
@@ -60,6 +62,7 @@ public final class NativeShellView extends LinearLayout {
     private final EnumSet<Surface> live = EnumSet.noneOf(Surface.class);
     private Surface current = Surface.NOW;
     private int pending = StateBootSnapshot.UNKNOWN;
+    private boolean reachable;
     private boolean offline;
     private boolean stopped;
 
@@ -141,7 +144,19 @@ public final class NativeShellView extends LinearLayout {
         render();
     }
 
+    public void showNow() {
+        select(Surface.NOW);
+    }
+
+    /** Liveness never authenticates a session or promotes a cached projection to live. */
+    public void hostReachable() {
+        offline = false;
+        reachable = true;
+        render();
+    }
+
     public void disconnected() {
+        reachable = false;
         offline = true;
         live.clear();
         pending = StateBootSnapshot.UNKNOWN;
@@ -156,7 +171,7 @@ public final class NativeShellView extends LinearLayout {
         int count = fresh ? pending : saved == null ? StateBootSnapshot.UNKNOWN : saved.pendingApprovals;
         approvals.setText("Pending approvals · " + (count < 0 ? "Unknown" : Integer.toString(count)));
         String state = fresh ? "Live" : saved != null ? "Stale · cached"
-                : offline ? "No recent data" : "Waiting for live data";
+                : offline ? "No recent data" : reachable ? "Host online · No live readings" : "Waiting for live data";
         if (offline) state = "Offline · " + state;
         if (stopped) state = (offline ? "Last known ESTOP" : "ESTOP active") + " · " + state;
         status.setTextColor(stopped ? ALERT : ACCENT);
@@ -186,10 +201,13 @@ public final class NativeShellView extends LinearLayout {
                 link("Usage", Destination.USAGE);
                 link("Fleet", Destination.FLEET);
                 link("Settings", Destination.SETTINGS);
+                addAction("UnifiedPush distributor", v -> actions.chooseDistributor());
                 link("Grants", Destination.GRANTS);
                 addAction("Open Full Web Dashboard", v -> actions.openFullWebDashboard());
+                addAction("Open dashboard with phone controls", v -> actions.openPhoneDashboard());
                 break;
             case NOW:
+                link("Critical alerts", Destination.CRITICAL_ALERTS);
                 break;
         }
         scroll.scrollTo(0, 0);

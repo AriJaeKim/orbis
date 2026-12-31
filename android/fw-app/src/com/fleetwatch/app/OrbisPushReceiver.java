@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 
 /** Receives only distributor broadcasts. No session, network or running activity is required. */
 public final class OrbisPushReceiver extends BroadcastReceiver {
+    static final String OPEN_ALERT = "com.fleetwatch.app.OPEN_ALERT.";
     private static final String CONNECTOR = "org.unifiedpush.android.connector.";
     private static final String CHANNEL = "orbis_push_alerts";
     private static final int RECENT_LIMIT = 256;
@@ -78,7 +79,8 @@ public final class OrbisPushReceiver extends BroadcastReceiver {
         if (channel == null || channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
 
         Intent open = new Intent(context, MainActivity.class)
-                .setAction("com.fleetwatch.app.OPEN_ALERT." + payload.eventId)
+                .setAction(OPEN_ALERT + payload.eventId)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra("event_id", payload.eventId);
         PendingIntent tap = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(context, CHANNEL)

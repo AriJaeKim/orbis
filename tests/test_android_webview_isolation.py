@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -74,7 +75,7 @@ public final class Isolation {
             check(method.equals("GET") && "gzip".equals(headers.get("Accept-Encoding")));
             String path = URI.create(url).getPath();
             calls.add(path);
-            if (!files.containsKey(path)) throw new IOException("offline");
+            if (!files.containsKey(path)) throw new java.net.ConnectException("offline");
             return new WebShell.Reply(200, Map.of("Content-Security-Policy", List.of("default-src 'self'"),
                     "Set-Cookie", List.of("private"), "ETag", List.of("unchanged")), files.get(path));
         });
@@ -92,6 +93,20 @@ public final class Isolation {
 
     static Path pointer(String origin) {
         return CACHE.resolve(sha(origin.getBytes())).resolve("active.json");
+    }
+
+    static void revalidate() throws IOException {
+        prepare(OLD, 12);
+        serves(cache(SERVER).open(null, 1), ASSET, OLD);
+        prepare(NEW, 18);
+        calls.clear();
+        serves(cache(SERVER).open(null, 1), ASSET, NEW);
+        check(calls.contains(ASSET) && java.util.Collections.frequency(calls, WebShell.MANIFEST_PATH) == 1);
+        calls.clear();
+        serves(cache(SERVER).open(null, 1), ASSET, NEW);
+        check(calls.equals(List.of(WebShell.MANIFEST_PATH)));
+        files.put(WebShell.MANIFEST_PATH, "{}".getBytes());
+        reject(() -> cache(SERVER).open(null, 1));
     }
 
     static void fence() throws IOException {
@@ -131,7 +146,7 @@ public final class Isolation {
             serves(warm, EXTRA, new byte[18]);
         }
         reject(() -> cache(SERVER).open(nextHash, 2));
-        check(calls.isEmpty());
+        check(calls.equals(List.of(WebShell.MANIFEST_PATH)));
     }
 
     static void pin() throws IOException {
@@ -155,7 +170,7 @@ public final class Isolation {
         reject(() -> cache(SERVER + ":8444").open(hash, 1));
         calls.clear();
         serves(cache(SERVER).open(null, 1), ASSET, OLD);
-        check(calls.isEmpty());
+        check(calls.equals(List.of(WebShell.MANIFEST_PATH)));
     }
 
     static void tamper() throws IOException {
@@ -312,6 +327,58 @@ public final class Isolation {
 """
 
 
+class LauncherTests(unittest.TestCase):
+    def test_native_entry_and_private_dashboard(self):
+        ns = "{http://schemas.android.com/apk/res/android}"
+        app = ET.parse(fw.FW_APP / "AndroidManifest.xml").find("application")
+        self.assertIsNone(app.get(ns + "process"))
+        activities = {a.get(ns + "name"): a for a in app.findall("activity")}
+        exported = [key for key, item in activities.items() if item.get(ns + "exported") == "true"]
+        self.assertEqual(exported, [".MainActivity"])
+        main = activities[".MainActivity"]
+        self.assertIsNone(main.get(ns + "process"))
+        self.assertIsNotNone(main.find(f"intent-filter/action[@{ns}name='android.intent.action.MAIN']"))
+        self.assertIsNotNone(main.find(f"intent-filter/category[@{ns}name='android.intent.category.LAUNCHER']"))
+        self.assertEqual(activities[".WebDashboardActivity"].get(ns + "process"), ":webview")
+        for key in (".WebDashboardActivity", ".MainActivity$PhoneDashboard"):
+            self.assertEqual(activities[key].get(ns + "exported"), "false")
+            self.assertFalse(activities[key].findall("intent-filter"))
+
+        self.assertEqual(activities[".WebDashboardActivity"].get(ns + "configChanges"),
+                         "orientation|screenSize|keyboardHidden")
+
+    def test_native_health_tick_preserves_probe_and_rearms_on_success(self):
+        main = (JAVA / "MainActivity.java").read_text(encoding="utf-8")
+        tick = main.split("private void refreshHost()")[1].split("void load(String saved)")[0]
+        self.assertLess(tick.index("connectionState.probeInFlight()) return;"), tick.index("load(saved)"))
+        success = main.split("void load(String saved)")[1].split("if (code == HttpURLConnection.HTTP_OK)")[1]
+        self.assertIn("connectionState.onOnline();", success.split("} else {")[0])
+
+    def test_alert_navigation_and_explicit_handoff(self):
+        main = (JAVA / "MainActivity.java").read_text(encoding="utf-8")
+        shell = (JAVA / "nativeui/NativeShellView.java").read_text(encoding="utf-8")
+        launcher = (JAVA / "nativeui/NativeLauncher.java").read_text(encoding="utf-8")
+        self.assertIn("new NativeShellView(owner, scope, label, this)", launcher)
+        self.assertIn("OrbisPushRegistration.register(owner, packages[which])", launcher)
+        self.assertIn("OrbisPushRegistration.unregister(owner)", launcher)
+        self.assertIn("if (openAlert(getIntent())) return;", main)
+        self.assertIn("if (openAlert(intent)) return;", main)
+        alert = main.split("private boolean openAlert(")[1].split("    }")[0]
+        self.assertIn("OrbisPushReceiver.OPEN_ALERT", alert)
+        self.assertIn("launcher.showNow()", alert)
+        self.assertNotRegex(alert, r"startActivity|get\w*Extra|openDashboard")
+        self.assertIn("select(Surface.NOW)", shell.split("public void showNow()")[1].split("}")[0])
+        self.assertIn('link("Critical alerts", Destination.CRITICAL_ALERTS)', shell.split("case NOW:")[1])
+        handoff = main.split("void mount(LinearLayout content)")[1].split("private boolean openAlert")[0]
+        self.assertIn("() -> openDashboard(new Intent(this, WebDashboardActivity.class))", handoff)
+        self.assertIn("NativeLauncher.publish(this, server)", handoff)
+        self.assertLess(handoff.index("openingDashboard = true"), handoff.index("updatePictureInPictureParams()"))
+        self.assertLess(handoff.index("updatePictureInPictureParams()"), handoff.index("startActivity(target)"))
+        self.assertIn("setAutoEnterEnabled(!openingDashboard && isPipEnabled())", main)
+        self.assertNotRegex(handoff, r"putExtra|setData|getIntent")
+        self.assertEqual(main.count("sheet.action("), 12)
+
+
 @unittest.skipIf(fw.JDK is None, "JDK 11+ unavailable")
 class DashboardTests(unittest.TestCase):
     @classmethod
@@ -335,6 +402,9 @@ class DashboardTests(unittest.TestCase):
                 [fw.JDK[1], "-cp", str(self.classes), "com.fleetwatch.app.Isolation", method, *args],
                 cwd=cwd, capture_output=True, text=True, timeout=60, creationflags=fw.NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unpinned_manifest_upgrade_and_warm_revalidation(self):
+        self.exercise("revalidate")
 
     def test_atomic_version_fence_and_offline_reopen(self):
         self.exercise("fence")
@@ -369,6 +439,15 @@ class DashboardTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=300, creationflags=fw.NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             apk = app / "build" / fw.BFA.UNSIGNED_NAME
+            with zipfile.ZipFile(app / "build/obj/classes.jar") as classes:
+                prefix = "com/fleetwatch/app/"
+                self.assertIn(prefix + "MainActivity.class", classes.namelist())
+                self.assertIn(prefix + "nativeui/NativeShellView.class", classes.namelist())
+                for path in classes.namelist():
+                    if path.startswith((prefix + "MainActivity", prefix + "nativeui/")):
+                        if not path.startswith(prefix + "MainActivity$PhoneDashboard"):
+                            self.assertNotIn(b"android/webkit/", classes.read(path), path)
+                self.assertIn(b"android/webkit/WebView", classes.read(prefix + "MainActivity$PhoneDashboard.class"))
             self.exercise("packaged", str(apk))
             with zipfile.ZipFile(apk) as archive:
                 dex = archive.read("classes.dex")

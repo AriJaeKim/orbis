@@ -8,6 +8,8 @@ import android.content.SharedPreferences;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
 
+import java.io.File;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
@@ -24,7 +26,20 @@ public final class OrbisPushRegistration {
     private static final int MAX_ENDPOINT_CHARS = 4096;
     private static final int MAX_ACK_BYTES = 100;
 
+    // Guarded by the class monitor. A failed preference write can still change its in-memory map.
+    private static boolean blocked;
+
     private OrbisPushRegistration() {}
+
+    // Require a separate positive grant. Unlinking works even when the preference rewrite runs
+    // out of space. Never restore a stale token from disk after a failed revocation.
+    private static File grant(Context context) {
+        return new File(context.getNoBackupFilesDir(), "orbis_push_enabled");
+    }
+
+    private static boolean enabled(Context context) {
+        return !blocked && grant(context).isFile();
+    }
 
     private static SharedPreferences state(Context context) {
         return context.getSharedPreferences("orbis_push_registration", Context.MODE_PRIVATE);
@@ -43,7 +58,7 @@ public final class OrbisPushRegistration {
     public static synchronized boolean register(Context context, String distributor) {
         if (distributor == null || !distributors(context).contains(distributor)) return false;
         SharedPreferences prefs = state(context);
-        String token = prefs.getString(TOKEN, null);
+        String token = enabled(context) ? prefs.getString(TOKEN, null) : null;
         if (token != null && !distributor.equals(prefs.getString(PACKAGE, null))) {
             if (!unregister(context)) return false;
             token = null;
@@ -51,7 +66,15 @@ public final class OrbisPushRegistration {
         if (token == null) {
             token = UUID.randomUUID().toString();
             if (!prefs.edit().clear().putString(PACKAGE, distributor).putString(TOKEN, token).commit()) {
-                prefs.edit().clear().commit();
+                revoked(context);
+                return false;
+            }
+            try {
+                File marker = grant(context);
+                if (!marker.createNewFile() && !marker.isFile()) throw new IOException();
+                blocked = false;
+            } catch (IOException | SecurityException unavailable) {
+                revoked(context);
                 return false;
             }
         }
@@ -67,7 +90,7 @@ public final class OrbisPushRegistration {
             }
             return true;
         } catch (SecurityException denied) {
-            prefs.edit().clear().commit();
+            revoked(context);
             return false;
         }
     }
@@ -77,7 +100,7 @@ public final class OrbisPushRegistration {
         String token = prefs.getString(TOKEN, null);
         String distributor = prefs.getString(PACKAGE, null);
         // Revoke locally before sending. Never wait for an acknowledgement to stop accepting pushes.
-        boolean cleared = prefs.edit().clear().commit();
+        boolean cleared = revoked(context);
         if (distributor != null && token != null) {
             try {
                 context.sendBroadcast(new Intent(DISTRIBUTOR + "UNREGISTER")
@@ -91,16 +114,29 @@ public final class OrbisPushRegistration {
 
     /** For authenticated foreground sync only. The daemon enforces the host allowlist. */
     public static synchronized String endpoint(Context context) {
-        return state(context).getString(ENDPOINT, null);
+        return enabled(context) ? state(context).getString(ENDPOINT, null) : null;
     }
 
     // Called under the same monitor as register/unregister, including notification dispatch.
     static boolean accepts(Context context, String token) {
-        return token != null && token.equals(state(context).getString(TOKEN, null));
+        return token != null && enabled(context) && token.equals(state(context).getString(TOKEN, null));
     }
 
-    static void revoked(Context context) {
-        state(context).edit().clear().commit();
+    static boolean revoked(Context context) {
+        blocked = true;
+        File marker = grant(context);
+        boolean removed;
+        try {
+            removed = marker.delete() || !marker.exists();
+        } catch (SecurityException unavailable) {
+            removed = false;
+        }
+        boolean cleared = state(context).edit().clear().commit();
+        if (!cleared || !removed) {
+            android.util.Log.e("OrbisPush", "Could not fully persist push revocation");
+            return false;
+        }
+        return true;
     }
 
     static boolean saveEndpoint(Context context, String value) {
