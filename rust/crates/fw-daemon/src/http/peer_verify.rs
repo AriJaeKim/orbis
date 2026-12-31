@@ -433,7 +433,7 @@ fn record(root: &Path, failure: Failure) {
     entries.push_back(failure);
 }
 
-fn code(error: &PeerVerifyError) -> &'static str {
+pub(super) fn code(error: &PeerVerifyError) -> &'static str {
     use PeerEnvelopeError as E;
     use TrustStoreError as T;
     match error {

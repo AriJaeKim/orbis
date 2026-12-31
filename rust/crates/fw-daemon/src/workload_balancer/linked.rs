@@ -311,6 +311,7 @@ impl PeerCache {
         self.reports.remove(&name);
         self.observations.remove(&name);
         match reply {
+            // `tailnet_dispatch` returns 401 only after the peer explicitly refused to renew.
             Some((401, _)) => {
                 link.session = None;
                 if self.persist(&self.links).is_err() {

@@ -2,6 +2,7 @@ import { type Connection, validateConnection, validateServerUrl } from '../api/c
 import type { DaemonFetch } from '../api/daemonClient';
 import { bindHost } from '../api/hostSession';
 import { holdForUrlChange, initializeCache } from './cacheDb';
+import { DEFAULT_DEVICE_NAME } from './deviceName';
 import { createLegacyConnectionStore, InvalidLegacyConnection, type SecureStorage, type SecureStorageOptions } from './legacyConnection';
 import { type Access, type Database, type SQLite, serial, transaction } from './sql';
 import type { HostInput, HostProfile, HostProfiles, HostSession } from './types';
@@ -12,6 +13,8 @@ interface Dependencies {
   options?: SecureStorageOptions;
   transport: DaemonFetch;
   uuid(): string;
+  /** Shown to the owner in Orbis Settings, where this phone can be disconnected. */
+  deviceName?: string;
   onClose?(): void;
 }
 
@@ -190,7 +193,8 @@ export async function openHostProfiles(deps: Dependencies): Promise<ProfileStora
         access(async () => {
           await db.runAsync('UPDATE profiles SET lastConnectedAt=? WHERE uuid=?', Date.now(), id);
           return find(id);
-        }));
+        }), deps.deviceName ?? DEFAULT_DEVICE_NAME, deviceKey =>
+        access(() => secure.setItemAsync(key(id), JSON.stringify({ url: host.url, token: deviceKey }), options)));
       await invalidate();
       await transaction(db, async () => {
         await db.execAsync('UPDATE profiles SET active=0 WHERE active=1');

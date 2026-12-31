@@ -402,6 +402,7 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     web = web_calls(page, scripts) | feature_reality_callers.web_callers(page, scripts)
     called = web.copy()
     called.update(feature_reality_callers.desktop_callers(graph))
+    called.update(feature_reality_callers.mobile_callers(mounted(ROOT / "mobile/src/App.tsx")))
     for source in graph.values():
         called.update(requests(source))
     for source in native_callers():

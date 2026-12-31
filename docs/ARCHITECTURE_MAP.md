@@ -63,7 +63,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` and `GET /v1/prompt/trace` (`Accept: text/event-stream` or `?stream=true`)
 use server-sent events (SSE). WebSocket references in the web host concern upstream connections.
 
-**73 API families / 317 paths / 404 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**73 API families / 318 paths / 405 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -259,6 +259,7 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/packs | `/v1/packs/{id}/waivers` | PUT |
 | /v1/pairing | `/v1/pairing/approve` | POST |
 | /v1/pairing | `/v1/pairing/begin` | POST |
+| /v1/pairing | `/v1/pairing/device` | POST |
 | /v1/pairing | `/v1/pairing/disconnect` | POST |
 | /v1/pairing | `/v1/pairing/sessions` | GET |
 | /v1/peers | `/v1/peers/estop` | POST |
@@ -766,7 +767,7 @@ Settings groups in document order.
 | Install / Connect Your Own Core |
 | Model + Effort Routing |
 | Connect a page to Orbis |
-| Connected browsers |
+| Connected browsers and phones |
 | Check this computer |
 | Pick a project folder & start |
 | Model catalog & runtime checks |
@@ -1049,6 +1050,9 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `delegation-placement-claims.json` | state_dir | CanonicalJson | `workload_balancer::claims` |
 | `delivery-obligations.lock` | state_dir | LockOrLog | `delivery_ledger::schema` |
 | `delivery-obligations.sqlite3` | state_dir | CanonicalSqlite | `delivery_ledger::schema` |
+| `device-credentials/auth.lock` | state_dir | LockOrLog | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.enc` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
+| `device-credentials/devices.key` | state_dir | CanonicalJson | `fw_auth::auth_store::device_credentials` |
 | `estop-audit.jsonl` | state_dir | LockOrLog | `estop` |
 | `execution-journal.json` | state_dir | CanonicalJson | `execution_journal` |
 | `execution-journal.lock` | state_dir | LockOrLog | `execution_journal` |
@@ -1130,6 +1134,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `token-cost-ledger.lock` | state_dir | LockOrLog | `token_economics::cost_ledger` |
 | `trace-history.sqlite3` | state_dir | CanonicalSqlite | `trace_history::store` |
 | `tuf-trust.json` | state_dir | CanonicalJson | `ports::tuf_trust` |
+| `vault/master.key` | state_dir | CanonicalJson | `fw_auth::key_vault` |
+| `vault/master.key.lock` | state_dir | LockOrLog | `fw_auth::key_vault` |
 | `write_scan.json` | state_dir | CanonicalJson | `web_host_routes::hooks_write_scan` |
 
 1. `rag_indexer/sweep.rs` scans each available repository in its own transaction and registers project collections. `rag_indexer/purge.rs` removes withdrawn data.

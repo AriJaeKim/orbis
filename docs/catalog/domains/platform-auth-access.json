@@ -25,12 +25,24 @@
     {
       "id": "auth-pairing-secrets",
       "status": "Live & Wired",
-      "summary": "**Authentication & browser pairing** · {status}. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.",
+      "summary": "**Authentication & browser pairing** · {status}. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. The phone app exchanges its pairing token for its own key, which survives restarts and updates until it is disconnected in Settings or unused for 90 days. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.",
       "title": "Authentication & browser pairing",
       "wiring_checks": [
         [
           "rust/crates/fw-cli/src/auth.rs",
           "auth_store::init("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/pairing_routes.rs",
+          "device_credentials::issue("
+        ],
+        [
+          "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+          "adopt_previous_bearer("
+        ],
+        [
+          "mobile/src/api/hostSession.ts",
+          "client.issueDeviceKey("
         ],
         [
           "rust/crates/fw-daemon/src/http/auth/init.rs",

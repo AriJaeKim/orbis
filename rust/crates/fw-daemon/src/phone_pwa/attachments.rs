@@ -462,6 +462,16 @@ pub fn route_request(
     store: &AttachmentStore,
     token: &BearerToken,
 ) -> Response {
+    route_authorized(raw, config, store, &|header| token.authorizes(header))
+}
+
+/// [`route_request`] with the caller's own check of the `Authorization` header.
+fn route_authorized(
+    raw: &[u8],
+    config: PhonePwaConfig,
+    store: &AttachmentStore,
+    accept: Accept<'_>,
+) -> Response {
     let req = match parse_request(raw, config) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -472,7 +482,7 @@ pub fn route_request(
     };
 
     // Authentication always precedes method and payload checks.
-    if !token.authorizes(req.authorization) {
+    if !accept(req.authorization) {
         let mut resp = error_response(401, "unauthorized", None);
         if req.method == "HEAD" {
             resp.body.clear();

@@ -1,4 +1,4 @@
-//! Browser pairing and computer readiness payloads.
+//! Browser pairing, owner device keys and computer readiness payloads.
 //! A paired browser origin holds its own token. Responses never echo a stored token.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ pub const PAIRING_BEGIN: &str = "/v1/pairing/begin";
 pub const PAIRING_APPROVE: &str = "/v1/pairing/approve";
 pub const PAIRING_DISCONNECT: &str = "/v1/pairing/disconnect";
 pub const PAIRING_SESSIONS: &str = "/v1/pairing/sessions";
+pub const PAIRING_DEVICE: &str = "/v1/pairing/device";
 pub const DOCTOR: &str = "/v1/doctor";
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -50,8 +51,42 @@ pub struct PairingApproved {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PairingDisconnectRequest {
-    /// Omit to disconnect the token that sent the request.
+    /// A browser `session_id` or a `device_id`. Omit to disconnect the token that sent the
+    /// request.
     pub session_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairingDeviceRequest {
+    /// Random ID the device keeps, 8 to 64 characters from `A-Z a-z 0-9 -`. Asking again
+    /// with the same ID replaces that device's earlier key.
+    pub client_id: String,
+    /// Shown in the owner's list of connections. At most 64 characters.
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PairingDeviceIssued {
+    /// Shown once. The daemon keeps only its SHA-256 digest.
+    pub token: String,
+    pub device: PairingDevice,
+}
+
+/// One owner device whose key survives daemon restarts and updates.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PairingDevice {
+    pub device_id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds, written at most once a day.
+    pub last_used_at: u64,
+    /// Unix seconds. Use moves it forward unless `fixed_expiry` is set.
+    pub expires_at: u64,
+    /// The bearer taken over from before the update. It ends at `expires_at` even when used.
+    #[serde(default)]
+    pub fixed_expiry: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -75,6 +110,9 @@ pub struct PairingSessions {
     pub sessions: Vec<PairingSession>,
     /// Requests waiting for approval. Empty for a paired browser.
     pub pending: Vec<PairingGrant>,
+    /// Owner devices with their own key. Empty for a paired browser; a device sees only itself.
+    #[serde(default)]
+    pub devices: Vec<PairingDevice>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

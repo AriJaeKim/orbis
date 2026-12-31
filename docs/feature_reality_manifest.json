@@ -90,7 +90,7 @@
       "V1_ROUTES.postPairingApprove",
       "/v1/pairing/approve"
     ],
-    "Connected browsers": [
+    "Connected browsers and phones": [
       "fwPairedBrowsersRefreshBtn",
       "V1_ROUTES.getPairingSessions",
       "/v1/pairing/sessions"

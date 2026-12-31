@@ -1,10 +1,12 @@
 use crate::{
+    auth_store::device_credentials,
     http::{BearerToken, LoopbackServer},
     phone_pwa::PhonePwaServer,
     runtime::PhonePwaRuntimeConfig,
     storage::{atomic_private, invalid, nonce, read, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
+use fw_contract::environment::RuntimeEnvironment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -93,6 +95,24 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
     )
+}
+
+/// Bytes read from an earlier launch's descriptor.
+const DESCRIPTOR_LIMIT: usize = 4 * 1024;
+
+/// Keep phones working that were paired with the last launch's bearer. Runs once per
+/// environment, before that descriptor is replaced. See `device_credentials`. A failure
+/// only means such a phone must be paired again, so the daemon starts anyway.
+pub(crate) fn adopt_previous_bearer(dir: &Path, descriptor: &str, environment: RuntimeEnvironment) {
+    let previous = || {
+        let bytes = read(&dir.join(descriptor), DESCRIPTOR_LIMIT).ok()?;
+        let token = serde_json::from_slice::<Endpoint>(&bytes).ok()?.token;
+        BearerToken::new(&token).is_ok().then_some(token)
+    };
+    let now = Utc::now().timestamp().max(0) as u64;
+    if let Err(e) = device_credentials::adopt_previous_bearer(dir, environment, previous, now) {
+        eprintln!("fw-daemon: could not keep the last launch's phone pairing: {e}");
+    }
 }
 
 impl Api {

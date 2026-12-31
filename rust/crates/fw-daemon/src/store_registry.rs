@@ -67,6 +67,12 @@ pub const STORES: &[StoreSpec] = &[
     store!("peer_identity_trust_store_lock", "peer_identity/trust_store.json.lock", LockOrLog, "peer_identity::trust", None),
     store!("peer_identity_replay_cache", "peer_identity/replay_cache.json", CanonicalJson, "peer_identity::replay", None),
     store!("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", LockOrLog, "peer_identity::replay", None),
+    // Sealed JSON. Written at every first start, so an old bearer is adopted only once.
+    store!("device_credentials", "device-credentials/devices.enc", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
+    store!("device_credentials_key", "device-credentials/devices.key", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
+    store!("device_credentials_lock", "device-credentials/auth.lock", LockOrLog, "fw_auth::auth_store::device_credentials", None),
+    store!("key_vault_master_key", "vault/master.key", CanonicalJson, "fw_auth::key_vault", None),
+    store!("key_vault_master_key_lock", "vault/master.key.lock", LockOrLog, "fw_auth::key_vault", None),
     store!("onboarding_policy", "onboarding/policy.json", CanonicalJson, "http::onboarding::policy", None),
     store!("onboarding_lock", "onboarding.lock", LockOrLog, "http::onboarding::apply", None),
     store!("execution_unknown", "execution-unknown-*.json", CanonicalJson, "execution_journal", None),

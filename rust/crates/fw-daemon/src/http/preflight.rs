@@ -4,7 +4,7 @@ use super::*;
 use fw_contract::capabilities::{INSUFFICIENT_SCOPE, SCOPED_TOKEN_PREFIX, TokenScope};
 
 pub(super) fn scoped_credential<'a>(head: &Head<'a>) -> Option<&'a str> {
-    pairing_routes::bearer_credential(head.authorization)
+    bearer::bearer_credential(head.authorization)
         .filter(|credential| credential.starts_with(SCOPED_TOKEN_PREFIX))
 }
 

@@ -16,6 +16,7 @@ const ROUTES = {
 const DAEMON = "http://127.0.0.1:39180";
 const PAGE = "https://app.example.test";
 const REMOTE = "https://office.example.test:8444";
+const from = (url, origin) => new URL(url).origin === origin;
 const GRANT = "0123456789abcdef0123456789abcdef";
 const CHROME_WIN = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
 
@@ -161,7 +162,7 @@ test("a remote host with Login off never probes the viewer or suggests a local i
     origin: REMOTE,
     respond(url) {
       if (url === REMOTE + ROUTES.getAuthStatus) return json(200, { enabled: false });
-      if (url.startsWith(REMOTE)) return json(401, { error: { code: "unauthorized" } });
+      if (from(url, REMOTE)) return json(401, { error: { code: "unauthorized" } });
       throw new TypeError("Failed to fetch");
     },
   });
@@ -212,7 +213,7 @@ test("unreachable daemon shows Browser first, Copy, Connect retry and recovery h
 test("pairing: Connect, pending prompt with the exact origin, remember, then Disconnect", async () => {
   const env = makeEnv({
     respond: (url, init) => {
-      if (url.startsWith(PAGE)) return json(404, {});
+      if (from(url, PAGE)) return json(404, {});
       if (url === DAEMON + ROUTES.postPairingBegin) {
         const sent = JSON.parse(init.body);
         return json(200, { grant_id: GRANT, origin: sent.origin, remember: sent.remember, expires_at: 1 });
@@ -263,7 +264,7 @@ test("pairing: session-only token, blocked pop-up hint, refusal and denial", asy
   let beginStatus = 200;
   const env = makeEnv({
     respond: url => {
-      if (url.startsWith(PAGE)) return json(404, {});
+      if (from(url, PAGE)) return json(404, {});
       if (!url.endsWith(ROUTES.postPairingBegin)) return json(200, {});
       return beginStatus === 200 ? json(200, { grant_id: GRANT, origin: PAGE, remember: false, expires_at: 1 })
         : json(beginStatus, { error: { code: "too_many_pending_pairings" } });
@@ -293,6 +294,123 @@ test("pairing: session-only token, blocked pop-up hint, refusal and denial", asy
   env.listeners.message({ origin: DAEMON, data: token });
   assert.ok(env.window.sessionStorage.getItem(connect.TOKEN_KEY));
   assert.equal(env.window.localStorage.getItem(connect.TOKEN_KEY), null, "session token is not kept on disk");
+});
+
+const OWN = { session_id: "s-old", origin: PAGE, remembered: false, created_at: 1, expires_at: null };
+
+function savedPairing(env, { remembered = false, token = "tok-old" } = {}) {
+  const record = { base: DAEMON, token, session_id: "s-old", remembered, expires_at: Date.now() / 1000 + 3600 };
+  const store = remembered ? env.window.localStorage : env.window.sessionStorage;
+  store.setItem(connect.TOKEN_KEY, JSON.stringify(record));
+}
+
+test("a saved pairing is checked with the daemon before the page reports connected", async () => {
+  const env = makeEnv({ respond: url => from(url, PAGE) ? json(404, {}) : json(200, { sessions: [OWN], pending: [] }) });
+  savedPairing(env);
+  const controller = connect.createController(env);
+  await controller.start();
+  assert.equal(controller.state.status, "connected");
+  const checked = env.calls.find(c => c.url === DAEMON + ROUTES.getPairingSessions);
+  assert.equal(checked.init.headers.Authorization, "Bearer tok-old");
+  assert.equal(checked.init.mode, "cors");
+  assert.equal(checked.init.credentials, "omit");
+});
+
+test("a pairing dropped by a daemon restart asks to reconnect and keeps the remember choice", async () => {
+  for (const [status, remembered] of [[401, false], [401, true], [403, false]]) {
+    const env = makeEnv({
+      respond: (url, init) => {
+        if (from(url, PAGE)) return json(404, {});
+        if (url.endsWith(ROUTES.getPairingSessions)) return json(status, { error: { code: "unauthorized" } });
+        if (url.endsWith(ROUTES.postPairingBegin)) {
+          return json(200, { grant_id: GRANT, origin: PAGE, remember: JSON.parse(init.body).remember, expires_at: 1 });
+        }
+        return json(200, {});
+      },
+    });
+    savedPairing(env, { remembered });
+    const controller = connect.createController(env);
+    await controller.start();
+    assert.equal(controller.state.status, "needs-pairing");
+    assert.deepEqual(controller.authHeaders(), {}, "the refused token is removed");
+    assert.ok(env.document.getElementById("fwConnectBtn"), "the page offers Connect");
+    await controller.connect();
+    const begin = env.calls.find(c => c.url.endsWith(ROUTES.postPairingBegin));
+    assert.equal(JSON.parse(begin.init.body).remember, remembered);
+  }
+});
+
+test("an outage during the pairing check keeps the saved token", async () => {
+  let phase = "error";
+  let health = 0;
+  const env = makeEnv({
+    respond: url => {
+      if (from(url, PAGE)) return json(404, {});
+      if (url.endsWith(ROUTES.getPairingSessions)) {
+        if (phase === "up") return json(200, { sessions: [OWN], pending: [] });
+        if (phase === "error") return json(503, {});
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.endsWith(ROUTES.getHealth) && phase === "drops" && ++health > 1) throw new TypeError("Failed to fetch");
+      return json(200, {});
+    },
+  });
+  savedPairing(env);
+  const controller = connect.createController(env);
+  await controller.start();
+  assert.equal(controller.state.status, "unreachable");
+  phase = "drops";
+  await controller.connect();
+  assert.equal(controller.state.status, "unreachable");
+  assert.deepEqual(controller.authHeaders(), { Authorization: "Bearer tok-old" });
+  phase = "up";
+  await controller.connect();
+  assert.equal(controller.state.status, "connected", "no new approval was needed");
+  assert.equal(env.calls.some(c => c.url.endsWith(ROUTES.postPairingBegin)), false);
+});
+
+test("a session check without a usable answer stays undecided and keeps the token", async () => {
+  const html = { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } };
+  const timeout = init => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+  const listing = sessions => () => json(200, { sessions, pending: [] });
+  for (const [name, answer] of [
+    ["an HTML page", () => html],
+    ["a JSON body without sessions", () => json(200, { ok: true })],
+    ["an empty list", listing([])],
+    ["another session", listing([{ ...OWN, session_id: "s-other" }])],
+    ["an expired session", listing([{ ...OWN, expires_at: 2 }])],
+    ["a zero expiry", listing([{ ...OWN, expires_at: 0 }])],
+    ["a timeout", timeout],
+    // Daemons before 0.9 hide a refusal behind CORS.
+    ["a network error", () => { throw new TypeError("Failed to fetch"); }],
+  ]) {
+    let live = false;
+    const env = makeEnv({
+      respond: (url, init) => {
+        if (from(url, PAGE)) return json(404, {});
+        if (url.endsWith(ROUTES.postPairingBegin)) return json(200, { grant_id: GRANT, origin: PAGE, expires_at: 1 });
+        if (!url.endsWith(ROUTES.getPairingSessions)) return json(200, {});
+        return live ? json(200, { sessions: [OWN], pending: [] }) : answer(init);
+      },
+    });
+    savedPairing(env, { remembered: true });
+    const controller = connect.createController(env);
+    await controller.start();
+    assert.equal(controller.state.status, "pairing-unknown", name);
+    assert.deepEqual(controller.authHeaders(), { Authorization: "Bearer tok-old" }, name);
+
+    // Connect asks for a new approval and Check again only repeats the check.
+    await env.document.getElementById("fwConnectBtn").onclick();
+    assert.equal(controller.state.status, "pending", name);
+    const begin = env.calls.filter(c => c.url.endsWith(ROUTES.postPairingBegin));
+    assert.deepEqual(begin.map(c => JSON.parse(c.init.body).remember), [true], name);
+    controller.state.status = "pairing-unknown";
+    controller.render();
+    live = true;
+    await env.document.getElementById("fwConnectRetry").onclick();
+    assert.equal(controller.state.status, "connected", name);
+    assert.equal(env.calls.filter(c => c.url.endsWith(ROUTES.postPairingBegin)).length, 1, name);
+  }
 });
 
 test("approval prompt shows the exact origin and sends the token only to it", async () => {
@@ -334,6 +452,42 @@ test("approval prompt shows the exact origin and sends the token only to it", as
   assert.equal(stale.document.getElementById("fwPairingApproveBtn"), null);
 });
 
+test("Settings lists paired phones and Disconnect ends one phone's key", async () => {
+  const nowS = Math.floor(Date.now() / 1000);
+  const day = 86400;
+  let devices = [
+    { device_id: "d1", name: "Pixel 9", created_at: 1, last_used_at: nowS - 3 * day, expires_at: nowS + 87 * day },
+    { device_id: "d2", name: "<b>Phone</b>", created_at: 1, last_used_at: nowS, expires_at: nowS + 90 * day },
+    { device_id: "d3", name: "Old", created_at: 1, last_used_at: nowS, expires_at: nowS + 30 * day, fixed_expiry: true },
+  ];
+  const sent = [];
+  const page = makeNode("div");
+  page.id = "settingsPageEngine";
+  const env = makeEnv({
+    origin: DAEMON,
+    respond: (url, init) => {
+      if (url !== ROUTES.postPairingDisconnect) return json(200, { sessions: [], pending: [], devices });
+      sent.push(JSON.parse(init.body));
+      devices = devices.filter(d => d.device_id !== sent.at(-1).session_id);
+      return json(200, { disconnected: true });
+    },
+  });
+  env.body.appendChild(page);
+  const controller = approval.createController(env);
+  controller.mountCard();
+  await controller.refreshCard();
+  const list = env.document.getElementById("fwPairedBrowsersList");
+  assert.equal(env.document.getElementById("fwPairedBrowsersBadge").textContent, "3");
+  assert.match(text(list.children[2]), /Old.*ends in 30 d(?! unless used)/s);
+  assert.match(text(list.children[0]), /Pixel 9.*used 3 d ago.*ends in 87 d unless used/s);
+  assert.match(text(list.children[1]), /<b>Phone<\/b>.*used today/s);
+  let disconnect = null;
+  walk(list.children[0], n => { if (n.tagName === "BUTTON") disconnect = n; });
+  await disconnect.onclick();
+  assert.deepEqual(sent, [{ session_id: "d1" }]);
+  assert.deepEqual(list.children.map(row => row.dataset.sessionId), ["d2", "d3"]);
+});
+
 test("Settings lists connected browsers without tokens and Disconnect revokes one", async () => {
   let sessions = [
     { session_id: "s1", origin: PAGE, remembered: true, created_at: 1, expires_at: null },
@@ -368,6 +522,10 @@ test("Settings lists connected browsers without tokens and Disconnect revokes on
   await disconnect.onclick();
   assert.deepEqual(list.children.map(row => row.dataset.sessionId), ["s2"]);
   assert.equal(env.document.getElementById("fwPairedBrowsersBadge").textContent, "1");
+
+  sessions = [];
+  await controller.refreshCard();
+  assert.match(text(list), /No pages or phones are connected/);
 
   const locked = makeEnv({ origin: DAEMON, respond: () => json(401, { error: { code: "unauthorized" } }) });
   const lockedPage = makeNode("div");

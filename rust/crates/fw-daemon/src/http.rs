@@ -80,6 +80,7 @@ mod transport;
 mod verify_routes;
 mod web_delivery;
 mod workspace_routes;
+pub(crate) use auth::peer_renewal::{DENIED as PEER_RENEWAL_DENIED, SCOPE as PEER_RENEWAL_SCOPE};
 pub use bearer::BearerToken;
 #[cfg(test)]
 use bearer::ct_eq_32;

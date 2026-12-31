@@ -1,5 +1,5 @@
 /* Daemon-side pairing UI: the approval prompt opened by a page that asked to
- * connect (?pair=<grant id>) and the Settings list of connected browsers. */
+ * connect (?pair=<grant id>) and the Settings list of connected browsers and phones. */
 (function () {
   "use strict";
 
@@ -9,6 +9,7 @@
   const PROMPT_ID = "fwPairingPrompt";
   const CARD_ID = "fwPairedBrowsersCard";
   const MS_PER_S = 1000;
+  const S_PER_DAY = 86400;
 
   function grantIdFromSearch(search) {
     const id = new URLSearchParams(String(search || "")).get("pair") || "";
@@ -20,6 +21,14 @@
     if (session.remembered || !session.expires_at) return kind;
     const left = Math.max(0, Math.round((session.expires_at * MS_PER_S - now) / 3600000));
     return kind + " · ends in about " + left + " h";
+  }
+
+  function describeDevice(device, now) {
+    const days = seconds => Math.max(0, Math.round(seconds / S_PER_DAY));
+    const nowS = now / MS_PER_S;
+    const idle = days(nowS - device.last_used_at);
+    return "Phone app · used " + (idle ? idle + " d ago" : "today")
+      + " · ends in " + days(device.expires_at - nowS) + " d" + (device.fixed_expiry ? "" : " unless used");
   }
 
   // The generated route stays the first argument so tools/feature_reality can follow each call.
@@ -153,27 +162,32 @@
       if (!out || !out.ok) {
         badge.textContent = "unknown";
         const why = out && (out.status === 401 || out.status === 403)
-          ? "Sign in to see connected browsers." : "Orbis did not answer.";
+          ? "Sign in to see connected browsers and phones." : "Orbis did not answer.";
         list.replaceChildren(el("div", why, "setting-desc"));
         return;
       }
-      const sessions = Array.isArray(out.data.sessions) ? out.data.sessions : [];
-      badge.textContent = String(sessions.length);
-      if (!sessions.length) {
-        list.replaceChildren(el("div", "No pages are connected.", "setting-desc"));
+      const listed = key => (Array.isArray(out.data[key]) ? out.data[key] : []);
+      const now = Date.now();
+      const rows = [
+        ...listed("sessions").map(s => ({ id: s.session_id, name: s.origin, detail: describeSession(s, now) })),
+        ...listed("devices").map(d => ({ id: d.device_id, name: d.name, detail: describeDevice(d, now) })),
+      ];
+      badge.textContent = String(rows.length);
+      if (!rows.length) {
+        list.replaceChildren(el("div", "No pages or phones are connected.", "setting-desc"));
         return;
       }
-      list.replaceChildren(...sessions.map(session => {
+      list.replaceChildren(...rows.map(({ id, name, detail }) => {
         const row = el("div", null, "setting-row");
-        row.dataset.sessionId = session.session_id;
+        row.dataset.sessionId = id;
         const text = el("div");
-        text.append(el("div", session.origin, "mono"), el("div", describeSession(session, Date.now()), "setting-desc"));
+        text.append(el("div", name, "mono"), el("div", detail, "setting-desc"));
         const btn = button("", "Disconnect", async () => {
           btn.disabled = true;
-          await call(calls.disconnect, { session_id: session.session_id }).catch(() => null);
+          await call(calls.disconnect, { session_id: id }).catch(() => null);
           await refreshCard();
         });
-        btn.setAttribute("aria-label", "Disconnect " + session.origin);
+        btn.setAttribute("aria-label", "Disconnect " + name);
         row.append(text, btn);
         return row;
       }));
@@ -185,13 +199,13 @@
       const card = el("div", null, "setting-group");
       card.id = CARD_ID;
       const head = el("div", null, "setting-row");
-      const label = el("div", "Connected browsers", "setting-group-label");
+      const label = el("div", "Connected browsers and phones", "setting-group-label");
       label.style.margin = "0";
       const badge = el("span", "Checking…", "tag mono");
       badge.id = "fwPairedBrowsersBadge";
       head.append(label, badge, button("fwPairedBrowsersRefreshBtn", "Refresh", refreshCard));
-      const desc = el("div", "Pages you approved to use Orbis on this computer. Disconnect takes effect "
-        + "immediately. Orbis keeps no copy of their access keys.", "setting-desc");
+      const desc = el("div", "Pages you approved and phones you paired. Phones stay paired after an update. "
+        + "Disconnect takes effect immediately. Orbis keeps no copy of their access keys.", "setting-desc");
       const list = el("div");
       list.id = "fwPairedBrowsersList";
       card.append(head, desc, list);
@@ -203,7 +217,9 @@
     return { showPrompt, mountCard, refreshCard };
   }
 
-  const exported = { APPROVED_MESSAGE, DENIED_MESSAGE, grantIdFromSearch, describeSession, createController };
+  const exported = {
+    APPROVED_MESSAGE, DENIED_MESSAGE, grantIdFromSearch, describeSession, describeDevice, createController,
+  };
   if (typeof module !== "undefined" && module.exports) module.exports = exported;
 
   if (typeof window !== "undefined" && typeof document !== "undefined") {

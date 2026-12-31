@@ -324,6 +324,13 @@ fn revoke(root: &Path, body: &[u8], now: u64, now_utc: DateTime<Utc>) -> Result<
         let _ = audit_identity(ctx, "error", false, Some(trust_error_code(&cause)), None, None);
         return Err(trust_error(cause));
     }
+    // The pin is already revoked, so the peer can no longer renew. End what it renewed before.
+    if input.key_id.is_none()
+        && matches!(crate::auth_store::enabled(root), Ok(true))
+        && let Err(cause) = crate::auth_store::revoke_peer(root, &id)
+    {
+        eprintln!("peer session revocation: {cause}");
+    }
     finish_trust_mutation(ctx)
 }
 

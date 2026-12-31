@@ -230,6 +230,10 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<PairingDisconnected>(schemas),
         ),
         ("GET", PAIRING_SESSIONS) => read(content::<PairingSessions>(schemas)),
+        ("POST", PAIRING_DEVICE) => write(
+            content::<PairingDeviceRequest>(schemas),
+            content::<PairingDeviceIssued>(schemas),
+        ),
         ("GET", DOCTOR) => read(content::<DoctorResponse>(schemas)),
         ("GET", "/v1/providers") => read(content::<ProvidersResponse>(schemas)),
         ("GET", "/v1/providers/auth") => read(content::<ProviderAuthResponse>(schemas)),

@@ -8,13 +8,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
     from tools.feature_reality import tool_probe_callers
-    from tools.feature_reality_callers import deadline_callers, desktop_callers, peer_callers, web_callers
+    from tools.feature_reality_callers import (
+        deadline_callers, desktop_callers, mobile_callers, peer_callers, web_callers)
     from tools.probe_callers import python_probe_callers
 finally:
     sys.path.pop(0)
 
 WEB = ROOT / "web"
 DESKTOP = ROOT / "desktop/src"
+MOBILE = ROOT / "mobile/src"
 FEEDS = DESKTOP / "panelWorkbench/panelFeeds.ts"
 CLIENT = DESKTOP / "generated/v1-client.ts"
 BROWSER = DESKTOP / "browserDaemonTransport.ts"
@@ -304,6 +306,25 @@ class DesktopCallers(unittest.TestCase):
         for change in ('return log("GET", V1_ROUTES.getBacklog);', 'return request("GET", other);'):
             broken = client.replace('return request("GET", V1_ROUTES.getBacklog);', change)
             self.assertFalse(desktop_callers({**graph, CLIENT: broken}))
+
+
+
+class MobileCallers(unittest.TestCase):
+    def test_route_needs_the_transport_and_a_mounted_consumer(self):
+        api, session = MOBILE / "api/daemonClient.ts", MOBILE / "api/hostSession.ts"
+        client = MOBILE / "generated/v1-client.ts"
+        graph = {file: read(file) for file in (api, session, client)}
+        self.assertIn("/v1/pairing/device", mobile_callers(graph))
+        for file, old, new in (
+            (api, "V1_CLIENT.postPairingDevice(", "log("),
+            (api, "(method, path) => request(path, parseDeviceKey", "(method, path) => log(path, parseDeviceKey"),
+            (session, "client.issueDeviceKey(", "log("),
+            (client, 'postPairingDevice: "/v1/pairing/device",', ""),
+        ):
+            with self.subTest(old=old):
+                self.assertIn(old, graph[file])
+                self.assertNotIn("/v1/pairing/device", mobile_callers({**graph, file: graph[file].replace(old, new)}))
+        self.assertFalse(mobile_callers({}))
 
 
 if __name__ == "__main__":

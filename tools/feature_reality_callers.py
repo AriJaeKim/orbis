@@ -402,3 +402,16 @@ def desktop_callers(graph):
             scan.walk(_parse(source), {"fetch": FETCH})
             paths.update(scan.paths)
     return paths
+
+
+def mobile_callers(graph):
+    """Routes the Expo app requests through a daemon-client method that another mounted file calls."""
+    client = next((file for file in graph if file.name == "daemonClient.ts"), None)
+    routes = next((source for file, source in graph.items() if file.as_posix().endswith(CLIENT + ".ts")), "")
+    paths = dict(re.findall(r'^  (\w+): "(' + ROUTE.pattern + r')",$', routes, re.M))
+    method = r"\b(\w+): \([^)]*\) =>\s*V1_CLIENT\.(\w+)\(\s*\([^)]*\) => request\("
+    return {
+        paths[operation] for name, operation in re.findall(method, graph.get(client, ""))
+        if operation in paths and any(
+            re.search(rf"\.{name}\(", source) for file, source in graph.items() if file != client)
+    }

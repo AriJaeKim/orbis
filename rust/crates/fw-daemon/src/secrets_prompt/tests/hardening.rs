@@ -153,6 +153,8 @@ fn strict_requester_requires_direct_authorized_machine_and_no_browser() {
         Browser::Peer([0; 32], None),
         Browser::Paired([0; 32]),
         Browser::Session([0; 32]),
+        // The digest of the presented token, so only the caller kind refuses it.
+        Browser::Device(sha2::Sha256::digest(TEST_TOKEN.as_bytes()).into()),
     ] {
         token.browser = browser;
         assert!(authorize_requester(&head, Some(&token), false, true).is_err());
