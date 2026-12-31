@@ -51,6 +51,7 @@ fn clean(
     path: &Path,
     target: &Path,
     age: u64,
+    excluded_dirs: &[String],
     stopped: &impl Fn() -> bool,
     report: &mut BuildHygieneReport,
 ) -> io::Result<()> {
@@ -61,20 +62,20 @@ fn clean(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| reject("invalid target"))?;
-    checked(target)?;
-    if !checked(&parent.join("Cargo.toml"))?.is_file() {
+    checked(target, excluded_dirs)?;
+    if !checked(&parent.join("Cargo.toml"), excluded_dirs)?.is_file() {
         return Err(reject("missing Cargo manifest"));
     }
     let dir = crate::storage::open_verified_dir(parent)?;
     let original = dir.open_subdir(name)?;
     let id = original.dir_id()?;
     let _pin = dir.pin_subdir(name, &original)?;
-    let inventory = inspect(target, age, true)?;
+    let inventory = inspect(target, age, true, excluded_dirs)?;
     // A retirement name alone cannot establish ownership after an interruption.
     if !inventory.cargo {
         return Err(reject("unrecognized Cargo output"));
     }
-    worktrees::untracked_target(path, target)?;
+    worktrees::untracked_target(path, target, excluded_dirs)?;
     if report.dry_run {
         report.record(target, inventory.bytes, true);
         return Ok(());
@@ -115,11 +116,11 @@ fn clean(
             return Err(reject("retired directory replaced"));
         }
         // Reacquire all Cargo locks, including any created during retirement.
-        let second = inspect(&destination, age, true)?;
+        let second = inspect(&destination, age, true, excluded_dirs)?;
         if second.bytes != inventory.bytes || second.cargo != inventory.cargo {
             return Err(reject("target changed during retirement"));
         }
-        worktrees::untracked_target(path, &destination)?;
+        worktrees::untracked_target(path, &destination, excluded_dirs)?;
         dir.verify_subdir(leaf, &current)?;
         drop(current);
         if stopped() || crate::storage::open_verified_dir(&destination)?.dir_id()? != id {
@@ -154,12 +155,13 @@ fn clean(
 pub(super) fn clean_old_rust_targets(
     path: &Path,
     age: u64,
+    excluded_dirs: &[String],
     stopped: &impl Fn() -> bool,
     report: &mut BuildHygieneReport,
 ) {
     for relative in ["rust", "desktop/src-tauri"] {
         let parent = path.join(relative);
-        let entries = match checked(&parent).and_then(|_| fs::read_dir(&parent)) {
+        let entries = match checked(&parent, excluded_dirs).and_then(|_| fs::read_dir(&parent)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 report.skip(&parent, e);
@@ -186,7 +188,7 @@ pub(super) fn clean_old_rust_targets(
         match candidates {
             Ok(items) => {
                 for target in items {
-                    if let Err(e) = clean(path, &target, age, stopped, report) {
+                    if let Err(e) = clean(path, &target, age, excluded_dirs, stopped, report) {
                         report.skip(&target, e);
                     }
                 }

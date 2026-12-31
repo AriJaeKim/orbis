@@ -68,10 +68,15 @@ def resolve_daemon_url_from_local_api(home: Path, install_dir: Path | None = Non
     if not isinstance(data, dict):
         raise ConfigError("daemon/local-api.json must contain a JSON object")
 
-    raw_port = data.get("http_port") if "http_port" in data else data.get("port")
+    raw_port = data.get("http_port")
+    if raw_port is None:
+        raise ConfigError(
+            "daemon HTTP API is disabled or unavailable (daemon/local-api.json has no http_port); "
+            "pass --daemon-url or --probe-daemon URL"
+        )
     if type(raw_port) is not int or not (1 <= raw_port <= 65535):
         raise ConfigError(
-            "daemon/local-api.json does not publish a valid loopback port (1..65535); "
+            "daemon/local-api.json does not publish a valid loopback http_port (1..65535); "
             "pass --daemon-url or --probe-daemon URL"
         )
     return f"http://127.0.0.1:{raw_port}"

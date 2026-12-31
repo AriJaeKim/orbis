@@ -98,8 +98,8 @@ fn capture(cmd: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
     result
 }
 
-pub(super) fn pointer(path: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let meta = checked(path)?;
+pub(super) fn pointer(path: &Path, prefix: &str, excluded_dirs: &[String]) -> io::Result<PathBuf> {
+    let meta = checked(path, excluded_dirs)?;
     if !meta.is_file() || meta.len() > 32768 {
         return Err(reject("invalid Git pointer"));
     }
@@ -109,7 +109,7 @@ pub(super) fn pointer(path: &Path, prefix: &str) -> io::Result<PathBuf> {
             .strip_prefix(prefix)
             .ok_or_else(|| reject("invalid Git pointer"))?,
     );
-    checked(&path)?;
+    checked(&path, excluded_dirs)?;
     Ok(path)
 }
 
@@ -136,10 +136,14 @@ fn idle(admin: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn untracked_target(path: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn untracked_target(
+    path: &Path,
+    target: &Path,
+    excluded_dirs: &[String],
+) -> io::Result<()> {
     // A missing marker can hide a tracked target in an enclosing repository.
     // Require a checkout at the pool child and reject intervening repositories.
-    checked(&path.join(".git"))?;
+    checked(&path.join(".git"), excluded_dirs)?;
     let parent = target.parent().ok_or_else(|| reject("missing parent"))?;
     for dir in parent.ancestors().take_while(|dir| *dir != path) {
         match fs::symlink_metadata(dir.join(".git")) {
@@ -173,9 +177,9 @@ struct Checkout {
     bytes: u64,
 }
 
-fn eligible(path: &Path, age: u64) -> io::Result<Checkout> {
+fn eligible(path: &Path, age: u64, excluded_dirs: &[String]) -> io::Result<Checkout> {
     let marker = path.join(".git");
-    let admin = pointer(&marker, "gitdir: ")?;
+    let admin = pointer(&marker, "gitdir: ", excluded_dirs)?;
     let Some(registry) = admin.parent().filter(|p| p.ends_with("worktrees")) else {
         return Err(reject("not a registered linked checkout"));
     };
@@ -186,21 +190,22 @@ fn eligible(path: &Path, age: u64) -> io::Result<Checkout> {
     let main = common
         .parent()
         .ok_or_else(|| reject("missing main checkout"))?;
-    if !checked(&admin.join("commondir"))?.is_file()
-        || pointer(&admin.join("gitdir"), "")?.canonicalize()? != marker.canonicalize()?
+    if !checked(&admin.join("commondir"), excluded_dirs)?.is_file()
+        || pointer(&admin.join("gitdir"), "", excluded_dirs)?.canonicalize()?
+            != marker.canonicalize()?
         || fs::read_to_string(admin.join("commondir"))?.trim() != "../.."
     {
         return Err(reject("registration mismatch"));
     }
     idle(&admin)?;
     for name in ["HEAD", "index", "logs/HEAD"] {
-        match checked(&admin.join(name)) {
+        match checked(&admin.join(name), excluded_dirs) {
             Ok(meta) if meta.is_file() => old_enough(&meta, age)?,
             Err(e) if name == "logs/HEAD" && e.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(reject("invalid Git admin file")),
         }
     }
-    let inventory = inspect(path, age, false)?;
+    let inventory = inspect(path, age, false, excluded_dirs)?;
     let repo =
         crate::git_read::Repository::open(path).ok_or_else(|| reject("cannot open checkout"))?;
     if repo.has_includes()
@@ -279,15 +284,16 @@ fn eligible(path: &Path, age: u64) -> io::Result<Checkout> {
 pub(super) fn clean_old_worktrees(
     path: &Path,
     age: u64,
+    excluded_dirs: &[String],
     stopped: &impl Fn() -> bool,
     report: &mut BuildHygieneReport,
 ) -> io::Result<()> {
-    let checkout = eligible(path, age)?;
+    let checkout = eligible(path, age, excluded_dirs)?;
     if !report.dry_run {
         if stopped() {
             return Err(reject("stopped"));
         }
-        if eligible(path, age)? != checkout || stopped() {
+        if eligible(path, age, excluded_dirs)? != checkout || stopped() {
             return Err(reject("changed or stopped"));
         }
         #[cfg(windows)]
@@ -313,7 +319,7 @@ pub(super) fn clean_old_worktrees(
             let error = status
                 .err()
                 .unwrap_or_else(|| reject("Git refused worktree removal"));
-            if eligible(path, age).is_ok_and(|current| current == checkout) {
+            if eligible(path, age, excluded_dirs).is_ok_and(|current| current == checkout) {
                 return Err(error);
             }
             report.partial(path, error);

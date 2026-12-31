@@ -422,5 +422,35 @@ fn append_scrubs_secrets_in_body_and_labels_before_simhash_and_insert() {
     assert_eq!(inserted.simhash64, simhash64(&inserted.body));
 
     let rows = store.query_recent(10, BASE_MS).unwrap();
-    assert_eq!(rows, vec![inserted]);
+    assert_eq!(rows, vec![inserted.clone()]);
+
+    // Query helpers apply the same topic scrubbing as `append()` so both raw and scrubbed topics match.
+    assert_eq!(store.query_topic(&topic_raw, 10, BASE_MS).unwrap(), vec![inserted.clone()]);
+    assert_eq!(
+        store.query_topic_since(&topic_raw, BASE_MS, 10, BASE_MS).unwrap(),
+        vec![inserted.clone()]
+    );
+    assert_eq!(store.query_topic(&inserted.topic, 10, BASE_MS).unwrap(), vec![inserted]);
+}
+
+#[test]
+fn append_scrubs_orbis_scoped_tokens_and_pairing_codes() {
+    let dir = TempDir::new("fw-blackboard-orbis-creds");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let scoped = ["orb_v1.", "payloadABCDEF12.sig98765432"].concat();
+    let inserted = store
+        .append(
+            &entry(
+                "pair-topic",
+                "worker-1",
+                "status",
+                &format!("token {scoped} pairing_code=847291 pair_code: 918273"),
+            ),
+            BASE_MS,
+        )
+        .unwrap();
+    assert!(!inserted.body.contains("payloadABCDEF12"), "{}", inserted.body);
+    assert!(!inserted.body.contains("sig98765432"), "{}", inserted.body);
+    assert!(!inserted.body.contains("847291"), "{}", inserted.body);
+    assert!(!inserted.body.contains("918273"), "{}", inserted.body);
 }

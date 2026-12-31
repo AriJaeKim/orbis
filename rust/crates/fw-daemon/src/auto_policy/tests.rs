@@ -510,7 +510,8 @@ fn domain_matches_whole_segments_and_ignores_risk_context() {
     let policy = AutoPolicy::default();
     for (prompt, path, domain) in [
         ("A fragment in the build score", "guides/mydocs.md5", "none"),
-        ("Inspect the daemon", r"src\ENGINE\renderer.rs", "game_engine"),
+        ("Check policy engine limits", "src/policy/limits.rs", "none"),
+        ("Inspect the game engine", r"src\BEVY\renderer.rs", "game_engine"),
         ("Review this", "crates/fw-ml-onnx/src/lib.rs", "ml_rag"),
         ("Read this", "docs/guide.md", "docs"),
         ("Read this", ".github/workflows/check.yml", "infra_core"),

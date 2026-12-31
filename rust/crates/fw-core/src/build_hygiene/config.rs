@@ -58,10 +58,6 @@ fn allowed_with_extra(part: &std::ffi::OsStr, extra: &[String]) -> bool {
     true
 }
 
-fn allowed(part: &std::ffi::OsStr) -> bool {
-    allowed_with_extra(part, &[])
-}
-
 pub(super) fn plain(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -77,7 +73,7 @@ pub(super) fn plain(meta: &fs::Metadata) -> bool {
 }
 
 // Validate from the volume root down. Canonicalizing first would traverse a redirect.
-pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
+pub(super) fn checked(path: &Path, excluded_dirs: &[String]) -> io::Result<fs::Metadata> {
     if !path.is_absolute() {
         return Err(reject("absolute local path required"));
     }
@@ -92,7 +88,7 @@ pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
                 continue;
             }
             Component::RootDir => (),
-            Component::Normal(name) if allowed(name) => (),
+            Component::Normal(name) if allowed_with_extra(name, excluded_dirs) => (),
             _ => return Err(reject("prohibited path")),
         }
         prefix.push(component);
@@ -103,8 +99,16 @@ pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
     fs::symlink_metadata(path)
 }
 
-pub(super) fn check_entry(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if !plain(meta) || !path.file_name().is_some_and(allowed) {
+pub(super) fn check_entry(
+    path: &Path,
+    meta: &fs::Metadata,
+    excluded_dirs: &[String],
+) -> io::Result<()> {
+    if !plain(meta)
+        || !path
+            .file_name()
+            .is_some_and(|name| allowed_with_extra(name, excluded_dirs))
+    {
         return Err(reject("redirect, prohibited path or special file"));
     }
     Ok(())
@@ -211,7 +215,7 @@ impl Config {
 }
 
 fn validate_root(path: &Path, excluded_dirs: &[String], seen: &mut Vec<PathBuf>) -> io::Result<()> {
-    if path.parent().is_none() || !checked(path)?.is_dir() {
+    if path.parent().is_none() || !checked(path, excluded_dirs)?.is_dir() {
         return Err(reject("expected a directory below the volume root"));
     }
     for part in path.components() {

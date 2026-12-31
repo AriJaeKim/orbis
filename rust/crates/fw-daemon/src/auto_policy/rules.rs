@@ -13,20 +13,31 @@ pub enum PromptDomain {
 
 impl PromptDomain {
     fn detect(prompt: &str, paths: &[String]) -> Self {
-        std::iter::once(prompt)
-            .chain(paths.iter().map(String::as_str))
-            .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()))
-            .map(|word| match word {
-                "ml" | "rag" | "onnx" | "gliclass" | "tokenizer" | "tokenizers" | "embedding"
-                | "embeddings" | "reranker" | "retrieval" | "llm" => Self::MlRag,
-                "engine" | "shader" | "shaders" | "ecs" => Self::GameEngine,
-                "ui" | "frontend" | "desktop" | "css" | "tsx" | "react" | "tauri" => Self::Ui,
-                "docs" | "documentation" | "readme" | "markdown" | "md" => Self::Docs,
-                "infra" | "infrastructure" | "core" | "daemon" | "ci" | "workflows" => Self::InfraCore,
-                _ => Self::None,
-            })
-            .min()
-            .unwrap_or_default()
+        let mut best = Self::None;
+        for text in std::iter::once(prompt).chain(paths.iter().map(String::as_str)) {
+            let mut prev = "";
+            for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+                let candidate = match word {
+                    "ml" | "rag" | "onnx" | "gliclass" | "tokenizer" | "tokenizers"
+                    | "embedding" | "embeddings" | "reranker" | "retrieval" | "llm" => Self::MlRag,
+                    "bevy" | "unity" | "unreal" | "godot" | "shader" | "shaders" | "ecs" => {
+                        Self::GameEngine
+                    }
+                    "engine" if prev == "game" => Self::GameEngine,
+                    "ui" | "frontend" | "desktop" | "css" | "tsx" | "react" | "tauri" => Self::Ui,
+                    "docs" | "documentation" | "readme" | "markdown" | "md" => Self::Docs,
+                    "infra" | "infrastructure" | "core" | "daemon" | "ci" | "workflows" => {
+                        Self::InfraCore
+                    }
+                    _ => Self::None,
+                };
+                if candidate < best {
+                    best = candidate;
+                }
+                prev = word;
+            }
+        }
+        best
     }
 }
 

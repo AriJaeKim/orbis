@@ -291,6 +291,7 @@ impl BlackboardStore {
         now_ms: i64,
     ) -> Result<Vec<BlackboardEntry>, BlackboardError> {
         let topic = validate_label(topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
         validate_timestamp(now_ms)?;
         let cap = limit.min(MAX_QUERY_LIMIT);
         if cap == 0 {
@@ -304,7 +305,7 @@ impl BlackboardStore {
                  ORDER BY created_ms DESC, id DESC
                  LIMIT ?3",
             )?;
-            let mapped = stmt.query_map(params![topic, now_ms, cap as i64], read_entry)?;
+            let mapped = stmt.query_map(params![topic.as_ref(), now_ms, cap as i64], read_entry)?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         Ok(rows.unwrap_or_default())
@@ -319,6 +320,7 @@ impl BlackboardStore {
         now_ms: i64,
     ) -> Result<Vec<BlackboardEntry>, BlackboardError> {
         let topic = validate_label(topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
         validate_timestamp(now_ms)?;
         let cap = limit.min(MAX_QUERY_LIMIT);
         if cap == 0 {
@@ -332,8 +334,10 @@ impl BlackboardStore {
                  ORDER BY created_ms DESC, id DESC
                  LIMIT ?4",
             )?;
-            let mapped =
-                stmt.query_map(params![topic, since_ms, now_ms, cap as i64], read_entry)?;
+            let mapped = stmt.query_map(
+                params![topic.as_ref(), since_ms, now_ms, cap as i64],
+                read_entry,
+            )?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         Ok(rows.unwrap_or_default())

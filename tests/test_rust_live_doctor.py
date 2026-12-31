@@ -420,6 +420,15 @@ class RustLiveDoctorTests(unittest.TestCase):
             self.assertEqual(auto_probe["status"], "pass")
             self.assertEqual(auto_probe["url"], f"http://127.0.0.1:{srv.port}/v1/ready")
 
+            # Missing http_port must NOT fall back to binary IPC `port`
+            _write_file(
+                home / ".fleet-watch" / "daemon" / "local-api.json",
+                json.dumps({"port": srv.port, "token": "t" * 32, "instance": "a" * 16}),
+            )
+            code_no_http, out_no_http, _ = _run_cli([*base, "--probe-daemon", "--json"])
+            self.assertEqual(code_no_http, 2)
+            self.assertIn("http_port", json.loads(out_no_http)["error"])
+
         # Non-200 response -> FAIL (exit 1)
         with _ReadyServer(503, b'{"status":"starting"}') as srv503:
             code3, out3, _ = _run_cli([*base, "--probe-daemon", srv503.url, "--json"])

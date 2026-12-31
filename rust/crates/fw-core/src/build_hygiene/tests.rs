@@ -103,7 +103,7 @@ fn dirty_pending_protected_and_unmerged_worktrees_survive() {
     };
     check("dirty");
     run(&p, &["restore", "source"]);
-    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ").unwrap();
+    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ", &[]).unwrap();
     for marker in [
         "index.lock",
         "REBASE_HEAD",
@@ -192,7 +192,7 @@ fn reject_prohibited_and_overlapping_roots() {
         let path = f.cfg.roots[0].join(name);
         fs::create_dir(&path).unwrap();
         if name == "Documents" {
-            assert!(checked(&path).is_err());
+            assert!(checked(&path, &[]).is_err());
         }
         f.cfg.roots.push(path);
         assert!(f.cfg.validate().is_err());
@@ -229,7 +229,7 @@ fn redirect_inside_target_and_in_ancestor_never_followed() {
     );
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, &link).unwrap();
-    assert!(checked(&link.join("keep")).is_err());
+    assert!(checked(&link.join("keep"), &[]).is_err());
     assert!(f.sweep(Scope::Targets, false).removed_targets.is_empty());
     assert!(target.exists() && external.join("keep").exists());
 }
@@ -448,7 +448,7 @@ fn failed_removal_is_partial_and_retried_after_release() {
 fn fresh_branch_resets_idle_period_even_on_unchanged_files() {
     let mut f = Fixture::new();
     let p = f.checkout();
-    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ").unwrap();
+    let admin = worktrees::pointer(&p.join(".git"), "gitdir: ", &[]).unwrap();
     let old = SystemTime::now() - Duration::from_secs(3600);
     for path in [
         p.join("source"),
@@ -520,4 +520,84 @@ fn replacement_during_retirement_is_not_deleted() {
     assert!(report.removed_targets.is_empty(), "{report:?}");
     assert!(moved.join("debug/output").exists());
     assert!(report.partially_removed[0].path.join("keep").exists());
+}
+
+#[test]
+fn excluded_dirs_protect_direct_child_and_nested_directories_during_sweep() {
+    // 1. Excluded direct child directory under a configured root (worktree + target)
+    let mut f = Fixture::new();
+    let repo = f.root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("source"), "original").unwrap();
+    run(&repo, &["add", "source"]);
+    run(&repo, &["commit", "-m", "base"]);
+    run(&repo, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    let excluded_child = f.cfg.roots[0].join("Vault-A");
+    run(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "vault-branch",
+            excluded_child.to_str().unwrap(),
+        ],
+    );
+    f.cfg.excluded_dirs = vec!["vault-a".into()];
+    let report = f.sweep(Scope::All, false);
+    assert!(
+        excluded_child.exists()
+            && report.removed_worktrees.is_empty()
+            && report.removed_targets.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.path == excluded_child && s.reason.contains("prohibited path")),
+        "{report:?}"
+    );
+
+    // 2. Excluded nested directory inside a candidate worktree and inside a Cargo target
+    let mut f2 = Fixture::new();
+    let checkout = f2.checkout();
+    let nested_wt = checkout.join("Private-Dir");
+    fs::create_dir(&nested_wt).unwrap();
+    fs::write(nested_wt.join("keep.txt"), "safe").unwrap();
+    run(&checkout, &["add", "Private-Dir/keep.txt"]);
+    run(&checkout, &["commit", "-m", "add nested"]);
+    run(&checkout, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+
+    let target = f2.target();
+    let nested_target = target.join("Private-Dir");
+    fs::create_dir(&nested_target).unwrap();
+    fs::write(nested_target.join("keep.bin"), "safe").unwrap();
+
+    f2.cfg.excluded_dirs = vec!["private-dir".into()];
+    let report2 = f2.sweep(Scope::All, false);
+    assert!(
+        checkout.exists()
+            && nested_wt.join("keep.txt").exists()
+            && target.exists()
+            && nested_target.join("keep.bin").exists()
+            && report2.removed_worktrees.is_empty()
+            && report2.removed_targets.is_empty(),
+        "{report2:?}"
+    );
+    assert!(
+        report2
+            .skipped
+            .iter()
+            .any(|s| s.path == checkout && s.reason.contains("prohibited path")),
+        "{report2:?}"
+    );
+    assert!(
+        report2
+            .skipped
+            .iter()
+            .any(|s| s.path == target && s.reason.contains("prohibited path")),
+        "{report2:?}"
+    );
 }

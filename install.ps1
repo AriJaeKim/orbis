@@ -416,6 +416,7 @@ try {
             $changes.Push(@{ Path = $destPath; Backup = $backupPath })
             Copy-Item -LiteralPath $files[$name] -Destination $destPath -Force
         }
+        $destPath = Join-Path $InstallDir "fleet-watch.exe"
         $versionLines = @(& $cliPath --version 2>&1)
         if ($LASTEXITCODE -ne 0) {
             throw "Installed fleet-watch.exe --version failed with exit code $LASTEXITCODE."

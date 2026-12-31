@@ -42,6 +42,7 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 {
   "enabled": false,
   "roots": ["/srv/agents/.t3/worktrees/project", "/srv/agents/agent-wt"],
+  "excluded_dirs": [],
   "interval_minutes": 60,
   "worktree_min_age_minutes": 60,
   "target_min_age_minutes": 30,
@@ -79,6 +80,16 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
   form `.orbis-retiring-` followed by 32 hexadecimal digits for interrupted cleanup.
   Later sweeps retry them only while Cargo markers remain. If a partial cleanup
   removed the markers, the daemon skips the directory for manual inspection.
+
+### Environment overrides
+
+- `ORBIS_HYGIENE_EXCLUDED_DIRS`: comma- or semicolon-separated directory names (case-insensitive)
+  to protect in addition to `Documents` and `excluded_dirs` in `build_hygiene.json`
+  (for example, `ORBIS_HYGIENE_EXCLUDED_DIRS=vault-a,private-dir`). Matching names are rejected
+  as sweep roots and skipped whenever encountered as direct children or nested directories during sweeps.
+- `ORBIS_HOST_CPU_CEILINGS`: comma- or semicolon-separated `hostname=pct` overrides for per-host
+  planner CPU ceilings (for example, `ORBIS_HOST_CPU_CEILINGS=workstation=80,buildbox=90`).
+  Hostnames match the short label before the first `.` (case-insensitive) and values are capped at `95`.
 
 ### Post-build hook
 

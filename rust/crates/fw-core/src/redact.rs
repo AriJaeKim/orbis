@@ -57,21 +57,14 @@ const UNIX_USERS_MARKER: &str = "/Users/";
 
 const HEADER_KEY_MARKERS: &[&[u8]] = &[b"authorization", b"x-api-key", b"cookie"];
 const AUTH_SCHEME_MARKERS: &[&[u8]] = &[b"bearer", b"basic"];
-const CREDENTIAL_KEY_MARKERS: &[&[u8]] = &[b"key", b"pass", b"secret", b"token"];
+const CREDENTIAL_KEY_MARKERS: &[&[u8]] = &[b"key", b"pair", b"pass", b"secret", b"token"];
 const SESSION_KEY_MARKER: &[u8] = b"session";
 const FIELD_DUMP_MARKER: &[u8] = b"field";
 const WIN_HOME_MARKER: &[u8] = b"users";
 
 const TOKEN_HYPHEN_MARKERS: &[&str] = &["sk-", "GOCSPX-", "xox", "pplx-", "xai-", "csk-"];
 const TOKEN_UNDERSCORE_MARKERS: &[&str] = &[
-    "gh",
-    "github_pat_",
-    "sk_",
-    "rk_",
-    "whsec_",
-    "hf_",
-    "gsk_",
-    "r8_",
+    "gh", "github_pat_", "sk_", "rk_", "whsec_", "hf_", "gsk_", "r8_", "orb_v1.",
 ];
 const TOKEN_UPPER_A_MARKERS: &[&str] = &["AIza", "AKIA", "ASIA"];
 const TOKEN_JWT_MARKER: &str = ".eyJ";
@@ -344,6 +337,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)|(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})|",
     r"(?-u:\b)xox[abprs]-[A-Za-z0-9-]{10,}|(?-u:\b)(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|",
     r"(?-u:\b)(?:whsec_|hf_|gsk_|pplx-|xai-|r8_|csk-)[A-Za-z0-9_-]{16,}|",
+    r"(?-u:\b)orb_v1\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)*|",
     r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?"
 )).unwrap()
 });
@@ -353,13 +347,17 @@ static SECRET_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         // Same credential-key shapes as the export rule below: camelCase and compound prefixes
         // (`clientSecret`, `dbPassword`, `myApiKey`), with format characters around `=`.
         r"(?:^|[^A-Za-z0-9])(?i:key|authorization|[a-z0-9_-]*(?:api[_-]?key|private[_-]?key|",
-        r"password|passwd|secret(?:[_-]?(?:access[_-]?)?key)?|token))[ \t\p{Cf}]*=[ \t\p{Cf}]*\S+|",
+        r"password|passwd|pair(?:ing)?[_-]?code|secret(?:[_-]?(?:access[_-]?)?key)?|token))[ \t\p{Cf}]*=[ \t\p{Cf}]*\S+|",
         concat!(r"-----BEGIN [A-Z0-9 ]*PRIVATE ", "KEY(?: BLOCK)?-----",),
     ))
     .unwrap()
 });
 static SHORT_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:sk|rk)[-_][A-Za-z0-9_-]{3,}|(?:AIza|GOCSPX-|gh[pousr]_|github_pat_|xox[abprs]-|hf_|gsk_|r8_|whsec_|pplx-|xai-|csk-)[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)").unwrap()
+    Regex::new(concat!(
+        r"^(?:(?:sk|rk)[-_][A-Za-z0-9_-]{3,}|(?:AIza|GOCSPX-|gh[pousr]_|github_pat_|xox[abprs]-|",
+        r"hf_|gsk_|r8_|whsec_|pplx-|xai-|csk-)[A-Za-z0-9_-]{4,}|orb_v1\.[A-Za-z0-9._-]{4,}|",
+        r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)",
+    )).unwrap()
 });
 // Include reserved tag code points too, even when Unicode still assigns them Cn.
 static FORMAT: LazyLock<Regex> =
@@ -452,7 +450,12 @@ static RULES: LazyLock<[(RuleGate, Regex, &str); 7]> = LazyLock::new(|| {
     ), "$1 <redacted>"),
     // Any key ending in a credential word (`db_password`, `accessToken`, `PGPASSWORD`), quoted,
     // backslash-escaped (JSON inside a string) or bare, with format characters around `:`/`=`.
-    (RuleGate::CredentialKv, r#"(?im)(?-u:\b)([a-z0-9_-]*(?:api[_-]?key|private[_-]?key|password|passwd|secret(?:[_-]?(?:access[_-]?)?key)?|token)(?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\r?$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\r?$)|\\+"(?:[^"\r\n]|"[^,}\]\s])*"?|[^\s"',;&]+)"#, "${1}<redacted>"),
+    (RuleGate::CredentialKv, concat!(
+        r#"(?im)(?-u:\b)([a-z0-9_-]*(?:api[_-]?key|private[_-]?key|password|passwd|pair(?:ing)?[_-]?code|"#,
+        r#"secret(?:[_-]?(?:access[_-]?)?key)?|token)(?:\\*["'])?[\s\p{Cf}]*[:=][\s\p{Cf}]*)"#,
+        r#"(?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\r?$)|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\r?$)|"#,
+        r#"\\+"(?:[^"\r\n]|"[^,}\]\s])*"?|[^\s"',;&]+)"#,
+    ), "${1}<redacted>"),
     (RuleGate::SessionKv, r#"(?i)(?-u:\b)(session[_-]?(?:id|key)?["']?\s*[:=]\s*)["']?[A-Za-z0-9._-]+["']?"#, "${1}<session>"),
     (RuleGate::Email, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "<email>"),
 ].map(|(gate, re, to)| (gate, Regex::new(re).unwrap(), to))
@@ -714,6 +717,8 @@ mod tests {
             ["C:\\", "Users\\", "Fixture\\AppData\\x.log"].concat(),
             ["/", "home/", "fixture/.claude"].concat(),
             ["/srv/", "canaryhome/file.log"].concat(),
+            ["orb_v1.", "payload123456.sig7890abcd"].concat(),
+            format!("pairing_code={opaque} pair_code: {opaque}"),
         ];
 
         for case in &cases {
