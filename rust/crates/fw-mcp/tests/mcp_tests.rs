@@ -1,5 +1,6 @@
 //! Comprehensive unit, security, commercial-neutrality, and stdio round-trip tests for `fw-mcp`.
 
+use crate::tool_payload;
 use fw_mcp::pacing::{meter_pace, round_ties_even};
 use fw_mcp::protocol::{
     load_sources_config, McpServer, ServerConfig, ERR_INTERNAL, ERR_INVALID_PARAMS,
@@ -558,7 +559,7 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
     );
 
     // Full view
-    let full = &res[0]["result"]["structuredContent"];
+    let full = tool_payload(&res[0]["result"]);
     assert_eq!(res[0]["result"]["isError"], false);
     assert_eq!(full["available"], true);
     assert_eq!(full["daemon_heartbeat"], "fresh");
@@ -566,7 +567,7 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
     assert_eq!(full["providers"].as_array().unwrap().len(), 4);
 
     // Filtered openai/weekly with burn_mode
-    let filtered = &res[1]["result"]["structuredContent"];
+    let filtered = tool_payload(&res[1]["result"]);
     let wins = filtered["windows"].as_array().unwrap();
     assert_eq!(wins.len(), 1);
     assert_eq!(wins[0]["provider"], "openai");
@@ -575,13 +576,14 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
     assert_eq!(wins[0]["burn_mode"], true);
 
     // Compact mode
-    let compact = &res[2]["result"]["structuredContent"];
+    let compact = tool_payload(&res[2]["result"]);
     assert_eq!(compact["lines"].as_array().unwrap().len(), 8);
     assert!(compact["lines"][3].as_str().unwrap().contains("burn"));
 
     // Fields projection preserves available & reason
-    let proj = &res[3]["result"]["structuredContent"];
+    let proj = tool_payload(&res[3]["result"]);
     assert_eq!(proj["available"], true);
+    assert!(proj["providers"].is_array());
     assert_eq!(proj["daemon_heartbeat"], "fresh");
     assert!(proj.get("windows").is_none());
 
@@ -592,7 +594,7 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"usage_status","arguments":{"verbose":true}}}"#],
     );
-    let sc = &bad[0]["result"]["structuredContent"];
+    let sc = tool_payload(&bad[0]["result"]);
     assert_eq!(sc["available"], false);
     assert_eq!(sc["sources"]["claude_meter"], "malformed");
     assert_eq!(sc["sources"]["daemon_status"], "malformed");
@@ -690,7 +692,7 @@ fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
     );
     assert_eq!(missing[0]["result"]["isError"], true);
     assert_eq!(
-        missing[0]["result"]["structuredContent"]["lines"],
+        tool_payload(&missing[0]["result"])["lines"],
         json!([
             "claude: unknown (no data)",
             "gemini: unknown (no data)",
@@ -706,7 +708,8 @@ fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
         &[r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pace_status","arguments":{}}}"#],
     );
     assert_eq!(ok[0]["result"]["isError"], false);
-    let lines = ok[0]["result"]["structuredContent"]["lines"].as_array().unwrap();
+    let page = tool_payload(&ok[0]["result"]);
+    let lines = page["lines"].as_array().unwrap();
     assert_eq!(lines.len(), 4);
     assert!(lines[0].as_str().unwrap().starts_with("claude: wk 40%"));
     assert!(lines[1].as_str().unwrap().starts_with("gemini: wk 20%"));
@@ -721,7 +724,7 @@ fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
     );
     assert_eq!(corrupt[0]["result"]["isError"], true);
     assert_eq!(
-        corrupt[0]["result"]["structuredContent"]["lines"][0],
+        tool_payload(&corrupt[0]["result"])["lines"][0],
         "claude: unknown (malformed)"
     );
 }
@@ -754,7 +757,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     );
     assert_eq!(unconf[0]["result"]["isError"], true);
     assert_eq!(
-        unconf[0]["result"]["structuredContent"]["reason"],
+        tool_payload(&unconf[0]["result"])["reason"],
         "queue_not_configured"
     );
 
@@ -774,12 +777,12 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     let res = run_frames(
         &mut server2,
         &[
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"queue_status","arguments":{"stale_min":60}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"queue_status","arguments":{"stale_min":60,"format":"full"}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"queue_status","arguments":{"include_done":true,"format":"compact"}}}"#,
         ],
     );
 
-    let sc = &res[0]["result"]["structuredContent"];
+    let sc = tool_payload(&res[0]["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["malformed"], 1);
     assert_eq!(sc["matched"], 1); // Done excluded by default; item is 85 min old >= 60
@@ -787,7 +790,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     assert_eq!(item["title"], "Build Rust MCP"); // bidi override stripped
     assert_eq!(item["detail_lines"], 2);
 
-    let compact = &res[1]["result"]["structuredContent"];
+    let compact = tool_payload(&res[1]["result"]);
     assert_eq!(compact["matched"], 2);
     assert!(compact["items"]["columns"].is_array());
     assert_eq!(compact["items"]["rows"].as_array().unwrap().len(), 2);
@@ -800,7 +803,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     );
     assert_eq!(broken[0]["result"]["isError"], true);
     assert_eq!(
-        broken[0]["result"]["structuredContent"]["reason"],
+        tool_payload(&broken[0]["result"])["reason"],
         "queue_unreadable"
     );
 }
@@ -834,7 +837,7 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"usage_history","arguments":{"start":"2026-11-01T00:00:00Z","end":"2026-11-20T00:00:00Z","limit":2}}}"#,
         ],
     );
-    let sc1 = &page1[0]["result"]["structuredContent"];
+    let sc1 = tool_payload(&page1[0]["result"]);
     assert_eq!(sc1["available"], true);
     assert_eq!(sc1["count"], 2);
     assert_eq!(sc1["partial"], true);
@@ -854,11 +857,11 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
         }
     });
     let page2 = run_frames(&mut server, &[&page2_req.to_string()]);
-    let sc2 = &page2[0]["result"]["structuredContent"];
+    let sc2 = tool_payload(&page2[0]["result"]);
     assert_eq!(sc2["available"], true);
     assert_eq!(sc2["count"], 2);
     assert_eq!(sc2["partial"], false);
-    assert!(sc2["next_cursor"].is_null());
+    assert!(sc2.get("next_cursor").is_none());
     assert!(sc2["observations"]["columns"].is_array());
 
     // Mutate readings.csv -> old cursor must trigger restart_scan
@@ -866,7 +869,7 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
     let stale_cur = run_frames(&mut server, &[&page2_req.to_string()]);
     assert_eq!(stale_cur[0]["result"]["isError"], true);
     assert_eq!(
-        stale_cur[0]["result"]["structuredContent"]["reason"],
+        tool_payload(&stale_cur[0]["result"])["reason"],
         "restart_scan"
     );
 
@@ -877,14 +880,9 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
         &[r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"usage_history","arguments":{}}}"#],
     );
     assert_eq!(malformed[0]["result"]["isError"], true);
-    assert_eq!(
-        malformed[0]["result"]["structuredContent"]["reason"],
-        "malformed_history"
-    );
-    assert_eq!(
-        malformed[0]["result"]["structuredContent"]["detail"],
-        "out_of_range"
-    );
+    let error = tool_payload(&malformed[0]["result"]);
+    assert_eq!(error["reason"], "malformed_history");
+    assert_eq!(error["detail"], "out_of_range");
 }
 
 #[test]
@@ -1036,21 +1034,18 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
         ],
     );
 
-    assert_eq!(res[0]["result"]["structuredContent"]["state"], "open");
-    assert_eq!(res[0]["result"]["structuredContent"]["reason"], "no_meter");
-
-    assert_eq!(res[1]["result"]["structuredContent"]["state"], "open");
-    assert_eq!(
-        res[1]["result"]["structuredContent"]["reason"],
-        "at_or_under_pace"
-    );
+    let gates: Vec<_> = res.iter().map(|frame| tool_payload(&frame["result"])).collect();
+    assert_eq!(gates[0]["state"], "open");
+    assert_eq!(gates[0]["reason"], "no_meter");
+    assert_eq!(gates[1]["state"], "open");
+    assert_eq!(gates[1]["reason"], "at_or_under_pace");
 
     // Over pace with step_down enabled advertises advisory step_down
-    assert_eq!(res[2]["result"]["structuredContent"]["state"], "step_down");
-    assert_eq!(res[2]["result"]["structuredContent"]["reason"], "over_pace");
+    assert_eq!(gates[2]["state"], "step_down");
+    assert_eq!(gates[2]["reason"], "over_pace");
 
     // Compact summary omits open pools
-    let compact = &res[3]["result"]["structuredContent"];
+    let compact = &gates[3];
     assert_eq!(compact["counts"]["total"], 5);
     assert_eq!(compact["counts"]["open"], 4);
     assert_eq!(compact["counts"]["step_down"], 1);
@@ -1058,11 +1053,8 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
 
     // Unknown pool fails closed
     assert_eq!(res[4]["result"]["isError"], true);
-    assert_eq!(res[4]["result"]["structuredContent"]["state"], "hold");
-    assert_eq!(
-        res[4]["result"]["structuredContent"]["reason"],
-        "unknown_pool"
-    );
+    assert_eq!(gates[4]["state"], "hold");
+    assert_eq!(gates[4]["reason"], "unknown_pool");
 
     // Switch off dispatch_gate.mcp_tool -> hidden from tools/list and fail-closed hold on call
     tmp.write("config.json", r#"{"dispatch_gate":{"mcp_tool":false}}"#);
@@ -1081,11 +1073,9 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
         .collect();
     assert!(!names.contains(&"team_gate"));
     assert_eq!(off_res[1]["result"]["isError"], true);
-    assert_eq!(off_res[1]["result"]["structuredContent"]["state"], "hold");
-    assert_eq!(
-        off_res[1]["result"]["structuredContent"]["reason"],
-        "tool_switched_off"
-    );
+    let disabled = tool_payload(&off_res[1]["result"]);
+    assert_eq!(disabled["state"], "hold");
+    assert_eq!(disabled["reason"], "tool_switched_off");
 
     // Corrupt config.json -> fails closed with input_unreadable
     tmp.write("config.json", "{corrupt");
@@ -1094,15 +1084,10 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
         &[r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"team_gate","arguments":{}}}"#],
     );
     assert_eq!(bad_cfg[0]["result"]["isError"], true);
-    assert_eq!(bad_cfg[0]["result"]["structuredContent"]["state"], "hold");
-    assert_eq!(
-        bad_cfg[0]["result"]["structuredContent"]["input_unreadable"],
-        true
-    );
-    assert_eq!(
-        bad_cfg[0]["result"]["structuredContent"]["reason"],
-        "input_unreadable"
-    );
+    let unreadable = tool_payload(&bad_cfg[0]["result"]);
+    assert_eq!(unreadable["state"], "hold");
+    assert_eq!(unreadable["input_unreadable"], true);
+    assert_eq!(unreadable["reason"], "input_unreadable");
 }
 
 #[test]
@@ -1145,9 +1130,8 @@ fn test_commercial_neutral_labels_in_wire_output_and_sources() {
             "bare TC leaked in MCP response: {serialized}"
         );
     }
-    let pace_lines = res[3]["result"]["structuredContent"]["lines"]
-        .as_array()
-        .unwrap();
+    let pace = tool_payload(&res[3]["result"]);
+    let pace_lines = pace["lines"].as_array().unwrap();
     for line in pace_lines {
         let s = line.as_str().unwrap();
         for legacy in ["C ", "N ", "S ", "AC "] {
@@ -1297,6 +1281,8 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
     let bin = env!("CARGO_BIN_EXE_fw-mcp");
     let mut child = Command::new(bin)
         .arg("--eager-tools")
+        .env_remove("FW_MCP_DUAL_OUTPUT")
+        .env_remove("FW_COMPACT_MCP")
         .arg("--skill-dir")
         .arg(&tmp.path)
         .arg("--queue-file")
@@ -1344,11 +1330,14 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
     assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "fw");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), DEFAULT_TOOL_COUNT);
-    assert_eq!(lines[2]["result"]["structuredContent"]["available"], true);
-    assert_eq!(lines[3]["result"]["structuredContent"]["available"], true);
-    assert_eq!(lines[4]["result"]["structuredContent"]["matched"], 1);
-    assert_eq!(lines[5]["result"]["structuredContent"]["count"], 1);
-    assert_eq!(lines[6]["result"]["structuredContent"]["state"], "open");
+    assert_eq!(tool_payload(&lines[2]["result"])["available"], true);
+    assert_eq!(tool_payload(&lines[3]["result"])["available"], true);
+    let queue = tool_payload(&lines[4]["result"]);
+    assert_eq!(queue["matched"], 1);
+    assert!(queue["items"]["rows"].is_array());
+    assert!(queue.get("stale_unknown").is_none());
+    assert_eq!(tool_payload(&lines[5]["result"])["count"], 1);
+    assert_eq!(tool_payload(&lines[6]["result"])["state"], "open");
     assert_eq!(lines[7]["result"], json!({}));
 }
 
@@ -1431,12 +1420,12 @@ fn test_team_gate_hysteresis_throttle_and_failover() {
         ],
     );
 
-    let openai = &res[0]["result"]["structuredContent"];
+    let openai = tool_payload(&res[0]["result"]);
     assert_eq!(openai["state"], "hold");
     assert_eq!(openai["reason"], "reopen_wait");
     assert_eq!(openai["failover"], "local-workers");
 
-    let anth = &res[1]["result"]["structuredContent"];
+    let anth = tool_payload(&res[1]["result"]);
     assert_eq!(anth["state"], "hold");
     assert_eq!(anth["reason"], "cooldown");
     assert_eq!(anth["failover"], "local-workers");
@@ -1458,7 +1447,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"usage_history","arguments":{"start":"2026-03-08T00:00:00Z","end":"2026-03-09T00:00:00Z"}}}"#],
     );
-    let sc = &res[0]["result"]["structuredContent"];
+    let sc = tool_payload(&res[0]["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["coverage"]["uncertain"], 1);
     assert_eq!(sc["uncertain"][0]["detail"], "nonexistent_local_time");
@@ -1471,7 +1460,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
     );
     assert_eq!(unterm[0]["result"]["isError"], true);
     assert_eq!(
-        unterm[0]["result"]["structuredContent"]["detail"],
+        tool_payload(&unterm[0]["result"])["detail"],
         "unterminated_last_line"
     );
 }
@@ -1541,9 +1530,9 @@ fn test_queue_status_bounded_parsing_large_headings_and_row_cap() {
 
     let res = run_frames(
         &mut server,
-        &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"queue_status","arguments":{"limit":5}}}"#],
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"queue_status","arguments":{"limit":5,"format":"full"}}}"#],
     );
-    let sc = &res[0]["result"]["structuredContent"];
+    let sc = tool_payload(&res[0]["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["matched"], 300);
     assert_eq!(sc["limit"], 5);
@@ -1577,7 +1566,7 @@ fn test_usage_history_strict_json_config_parsing() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"usage_history","arguments":{"start":"2026-11-18T00:00:00Z","end":"2026-11-20T00:00:00Z"}}}"#],
     );
-    let sc = &dup_res[0]["result"]["structuredContent"];
+    let sc = tool_payload(&dup_res[0]["result"]);
     assert_eq!(sc["available"], true);
     assert_eq!(sc["timezone"], "America/Los_Angeles");
     assert_eq!(sc["timezone_source"], "ledger_default");
@@ -1593,7 +1582,7 @@ fn test_usage_history_strict_json_config_parsing() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"usage_history","arguments":{"start":"2026-11-18T00:00:00Z","end":"2026-11-20T00:00:00Z"}}}"#],
     );
-    let sc2 = &nul_res[0]["result"]["structuredContent"];
+    let sc2 = tool_payload(&nul_res[0]["result"]);
     assert_eq!(sc2["timezone_source"], "ledger_default");
     assert!(sc2["warnings"]
         .as_array()
@@ -1607,7 +1596,7 @@ fn test_usage_history_strict_json_config_parsing() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"usage_history","arguments":{"start":"2026-11-18T00:00:00Z","end":"2026-11-20T00:00:00Z"}}}"#],
     );
-    let sc3 = &bom_res[0]["result"]["structuredContent"];
+    let sc3 = tool_payload(&bom_res[0]["result"]);
     assert_eq!(sc3["available"], true);
     assert_eq!(sc3["timezone"], "UTC");
     assert_eq!(sc3["timezone_source"], "config");
@@ -1638,7 +1627,7 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_gate","arguments":{"pool":"anthropic-workers"}}}"#],
     );
-    let sc1 = &empty_drv[0]["result"]["structuredContent"];
+    let sc1 = tool_payload(&empty_drv[0]["result"]);
     assert_eq!(sc1["state"], "hold");
     assert_eq!(sc1["reason"], "over_pace");
     assert!(sc1["pools"][0].get("step_down").is_none());
@@ -1658,7 +1647,7 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
         &mut server,
         &[r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"team_gate","arguments":{"pool":"anthropic-workers"}}}"#],
     );
-    let sc2 = &missing_prov[0]["result"]["structuredContent"];
+    let sc2 = tool_payload(&missing_prov[0]["result"]);
     assert_eq!(sc2["state"], "hold");
     assert!(sc2["pools"][0].get("step_down").is_none());
 
@@ -1699,15 +1688,16 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"team_gate","arguments":{"agent":"Claude worker"}}}"#,
         ],
     );
+    let gates: Vec<_> = elig.iter().map(|frame| tool_payload(&frame["result"])).collect();
     // orch-only: no eligible worker recipient -> hold
-    assert_eq!(elig[0]["result"]["structuredContent"]["state"], "hold");
-    assert!(elig[0]["result"]["structuredContent"]["pools"][0]
+    assert_eq!(gates[0]["state"], "hold");
+    assert!(gates[0]["pools"][0]
         .get("step_down")
         .is_none());
 
     // agent="anthropic-workers" (pool name, not worker identity) -> hold
-    assert_eq!(elig[1]["result"]["structuredContent"]["state"], "hold");
-    assert!(elig[1]["result"]["structuredContent"]["pools"][0]
+    assert_eq!(gates[1]["state"], "hold");
+    assert!(gates[1]["pools"][0]
         .get("step_down")
         .is_none());
 
@@ -1715,11 +1705,9 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
     // Parity with team_gate.py: once step_down is stripped from anthropic-workers, both held pools
     // are hard holds, so the top-level reason comes from the first sorted hard pool ("over_pace")
     // while openai-workers reports "at_cap".
-    assert_eq!(elig[2]["result"]["structuredContent"]["state"], "hold");
-    assert_eq!(elig[2]["result"]["structuredContent"]["reason"], "over_pace");
-    let dual_pools = elig[2]["result"]["structuredContent"]["pools"]
-        .as_array()
-        .unwrap();
+    assert_eq!(gates[2]["state"], "hold");
+    assert_eq!(gates[2]["reason"], "over_pace");
+    let dual_pools = gates[2]["pools"].as_array().unwrap();
     assert_eq!(dual_pools.len(), 2);
     assert_eq!(dual_pools[0]["pool"], "anthropic-workers");
     assert_eq!(dual_pools[0]["reason"], "over_pace");
@@ -1730,9 +1718,9 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
     }
 
     // agent="Claude worker" is eligible and only in anthropic-workers -> step_down advertised!
-    assert_eq!(elig[3]["result"]["structuredContent"]["state"], "step_down");
+    assert_eq!(gates[3]["state"], "step_down");
     assert_eq!(
-        elig[3]["result"]["structuredContent"]["pools"][0]["step_down"],
+        gates[3]["pools"][0]["step_down"],
         "anthropic"
     );
 }

@@ -50,7 +50,8 @@ fn trace_context_metadata_reaches_mcp_outbound_headers() {
         "params":{"name":"trace_echo","arguments":{},
             "_meta":{"traceparent":parent,"tracestate":"vendor=123"}}
     })).unwrap();
-    let headers = response["result"]["structuredContent"]["headers"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let headers = payload["headers"].as_str().unwrap();
     let child = TraceContext::from_headers(headers.as_bytes()).unwrap();
     assert_eq!(child.tracestate(), "vendor=123");
     assert_eq!(child.traceparent()[3..35], parent[3..35]);
@@ -66,6 +67,7 @@ fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
         json!({
             "name": "dotted_echo",
             "description": "Test tool with dotted schema keys.",
+            "outputSchema": {"type": "object"},
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -132,6 +134,7 @@ fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
         "call must succeed: {call_resp}"
     );
     let received = &call_resp["result"]["structuredContent"];
+    assert_eq!(call_resp["result"]["content"][0]["text"], received.to_string());
     assert_eq!(received["foo.bar"], json!(42));
     assert!(received.get("foo_bar").is_none());
     assert_eq!(received["nested.cfg"]["enable.flag"], json!(true));
@@ -192,8 +195,38 @@ fn a_large_answer_is_cut_to_fit_a_small_output_frame() {
     let response = server.handle_value(json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"large","arguments":{}}
     })).unwrap();
-    assert_eq!(response["result"]["structuredContent"]["truncated"], true);
+    assert!(response["result"].get("structuredContent").is_none());
     let text = response["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.ends_with(crate::compact::TRUNCATION_MARKER));
     crate::strict_json::encode_frame(&response, FRAME).expect("the answer fits the frame");
+}
+
+#[test]
+fn text_only_budget_fits_a_payload_that_dual_output_must_cut() {
+    const FRAME: usize = 1024;
+    let request = json!({
+        "jsonrpc": "2.0", "id": "quoted\"id", "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"value": "\"".repeat(180)}}
+    });
+    for dual in [false, true] {
+        let mut config = ServerConfig::eager(PathBuf::new());
+        config.max_output_bytes = FRAME;
+        config.compact.dual_output = dual;
+        let mut server = McpServer::new(config);
+        server.register_test_tool(
+            json!({"name": "echo", "inputSchema": {"type": "object"}}),
+            echo_args_handler,
+        );
+        let response = server.handle_value(request.clone()).unwrap();
+        crate::strict_json::encode_frame(&response, FRAME).expect("fits including id and newline");
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if dual {
+            assert!(text.ends_with(crate::compact::TRUNCATION_MARKER));
+            assert_eq!(result["structuredContent"]["truncated"], true);
+        } else {
+            assert_eq!(text, request["params"]["arguments"].to_string());
+            assert!(result.get("structuredContent").is_none());
+        }
+    }
 }

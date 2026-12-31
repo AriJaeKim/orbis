@@ -1,7 +1,8 @@
 //! CLI binary for the Fleet Watch native Rust stdio JSON-RPC 2.0 MCP server (`fw-mcp`).
 
 use fw_mcp::compact::{
-    env_flag_on, CompactOptions, COMPACT_ENV, DEFAULT_MAX_TOOL_TEXT_BYTES, MIN_MAX_TOOL_TEXT_BYTES,
+    env_flag_on, CompactOptions, COMPACT_ENV, DEFAULT_MAX_TOOL_TEXT_BYTES, DUAL_OUTPUT_ENV,
+    MIN_MAX_TOOL_TEXT_BYTES,
 };
 use fw_mcp::tool_exposure::ToolExposureMode;
 use fw_mcp::tool_profile::{ToolProfile, TOOL_PROFILE_ENV};
@@ -39,11 +40,12 @@ fn print_help() {
            --tool-profile NAME    Catalog scope: implementation (all tools), research or review\n\
                                   (read-only tools only; the stricter of this and\n\
                                   {TOOL_PROFILE_ENV} applies)\n\
-           --compact-default      Default tools to compact answers (also {COMPACT_ENV}=1)\n\
+           --compact-default      Prefer compact answers (default, disable with {COMPACT_ENV}=0)\n\
            --max-tool-text-bytes N  Cap one tool answer; a cut answer ends in [truncated] (default: {DEFAULT_MAX_TOOL_TEXT_BYTES})\n\
            --keep-delivery-receipts  Keep collab delivery receipt lines (default: stripped)\n\
-           --omit-empty-metadata  Omit null/empty optional keys in compact answers (opt-in)\n\
-           --keep-empty-metadata  Keep null/empty optional keys in compact answers (default)\n\
+           --omit-empty-metadata  Omit null/empty optional keys in compact answers (default)\n\
+           --keep-empty-metadata  Keep null/empty optional keys in compact answers\n\
+           {DUAL_OUTPUT_ENV}=1   Also return structuredContent for tools without outputSchema\n\
            -V, --version          Print version and exit\n\
            -h, --help             Print this help and exit"
     );
@@ -80,9 +82,12 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     let mut exposure_mode = ToolExposureMode::default();
     let mut tool_profile: Option<ToolProfile> = None;
     let mut compact = CompactOptions {
-        compact_default: env_flag_on(env::var(COMPACT_ENV).ok().as_deref()),
+        dual_output: env_flag_on(env::var(DUAL_OUTPUT_ENV).ok().as_deref()),
         ..CompactOptions::default()
     };
+    if let Some(enabled) = env::var(COMPACT_ENV).ok().as_deref().and_then(fw_core::env_bool::parse) {
+        compact.compact_default = enabled;
+    }
 
     while let Some(arg) = args.next() {
         match arg.as_str() {

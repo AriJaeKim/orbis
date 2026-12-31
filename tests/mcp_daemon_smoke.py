@@ -70,7 +70,7 @@ def smoke(root):
         def call(name, /, **arguments):
             result = rpc("tools/call", name=name, arguments=arguments)
             assert not result.get("isError"), (name, result)
-            return result["structuredContent"]
+            return json.loads(result["content"][0]["text"])
 
         names = {tool["name"] for tool in rpc("tools/list")["tools"]}
         assert "mcp_server_update" in names

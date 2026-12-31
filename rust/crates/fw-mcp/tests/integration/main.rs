@@ -1,3 +1,12 @@
+use serde_json::Value;
+
+/// Decode a complete result from a tool without an output schema.
+fn tool_payload(result: &Value) -> Value {
+    assert!(result.get("structuredContent").is_none());
+    let text = result["content"][0]["text"].as_str().expect("tool result text");
+    serde_json::from_str(text).expect("complete JSON payload")
+}
+
 #[path = "../args_adversarial.rs"]
 mod args_adversarial;
 

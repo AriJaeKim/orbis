@@ -264,7 +264,9 @@ fn capabilities_summary_preserves_routing_data_and_both_mcp_representations() {
     let default = assert_ok(skill.call(name, json!({})));
     let full = assert_ok(skill.call(name, json!({"view":"full"})));
     assert_eq!(default, full);
-    let mut server = McpServer::new(ServerConfig::new(skill.0.clone()));
+    let mut config = ServerConfig::new(skill.0.clone());
+    config.compact.dual_output = true;
+    let mut server = McpServer::new(config);
     let frame = server.handle_value(json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/call",
         "params":{"name":name, "arguments":{"view":"summary"}}

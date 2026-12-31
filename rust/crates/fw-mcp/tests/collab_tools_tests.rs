@@ -1,9 +1,9 @@
 //! Read-only collab tools (`--collab-file`): opt-in listing, the Python collab contract for
 //! collab_status / collab_headers / collab_fetch, fail-closed reads, and wire size.
 
+use crate::tool_payload;
 use fw_mcp::collab::MAX_CHANNEL_BYTES;
 use fw_mcp::protocol::{McpServer, ServerConfig, ERR_INVALID_PARAMS, USAGE_INSTRUCTIONS};
-use fw_mcp::strict_json::encode_compact_string;
 use fw_mcp::tools::collab_tools::{HEADERS_HINT, TOOL_NAMES};
 use fw_mcp::tools::list_tools;
 use serde_json::{json, Value};
@@ -96,7 +96,7 @@ fn rpc(server: &mut McpServer, method: &str, params: Value) -> Value {
         .expect("a response")
 }
 
-/// The full `tools/call` result (content, structuredContent, isError).
+/// The tools/call result, including isError.
 fn call(server: &mut McpServer, name: &str, args: Value) -> Value {
     let resp = rpc(
         server,
@@ -107,20 +107,10 @@ fn call(server: &mut McpServer, name: &str, args: Value) -> Value {
     resp["result"].clone()
 }
 
-/// structuredContent of a successful call.
 fn doc(server: &mut McpServer, name: &str, args: Value) -> Value {
-    let result = call(server, name, args);
-    let text = result["content"][0]["text"].as_str().unwrap();
-    // Compare encodings, not reparsed values: a float `mtime` need not round-trip bit-exactly.
-    assert_eq!(
-        text,
-        encode_compact_string(&result["structuredContent"]).unwrap(),
-        "text mirrors structuredContent"
-    );
-    result["structuredContent"].clone()
+    tool_payload(&call(server, name, args))
 }
 
-/// The JSON-RPC error message of a bad-arguments call.
 fn bad_args(server: &mut McpServer, name: &str, args: Value) -> String {
     let resp = rpc(
         server,
@@ -790,7 +780,7 @@ fn store_off_refuses_every_tool_without_reading() {
     for tool in TOOL_NAMES {
         let result = call(&mut server, tool, json!({"indexes": [0]}));
         assert_eq!(result["isError"], false);
-        let d = &result["structuredContent"];
+        let d = &tool_payload(&result);
         assert_eq!(
             (d["ok"].as_bool(), d["reason"].as_str()),
             (Some(false), Some("collab_off"))
@@ -829,7 +819,7 @@ fn headers_switches_hide_tools_and_refuse_calls() {
         .contains("collab_headers"));
     let result = call(&mut server, "collab_headers", json!({}));
     assert_eq!(result["isError"], false);
-    let d = &result["structuredContent"];
+    let d = &tool_payload(&result);
     assert_eq!(d["reason"], "headers_off");
     assert_eq!(
         d["error"],
@@ -924,12 +914,13 @@ fn rotated_channels_are_held() {
     for tool in ["collab_headers", "collab_fetch"] {
         let result = call(&mut server, tool, minimal_args(tool));
         assert_eq!(result["isError"], true);
-        assert_eq!(result["structuredContent"]["state"], "rotation_hold");
-        assert_eq!(result["structuredContent"]["ok"], false);
+        let payload = tool_payload(&result);
+        assert_eq!(payload["state"], "rotation_hold");
+        assert_eq!(payload["ok"], false);
     }
     let result = call(&mut server, "collab_status", json!({}));
     assert_eq!(result["isError"], true);
-    assert!(result["structuredContent"]["error"]
+    assert!(tool_payload(&result)["error"]
         .as_str()
         .unwrap()
         .contains("rotated"));
@@ -938,7 +929,7 @@ fn rotated_channels_are_held() {
     fx.tmp.write("collab.md.rotation.json", "{}");
     let mut server = fx.server(true);
     assert_eq!(
-        call(&mut server, "collab_headers", json!({}))["structuredContent"]["state"],
+        doc(&mut server, "collab_headers", json!({}))["state"],
         "rotation_hold"
     );
 }
@@ -955,7 +946,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
         }
         let result = call(&mut server, tool, minimal_args(tool));
         assert_eq!(result["isError"], true, "{tool}");
-        assert!(result["structuredContent"]["error"]
+        assert!(tool_payload(&result)["error"]
             .as_str()
             .unwrap()
             .starts_with("no channel at "));
@@ -965,7 +956,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
     let mut server = fx.server(true);
     let result = call(&mut server, "collab_status", json!({}));
     assert_eq!(result["isError"], true);
-    assert!(result["structuredContent"]["error"]
+    assert!(tool_payload(&result)["error"]
         .as_str()
         .unwrap()
         .contains("NUL"));
@@ -980,7 +971,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
     let mut server = fx.server(true);
     let result = call(&mut server, "collab_headers", json!({}));
     assert_eq!(result["isError"], true);
-    assert!(result["structuredContent"]["error"]
+    assert!(tool_payload(&result)["error"]
         .as_str()
         .unwrap()
         .contains("archive it"));
@@ -998,7 +989,7 @@ fn missing_nul_oversized_and_linked_channels_are_refused() {
             let mut server = McpServer::new(cfg);
             let result = call(&mut server, "collab_status", json!({}));
             assert_eq!(result["isError"], true);
-            assert!(result["structuredContent"]["error"]
+            assert!(tool_payload(&result)["error"]
                 .as_str()
                 .unwrap()
                 .contains("not a plain file"));
@@ -1014,6 +1005,7 @@ fn stdio_round_trip_with_collab_file_flag() {
     let fx = Fixture::new("stdio");
     let mut child = Command::new(env!("CARGO_BIN_EXE_fw-mcp"))
         .arg("--eager-tools")
+        .env_remove("FW_MCP_DUAL_OUTPUT")
         .arg("--skill-dir")
         .arg(&fx.tmp.path)
         .arg("--collab-file")
@@ -1050,7 +1042,7 @@ fn stdio_round_trip_with_collab_file_flag() {
         .collect();
     assert!(TOOL_NAMES.iter().all(|t| names.contains(t)));
     assert_eq!(
-        lines[2]["result"]["structuredContent"]["entries"][0]["index"],
+        tool_payload(&lines[2]["result"])["entries"][0]["index"],
         4
     );
     assert_eq!(
@@ -1121,8 +1113,7 @@ fn compact_wire_text_is_smaller_than_python_default_separators() {
     for (tool, args) in cases {
         let result = call(&mut server, tool, args.clone());
         let text = result["content"][0]["text"].as_str().unwrap();
-        let payload = &result["structuredContent"];
-        assert_eq!(text, encode_compact_string(payload).unwrap());
+        let payload = &tool_payload(&result);
         let python = python_default_bytes(payload);
         let compact = text.len();
         assert!(compact < python, "{tool} {args}: {compact} vs {python}");
@@ -1199,11 +1190,9 @@ fn headers_large_500x500_page_is_not_truncated_by_default_compact_cap() {
         !text.ends_with("[truncated]"),
         "collab_headers must not be truncated by bound_tool_answer"
     );
-    let parsed: Value = serde_json::from_str(text).expect("must remain valid JSON");
+    let parsed = tool_payload(&result);
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["returned"], 500);
-    assert_eq!(result["structuredContent"]["ok"], true);
-    assert_eq!(result["structuredContent"]["returned"], 500);
 }
 
 // ── collab_read ──────────────────────────────────────────────────────────────
@@ -1314,8 +1303,9 @@ fn post_appends_entry_and_respects_expect_total() {
         }),
     );
     assert_eq!(stale["isError"], true);
-    assert_eq!(stale["structuredContent"]["ok"], false);
-    assert_eq!(stale["structuredContent"]["code"], 6);
+    let payload = tool_payload(&stale);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["code"], 6);
     assert_eq!(fs::read_to_string(&fx.channel).unwrap(), before_bytes);
 
     // Exact expect_total appends cleanly.
@@ -1425,8 +1415,9 @@ fn post_validates_arguments_and_protocol_invariants() {
     ] {
         let res = call(&mut server, "collab_post", args.clone());
         assert_eq!(res["isError"], true, "{args}");
-        assert_eq!(res["structuredContent"]["ok"], false, "{args}");
-        assert_eq!(res["structuredContent"]["code"], 2, "{args}");
+        let payload = tool_payload(&res);
+        assert_eq!(payload["ok"], false, "{args}");
+        assert_eq!(payload["code"], 2, "{args}");
     }
 }
 
@@ -1457,9 +1448,10 @@ fn post_refuses_secrets_without_writing_or_echoing() {
             }),
         );
         assert_eq!(res["isError"], true, "secret should be refused: {secret}");
-        assert_eq!(res["structuredContent"]["ok"], false);
-        assert_eq!(res["structuredContent"]["code"], 3);
-        let err = res["structuredContent"]["error"].as_str().unwrap();
+        let payload = tool_payload(&res);
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["code"], 3);
+        let err = payload["error"].as_str().unwrap();
         assert!(!err.contains(secret), "secret echoed in error: {err}");
     }
 
@@ -1495,8 +1487,9 @@ fn post_enforces_size_caps_and_symlink_safety() {
         json!({"agent": "AB", "type": "NOTE", "body": multibyte_over_cap, "allow_stale": true}),
     );
     assert_eq!(res["isError"], true);
-    assert_eq!(res["structuredContent"]["code"], 2);
-    assert!(res["structuredContent"]["error"]
+    let payload = tool_payload(&res);
+    assert_eq!(payload["code"], 2);
+    assert!(payload["error"]
         .as_str()
         .unwrap()
         .contains("maximum size"));
@@ -1519,7 +1512,7 @@ fn post_enforces_size_caps_and_symlink_safety() {
                 json!({"agent": "AB", "type": "NOTE", "body": "hi", "allow_stale": true}),
             );
             assert_eq!(res["isError"], true);
-            assert!(res["structuredContent"]["error"]
+            assert!(tool_payload(&res)["error"]
                 .as_str()
                 .unwrap()
                 .contains("not a plain file"));
@@ -1654,7 +1647,7 @@ fn roster_status_reports_defaults_and_evaluates_mai_reports() {
     let mismatch = call(&mut server3, "roster_status", json!({}));
     assert_eq!(mismatch["isError"], true);
     assert_eq!(
-        mismatch["structuredContent"]["error"],
+        tool_payload(&mismatch)["error"],
         "roster belongs to a different channel"
     );
 }

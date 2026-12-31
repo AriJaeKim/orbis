@@ -168,6 +168,13 @@ impl McpServer {
             self.config.pinned_agent.as_deref(),
         );
         catalog.retain(|tool| self.exposes(tool));
+        if !self.config.compact.compact_default {
+            for tool in &mut catalog {
+                if matches!(tool["name"].as_str(), Some("queue_status" | "usage_history")) {
+                    tool["inputSchema"]["properties"]["format"]["default"] = json!("full");
+                }
+            }
+        }
         #[cfg(test)]
         let catalog = {
             let mut catalog = catalog;
@@ -255,15 +262,15 @@ impl McpServer {
             .search(STDIO_SESSION, query, self.config.exposure_mode, &catalog);
         self.list_changed |= outcome.list_changed;
         let matches: Vec<_> = outcome.tools.iter().map(|tool| tool.to_json()).collect();
-        let payload = json!({ "tools": matches });
-        let mut frame = jsonrpc_result(id.clone(), json!({
-            "content": [{ "type": "text", "text": payload.to_string() }],
-            "isError": false
-        }));
+        let answer = |payload: Value| {
+            let structured = self.config.compact.dual_output;
+            tool_result(id.clone(), payload.to_string(), structured.then_some(payload), false)
+        };
+        let mut frame = answer(json!({ "tools": matches }));
         if !fits_inline(&frame) {
             // Keep the JSON valid if quoting descriptions expands the content.
             let names: Vec<_> = outcome.tools.iter().map(|tool| &tool.name).collect();
-            frame["result"]["content"][0]["text"] = json!({ "tools": names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() }).to_string().into();
+            frame = answer(json!({ "tools": names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() }));
         }
         if fits_inline(&frame) {
             frame
@@ -449,32 +456,16 @@ impl McpServer {
                 }
                 let compact_call = is_compact_call(tool_name, &args_map);
                 let now = self.now_secs();
-                // The frame carries both structured JSON and an escaped text copy.
-                let framing = tool_result(id_val.clone(), String::new(), Value::Null, false).to_string().len() + 1;
-                let frame_budget = self.config.max_output_bytes.saturating_sub(framing) / 3;
+                let dual = opts.dual_output
+                    || raw_descriptor.as_ref().is_some_and(|tool| tool["outputSchema"].is_object());
+                // Serialized JSON can double when escaped as text. Only dual output needs
+                // another copy. Include the actual id, envelope and newline in both budgets.
+                let empty = tool_result(id_val.clone(), String::new(), dual.then_some(Value::Null), false);
+                let framing = empty.to_string().len() + 1;
+                let frame_budget = self.config.max_output_bytes.saturating_sub(framing)
+                    / if dual { 3 } else { 2 };
                 let text_budget = opts.max_tool_text_bytes.min(frame_budget);
-                #[cfg(test)]
-                let call_outcome = if let Some((_, handler)) = self
-                    .test_tools
-                    .iter()
-                    .find(|(desc, _)| desc["name"] == tool_name)
-                {
-                    handler(&args_map)
-                } else {
-                    call_tool_with_context(
-                        tool_name,
-                        &args_map,
-                        &self.config.skill_dir,
-                        self.config.queue_file.as_deref(),
-                        self.config.collab_file.as_deref(),
-                        self.config.pinned_agent.as_deref(),
-                        now,
-                        self.config.permission_mode.as_deref(),
-                        text_budget,
-                    )
-                };
-                #[cfg(not(test))]
-                let call_outcome = call_tool_with_context(
+                let dispatch = || call_tool_with_context(
                     tool_name,
                     &args_map,
                     &self.config.skill_dir,
@@ -485,6 +476,12 @@ impl McpServer {
                     self.config.permission_mode.as_deref(),
                     text_budget,
                 );
+                #[cfg(test)]
+                let call_outcome = self.test_tools.iter()
+                    .find(|(desc, _)| desc["name"] == tool_name)
+                    .map_or_else(dispatch, |(_, handler)| handler(&args_map));
+                #[cfg(not(test))]
+                let call_outcome = dispatch();
                 trace.set_success(call_outcome.as_ref().is_ok_and(|output| !output.is_error));
                 match call_outcome {
                     Ok(output) => {
@@ -520,7 +517,7 @@ impl McpServer {
                             } else {
                                 bound_tool_answer(payload, text, text_budget)
                             };
-                        Some(tool_result(id_val, text, structured, is_error))
+                        Some(tool_result(id_val, text, dual.then_some(structured), is_error))
                     }
                     Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
                 }
@@ -665,15 +662,16 @@ pub fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-fn tool_result(id: Value, text: String, structured: Value, is_error: bool) -> Value {
-    // Move both representations into the frame without copying them through json! twice.
+fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: bool) -> Value {
+    // Move the payloads into the frame without copying them through json!.
     let mut frame = jsonrpc_result(id, json!({
-        "content": [{ "type": "text", "text": null }],
-        "structuredContent": null,
-        "isError": is_error
+        "content": [{ "type": "text", "text": null }]
     }));
     frame["result"]["content"][0]["text"] = Value::String(text);
-    frame["result"]["structuredContent"] = structured;
+    if let Some(payload) = structured {
+        frame["result"]["structuredContent"] = payload;
+    }
+    frame["result"]["isError"] = Value::Bool(is_error);
     frame
 }
 

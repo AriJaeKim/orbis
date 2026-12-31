@@ -82,6 +82,10 @@ fn name(tool: &Value) -> &str {
     tool["name"].as_str().unwrap()
 }
 
+fn payload(frame: &Value) -> Value {
+    serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
 fn listed(server: &mut McpServer) -> Vec<String> {
     let frame = server
         .handle_value(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
@@ -199,7 +203,7 @@ fn blocked_tools_are_hidden_from_read_only_and_supervised_sessions() {
                 "params": {"name": hidden, "arguments": {"id": "main"}}
             }))
             .unwrap();
-        let answer = &frame["result"]["structuredContent"];
+        let answer = &payload(&frame);
         assert_eq!(answer["reason"], "tool_requires_full_access", "{mode:?}: {frame}");
     }
     for mode in [None, Some("full_access"), Some("auto"), Some("auto_accept_edits")] {
@@ -240,7 +244,7 @@ fn deferred_proxy_tool_call_refuses_mutating_tools_for_read_only_supervised_and_
         if mode == "auto" {
             assert_eq!(blocked["result"]["isError"], json!(true), "{mode}: {blocked}");
             assert_eq!(
-                blocked["result"]["structuredContent"]["reason"],
+                payload(&blocked)["reason"],
                 "tool_requires_full_access",
                 "{mode}: {blocked}"
             );
@@ -267,7 +271,7 @@ fn deferred_proxy_tool_call_refuses_mutating_tools_for_read_only_supervised_and_
             .unwrap();
         assert!(allowed.get("error").is_none(), "{mode}: {allowed}");
         assert_ne!(
-            allowed["result"]["structuredContent"]["reason"],
+            payload(&allowed)["reason"],
             "tool_requires_full_access",
             "{mode}: {allowed}"
         );

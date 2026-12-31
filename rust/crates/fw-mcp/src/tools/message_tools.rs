@@ -490,8 +490,8 @@ mod tests {
             assert_eq!(result["isError"], false, "{wire}");
             let text = result["content"][0]["text"].as_str().unwrap();
             assert!(text.len() <= crate::compact::DEFAULT_MAX_TOOL_TEXT_BYTES);
-            let page = &result["structuredContent"];
-            assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), page);
+            assert!(result.get("structuredContent").is_none());
+            let page: Value = serde_json::from_str(text).unwrap();
             assert_eq!(page["latest_sequence"], 212);
             let batch = page["messages"].as_array().unwrap();
             assert!(!batch.is_empty());

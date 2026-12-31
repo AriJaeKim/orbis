@@ -1,6 +1,7 @@
 //! Integration tests verifying live wiring of `fw_core::schema_sanitizer` and
 //! `fw_core::arg_coercion` into `fw-mcp` `tools/list` and `tools/call`.
 
+use crate::tool_payload;
 use fw_core::schema_sanitizer::{is_valid_property_key, sanitize_mcp_tool_descriptor};
 use fw_mcp::protocol::{McpServer, ServerConfig, ERR_INVALID_PARAMS};
 use fw_mcp::tools::{list_tools_with_context, raw_tool_descriptor_with_context};
@@ -139,6 +140,7 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         json!({
             "name": "queue_status",
             "arguments": {
+                "format": "full",
                 "stale_min": "60",
                 "include_done": "true"
             }
@@ -156,12 +158,13 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         text.contains("Item B"),
         "coerced include_done=\"true\" must include Done item B: {text}"
     );
-    let items = coerced["result"]["structuredContent"]["items"]
+    let payload = tool_payload(&coerced["result"]);
+    let items = payload["items"]
         .as_array()
         .expect("items array");
     assert!(
         items.iter().any(|item| item["title"] == "Item B"),
-        "structuredContent items must contain Item B: {items:?}"
+        "full items must contain Item B: {items:?}"
     );
 
     // Coerced include_done="false" must omit Done items, proving boolean coercion actually applied.
@@ -171,13 +174,15 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         json!({
             "name": "queue_status",
             "arguments": {
+                "format": "full",
                 "stale_min": "60",
                 "include_done": "false"
             }
         }),
     );
     assert_eq!(without_done["result"]["isError"], false);
-    let items_no_done = without_done["result"]["structuredContent"]["items"]
+    let payload = tool_payload(&without_done["result"]);
+    let items_no_done = payload["items"]
         .as_array()
         .expect("items array");
     assert!(
