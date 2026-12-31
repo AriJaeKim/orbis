@@ -294,7 +294,7 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
 }
 
 #[test]
-fn phone_feed_real_pace_projection_preserves_unknown_and_mixed_changes() {
+fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_changes() {
     use crate::pace::{Config, Reading, ResetTimes, Window, project_status};
     let now = 1_796_421_600.0 + 116.0 * 3600.0;
     let reading = Reading {
@@ -352,7 +352,41 @@ fn phone_feed_real_pace_projection_preserves_unknown_and_mixed_changes() {
         (next.tokens, next.quota_remaining, next.reset_seconds),
         (28_900_000, 74_900_000, 52 * 3600 + 60)
     );
-    for value in [Value::Null, json!(0.0), json!(3000.0), json!(74.8)] {
+    // daemon_loop stamps each poll with Utc::now().to_rfc3339().
+    status["updated_at"] = json!("2026-12-09T18:00:05.123456+00:00");
+    status["session_left_m"] = json!(28.85);
+    publish(&status);
+    let wire = receive(&mut client, 2);
+    assert!(wire.len() <= 32);
+    let poll = decode_delta(next, &wire).unwrap();
+    assert_eq!(poll.tokens, 28_850_000);
+    assert_eq!(poll.reset_seconds, next.reset_seconds - 5);
+
+    status["updated_at"] = json!("2026-12-09T18:00:05.987654+00:00");
+    publish(&status); // Same countdown, no frame.
+    status["updated_at"] = json!("2026-12-09T18:00:10.012345+00:00");
+    publish(&status);
+    let wire = receive(&mut client, 2);
+    assert!(wire.len() <= 32);
+    assert_eq!(Frame::decode(&wire).unwrap().payload[0], 0b100);
+    assert_eq!(
+        decode_delta(poll, &wire).unwrap().reset_seconds,
+        poll.reset_seconds - 5
+    );
+
+    for (i, value) in [
+        Value::Null,
+        json!(0.0),
+        json!(3000.0),
+        json!(74.8),
+        json!(74.8000001),
+        json!("bad"),
+        json!(74.7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        status["updated_at"] = json!(format!("2026-12-09T18:00:{}Z", 11 + i));
         status["weekly_left_m"] = value.clone();
         publish(&status);
         let event = body(frame(&mut client, ENTITY_DELTA));
@@ -361,6 +395,15 @@ fn phone_feed_real_pace_projection_preserves_unknown_and_mixed_changes() {
             Some(&value)
         );
     }
+    for stamp in ["2026-12-09T18:00:16Z", "bad", "2026-12-09T18:00:18Z"] {
+        status["updated_at"] = json!(stamp);
+        publish(&status);
+        assert_eq!(
+            body(frame(&mut client, ENTITY_DELTA))["event"]["snapshot"]["updated_at"],
+            stamp
+        );
+    }
+    status["updated_at"] = json!("2026-12-09T18:00:19Z");
     status.as_object_mut().unwrap().remove("weekly_left_m");
     publish(&status);
     assert!(
@@ -368,12 +411,14 @@ fn phone_feed_real_pace_projection_preserves_unknown_and_mixed_changes() {
             .get("weekly_left_m")
             .is_none()
     );
+    status["updated_at"] = json!("2026-12-09T18:00:20Z");
     status["meters"] = json!({"codex":{"weekly_pct": 80.0}});
     publish(&status);
     assert_eq!(
         body(frame(&mut client, ENTITY_DELTA))["event"]["snapshot"]["meters"],
         status["meters"]
     );
+    status["updated_at"] = json!("2026-12-09T18:00:21Z");
     status["session_left_m"] = json!(28.8);
     status["level"] = json!("HOLD");
     publish(&status);

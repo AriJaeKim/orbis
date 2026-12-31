@@ -31,12 +31,15 @@ fn remaining(value: &Value) -> Option<i32> {
         .then_some(tokens as i32)
 }
 
-fn reset_seconds(status: &Value) -> Option<i32> {
+fn reset_seconds(status: &Value) -> Option<(DateTime<chrono::FixedOffset>, i32)> {
     let parse = |key: &str| DateTime::parse_from_rfc3339(status[key].as_str()?).ok();
     let reset = parse("reset")?;
     let observed = parse("updated_at")?;
-    let seconds = reset.timestamp() - observed.timestamp();
-    i32::try_from(seconds).ok().filter(|s| *s >= 0)
+    if reset < observed || reset.timestamp_subsec_nanos() != 0 {
+        return None;
+    }
+    let seconds = i32::try_from(reset.timestamp() - observed.timestamp()).ok()?;
+    Some((observed, seconds))
 }
 
 fn scalar_delta(before: &Value, after: &Value) -> Option<Vec<u8>> {
@@ -55,17 +58,24 @@ fn scalar_delta(before: &Value, after: &Value) -> Option<Vec<u8>> {
         match key.as_str() {
             "session_left_m" => changes.tokens = remaining(next)? - remaining(prev)?,
             "weekly_left_m" => changes.quota_remaining = remaining(next)? - remaining(prev)?,
-            "reset" => {
-                let delta = reset_seconds(after)? - reset_seconds(before)?;
-                if delta == 0 {
-                    return None;
-                }
-                changes.reset_seconds = delta;
-            }
+            "reset" | "updated_at" => {}
             _ => return None,
         }
     }
-    obp::encode_delta(ScalarTick::default(), changes)
+    // Bit 2 tracks the countdown at each poll, even with a fixed deadline.
+    // A changed deadline with no countdown change cannot be represented.
+    let advanced = before["updated_at"] != after["updated_at"];
+    let reset_changed = before["reset"] != after["reset"];
+    if advanced || reset_changed {
+        let (prev, old_seconds) = reset_seconds(before)?;
+        let (next, new_seconds) = reset_seconds(after)?;
+        if (advanced && next <= prev) || (reset_changed && new_seconds == old_seconds) {
+            return None;
+        }
+        changes.reset_seconds = new_seconds - old_seconds;
+    }
+    // Polls within the same second can advance the base without wire bytes.
+    Some(obp::encode_delta(ScalarTick::default(), changes).unwrap_or_default())
 }
 
 fn sensitive(event: &SequencedEvent) -> bool {
@@ -212,7 +222,9 @@ impl Feed {
                     return Ok(());
                 }
                 if let Some(wire) = scalar_delta(&self.initial, snapshot) {
-                    websocket::send(out, 2, &wire)?;
+                    if !wire.is_empty() {
+                        websocket::send(out, 2, &wire)?;
+                    }
                     self.initial = snapshot.clone();
                     self.hello.cursor = event.id;
                     return Ok(());
