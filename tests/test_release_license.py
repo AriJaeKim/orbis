@@ -279,9 +279,27 @@ class ReleaseLicenseTest(unittest.TestCase):
             1,
         )
 
+    def _rust_cli_binary(self):
+        override = os.environ.get('FLEET_WATCH_RUST_BIN_DIR')
+        directory = Path(override) if override else REPO / 'rust' / 'target' / 'debug'
+        name = 'fleet-watch.exe' if os.name == 'nt' else 'fleet-watch'
+        path = directory / name
+        if override and not path.is_file():
+            raise AssertionError(
+                f'FLEET_WATCH_RUST_BIN_DIR is set but required binary is missing: {path}'
+            )
+        return path if path.is_file() else None
+
+    def test_explicit_bin_dir_fails_closed_when_cli_missing(self):
+        missing_dir = self.tmp / 'empty-bins'
+        missing_dir.mkdir()
+        with mock.patch.dict(os.environ, {'FLEET_WATCH_RUST_BIN_DIR': str(missing_dir)}):
+            with self.assertRaisesRegex(AssertionError, 'fleet-watch'):
+                self._rust_cli_binary()
+
     def test_roundtrip_with_l1_license_check_when_present(self):
-        binary = REPO / 'rust' / 'target' / 'debug' / ('fleet-watch.exe' if os.name == 'nt' else 'fleet-watch')
-        if not binary.is_file():
+        binary = self._rust_cli_binary()
+        if binary is None:
             self.skipTest('build native CLI to check license interoperability')
         seed_path = self.tmp / 'rt.seed'
         lic_path = self.tmp / 'rt.json'

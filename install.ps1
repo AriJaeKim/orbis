@@ -56,6 +56,8 @@ $CHECKSUMS_FILENAME = "SHA256SUMS.txt"
 $HTTP_TIMEOUT_SECONDS = 60
 $SHA256_HEX_LENGTH = 64
 $MIN_BINARY_BYTES = 1
+$MAX_CMD_PATH_LENGTH = 2047
+$MAX_REG_PATH_LENGTH = 32767
 $REPO_PATTERN = '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 $VERSION_PATTERN = '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'
 $SHA256_PATTERN = '^[0-9a-fA-F]{64}$'
@@ -180,24 +182,93 @@ function Invoke-DownloadFile {
     Invoke-WebRequest @params | Out-Null
 }
 
-function Add-DirToUserPath {
-    param([string]$TargetDir)
-    $currentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = @()
-    if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
-        $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+function Assert-SafePathEntry {
+    param([string]$PathValue)
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        throw "InstallDir cannot be empty or whitespace."
     }
-    $normalizedTarget = $TargetDir.TrimEnd('\').ToLowerInvariant()
-    foreach ($entry in $entries) {
-        if ($entry.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget) {
-            return $false
+    if ($PathValue.Contains(';')) {
+        throw "InstallDir '$PathValue' must not contain ';'."
+    }
+    if ($PathValue -match '[\x00-\x1F\x7F]') {
+        throw "InstallDir must not contain control characters."
+    }
+}
+
+function Normalize-PathEntry {
+    param([string]$Entry)
+    $value = $Entry.Trim()
+    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
+        $value = $value.Substring(1, $value.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return ""
+    }
+    $value = $value.Replace('/', '\')
+    if ([System.IO.Path]::IsPathRooted($value) -and -not $value.Contains('%')) {
+        try {
+            $value = [System.IO.Path]::GetFullPath($value)
+        } catch {
+            # Keep slash-normalized string when path syntax cannot be resolved
         }
     }
-    $newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    $sessionMatches = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_.TrimEnd('\').ToLowerInvariant() -eq $normalizedTarget })
-    if ($sessionMatches.Count -eq 0) {
-        $env:Path = "$TargetDir;$env:Path"
+    $root = [System.IO.Path]::GetPathRoot($value)
+    if (-not [string]::IsNullOrEmpty($root) -and $value.TrimEnd('\') -eq $root.TrimEnd('\')) {
+        return ($root.TrimEnd('\') + '\').ToLowerInvariant()
+    }
+    return $value.TrimEnd('\').ToLowerInvariant()
+}
+
+function Add-DirToUserPath {
+    param(
+        [string]$TargetDir,
+        [string]$RegistrySubKey = "Environment",
+        [switch]$SkipSessionUpdate
+    )
+    Assert-SafePathEntry -PathValue $TargetDir
+    $normalizedTarget = Normalize-PathEntry -Entry $TargetDir
+
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($RegistrySubKey)
+    if ($null -eq $key) {
+        throw "Failed to open HKCU\$RegistrySubKey for PATH update."
+    }
+    try {
+        $rawValue = $key.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $valueKind = if ($null -ne $rawValue) {
+            $key.GetValueKind("Path")
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $currentUserPath = if ($null -ne $rawValue) { [string]$rawValue } else { "" }
+        $entries = @()
+        if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
+            $entries = @($currentUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        foreach ($entry in $entries) {
+            if ((Normalize-PathEntry -Entry $entry) -eq $normalizedTarget) {
+                return $false
+            }
+        }
+        $newUserPath = if ($entries.Count -gt 0) { ($entries + $TargetDir) -join ';' } else { $TargetDir }
+        if ($newUserPath.Length -gt $MAX_REG_PATH_LENGTH) {
+            throw "Updated User PATH exceeds $MAX_REG_PATH_LENGTH characters."
+        }
+        if ($newUserPath.Length -gt $MAX_CMD_PATH_LENGTH) {
+            Write-Warning "User PATH length ($($newUserPath.Length)) exceeds legacy cmd.exe limit of $MAX_CMD_PATH_LENGTH characters."
+        }
+        $key.SetValue("Path", $newUserPath, $valueKind)
+    } finally {
+        $key.Dispose()
+    }
+
+    if (-not $SkipSessionUpdate) {
+        $sessionMatches = @(
+            $env:Path -split ';' |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Normalize-PathEntry -Entry $_) -eq $normalizedTarget }
+        )
+        if ($sessionMatches.Count -eq 0) {
+            $env:Path = "$TargetDir;$env:Path"
+        }
     }
     return $true
 }
@@ -220,10 +291,13 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:ORBIS_INSTALL_DIR)) {
         $InstallDir = $env:ORBIS_INSTALL_DIR
-    } else {
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
         $InstallDir = Join-Path (Join-Path $env:USERPROFILE $DEFAULT_SUBDIR_PARENT) $DEFAULT_SUBDIR_BIN
+    } else {
+        throw "USERPROFILE is not set or empty. Pass -InstallDir or set ORBIS_INSTALL_DIR."
     }
 }
+Assert-SafePathEntry -PathValue $InstallDir
 
 if ([string]::IsNullOrWhiteSpace($BaseUrl) -and -not [string]::IsNullOrWhiteSpace($env:ORBIS_BASE_URL)) {
     $BaseUrl = $env:ORBIS_BASE_URL

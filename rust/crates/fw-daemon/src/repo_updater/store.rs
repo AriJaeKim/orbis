@@ -23,6 +23,7 @@ impl RepoUpdater {
             install_dir: None,
             repo: DEFAULT_UPDATER_REPO.to_owned(),
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            channel: ReleaseChannel::Stable,
             transport,
             lock: Mutex::new(()),
             background_disabled: AtomicBool::new(initially_disabled),
@@ -50,6 +51,44 @@ impl RepoUpdater {
         self.repo = repo.into();
         self.current_version = current_version.into();
         self
+    }
+
+    /// Select an explicit release channel (defaults to [`ReleaseChannel::Stable`]).
+    #[must_use]
+    pub fn with_channel(mut self, channel: ReleaseChannel) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    fn notice_cache_key(&self) -> String {
+        release_channel::cache_key(&self.releases_latest_url(), self.channel)
+    }
+
+    fn eligible_cached_notice(
+        &self,
+        state: &PersistedUpdaterState,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let key = self.notice_cache_key();
+        let (raw_version, checked_at, url) = if let Some(entry) = state.channel_notices.get(&key) {
+            (
+                entry.latest_version.as_deref(),
+                entry.last_checked_at.clone(),
+                entry.release_url.clone(),
+            )
+        } else if self.channel == ReleaseChannel::Stable && self.repo == DEFAULT_UPDATER_REPO {
+            // Backward-compatible read of legacy top-level stable notice fields.
+            (
+                state.latest_version.as_deref(),
+                state.last_checked_at.clone(),
+                state.release_url.clone(),
+            )
+        } else {
+            (None, None, None)
+        };
+        match raw_version.filter(|v| release_channel::eligible_version(self.channel, v).is_ok()) {
+            Some(ver) => (Some(ver.to_owned()), checked_at, url),
+            None => (None, None, None),
+        }
     }
 
     /// Path to `<state_dir>/updater-removed.json`.
@@ -165,13 +204,27 @@ impl RepoUpdater {
             }
         }
 
-        let parsed = parse_github_release(&response.body)?;
+        let parsed = parse_github_release_for_channel(&response.body, self.channel)?;
         let _guard = self.lock_guard();
         self.ensure_not_removed_locked()?;
         let mut state = read_state_at(&self.state_dir)?;
-        state.latest_version = Some(parsed.version);
-        state.last_checked_at = Some(now.to_rfc3339_opts(SecondsFormat::Secs, true));
-        state.release_url = parsed.html_url;
+        let checked_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let key = self.notice_cache_key();
+        state.channel_notices.insert(
+            key,
+            CachedChannelNotice {
+                latest_version: Some(parsed.version.clone()),
+                last_checked_at: Some(checked_at.clone()),
+                release_url: parsed.html_url.clone(),
+            },
+        );
+        // Only the default stable feed updates legacy top-level notice fields,
+        // keeping dev/alternate feeds strictly isolated even on shared state.
+        if self.channel == ReleaseChannel::Stable && self.repo == DEFAULT_UPDATER_REPO {
+            state.latest_version = Some(parsed.version);
+            state.last_checked_at = Some(checked_at);
+            state.release_url = parsed.html_url;
+        }
         write_state_at(&self.state_dir, &state)?;
         Ok(self.build_status(None, &state))
     }
@@ -335,8 +388,8 @@ impl RepoUpdater {
         } else {
             None
         };
-        let update_available = state
-            .latest_version
+        let (latest_version, last_checked_at, release_url) = self.eligible_cached_notice(state);
+        let update_available = latest_version
             .as_deref()
             .and_then(|latest| compute_update_available(&self.current_version, latest));
         UpdaterStatus {
@@ -345,13 +398,13 @@ impl RepoUpdater {
             removed,
             repo: self.repo.clone(),
             current_version: self.current_version.clone(),
-            latest_version: state.latest_version.clone(),
-            last_checked_at: state.last_checked_at.clone(),
+            latest_version,
+            last_checked_at,
             rollback_sha: effective_rollback_sha(state),
             rollback_binary_sha256: read_rollback_binary_sha256(self.install_dir.as_deref()),
             removed_at,
             update_available,
-            release_url: state.release_url.clone(),
+            release_url,
         }
     }
 }
