@@ -229,6 +229,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/event_stream_cursor.js"),
     ),
     (
+        "multitab_sse_mux.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/multitab_sse_mux.js"),
+    ),
+    (
         "delegate_events.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/delegate_events.js"),
