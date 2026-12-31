@@ -523,7 +523,7 @@ pub(crate) fn tick(
     candidates.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.task_id.cmp(&b.task_id)));
     let hosts = peer::hosts(runtime.failover.as_deref(), &t, &mut candidates, &runtime.store, &routes);
     let mut batch = burn::prepare(dir, &mut runtime.controller, &t, &config, &policy, status,
-        &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers);
+        &runtime.providers, &snapshot, &candidates, sessions, active, &hosts, &runtime.peers, runtime.meters.planning_clock());
     let all_candidates = candidates;
     let mut budget = routes.budget.take();
     let mut candidates: Vec<_> = all_candidates.iter().filter(|c| batch.permits(c)).cloned().collect();

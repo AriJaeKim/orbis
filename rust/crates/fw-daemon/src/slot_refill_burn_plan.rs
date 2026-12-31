@@ -4,10 +4,15 @@ use crate::dispatch_eval::{self as eval, MeterReading, ProviderKind, QuotaWindow
 use crate::runner::SessionService;
 use crate::slot_refill_concurrency::burn_deadline;
 use chrono::{DateTime, Utc};
+use routing::PollClock;
 use fw_core::pacing::burn_plan::{
     BurnPlan, Demand, History, Host, MAX_HEAVY, RAM_START_PCT, RAM_STOP_PCT, Reading, ShortWindow, cpu_ceiling_pct,
     State, Task, Window, same_reset,
 };
+
+#[path = "slot_refill_attribution.rs"]
+mod attribution;
+use attribution::AccountHistory;
 
 type Plans = BTreeMap<String, BurnPlan>;
 const CLOUD: [ProviderKind; 3] = [
@@ -41,11 +46,13 @@ pub(super) fn reading(
         session,
         weekly: Some(weekly),
         limit_reached: false,
-    } = eval::read_cloud_meter(status, kind, now)
+    } = eval::burn_goals::read_burn_meter(status, kind, now)
     else {
         return None;
     };
-    let observed_at = date(eval::meter_observation_s(status, kind, now.timestamp_millis() as f64 / 1000.0)?)?;
+    let now_s = now.timestamp_millis() as f64 / 1000.0;
+    let observed_s = eval::meter_observation_s(status, kind, now_s)?;
+    let observed_at = date(observed_s)?;
     let aliases = crate::web_host_routes::provider_name_aliases(key);
     let settings = aliases
         .iter()
@@ -68,7 +75,7 @@ pub(super) fn reading(
     let window = |q: QuotaWindow, configured: Option<f64>, reserved: &str| {
         Some(Window {
             used_pct: q.pct,
-            reset_at: date(now.timestamp_millis() as f64 / 1000.0 + q.reset_in_s?)?,
+            reset_at: date(now_s + q.reset_in_s?)?,
             reserved_pct: match meter.get(reserved) {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(v.as_f64()?),
@@ -121,10 +128,13 @@ pub(super) fn reading(
             } else {
                 weekly
             };
-            if w.get("window_min")
-                .is_some_and(|v| v.as_u64() != Some(if short { 300 } else { 10_080 }))
+            let reset_s = eval::window_reset_s(w)?;
+            let span = if short { crate::pace::WINDOW_S } else { crate::pace::WEEK_S };
+            if !fw_core::pacing::observation_in_window(observed_s, now_s, reset_s, span)
+                || w.get("window_min")
+                    .is_some_and(|v| v.as_u64() != Some(if short { 300 } else { 10_080 }))
                 || w["pct"].as_f64()? != expected.used_pct
-                || !same_reset(date(eval::window_reset_s(w)?)?, expected.reset_at)
+                || !same_reset(date(reset_s)?, expected.reset_at)
                 || w["stale"] == true
                 || w["reset_passed"] == true
                 || ["account", "account_id", "provider"]
@@ -146,7 +156,7 @@ pub(super) fn reading(
 
 #[derive(Default)]
 pub(super) struct Controller {
-    history: BTreeMap<String, (Value, History)>,
+    history: BTreeMap<String, AccountHistory>,
     spent: BTreeMap<String, DateTime<Utc>>,
 }
 
@@ -499,15 +509,14 @@ pub(super) fn prepare(
     active: Option<usize>,
     additional_hosts: &BTreeMap<String, Vec<Host>>,
     pending: &peer::Pending,
+    clock: PollClock,
 ) -> Batch {
     let now = Utc::now();
     let modes = pacing_modes(status, config, t);
     let mut occupancy = sessions.and_then(|svc| workers(dir, svc));
     if let Some((all, _)) = &mut occupancy {
-        for (provider, start) in pending.active() {
-            let work = all.entry(provider).or_default();
-            work.active += 1;
-            work.intervals.push((start, None));
+        for provider in pending.active() {
+            all.entry(provider).or_default().active += 1;
         }
     }
     let mut batch = Batch::default();
@@ -555,18 +564,15 @@ pub(super) fn prepare(
                 meter["plan_type"],
                 meter["limit_id"]
             ]);
-            let (account, history) = controller.history.entry(key.into()).or_default();
-            if identity != *account {
-                *history = History::default();
-                *account = identity;
-            }
+            let account = controller.history.entry(key.into()).or_default();
+            account.select(identity);
             let (all, _) = occupancy.as_ref()?;
             let idle = Work::default();
             let work = all.get(key).unwrap_or(&idle);
-            let mut worker_hours = work.hours(history.observed_at(), r.observed_at);
-            if all.values().map(|v| v.active).sum::<usize>() != active? {
-                worker_hours = None;
-            }
+            let matched = all.values().map(|v| v.active).sum::<usize>() == active?;
+            let shared = pending.dirty(key);
+            let previous = account.history.observed_at();
+            let worker_hours = if matched && !shared { work.hours(previous, r.observed_at) } else { None };
             let tasks: Vec<_> = candidates
                 .iter()
                 .filter(|c| c.provider == key)
@@ -606,14 +612,17 @@ pub(super) fn prepare(
                 && index + 1 < tasks.len()
             {
                 // Use the same sample without teaching the controller a second time.
-                let local_plan = history.clone().plan(now, r, Demand {
+                let local_plan = account.clone().plan(now, r, Demand {
                     hosts: std::slice::from_ref(&local),
                     tasks: &tasks[index + 1..],
                     ..inputs
-                });
+                }, clock, shared);
                 batch.local_alternatives.insert(key.into(), local_plan);
             }
-            let mut p = history.plan(now, r, inputs);
+            let mut p = account.plan(now, r, inputs, clock, shared);
+            if shared && previous < p.observed_at && account.has_baseline() {
+                pending.acknowledge_baseline(key, r.observed_at);
+            }
             if controller.spent.get(key) == Some(&r.observed_at) && p.new_admissions > 0 {
                 p = BurnPlan::hold("awaiting_fresh_usage");
             }

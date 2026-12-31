@@ -26,6 +26,45 @@ fn on_pace_goal(enabled: bool, target_pct: f64) -> BurnTimeGoal {
 }
 
 #[test]
+fn w18_membership_both_goals_require_observation_inside_every_advertised_window() {
+    let t = now();
+    let future = (t + chrono::Duration::hours(2)).to_rfc3339();
+    let mut status = healthy_meters(10., 10., 10.);
+    status["snapshot_at"] = json!(t);
+    status["meters"]["codex"]["checked_at"] = json!(t);
+    status["meters"]["codex"]["weekly"]["resets_at_epoch"] = json!(t.timestamp() + 302_400);
+    for goal in [deadline_goal(true, &future, 95.), on_pace_goal(true, 95.)] {
+        let evaluate = |s: &Value| evaluate_burn_goal("codex", &goal, s, &Value::Null, t);
+        assert!(evaluate(&status).active);
+        for (field, duration) in [("weekly", 604_800), ("five_hour", 18_000)] {
+            let mut sample = status.clone();
+            // The original observation was two minutes before the successful heartbeat.
+            for offset in [-119, 1] {
+                sample["meters"]["codex"][field]["resets_at_epoch"] = json!(t.timestamp() + duration + offset);
+                let result = evaluate(&sample);
+                assert!(!result.active);
+                assert_eq!(result.status, BurnGoalState::UnknownMeter);
+                assert_eq!(result.required_pct_per_hour, None);
+            }
+        }
+        let mut sample = status.clone();
+        sample["meters"]["codex"]["five_hour"]["resets_at_epoch"] = json!(t.timestamp() + 18_000 - 120);
+        assert!(evaluate(&sample).active);
+        sample["meters"]["codex"]["as_of"] = json!(t.timestamp() + 1);
+        assert_eq!(evaluate(&sample).status, BurnGoalState::UnknownMeter);
+    }
+}
+
+#[test]
+fn w18_membership_bad_weekly_window_does_not_cancel_an_independent_session_hold() {
+    let t = now();
+    let mut status = healthy_meters(10., 100., 10.);
+    status["meters"]["codex"]["weekly"]["resets_at_epoch"] = json!(t.timestamp() + 604_800);
+    status["meters"]["codex"]["five_hour"]["resets_at_epoch"] = json!(t.timestamp() + 60);
+    assert_eq!(exhausted_reset_ms(&status, "codex", t), Some(t.timestamp_millis() + 60_000));
+}
+
+#[test]
 fn burn_goal_status_computes_burning_met_expired_paused_and_unknown() {
     let t = now();
     let future = (t + chrono::Duration::hours(2)).to_rfc3339();

@@ -159,6 +159,27 @@ fn unknown_status(remaining_secs: Option<i64>) -> BurnGoalStatus {
     }
 }
 
+/// Burn decisions need a common observation inside every advertised window.
+/// Normal dispatch and independent exhaustion holds still use the original reader.
+pub(crate) fn read_burn_meter(status: &Value, provider: ProviderKind, now: DateTime<Utc>) -> MeterReading {
+    let reading = read_cloud_meter(status, provider, now);
+    if let MeterReading::Known { session, weekly, .. } = &reading {
+        let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+        let observed = meter_observation_s(status, provider, now_s);
+        for (window, minutes) in [(session, SESSION_WINDOW_MINS), (weekly, WEEKLY_WINDOW_MINS)] {
+            if let Some(w) = window
+                && w.reset_advertised
+                && !observed.zip(w.reset_in_s).is_some_and(|(at, left)| {
+                    fw_core::pacing::observation_in_window(at, now_s, now_s + left, minutes as f64 * SECONDS_PER_MINUTE)
+                })
+            {
+                return MeterReading::Unusable("unknown_telemetry");
+            }
+        }
+    }
+    reading
+}
+
 /// Evaluate a single burn goal against live meters at `now`. Fail-closed on unknown/stale/demo meters.
 #[must_use]
 pub fn evaluate_burn_goal(
@@ -209,7 +230,7 @@ pub fn evaluate_burn_goal(
                 session,
                 weekly,
                 limit_reached,
-            } = read_cloud_meter(status, target.provider(), now)
+            } = read_burn_meter(status, target.provider(), now)
             else {
                 return unknown_status(Some(rem_secs));
             };
@@ -274,7 +295,7 @@ pub fn evaluate_burn_goal(
                 session,
                 weekly: Some(weekly),
                 limit_reached,
-            } = read_cloud_meter(status, target.provider(), now)
+            } = read_burn_meter(status, target.provider(), now)
             else {
                 return unknown_status(deadline_rem);
             };

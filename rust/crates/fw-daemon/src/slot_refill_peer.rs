@@ -90,7 +90,6 @@ struct Running {
     // Keep a verified result across ledger failures, even if the link disappears.
     finished: Option<PeerEnd>,
     provider: String,
-    started_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// One reading of a peer run, already checked against its link.
@@ -160,32 +159,48 @@ pub(super) fn save_receipt(
 }
 
 #[derive(Default)]
-pub(crate) struct Pending(RefCell<BTreeMap<String, Running>>);
+pub(crate) struct Pending {
+    runs: RefCell<BTreeMap<String, Running>>,
+    // Keep the settlement time even for runs that started and ended between polls.
+    dirty: RefCell<BTreeMap<String, chrono::DateTime<chrono::Utc>>>,
+}
 impl Pending {
     pub fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.runs.borrow().len()
     }
 
     pub(super) fn track(&self, id: &str, node: &str, parent: &str, provider: &str) {
-        self.0.borrow_mut().insert(
+        let provider = routing::canonical_burn_provider(provider).to_owned();
+        self.dirty.borrow_mut().insert(provider.clone(), chrono::Utc::now());
+        let replaced = self.runs.borrow_mut().insert(
             id.into(),
             Running {
                 node: node.into(),
                 parent: parent.into(),
                 confirmed: Instant::now(),
                 finished: None,
-                provider: routing::canonical_burn_provider(provider).into(),
-                started_at: chrono::Utc::now(),
+                provider,
             },
         );
+        if let Some(old) = replaced {
+            self.dirty.borrow_mut().insert(old.provider, chrono::Utc::now());
+        }
     }
 
-    pub(super) fn active(&self) -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
-        self.0
-            .borrow()
-            .values()
-            .map(|r| (r.provider.clone(), r.started_at))
-            .collect()
+    pub(super) fn active(&self) -> Vec<String> {
+        self.runs.borrow().values().map(|r| r.provider.clone()).collect()
+    }
+
+    pub(super) fn dirty(&self, provider: &str) -> bool {
+        self.dirty.borrow().contains_key(provider)
+    }
+
+    pub(super) fn acknowledge_baseline(&self, provider: &str, observed: chrono::DateTime<chrono::Utc>) {
+        if !self.runs.borrow().values().any(|run| run.provider == provider)
+            && self.dirty.borrow().get(provider).is_some_and(|settled| observed > *settled)
+        {
+            self.dirty.borrow_mut().remove(provider);
+        }
     }
 
     /// A crash leaves refill_launching durable. Existing reconciliation blocks
@@ -202,7 +217,7 @@ impl Pending {
         let mut ledger =
             crate::backlog::Ledger::open(dir).map_err(|_| io::Error::other("refill ledger"))?;
         let mut done = vec![];
-        for (id, run) in self.0.get_mut().iter_mut() {
+        for (id, run) in self.runs.get_mut().iter_mut() {
             if run.finished.is_none() {
                 let (seen, row) = run.read(b, id);
                 run.finished = match run.settle(seen, Instant::now()) {
@@ -224,7 +239,9 @@ impl Pending {
             }
         }
         for id in done {
-            self.0.get_mut().remove(&id);
+            if let Some(run) = self.runs.get_mut().remove(&id) {
+                self.dirty.get_mut().insert(run.provider, chrono::Utc::now());
+            }
         }
         Ok(())
     }
@@ -323,8 +340,38 @@ mod tests {
             confirmed: Instant::now(),
             finished: None,
             provider: "codex".into(),
-            started_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn w18_peer_attribution_dirty_until_a_newer_observation_after_the_last_run() {
+        use chrono::{Duration, Utc};
+        let root = crate::storage::tests::TempDir::new("peer-attribution");
+        let mut pending = Pending::default();
+        pending.track("one", "linked", "parent", "openai");
+        pending.track("two", "linked", "parent", "codex");
+        assert_eq!(pending.active(), ["codex", "codex"]);
+        assert!(pending.dirty("codex"));
+        assert!(!pending.dirty("claude"));
+        let future = Utc::now() + Duration::hours(1);
+        pending.acknowledge_baseline("codex", future);
+        assert!(pending.dirty("codex"));
+        pending.runs.get_mut().get_mut("one").unwrap().finished = Some(PeerEnd::State(DelegateState::Completed));
+        pending.runs.get_mut().get_mut("two").unwrap().finished = Some(PeerEnd::Lost);
+        let before = Utc::now();
+        pending.refresh(root.path(), None, None).unwrap();
+        assert_eq!(pending.len(), 0);
+        let settled = pending.dirty.borrow()["codex"];
+        assert!(settled >= before);
+        for stamp in [before, settled] {
+            pending.acknowledge_baseline("codex", stamp);
+            assert!(pending.dirty("codex"));
+        }
+        pending.track("three", "linked", "parent", "anthropic");
+        pending.acknowledge_baseline("codex", settled + Duration::milliseconds(1));
+        assert!(!pending.dirty("codex"));
+        assert!(pending.dirty("claude"));
+        assert_eq!(pending.active(), ["claude"]);
     }
 
     #[test]

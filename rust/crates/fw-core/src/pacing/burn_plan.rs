@@ -275,6 +275,14 @@ impl History {
     }
 
     pub fn plan(&mut self, now: DateTime<Utc>, r: Reading, d: Demand<'_>) -> BurnPlan {
+        self.plan_with_admission(now, r, d, true)
+    }
+
+    /// Ambiguous occupancy can still force a reduction. It must neither earn
+    /// an upward step nor reuse an earlier step or calibration probe.
+    pub fn plan_with_admission(
+        &mut self, now: DateTime<Utc>, r: Reading, d: Demand<'_>, allow_increase: bool,
+    ) -> BurnPlan {
         use crate::maximize_usage::{FIVE_HOUR_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
         if !fresh(r.observed_at, now)
             || !pct(r.authorized_cap)
@@ -370,13 +378,17 @@ impl History {
         } else {
             (rate / measured).ceil() as usize
         };
-        let eligible = d.active.saturating_add(d.tasks.len());
+        let eligible = if allow_increase { d.active.saturating_add(d.tasks.len()) } else { d.active };
         out.target_concurrent_workers = desired.min(eligible).min(d.stream_capacity);
+        if !allow_increase {
+            self.streak = self.streak.min(0);
+            self.step = self.step.min(0);
+        }
         if fresh {
             let actual = measured * d.active as f64;
             let direction = if calibrating {
                 0
-            } else if actual < LOW * rate {
+            } else if allow_increase && actual < LOW * rate {
                 1
             } else if actual > HIGH * rate {
                 -1

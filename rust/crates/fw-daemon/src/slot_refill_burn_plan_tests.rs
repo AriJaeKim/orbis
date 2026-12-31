@@ -116,6 +116,52 @@ fn slot_refill_pacing_checks_conflicting_windows_and_uses_operator_deadline() {
 }
 
 #[test]
+fn w18_membership_refill_checks_opening_including_weekly_only_codex() {
+    let now = Utc::now();
+    let at = now - Duration::seconds(60);
+    let mut status = json!({"snapshot_at":now, "meters":{"codex":burning_meter(at)}});
+    let read = |s: &Value| burn::reading(s, &Value::Null, &Value::Null, &ToggleState::default(), ProviderKind::Codex, now);
+    let meter = &mut status["meters"]["codex"];
+    meter["checked_at"] = json!(now);
+    meter["five_hour"]["resets_at"] = json!(at + Duration::hours(5));
+    assert!(read(&status).is_some());
+    status["meters"]["codex"]["five_hour"]["resets_at"] = json!(at + Duration::hours(5) + Duration::seconds(1));
+    assert!(read(&status).is_none());
+    let meter = &mut status["meters"]["codex"];
+    meter["five_hour"] = Value::Null;
+    meter["five_hour_applicable"] = json!(false);
+    meter["advertised_min"] = json!([10_080]);
+    meter["plan_type"] = json!("pro");
+    meter["weekly"]["resets_at"] = json!(at + Duration::days(7));
+    assert!(matches!(read(&status).unwrap().five_hour, fw_core::pacing::burn_plan::ShortWindow::WeeklyOnly));
+    status["meters"]["codex"]["weekly"]["resets_at"] = json!(at + Duration::days(7) + Duration::seconds(1));
+    assert!(read(&status).is_none());
+}
+
+#[test]
+fn w18_peer_attribution_between_ticks_blocks_old_sample_baseline_and_replay() {
+    let (dir, svc, runner, mut rt) = setup_env(4, json!([]));
+    enable_burn(&dir);
+    queue_item(&dir, "orbis", 1);
+    // This cached observation predates the peer even with a delayed refill tick.
+    let at = Utc::now() - Duration::seconds(5);
+    let mut status = json!({"provider_pacing_modes":{"codex":"auto"},
+        "meters":{"codex":burning_meter(at)}});
+    // An already settled claim disappears during refresh, before planning.
+    rt.peers.track("settled", "linked", "parent", "openai");
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    assert_eq!(rt.peers.len(), 0);
+    assert!(rt.peers.dirty("codex"));
+    status["meters"]["codex"]["as_of"] = json!(Utc::now());
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    assert!(!rt.peers.dirty("codex"));
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 0);
+    status["meters"]["codex"]["as_of"] = json!(Utc::now());
+    assert_eq!(run_tick(&mut rt, &dir, &status, &svc)["launched"], 1);
+    assert_eq!(runner.recorded_runs().len(), 1);
+}
+
+#[test]
 fn slot_refill_pacing_unattributed_usage_never_teaches_a_rate() {
     let now = Utc::now();
     let mut history = fw_core::pacing::burn_plan::History::default();
