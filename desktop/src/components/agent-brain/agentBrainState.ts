@@ -253,7 +253,7 @@ export function createDefaultAgentBrainState(): AgentBrainState {
         id: "mem-workflow",
         title: "Worktree & Verification Policy",
         updatedAt: "2026-12-06",
-        content: "Keep worktrees outside Documents under neon-wt/. Always run npm test and npx tsc --noEmit before committing.",
+        content: "Keep worktrees outside Documents under agent-wt/. Always run npm test and npx tsc --noEmit before committing.",
       },
       {
         id: "mem-a11y",

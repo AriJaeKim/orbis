@@ -179,26 +179,34 @@ fn reject_prohibited_and_overlapping_roots() {
     let mut f = Fixture::new();
     f.cfg = Config {
         roots: f.cfg.roots.clone(),
+        excluded_dirs: vec!["vault-a".into(), "private-dir".into()],
         ..Default::default()
     };
     assert!(f.cfg.validate().is_ok());
     for name in [
-        "Ariex",
-        "HEAVYPLAYTOYS",
-        "asdf",
-        "Other",
         "Documents",
+        "VAULT-A",
+        "private-dir",
         "nested",
     ] {
         let path = f.cfg.roots[0].join(name);
         fs::create_dir(&path).unwrap();
-        if name != "nested" {
+        if name == "Documents" {
             assert!(checked(&path).is_err());
         }
         f.cfg.roots.push(path);
         assert!(f.cfg.validate().is_err());
         f.cfg.roots.pop();
     }
+    // Also reject a standalone configured excluded_dir outside the pool root.
+    let standalone = f.root.join("Vault-A");
+    fs::create_dir(&standalone).unwrap();
+    let cfg = Config {
+        roots: vec![standalone],
+        excluded_dirs: vec!["vault-a".into()],
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_err());
 }
 
 #[test]

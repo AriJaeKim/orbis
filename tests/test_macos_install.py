@@ -445,3 +445,35 @@ fi
             )
             check = subprocess.run([SH, "-c", probe], text=True, capture_output=True, timeout=30)
             self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_base_url_rejects_control_chars_and_https_pins_curl_proto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.install(
+                root,
+                "arm64",
+                "--dry-run",
+                "--version",
+                "v1.2.3",
+                inject="ORBIS_BASE_URL='https://example.com/rel\ninjected'\n",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("control characters or newlines", result.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.release(root, "arm64")
+            log_curl = r"""
+curl() {
+  printf '%s\n' "$*" >> curl.args
+  case "$1" in
+    -fsSLI) echo "https://github.com/example/repo/releases/tag/v1.2.3"; return 0;;
+  esac
+  while [ "$1" != -o ]; do shift; done
+  cp "./${3##*/}" "$2"
+}
+"""
+            result = self.install(root, "arm64", "--no-path", inject=log_curl)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            logged = (root / "curl.args").read_text(encoding="utf-8")
+            self.assertIn("--proto =https --proto-redir =https", logged)

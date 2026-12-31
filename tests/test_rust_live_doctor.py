@@ -389,19 +389,10 @@ class RustLiveDoctorTests(unittest.TestCase):
 
     def test_daemon_probe_loopback_pass_and_fail(self) -> None:
         home, install_dir = _make_healthy_env(self.tmp / "probe-ok")
+        base = ["--home", str(home), "--install-dir", str(install_dir)]
         with _ReadyServer(200, READY_OK_BODY) as srv:
             # Passing URL directly to --probe-daemon
-            code, out, err = _run_cli(
-                [
-                    "--home",
-                    str(home),
-                    "--install-dir",
-                    str(install_dir),
-                    "--probe-daemon",
-                    srv.url,
-                    "--json",
-                ]
-            )
+            code, out, err = _run_cli([*base, "--probe-daemon", srv.url, "--json"])
             self.assertEqual(code, 0, out + err)
             data = json.loads(out)
             self.assertEqual(data["checks"]["daemon_probe"]["status"], "pass")
@@ -409,34 +400,29 @@ class RustLiveDoctorTests(unittest.TestCase):
             self.assertEqual(srv.paths_seen, ["/v1/ready"])
 
             # Passing --probe-daemon with --daemon-url
-            code2, out2, _ = _run_cli(
-                [
-                    "--home",
-                    str(home),
-                    "--install-dir",
-                    str(install_dir),
-                    "--daemon-url",
-                    srv.url,
-                    "--probe-daemon",
-                    "--json",
-                ]
-            )
+            code2, out2, _ = _run_cli([*base, "--daemon-url", srv.url, "--probe-daemon", "--json"])
             self.assertEqual(code2, 0)
             self.assertEqual(json.loads(out2)["checks"]["daemon_probe"]["status"], "pass")
 
+            # Bare --probe-daemon without local-api.json exits 2 cleanly
+            code_missing, out_missing, _ = _run_cli([*base, "--probe-daemon", "--json"])
+            self.assertEqual(code_missing, 2)
+            self.assertIn("local-api.json", json.loads(out_missing)["error"])
+
+            # Bare --probe-daemon resolves http_port from ~/.fleet-watch/daemon/local-api.json
+            _write_file(
+                home / ".fleet-watch" / "daemon" / "local-api.json",
+                json.dumps({"port": 1, "http_port": srv.port, "token": "t" * 32, "instance": "a" * 16}),
+            )
+            code_auto, out_auto, err_auto = _run_cli([*base, "--probe-daemon", "--json"])
+            self.assertEqual(code_auto, 0, out_auto + err_auto)
+            auto_probe = json.loads(out_auto)["checks"]["daemon_probe"]
+            self.assertEqual(auto_probe["status"], "pass")
+            self.assertEqual(auto_probe["url"], f"http://127.0.0.1:{srv.port}/v1/ready")
+
         # Non-200 response -> FAIL (exit 1)
         with _ReadyServer(503, b'{"status":"starting"}') as srv503:
-            code3, out3, _ = _run_cli(
-                [
-                    "--home",
-                    str(home),
-                    "--install-dir",
-                    str(install_dir),
-                    "--probe-daemon",
-                    srv503.url,
-                    "--json",
-                ]
-            )
+            code3, out3, _ = _run_cli([*base, "--probe-daemon", srv503.url, "--json"])
             self.assertEqual(code3, 1)
             data3 = json.loads(out3)
             self.assertEqual(data3["checks"]["daemon_probe"]["status"], "fail")

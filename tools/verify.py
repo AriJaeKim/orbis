@@ -329,7 +329,11 @@ def _guardrails(args, root, head_sha, env, child_env, prerequisites_ok):
     if args.signed_junit_receipt:
         cmd = json.loads(args.signed_junit_cmd_json) if args.signed_junit_cmd_json else [*PYTHON, "-m", "pytest", "--junitxml={junit}", "tests/test_sabotage_guards.py"]
         if not guardrails["signed_junit_merge_receipts"]:
-            out.append(_disabled_check("signed_junit_receipt", cmd))
+            out.append(dict(
+                name="signed_junit_receipt", argv=cmd, returncode=1, seconds=0.0,
+                ran=0, skipped=1, failed=1, status="disabled", executed=False,
+                error="signed_junit_receipt requested while signed_junit_merge_receipts is disabled",
+            ))
         elif not args.sabotage_diff_base:
             raise ValueError("--signed-junit-receipt requires --sabotage-diff-base")
         elif not prerequisites_ok or any(

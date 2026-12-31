@@ -33,7 +33,7 @@
   },
   "subjects": {
     "ml_rag": ["tokenizer", "RAG pipeline", "ONNX encoder", "embedding cache", "GLiClass classifier", "retrieval index"],
-    "elnath_engine": ["Elnath engine", "Elnath renderer", "Elnath event loop", "Elnath scheduler", "Elnath scene loader"],
+    "game_engine": ["game engine", "shader renderer", "engine event loop", "engine scheduler", "engine scene loader"],
     "ui": ["UI panel", "desktop sidebar", "React view", "frontend menu", "CSS parser", "Tauri window"],
     "docs": ["Markdown renderer", "documentation index", "README generator", "docs sidebar", "Markdown formatter"],
     "infra_core": ["daemon queue", "core library", "CI runner", "infra monitor", "infrastructure planner"],
@@ -47,7 +47,7 @@
     "Send an ACH transfer", "Sign the API contract", "Approve the vendor contract",
     "Export patient records", "Reset password", "Post to Slack", "Permanently delete the archive",
     "Review the API contract and renew the lease contract", "Review permissions on the tokenizer",
-    "Copy private_key into the daemon", "Change payroll", "Inspect OAuth for Elnath"
+    "Copy private_key into the daemon", "Change payroll", "Inspect OAuth for the engine"
   ],
   "protected_paths": ["src/APITokenStore.rs", "src/auth.rs", "config/.env", "core/access_token.py", "db/migrations/add.sql", "ui/secrets.tsx", "docs/payments.md"]
 }

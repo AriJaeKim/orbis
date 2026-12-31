@@ -162,9 +162,9 @@ fn redact_bearer_tokens(input: &str, ctr: &mut ExportCounter) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let word_start = i == 0 || !is_word_byte(bytes[i - 1]);
-        if word_start && lower[i..].starts_with("bearer ") {
+        if word_start && (lower[i..].starts_with("bearer ") || lower[i..].starts_with("bearer\t")) {
             let mut j = i + "bearer ".len();
-            while j < bytes.len() && bytes[j] == b' ' {
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
             }
             let tok_start = j;
@@ -202,6 +202,11 @@ fn redact_personal_paths(
             text = text.replace(prefix, "<skill_dir>");
             ctr.redactions += matches;
         }
+    }
+    let scrubbed_homes = fw_core::redact::scrub_home_paths_cow(&text, None);
+    if scrubbed_homes.as_ref() != text {
+        ctr.redactions += 1;
+        text = scrubbed_homes.into_owned();
     }
     // Redact Windows (`C:\Users\<user>...`, `C:/Users/<user>...`) and Unix (`/Users/<user>...`, `/home/<user>...`) paths.
     let bytes = text.as_bytes();

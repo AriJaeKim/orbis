@@ -155,7 +155,9 @@ download_file() {
   url="$1"
   out="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_DOWNLOAD_MAX_SECONDS" -A "orbis-installer" -o "$out" "$url"
+    set -- --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_DOWNLOAD_MAX_SECONDS" -A "orbis-installer" -o "$out" "$url"
+    case "$url" in https://*) set -- --proto '=https' --proto-redir '=https' "$@" ;; esac
+    curl -fsSL "$@"
   elif command -v wget >/dev/null 2>&1; then
     set -- -q --timeout="$HTTP_CONNECT_TIMEOUT_SECONDS" -U "orbis-installer" -O "$out" "$url"
     if is_truthy "$DRY_RUN"; then
@@ -188,7 +190,9 @@ resolve_release_tag() {
   latest_url="https://github.com/${REPO}/releases/latest"
   tag=""
   if command -v curl >/dev/null 2>&1 &&
-    final_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" -A "orbis-installer" "$latest_url" 2>/dev/null)"; then
+    final_url="$(curl -fsSLI --proto '=https' --proto-redir '=https' -o /dev/null -w '%{url_effective}' \
+      --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_CONNECT_TIMEOUT_SECONDS" \
+      -A "orbis-installer" "$latest_url" 2>/dev/null)"; then
     tag="$(printf '%s' "$final_url" | sed -n 's|.*/releases/tag/\([^/?#]*\)$|\1|p')"
   fi
 
@@ -334,6 +338,7 @@ main() {
   ASSET_NAME="${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
 
   if [ -n "$BASE_URL" ]; then
+    LC_ALL=C awk -v s="$BASE_URL" 'BEGIN { exit (s ~ /[[:cntrl:]]/) ? 1 : 0 }' || die "invalid --base-url; must not contain control characters or newlines."
     DOWNLOAD_BASE="$(printf '%s' "$BASE_URL" | sed 's#/$##')"
     if ! printf '%s' "$DOWNLOAD_BASE" | grep -Eq '^(https://|http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$))'; then
       die "invalid --base-url '${BASE_URL}'; must use https:// (or http:// on loopback only)."

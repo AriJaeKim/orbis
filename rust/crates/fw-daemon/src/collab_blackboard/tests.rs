@@ -398,3 +398,29 @@ fn maintain_store_skips_missing_and_prunes_expired_rows() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].author, "worker-b");
 }
+
+#[test]
+fn append_scrubs_secrets_in_body_and_labels_before_simhash_and_insert() {
+    let dir = TempDir::new("fw-blackboard-scrub");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let secret = ["sk-", "ant-api03-A1b2C3d4E5f6G7h8I9j0"].concat();
+    let topic_raw = format!("topic-{secret}");
+    let author_raw = format!("Bearer {secret}");
+    let kind_raw = format!("token={secret}");
+    let body_raw = format!("Authorization: Bearer {secret} failed");
+
+    let inserted = store
+        .append(
+            &entry(&topic_raw, &author_raw, &kind_raw, &body_raw),
+            BASE_MS,
+        )
+        .unwrap();
+    assert!(!inserted.topic.contains(&secret));
+    assert!(!inserted.author.contains(&secret));
+    assert!(!inserted.kind.contains(&secret));
+    assert!(!inserted.body.contains(&secret));
+    assert_eq!(inserted.simhash64, simhash64(&inserted.body));
+
+    let rows = store.query_recent(10, BASE_MS).unwrap();
+    assert_eq!(rows, vec![inserted]);
+}

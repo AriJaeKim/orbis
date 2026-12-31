@@ -3,7 +3,7 @@
 #[serde(rename_all = "snake_case")]
 pub enum PromptDomain {
     MlRag,
-    ElnathEngine,
+    GameEngine,
     Ui,
     Docs,
     InfraCore,
@@ -19,7 +19,7 @@ impl PromptDomain {
             .map(|word| match word {
                 "ml" | "rag" | "onnx" | "gliclass" | "tokenizer" | "tokenizers" | "embedding"
                 | "embeddings" | "reranker" | "retrieval" | "llm" => Self::MlRag,
-                "elnath" => Self::ElnathEngine,
+                "engine" | "shader" | "shaders" | "ecs" => Self::GameEngine,
                 "ui" | "frontend" | "desktop" | "css" | "tsx" | "react" | "tauri" => Self::Ui,
                 "docs" | "documentation" | "readme" | "markdown" | "md" => Self::Docs,
                 "infra" | "infrastructure" | "core" | "daemon" | "ci" | "workflows" => Self::InfraCore,

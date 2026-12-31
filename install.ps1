@@ -394,8 +394,13 @@ try {
     # New-Item has no -LiteralPath on Windows PowerShell 5.1.
     $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     [void][IO.Directory]::CreateDirectory($InstallDir)
+    # PowerShell's call operator also expands brackets in executable paths.
+    $cliPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fleet-watch.exe"))
+    $daemonPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fw-daemon.exe"))
+    $cliVersion = $null
     $changes = [Collections.Stack]::new()
     $upgradeId = [Guid]::NewGuid().ToString("N")
+    $destPath = $InstallDir
     try {
         foreach ($name in $files.Keys) {
             $destPath = Join-Path $InstallDir $name
@@ -410,6 +415,14 @@ try {
             # Register before the copy, which may leave a partial file behind.
             $changes.Push(@{ Path = $destPath; Backup = $backupPath })
             Copy-Item -LiteralPath $files[$name] -Destination $destPath -Force
+        }
+        $versionLines = @(& $cliPath --version 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installed fleet-watch.exe --version failed with exit code $LASTEXITCODE."
+        }
+        $cliVersion = ($versionLines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($versionLines.Count -ne 1 -or $cliVersion -notmatch '^Fleet Watch [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)? \(fleet-watch, rust, [A-Za-z0-9_]+/[A-Za-z0-9_]+\)$') {
+            throw "Installed fleet-watch.exe --version returned invalid output."
         }
     } catch {
         $failure = $_
@@ -440,20 +453,9 @@ try {
         }
     }
 
-    # PowerShell's call operator also expands brackets in executable paths.
-    $cliPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fleet-watch.exe"))
-    $daemonPath = [WildcardPattern]::Escape((Join-Path $InstallDir "fw-daemon.exe"))
-
     Write-Host ""
     Write-Host "Orbis $tag installed to $InstallDir"
-    try {
-        $cliVersion = & $cliPath --version 2>&1
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($cliVersion)) {
-            Write-Host "  CLI    : $cliVersion"
-        }
-    } catch {
-        # Best-effort version display
-    }
+    Write-Host "  CLI    : $cliVersion"
 
     if ($InstallService) {
         Write-Host "Registering background service (fw-daemon --install-service)..."

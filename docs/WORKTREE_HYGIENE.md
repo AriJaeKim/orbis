@@ -18,7 +18,7 @@ fleet-watch ops hygiene-run --body '{"dry_run":true,"scope":"all","reason":"revi
 ```
 
 Supply absolute, disjoint parent directories outside Documents. For example, configure
-one directory per repository below `.t3/worktrees` and a separate `neon-wt` directory.
+one directory per repository below `.t3/worktrees` and a separate `agent-wt` directory.
 Only immediate child checkouts are candidates. Use trusted, disposable agent pools.
 
 1. Send `PATCH /v1/hygiene/config` with the settings below, replacing the example paths.
@@ -41,7 +41,7 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 ```json
 {
   "enabled": false,
-  "roots": ["/srv/agents/.t3/worktrees/project", "/srv/agents/neon-wt"],
+  "roots": ["/srv/agents/.t3/worktrees/project", "/srv/agents/agent-wt"],
   "interval_minutes": 60,
   "worktree_min_age_minutes": 60,
   "target_min_age_minutes": 30,
@@ -60,7 +60,8 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
 
 - The newest file or directory controls age. Any symlink, junction, reparse point,
   unreadable entry or prohibited path component protects the candidate. The exclusions
-  include Documents, Ariex, HeavyPlayToys, asdf and Other, regardless of case.
+  always include Documents (regardless of case) plus any operator-configured names in
+  `excluded_dirs` or `ORBIS_HYGIENE_EXCLUDED_DIRS`.
 - Only linked Git worktrees with a matching registration qualify. The service skips
   detached heads, main, master, dev and staging, pending operations, lock markers,
   hidden index entries and dirty or ignored files. HEAD must be reachable from an

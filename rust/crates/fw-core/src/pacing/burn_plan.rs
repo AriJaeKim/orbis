@@ -12,11 +12,27 @@ pub const RAM_STOP_PCT: f64 = 90.0;
 pub const CPU_MAX_PCT: f64 = 95.0;
 
 pub fn cpu_ceiling_pct(host: &str) -> f64 {
-    if host.split('.').next().is_some_and(|name| name.eq_ignore_ascii_case("DESKTOP-5PR6M9A")) {
-        90.0
-    } else {
-        CPU_MAX_PCT
+    let spec = std::env::var("ORBIS_HOST_CPU_CEILINGS").ok();
+    cpu_ceiling_pct_with_overrides(host, spec.as_deref())
+}
+
+pub fn cpu_ceiling_pct_with_overrides(host: &str, overrides: Option<&str>) -> f64 {
+    let Some(host_label) = host.split('.').next().filter(|name| !name.is_empty()) else {
+        return CPU_MAX_PCT;
+    };
+    if let Some(raw) = overrides {
+        for entry in raw.split([',', ';']) {
+            if let Some((name, pct_str)) = entry.trim().split_once('=')
+                && name.trim().eq_ignore_ascii_case(host_label)
+                && let Ok(val) = pct_str.trim().parse::<f64>()
+                && val.is_finite()
+                && val > 0.0
+            {
+                return val.min(CPU_MAX_PCT);
+            }
+        }
     }
+    CPU_MAX_PCT
 }
 const SECONDS_PER_HOUR: f64 = 3600.0;
 const LOW: f64 = 0.90;
