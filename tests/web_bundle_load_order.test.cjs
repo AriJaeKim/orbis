@@ -6,6 +6,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { bundle, rawPage, scriptBlocks } = require("./support/web_page.cjs");
 
+function withoutComments(html) {
+  const parts = [];
+  let cursor = 0;
+  for (let start; (start = html.indexOf("<!--", cursor)) !== -1;) {
+    const end = html.indexOf("-->", start + 4);
+    assert.notEqual(end, -1, "unterminated HTML comment");
+    parts.push(html.slice(cursor, start));
+    cursor = end + 3;
+  }
+  parts.push(html.slice(cursor));
+  return parts.join(" "); // Keep markup fragments on opposite sides separate.
+}
+
 function loadScripts(html, read = name => fs.readFileSync(path.join(__dirname, "../web", name), "utf8")) {
   const sync = [], deferred = [], modules = [], seen = new Set();
   const checkedRead = name => {
@@ -13,7 +26,7 @@ function loadScripts(html, read = name => fs.readFileSync(path.join(__dirname, "
     assert.ok(code.trim(), "empty script or bundle part: " + name);
     return code;
   };
-  for (const [attrs, inline] of scriptBlocks(html.replace(/<!--[\s\S]*?-->/g, ""))) {
+  for (const [attrs, inline] of scriptBlocks(withoutComments(html))) {
     const attributes = new Map();
     for (const [, key, double, single, bare] of attrs.matchAll(/([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?/g)) {
       attributes.set(key.toLowerCase(), double ?? single ?? bare ?? "");
@@ -96,6 +109,8 @@ test("dashboard scripts resolve once and classic globals are available in browse
 test("defer applies to external classics only, and modules have separate scope", () => {
   const html = '<script defer src="/a.js"></script><script type="module" src="m.js"></script>' +
     '<script defer>const local = 1;</script><script src="b.js"></script><script defer src="c.js"></script>';
+  assert.equal(loadScripts("<scr<!-- gap -->ipt>x</script><!-- <script>y</script> -->").classic.length, 0);
+  assert.throws(() => loadScripts("<!--"), /unterminated HTML comment/);
   const { classic, modules } = loadScripts(html, () => "void 0");
   assert.deepEqual(classic.map(s => s.name), ["inline-0", "b.js", "a.js", "c.js"]);
   assert.deepEqual(modules.map(s => s.name), ["m.js"]);
