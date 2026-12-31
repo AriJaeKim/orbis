@@ -8,9 +8,16 @@ const tauriMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class { onmessage: ((msg: unknown) => void) | null = null; },
   isTauri: tauriMocks.isTauri,
   invoke: tauriMocks.invoke,
 }));
+
+type StreamChannel = { onmessage: ((msg: unknown) => void) | null };
+const bindStream = (args?: Record<string, unknown>) => {
+  const ch = args?.onEvent as StreamChannel;
+  return (result: SsePollResult) => ch.onmessage?.({ type: "batch", ...result });
+};
 
 import { App, refreshLoadedThreadPage } from "./App";
 import { coalesceSnapshots, readWorkspaceSummaries } from "./workspaceSnapshots";
@@ -172,7 +179,7 @@ describe("prompterShell daemon helpers", () => {
     }));
     let latestRequests = 0;
     let resolvePoll!: (result: SsePollResult) => void;
-    tauriMocks.invoke.mockImplementation(async (cmd) => {
+    tauriMocks.invoke.mockImplementation(async (cmd, args) => {
       switch (cmd) {
         case "get_daemon_live_view": return makeLiveView();
         case "get_providers": return makeProviders();
@@ -189,7 +196,7 @@ describe("prompterShell daemon helpers", () => {
             has_more: true,
           };
         }
-        case "daemon_poll_events": return await new Promise((resolve) => { resolvePoll = resolve; });
+        case "daemon_stream_events": resolvePoll = bindStream(args); return undefined;
         default: return null;
       }
     });
@@ -548,7 +555,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           if (args?.cursor) return { thread: { ...host, messages: [older] }, older_cursor: null, has_more: false };
           return { thread: { ...host, messages: scans === 1 ? [latest] : [latest,
             { ...latest, id: "recovered", content: "Recovered after reset" }] }, older_cursor: "old", has_more: true };
-        case "daemon_poll_events": return new Promise<SsePollResult>(resolve => { reset = resolve; });
+        case "daemon_stream_events": reset = bindStream(args); return undefined;
         default: return null;
       }
     });
@@ -585,7 +592,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           return { thread: { ...b, messages: [
             { id: "b", role: "assistant", content: "Second history", created_at: b.updated_at },
           ] }, older_cursor: null, has_more: false };
-        case "daemon_poll_events": return new Promise(() => undefined);
+        case "daemon_stream_events": return undefined;
         default: return null;
       }
     });
@@ -633,7 +640,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "get_providers_pacing": return makePacing();
         case "daemon_list_thread_summaries": return summaryPage();
         case "daemon_list_delegates": return [];
-        case "daemon_poll_events": return new Promise(() => undefined);
+        case "daemon_stream_events": return undefined;
         default: return null;
       }
     });
@@ -641,11 +648,11 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     try {
       const view = render(<App />);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(calls("daemon_poll_events")).toBe(1);
+      expect(calls("daemon_stream_events")).toBe(1);
       for (let cycle = 1; cycle <= 3; cycle++) {
         await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
         expect(calls("get_daemon_live_view")).toBe(cycle + 1);
-        expect(calls("daemon_poll_events")).toBe(1);
+        expect(calls("daemon_stream_events")).toBe(1);
       }
       view.unmount();
       await vi.advanceTimersByTimeAsync(150_000);
@@ -693,29 +700,17 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "daemon_web_prompt":
           savedThread = afterAssistant;
           return { ok: true };
-        case "daemon_poll_events": {
-          pollCount += 1;
-          if (pollCount === 1) {
-            const res: SsePollResult = {
-              frames: [
-                {
-                  id: "evt-10",
-                  event: "message",
-                  data: JSON.stringify({
-                    type: "thread_message_delta",
-                    thread_id: "thr-1",
-                    message_id: "m-sse",
-                    delta: "Live SSE chunk",
-                  }),
-                },
-              ],
-              last_event_id: "evt-10",
-              eof: false,
-            };
-            return res;
+        case "daemon_stream_events": {
+          const push = bindStream(args);
+          if (++pollCount === 1) {
+            queueMicrotask(() => push({
+              frames: [{ id: "evt-10", event: "message", data: JSON.stringify({
+                type: "thread_message_delta", thread_id: "thr-1", message_id: "m-sse", delta: "Live SSE chunk",
+              }) }],
+              last_event_id: "evt-10", eof: false,
+            }));
           }
-          // Block subsequent polls until unmount
-          return await new Promise<SsePollResult>(() => undefined);
+          return undefined;
         }
         default:
           return null;
@@ -778,10 +773,15 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           if (request.cursor === "older-1") return { thread: { ...thread, messages: [older] }, older_cursor: null, has_more: false };
           return { thread: { ...thread, messages: [latest] }, older_cursor: "older-1", has_more: true };
         }
-        case "daemon_poll_events": {
-          polls += 1;
-          if (polls === 1) return { frames: [{ id: "evt-done", event: "message", data: JSON.stringify({ type: "thread_message_delta", thread_id: "thr-page", message_id: "m-new", delta: "Latest message", done: true }) }], last_event_id: "evt-done", eof: false };
-          return await new Promise<SsePollResult>(() => undefined);
+        case "daemon_stream_events": {
+          const push = bindStream(args);
+          if (++polls === 1) {
+            queueMicrotask(() => push({
+              frames: [{ id: "evt-done", event: "message", data: JSON.stringify({ type: "thread_message_delta", thread_id: "thr-page", message_id: "m-new", delta: "Latest message", done: true }) }],
+              last_event_id: "evt-done", eof: false,
+            }));
+          }
+          return undefined;
         }
         default: return null;
       }
@@ -823,7 +823,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           if (fails && latestRequests === 2) throw new Error("refresh failed");
           return { thread: { ...thread, messages: [latest] }, older_cursor: latestRequests === 1 ? "older-1" : "newer-cursor", has_more: true };
         }
-        case "daemon_poll_events": return await new Promise((resolve) => { resolvePoll = resolve; });
+        case "daemon_stream_events": resolvePoll = bindStream(args); return undefined;
         default: return null;
       }
     });
@@ -832,7 +832,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
     fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
     fireEvent.click(await screen.findByText("Race Thread"));
     expect(await screen.findByText("Latest after completion")).toBeTruthy();
-    await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_poll_events", expect.anything()));
+    await waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledWith("daemon_stream_events", expect.anything()));
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
     await waitFor(() => expect(resolveOlder).toBeTypeOf("function"));
     await waitFor(() => expect(tauriMocks.invoke.mock.calls.filter(([name, args]) => name === "daemon_get_thread_page" && (args as { cursor: string | null }).cursor === null).length).toBe(2));
@@ -877,7 +877,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           }
           return await new Promise((resolve) => { resolveRefresh = resolve; });
         }
-        case "daemon_poll_events": return await new Promise((resolve) => { resolvePoll = resolve; });
+        case "daemon_stream_events": resolvePoll = bindStream(args); return undefined;
         default: return null;
       }
     });
@@ -940,7 +940,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           }
           return { thread: { ...thread, messages: [latest] }, older_cursor: "fresh-older", has_more: true };
         }
-        case "daemon_poll_events": return await new Promise<SsePollResult>(() => undefined);
+        case "daemon_stream_events": return undefined;
         default: return null;
       }
     });
@@ -975,7 +975,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
           latestRequests += 1;
           return { thread: { ...thread, messages: [{ id: "m-current", role: "assistant", content: "Current page", created_at: "2026-12-07T18:00:00Z" }] }, older_cursor: latestRequests === 1 ? "older-1" : "newer-cursor", has_more: true };
         }
-        case "daemon_poll_events": return await new Promise<SsePollResult>(() => undefined);
+        case "daemon_stream_events": return undefined;
         default: return null;
       }
     });
@@ -1017,7 +1017,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "daemon_list_delegates":
           return [];
         case "daemon_get_thread_page": return { thread, older_cursor: null, has_more: false };
-        case "daemon_poll_events":
+        case "daemon_stream_events":
           throw new Error("daemon HTTP disabled");
         case "daemon_create_delegate":
           return { delegate };
@@ -1077,7 +1077,7 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
         case "daemon_list_thread_summaries": return summaryPage(origin, other);
         case "daemon_list_delegates": return [];
         case "daemon_get_toggles": return { toggles: { provider_granularity: {} } };
-        case "daemon_poll_events": return new Promise(() => undefined);
+        case "daemon_stream_events": return undefined;
         case "daemon_get_thread_page":
           return { thread: args?.id === other.id ? other : saved, older_cursor: null, has_more: false };
         case "daemon_web_prompt": {
@@ -1160,8 +1160,8 @@ describe("App live daemon threads, prompt, delegates, and SSE integration", () =
             message: "Harness busy: TEST_PROVIDER_SECRET",
             stack: "at upstreamHandler",
           };
-        case "daemon_poll_events":
-          return await new Promise<SsePollResult>(() => undefined);
+        case "daemon_stream_events":
+          return undefined;
         default:
           return null;
       }
@@ -1230,8 +1230,8 @@ describe("App delegate draft binding to parent thread", () => {
           const id = (args as { id: string }).id;
           return { thread: id === "thr-a" ? threadA : threadB, older_cursor: null, has_more: false };
         }
-        case "daemon_poll_events":
-          return await new Promise<SsePollResult>(() => undefined);
+        case "daemon_stream_events":
+          return undefined;
         case "daemon_create_delegate": {
           const payload = (args as { payload: Record<string, unknown> }).payload;
           launchRequests.push(payload);
@@ -1433,11 +1433,7 @@ describe("App delegate roster recovery", () => {
       resolveDelayedSnapshot = resolve;
     });
 
-    const pollQueue: Array<(res: SsePollResult) => void> = [];
-    const nextPollResult = () =>
-      new Promise<SsePollResult>((resolve) => {
-        pollQueue.push(resolve);
-      });
+    let pushBatch: ((res: SsePollResult) => void) | null = null;
 
     tauriMocks.invoke.mockImplementation(async (cmd, args) => {
       switch (cmd) {
@@ -1471,8 +1467,9 @@ describe("App delegate roster recovery", () => {
           if (id === "del-unseen") return delUnseenOnB;
           return delBCompleted;
         }
-        case "daemon_poll_events":
-          return await nextPollResult();
+        case "daemon_stream_events":
+          pushBatch = bindStream(args);
+          return undefined;
         default:
           return null;
       }
@@ -1499,8 +1496,8 @@ describe("App delegate roster recovery", () => {
     expect(document.querySelector('[data-thread-id="del-b"] [data-status]')?.getAttribute("data-status")).toBe("completed");
 
     // 2. Replay gap (stream_reset): del-a missed a completion during disconnect and recovers terminal state.
-    await waitFor(() => expect(pollQueue.length).toBeGreaterThanOrEqual(1));
-    pollQueue.shift()!({
+    await waitFor(() => expect(pushBatch).toBeTypeOf("function"));
+    pushBatch!({
       frames: [{ id: "10", event: "stream_reset", data: JSON.stringify({ reason: "replay_gap" }) }],
       last_event_id: "10",
       eof: false,
@@ -1513,8 +1510,7 @@ describe("App delegate roster recovery", () => {
     expect(document.querySelectorAll('[data-thread-id="del-a"]')).toHaveLength(1);
 
     // 3. Unseen delegate arrives via SSE while Thread Alpha is selected: must fetch by ID and file under Thread Beta.
-    await waitFor(() => expect(pollQueue.length).toBeGreaterThanOrEqual(1));
-    pollQueue.shift()!({
+    pushBatch!({
       frames: [
         {
           id: "11",
@@ -1540,8 +1536,7 @@ describe("App delegate roster recovery", () => {
     expect(document.querySelector('[data-child-list-for="thr-b"]')?.textContent).toContain("Unseen delegate on Beta");
 
     // 4. Newer SSE event injected while snapshot load is in flight must survive stale snapshot resolution.
-    await waitFor(() => expect(pollQueue.length).toBeGreaterThanOrEqual(1));
-    pollQueue.shift()!({
+    pushBatch!({
       frames: [{ id: "12", event: "stream_reset", data: JSON.stringify({ reason: "reconnect" }) }],
       last_event_id: "12",
       eof: false,
@@ -1557,8 +1552,7 @@ describe("App delegate roster recovery", () => {
       summary: "Live cancel wins",
       updated_at: "2026-12-07T18:05:00Z",
     };
-    await waitFor(() => expect(pollQueue.length).toBeGreaterThanOrEqual(1));
-    pollQueue.shift()!({
+    pushBatch!({
       frames: [
         {
           id: "13",
