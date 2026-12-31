@@ -337,7 +337,7 @@ pub(super) fn refuses_stream(
     stream: &mut crate::tls::HttpStream,
 ) -> bool {
     let streaming = head.method == "GET"
-        && (res == Resource::EventsStream
+        && (matches!(res, Resource::EventsStream | Resource::SyncStream)
             || res == Resource::PromptTrace
                 && parse_prompt_trace_query(head.query).is_ok_and(|query| {
                     query.stream

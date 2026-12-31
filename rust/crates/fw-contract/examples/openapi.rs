@@ -460,6 +460,13 @@ fn main() {
         };
         let (request, body) = bodies(route, &mut schemas);
         let mut responses = json!({"2XX": {"description": "Successful operation"}});
+        if route.path == "/v1/sync/stream" {
+            responses["101"] = json!({"description": "WebSocket obp.v1, one OBP/1 frame per binary message"});
+            responses["400"] = json!({"description": "Invalid WebSocket upgrade", "content": error});
+            responses["401"] = json!({"description": "Authentication required. Do not fall back to SSE.", "content": error});
+            responses["403"] = json!({"description": "Permission denied. Do not fall back to SSE.", "content": error});
+            responses["503"] = json!({"description": "Subscription unavailable", "content": error});
+        }
         if route.method == "GET"
             && matches!(
                 route.path,

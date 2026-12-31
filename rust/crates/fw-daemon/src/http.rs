@@ -75,6 +75,7 @@ mod session_routes;
 mod settings_io;
 mod status_cache;
 mod stream_io;
+mod sync_stream;
 mod t3_attachments;
 mod trace_history_routes;
 mod blackboard_routes;

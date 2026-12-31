@@ -26,7 +26,7 @@ fn accepted_scopes(res: Resource<'_>, method: &str) -> &'static [TokenScope] {
         Resource::UpdaterStatus | Resource::UpdaterCheck | Resource::UpdaterRemove
         | Resource::UpdaterRestore | Resource::UpdaterRestart(_) => &[AdminDeploy],
         // These handlers check the primary bearer again themselves.
-        Resource::Reviews | Resource::Review(_) | Resource::EventsStream | Resource::HarnessPrompt => &[],
+        Resource::Reviews | Resource::Review(_) | Resource::EventsStream | Resource::SyncStream | Resource::HarnessPrompt => &[],
         Resource::RagProbe | Resource::RagThreadsSearch => &[McpTool, HookIngest],
         // Each of these can start, stop or place agent work.
         Resource::Delegates | Resource::Delegate(_) | Resource::DelegateCancel(_)
@@ -141,6 +141,9 @@ pub(super) fn preflight_head<'a>(
             || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
     {
         return Err(error(403, "local_session_required"));
+    }
+    if res == Resource::SyncStream && token.is_none() {
+        return Err(error(401, "unauthorized"));
     }
     let scoped = scoped_grant(head, token, res)?;
     // Configuration and control routes require the private local API bearer even when

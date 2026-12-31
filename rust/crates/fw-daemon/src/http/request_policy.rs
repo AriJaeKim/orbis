@@ -8,6 +8,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ApprovalDecide(_) | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::TeamInvite | Resource::TeamRole => "POST",
         Resource::RuntimeRequests => "GET, HEAD, POST",
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
+        Resource::SyncStream => "GET",
         Resource::UiTheme => "GET, HEAD, PATCH",
         Resource::Traces => "GET, HEAD, DELETE",
         Resource::Trace(_) => "GET, HEAD",

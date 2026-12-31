@@ -147,6 +147,9 @@ impl LoopbackServer {
                         let caller = scoped.as_ref()?;
                         crate::auth_store::StreamSession::for_caller(root?, caller.environment, &caller.browser)
                     };
+                    if res == Resource::SyncStream {
+                        return self.start_sync(stream, conn_slot, &head, &raw, snap, peer, stream_session());
+                    }
                     if res == Resource::EventsStream && head.method == "GET" {
                         let last_event_id = match crate::sse::stream_cursor(head.last_event_id, head.query) {
                             Ok(cursor) => cursor,

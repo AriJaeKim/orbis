@@ -7,6 +7,9 @@
     "Merge train": [
       "merge-train"
     ],
+    "OBP/1 WebSocket": [
+      "sync/stream"
+    ],
     "PR watch & CI logs": [
       "prs"
     ],

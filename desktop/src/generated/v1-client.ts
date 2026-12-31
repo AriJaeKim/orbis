@@ -232,6 +232,7 @@ export const V1_ROUTES = Object.freeze({
   getSlotRefillPools: "/v1/slot-refill/pools",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
+  getSyncStream: "/v1/sync/stream",
   getTailscaleStatus: "/v1/tailscale/status",
   postTeamInvite: "/v1/team/invite",
   postTeamRole: "/v1/team/role",
@@ -415,6 +416,8 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getSlotRefillPools); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {
     return request("GET", V1_ROUTES.getStatus); },
+  async getSyncStream<T>(request: Request<"GET", typeof V1_ROUTES.getSyncStream, T>) {
+    return request("GET", V1_ROUTES.getSyncStream); },
   async getTailscaleStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTailscaleStatus, T>) {
     return request("GET", V1_ROUTES.getTailscaleStatus); },
   async postTeamInvite<T>(request: Request<"POST", typeof V1_ROUTES.postTeamInvite, T>) {

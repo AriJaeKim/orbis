@@ -357,6 +357,9 @@ pub(super) fn respond(
     if res == Resource::DashboardSnapshot {
         return dashboard_snapshot_response_for(head.query, snap, now, environment);
     }
+    if res == Resource::SyncStream {
+        return error(400, "websocket_upgrade_required");
+    }
     if res == Resource::EventsStream {
         return match crate::sse::stream_cursor(head.last_event_id, head.query) {
             Ok(_) => crate::sse::sse_handshake_response(),
