@@ -5,7 +5,7 @@ use super::target::NativeProviderTarget;
 use fw_core::schema_sanitizer::sanitize_openai_tool_schemas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+mod prefix;
 use std::fmt;
 
 /// Chat message role in an OpenAI-compatible `/v1/chat/completions` request.
@@ -194,13 +194,6 @@ pub(crate) fn validate_chat_request(request: &NativeChatRequest) -> Result<(), N
     Ok(())
 }
 
-fn tool_name(tool: &Value) -> &str {
-    tool["function"]["name"]
-        .as_str()
-        .or_else(|| tool["name"].as_str())
-        .unwrap_or_default()
-}
-
 /// Build the standard OpenAI-compatible `/v1/chat/completions` JSON request body
 /// (`stream: false`).
 pub fn build_chat_completions_payload(
@@ -211,43 +204,24 @@ pub fn build_chat_completions_payload(
         "model".into(),
         Value::String(request.target.model().to_owned()),
     );
-    obj.insert(
-        "messages".into(),
-        serde_json::to_value(&request.messages).map_err(|e| {
-            NativeHarnessError::InvalidConfig(format!("failed to encode messages: {e}"))
-        })?,
-    );
-    if !request.tools.is_empty() {
-        let mut sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
-        // The runner fingerprints wire bytes, including nested object key order.
-        for tool in &mut sanitized_tools {
-            tool.sort_all_objects();
+    let mut tools = sanitize_openai_tool_schemas(&request.tools);
+    // Only the provider adapter owns cache directives, never a supplied tool.
+    for tool in &mut tools {
+        if let Some(object) = tool.as_object_mut() {
+            object.remove("cache_control");
+            if let Some(function) = object.get_mut("function").and_then(Value::as_object_mut) {
+                function.remove("cache_control");
+            }
         }
-        sanitized_tools.sort_unstable_by(|a, b| {
-            tool_name(a)
-                .cmp(tool_name(b))
-                .then_with(|| a.to_string().cmp(&b.to_string()))
-        });
-        obj.insert("tools".into(), Value::Array(sanitized_tools));
     }
-    // OpenAiApiKey also covers strict third-party APIs. Default validation
-    // restricts this variant to the official HTTPS origin, even with BYOK overrides.
-    if let Some(window) = request
-        .prompt_window
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        && matches!(request.target, NativeProviderTarget::OpenAiApiKey { .. })
-        && request
-            .target
-            .validate()
-            .is_ok_and(|endpoint| endpoint.path() == "/v1/chat/completions")
-    {
-        let digest = format!("{:x}", Sha256::digest(window));
-        obj.insert(
-            "prompt_cache_key".into(),
-            Value::String(digest[..32].into()),
-        );
+    let mut chat = prefix::compile(request, tools)?;
+    if let Some(key) = prefix::apply_cache(request, &mut chat) {
+        obj.insert("prompt_cache_key".into(), Value::String(key));
     }
+    if !chat.tools.is_empty() {
+        obj.insert("tools".into(), Value::Array(chat.tools));
+    }
+    obj.insert("messages".into(), Value::Array(chat.messages));
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {
             NativeHarnessError::InvalidConfig("temperature must be a finite JSON number".into())

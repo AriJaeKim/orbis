@@ -109,16 +109,15 @@ fn prompt_cache_key_is_window_scoped_and_only_sent_to_openai_chat() {
     };
     let mut req = NativeChatRequest::new(
         api("https://api.openai.com/v1"),
-        vec![ChatMessage::user("question")],
+        vec![ChatMessage::system("rules ".repeat(700)), ChatMessage::user("question")],
     );
     let payload = |req: &NativeChatRequest| build_chat_completions_payload(req).unwrap();
     assert!(payload(&req).get("prompt_cache_key").is_none());
     req.prompt_window = Some("/private/session-a".into());
     let first = payload(&req);
-    assert_eq!(
-        first["prompt_cache_key"],
-        "357788a41aa8c552e2691f6f12643694"
-    );
+    let key = first["prompt_cache_key"].as_str().unwrap();
+    assert!(key.starts_with("orbis:v1:"));
+    assert_eq!(key.len(), "orbis:v1:".len() + 32);
     assert!(!first.to_string().contains("/private/session-a"));
     req.messages.push(ChatMessage::user("next"));
     assert_eq!(payload(&req)["prompt_cache_key"], first["prompt_cache_key"]);

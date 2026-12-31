@@ -1,23 +1,15 @@
 //! Deterministic 5-band prefix-stable prompt compiler for Orbis.
 //!
-//! Enforces strict Static -> Frozen -> Semi-Stable -> Dynamic -> Volatile band ordering
-//! so KV-cache prefixes (Bands 0–1) stay 100% byte-identical across git commits, branch
-//! switches, routine preference mutations, and observational memory updates:
-//!
-//! - **Band 0 (`StaticCore`)**: Immutable system identity, safety/protocol rules, and
-//!   lexicographically canonicalized tool schemas.
-//! - **Band 1 (`FrozenContext`)**: Session-frozen project rules and redacted architecture
-//!   summary (zero `git HEAD`, `branch`, `routine` prefs, or `observation_digest`).
-//! - **Band 2 (`SemiStableContext`)**: Session-pinned Coach lessons and semi-stable repo/memory
-//!   items, sorted canonically (`stable_key ASC`) with hard token caps.
-//! - **Band 3 (`DynamicEvidence`)**: Append-only conversation history (with chunked hysteresis
-//!   eviction) plus U-curve ordered dynamic RAG retrieved evidence.
-//! - **Band 4 (`VolatileTurn`)**: Raw user prompt head plus volatile turn tail (`git` delta,
-//!   active `routine` preferences, observational memory digest, steers, attachments).
+//! Bands 0-2 lock static instructions, canonical tools and project context.
+//! Session memory and history follow in Band 3. Only Band 4 contains the current
+//! prompt, timestamps, meters and other live cues. Native sends use compile_chat
+//! to preserve roles and the exact bytes of already-budgeted messages.
 #![forbid(unsafe_code)]
 
 pub mod canonical;
+mod chat;
 pub mod packing;
+pub use chat::{ChatBands, CompiledChat};
 
 use crate::cache_warming::divergence::{
     CacheDivergence, DivergenceReason, PieceKind, PromptPiece, PromptSnapshot, compare_snapshots,
@@ -27,9 +19,7 @@ use canonical::{
     ContentClass, band_digest, canonical_json_string, common_prefix_bytes, digest_hex,
     estimate_tokens, truncate_utf8_bytes,
 };
-use packing::{
-    EmitOrder, HistoryTurn, PackItem, pack_items, prune_history_hysteresis_from,
-};
+use packing::{EmitOrder, HistoryTurn, PackItem, pack_items, prune_history_hysteresis_from};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -45,12 +35,12 @@ pub const DEFAULT_RECENT_PROTECTED_TURNS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BandKind {
-    /// Band 0: Immutable system identity, protocol rules, and canonicalized tool schemas.
+    /// Band 0: Static system identity and protocol rules.
     StaticCore,
-    /// Band 1: Session-frozen project rules & architecture summary (no volatile git/prefs).
+    /// Band 1: Canonical tool definitions.
+    Tools,
+    /// Band 2: Stable project rules, identity and architecture.
     FrozenContext,
-    /// Band 2: Semi-stable repo/memory summaries and session-pinned Coach lessons.
-    SemiStableContext,
     /// Band 3: Append-only history (hysteresis pruned) and U-curve ordered retrieved evidence.
     DynamicEvidence,
     /// Band 4: Volatile user turn, git HEAD/branch delta, routine prefs, observation digest.
@@ -60,8 +50,8 @@ pub enum BandKind {
 impl BandKind {
     pub const ALL: [Self; 5] = [
         Self::StaticCore,
+        Self::Tools,
         Self::FrozenContext,
-        Self::SemiStableContext,
         Self::DynamicEvidence,
         Self::VolatileTurn,
     ];
@@ -69,8 +59,8 @@ impl BandKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::StaticCore => "band0_static_core",
-            Self::FrozenContext => "band1_frozen_context",
-            Self::SemiStableContext => "band2_semi_stable",
+            Self::Tools => "band1_tools",
+            Self::FrozenContext => "band2_frozen_context",
             Self::DynamicEvidence => "band3_dynamic_evidence",
             Self::VolatileTurn => "band4_volatile_turn",
         }
@@ -79,14 +69,15 @@ impl BandKind {
     pub fn piece_kind(self) -> PieceKind {
         match self {
             Self::StaticCore => PieceKind::System,
-            Self::FrozenContext | Self::SemiStableContext => PieceKind::Context,
+            Self::Tools => PieceKind::Tools,
+            Self::FrozenContext => PieceKind::Context,
             Self::DynamicEvidence => PieceKind::HistoryPrefix,
             Self::VolatileTurn => PieceKind::MessageIndex,
         }
     }
 
     pub fn is_prefix_locked(self) -> bool {
-        matches!(self, Self::StaticCore | Self::FrozenContext)
+        matches!(self, Self::StaticCore | Self::Tools | Self::FrozenContext)
     }
 }
 
@@ -140,8 +131,8 @@ impl BandBudgets {
         match kind {
             BandKind::StaticCore => self.static_core,
             BandKind::FrozenContext => self.frozen_context,
-            BandKind::SemiStableContext => self.semi_stable,
-            BandKind::DynamicEvidence => self.dynamic_evidence,
+            BandKind::Tools => self.static_core,
+            BandKind::DynamicEvidence => self.dynamic_evidence.saturating_add(self.semi_stable),
             BandKind::VolatileTurn => self.volatile_turn,
         }
     }
@@ -154,14 +145,14 @@ pub struct PromptCompilerInput {
     pub model: String,
     /// Band 0: Immutable system identity & protocol instructions.
     pub system_core: String,
-    /// Band 0: Eager tool schemas (canonicalized & sorted by name before hashing).
+    /// Band 1: Eager tool schemas (canonicalized & sorted by name before hashing).
     pub tool_schemas: Vec<Value>,
-    /// Band 1: Session-frozen project rules and redacted architecture summary.
+    /// Band 2: Session-frozen project rules and redacted architecture summary.
     pub frozen_project_id: Option<String>,
     pub frozen_repo: Option<String>,
     pub frozen_rules: String,
     pub frozen_architecture: Option<String>,
-    /// Band 2: Semi-stable session-pinned lessons & repo memory items.
+    /// Band 3: Semi-stable session-pinned lessons & repo memory items.
     pub semi_stable_items: Vec<PackItem>,
     pub max_semi_stable_items: Option<usize>,
     /// Band 3: Conversation history turns + dynamic retrieved RAG evidence.
@@ -189,7 +180,7 @@ pub struct CompiledBand {
     pub dropped_reason: Option<&'static str>,
 }
 
-/// Warning emitted when a prefix-locked band (Band 0 or Band 1) mutates on the same route.
+/// Warning emitted when a prefix-locked band (Bands 0-2) mutates on the same route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CacheBreakWarning {
     pub band: BandKind,
@@ -204,6 +195,7 @@ pub struct TurnPrefixReport {
     pub previous_bytes: usize,
     pub prefix_ratio: f64,
     pub band0_unchanged: bool,
+    /// Legacy frozen-prefix indicator. Covers both tools and frozen project rules.
     pub band1_unchanged: bool,
     pub warnings: Vec<CacheBreakWarning>,
 }
@@ -246,15 +238,46 @@ impl PromptCompiler {
 
     /// Compile `input` into 5 deterministic, secret-scrubbed, budget-enforced bands.
     pub fn compile(&self, input: &PromptCompilerInput) -> CompiledPrompt {
-        let (band0, sys_piece_text, tools_piece_json) = self.compile_band0(input);
-        let band1 = self.compile_band1(input);
-        let band2 = self.compile_band2(input);
-        let (band3, history_cut_index) = self.compile_band3(input);
-        let band4 = self.compile_band4(input);
-
-        let bands = [band0, band1, band2, band3, band4];
+        let system = finalize_band(
+            BandKind::StaticCore,
+            scrub_for_export(input.system_core.trim(), None),
+            self.budgets.static_core,
+            ContentClass::Prose,
+            0,
+            None,
+        );
+        // Preserve the combined system + schema budget.
+        let tools = finalize_band(
+            BandKind::Tools,
+            render_canonical_tools(&input.tool_schemas),
+            self.budgets.static_core.saturating_sub(system.tokens),
+            ContentClass::JsonSchema,
+            0,
+            None,
+        );
+        let project = self.compile_project(input);
+        let memory = self.compile_memory(input);
+        let (history, history_cut_index) = self.compile_history(input);
+        let turn = self.compile_band4(input);
+        let pieces = [
+            (&system, "system"),
+            (&tools, "tools"),
+            (&project, "system"),
+            (&memory, "memory"),
+            (&history, "history"),
+            (&turn, "user"),
+        ]
+        .map(|(part, role)| {
+            PromptPiece::new(
+                part.band.piece_kind(),
+                role,
+                &part.text,
+                u64::from(part.tokens),
+            )
+        });
+        let session = combine_session(memory, history);
+        let bands = [system, tools, project, session, turn];
         let mut rendered = String::new();
-        let mut pieces = Vec::with_capacity(6);
         let mut total_tokens = 0u32;
 
         for band in &bands {
@@ -265,41 +288,9 @@ impl PromptCompiler {
                 }
                 rendered.push_str(&band.text);
             }
-            if band.band == BandKind::StaticCore && !tools_piece_json.is_empty() {
-                // Split Band 0 into distinct System and Tools snapshot pieces without double-counting tokens.
-                let tool_tokens =
-                    estimate_tokens(&tools_piece_json, ContentClass::JsonSchema).min(band.tokens);
-                let sys_tokens = band.tokens.saturating_sub(tool_tokens);
-                pieces.push(PromptPiece::new(
-                    PieceKind::System,
-                    "system",
-                    &sys_piece_text,
-                    u64::from(sys_tokens),
-                ));
-                pieces.push(PromptPiece::new(
-                    PieceKind::Tools,
-                    "tools",
-                    &tools_piece_json,
-                    u64::from(tool_tokens),
-                ));
-                continue;
-            }
-            let role = match band.band {
-                BandKind::StaticCore | BandKind::FrozenContext | BandKind::SemiStableContext => {
-                    "system"
-                }
-                BandKind::DynamicEvidence => "history",
-                BandKind::VolatileTurn => "user",
-            };
-            pieces.push(PromptPiece::new(
-                band.band.piece_kind(),
-                role,
-                &band.text,
-                u64::from(band.tokens),
-            ));
         }
 
-        let snapshot = PromptSnapshot::new(&input.provider, &input.model, pieces);
+        let snapshot = PromptSnapshot::new(&input.provider, &input.model, pieces.into());
         CompiledPrompt {
             bands,
             rendered,
@@ -310,10 +301,7 @@ impl PromptCompiler {
     }
 
     /// Compare a newly compiled prompt against the previous turn on the same thread.
-    pub fn compare_turns(
-        previous: &CompiledPrompt,
-        current: &CompiledPrompt,
-    ) -> TurnPrefixReport {
+    pub fn compare_turns(previous: &CompiledPrompt, current: &CompiledPrompt) -> TurnPrefixReport {
         let divergence = compare_snapshots(Some(&previous.snapshot), &current.snapshot);
         let prefix_bytes_matched = common_prefix_bytes(&previous.rendered, &current.rendered);
         let previous_bytes = previous.rendered.len();
@@ -322,10 +310,12 @@ impl PromptCompiler {
         } else {
             prefix_bytes_matched as f64 / previous_bytes as f64
         };
-        let band0_unchanged =
-            previous.band(BandKind::StaticCore).sha256_hex == current.band(BandKind::StaticCore).sha256_hex;
-        let band1_unchanged =
-            previous.band(BandKind::FrozenContext).sha256_hex == current.band(BandKind::FrozenContext).sha256_hex;
+        let band0_unchanged = previous.band(BandKind::StaticCore).sha256_hex
+            == current.band(BandKind::StaticCore).sha256_hex;
+        let tools_unchanged =
+            previous.band(BandKind::Tools).sha256_hex == current.band(BandKind::Tools).sha256_hex;
+        let project_unchanged = previous.band(BandKind::FrozenContext).sha256_hex
+            == current.band(BandKind::FrozenContext).sha256_hex;
 
         let mut warnings = Vec::new();
         if divergence.divergence_reason != DivergenceReason::RouteChanged {
@@ -335,7 +325,13 @@ impl PromptCompiler {
                     reason: "static_core_mutated",
                 });
             }
-            if !band1_unchanged {
+            if !tools_unchanged {
+                warnings.push(CacheBreakWarning {
+                    band: BandKind::Tools,
+                    reason: "tools_mutated",
+                });
+            }
+            if !project_unchanged {
                 warnings.push(CacheBreakWarning {
                     band: BandKind::FrozenContext,
                     reason: "frozen_context_mutated",
@@ -349,42 +345,12 @@ impl PromptCompiler {
             previous_bytes,
             prefix_ratio,
             band0_unchanged,
-            band1_unchanged,
+            band1_unchanged: tools_unchanged && project_unchanged,
             warnings,
         }
     }
 
-    fn compile_band0(&self, input: &PromptCompilerInput) -> (CompiledBand, String, String) {
-        let mut parts = Vec::new();
-        let sys = scrub_for_export(input.system_core.trim(), None);
-        if !sys.is_empty() {
-            parts.push(sys.clone());
-        }
-        let tools_json = if input.tool_schemas.is_empty() {
-            String::new()
-        } else {
-            let rendered_tools = render_canonical_tools(&input.tool_schemas);
-            parts.push(format!("Tools: {rendered_tools}"));
-            rendered_tools
-        };
-        let raw = parts.join("\n");
-        let class = if tools_json.is_empty() {
-            ContentClass::Prose
-        } else {
-            ContentClass::JsonSchema
-        };
-        let band = finalize_band(
-            BandKind::StaticCore,
-            raw,
-            self.budgets.static_core,
-            class,
-            0,
-            None,
-        );
-        (band, sys, tools_json)
-    }
-
-    fn compile_band1(&self, input: &PromptCompilerInput) -> CompiledBand {
+    fn compile_project(&self, input: &PromptCompilerInput) -> CompiledBand {
         let mut lines = Vec::new();
         if input.frozen_project_id.is_some() || input.frozen_repo.is_some() {
             let header = serde_json::json!({
@@ -415,7 +381,7 @@ impl PromptCompiler {
         )
     }
 
-    fn compile_band2(&self, input: &PromptCompilerInput) -> CompiledBand {
+    fn compile_memory(&self, input: &PromptCompilerInput) -> CompiledBand {
         let scrubbed: Vec<PackItem> = input
             .semi_stable_items
             .iter()
@@ -440,7 +406,7 @@ impl PromptCompiler {
             .collect::<Vec<_>>()
             .join("\n");
         finalize_band(
-            BandKind::SemiStableContext,
+            BandKind::DynamicEvidence,
             text,
             self.budgets.semi_stable,
             ContentClass::Prose,
@@ -449,7 +415,7 @@ impl PromptCompiler {
         )
     }
 
-    fn compile_band3(&self, input: &PromptCompilerInput) -> (CompiledBand, usize) {
+    fn compile_history(&self, input: &PromptCompilerInput) -> (CompiledBand, usize) {
         // Reserve up to 35% of Band 3 for dynamic retrieved evidence when present;
         // remaining budget belongs to append-only hysteresis-pruned history.
         let evidence_cap = if input.retrieved_evidence.is_empty() {
@@ -563,22 +529,27 @@ impl PromptCompiler {
     }
 }
 
+fn combine_session(mut memory: CompiledBand, history: CompiledBand) -> CompiledBand {
+    if !memory.text.is_empty() && !history.text.is_empty() {
+        memory.text.push_str("\n\n");
+    }
+    memory.text.push_str(&history.text);
+    memory.bytes = memory.text.len();
+    memory.sha256_hex = digest_hex(&band_digest(memory.band.label(), &memory.text));
+    memory.tokens = memory.tokens.saturating_add(history.tokens);
+    memory.budget_tokens = memory.budget_tokens.saturating_add(history.budget_tokens);
+    memory.dropped_items = memory.dropped_items.saturating_add(history.dropped_items);
+    memory.dropped_reason = memory.dropped_reason.or(history.dropped_reason);
+    memory
+}
+
 fn render_canonical_tools(tools: &[Value]) -> String {
-    let mut normalized: Vec<(String, Value)> = tools
-        .iter()
-        .map(|tool| {
-            let name = tool
-                .get("name")
-                .or_else(|| tool.get("function").and_then(|f| f.get("name")))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            (name, canonical::canonicalize_json(tool))
-        })
-        .collect();
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
-    let arr = Value::Array(normalized.into_iter().map(|(_, v)| v).collect());
-    canonical_json_string(&arr)
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut tools = tools.to_vec();
+    chat::canonical_tools(&mut tools);
+    format!("Tools: {}", Value::Array(tools))
 }
 
 fn finalize_band(
