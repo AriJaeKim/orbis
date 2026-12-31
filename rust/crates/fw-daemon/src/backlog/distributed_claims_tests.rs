@@ -794,3 +794,130 @@ fn stale_request_time_cannot_shorten_or_extend_a_claim() {
     let late = run(Op::Complete, json!({"lease_id":lease}));
     assert_eq!((late.0, late.1["error"].as_str()), (409, Some("lease_expired")));
 }
+
+#[test]
+fn claim_and_claim_next_invalidate_in_flight_git_probe_on_holder_reclaim_same_ref() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    for is_claim_next in [false, true] {
+        let git_dir = GitTempDir::new().unwrap();
+        let _initial = init_base_repo(git_dir.path());
+        let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+        // Initially disjoint files so the first merge-tree probe succeeds cleanly.
+        let _holder_clean = commit_branch_change(git_dir.path(), &base, "holder-same-ref", "other.txt", "clean\n");
+        let _cand_head = commit_branch_change(git_dir.path(), &base, "cand-branch", "shared.txt", "cand\n");
+
+        let db_dir = TempDir::new(&format!("claim-fence-reprobe-{is_claim_next}"));
+        let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+        let (holder_id, cand_id) = {
+            let mut db = shared.lock().unwrap();
+            (
+                add_scoped_git_entry(&mut db, "holder", &[], Some(git_dir.path()), None, Some("holder-same-ref")),
+                add_scoped_git_entry(&mut db, "cand", &[], Some(git_dir.path()), None, Some("cand-branch")),
+            )
+        };
+        let first_claim = execute(&shared, Op::Claim, Some(&holder_id), by("pc-a"), Caller::Local, &|| at(0)).unwrap();
+        assert_eq!(first_claim.0, 200);
+        let first_epoch = first_claim.1["claim_fence_epoch"].as_i64().unwrap();
+
+        // Pause between snapshot and commit: expire holder, reclaim SAME holder/worker/branch,
+        // then advance that branch-only ref to conflict on shared.txt.
+        struct ReclaimSameRef<'a> {
+            shared: &'a Mutex<Ledger>,
+            calls: usize,
+            holder_id: String,
+            repo: &'a Path,
+            base: &'a str,
+            first_epoch: i64,
+            clock_s: &'a std::cell::Cell<i64>,
+        }
+        impl LedgerAccess for ReclaimSameRef<'_> {
+            fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    let mut db = self.shared.lock().unwrap();
+                    let reclaimed = execute(&mut *db, Op::Claim, Some(&self.holder_id), by("pc-a"), Caller::Local, &|| at(60)).unwrap();
+                    assert_eq!(reclaimed.0, 200);
+                    assert_eq!(reclaimed.1["claim_fence_epoch"].as_i64().unwrap(), self.first_epoch + 1);
+                    run_git(self.repo, &["checkout", "-q", "holder-same-ref"]);
+                    std::fs::write(self.repo.join("shared.txt"), "holder-conflict\n").unwrap();
+                    run_git(self.repo, &["add", "shared.txt"]);
+                    run_git(self.repo, &["commit", "-q", "-m", "conflict on same ref"]);
+                    run_git(self.repo, &["checkout", "-q", self.base]);
+                    self.clock_s.set(61);
+                }
+                let mut db = self.shared.lock().unwrap();
+                action(&mut db)
+            }
+        }
+
+        let clock_s = std::cell::Cell::new(10_i64);
+        let mut access = ReclaimSameRef {
+            shared: &shared,
+            calls: 0,
+            holder_id: holder_id.clone(),
+            repo: git_dir.path(),
+            base: &base,
+            first_epoch,
+            clock_s: &clock_s,
+        };
+        let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60), &()).unwrap();
+        let reply = if is_claim_next {
+            claim_next_access(&mut access, Some("orbis".into()), Some("w0".into()), &worker, &Caller::Local, &|| at(clock_s.get())).unwrap()
+        } else {
+            claim_with_probe_access(&mut access, &cand_id, &worker, &Caller::Local, &|| at(clock_s.get()), None).unwrap()
+        };
+        assert_eq!(reply.0, 409, "is_claim_next={is_claim_next}: {reply:?}");
+        assert_eq!(reply.1["error"], "file_scope_conflict");
+        assert_eq!(reply.1["conflict_source"], "merge_tree");
+        assert_eq!(reply.1["id"], holder_id);
+        assert_eq!(status(&shared.lock().unwrap(), &cand_id).0, "todo");
+        assert!(access.calls >= 3, "expected re-probe retry after reclaim on same ref");
+    }
+}
+
+#[test]
+fn heartbeat_alone_does_not_invalidate_in_flight_git_probe() {
+    use crate::merge_train::test_repo::{
+        TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git,
+    };
+
+    let git_dir = GitTempDir::new().unwrap();
+    let _initial = init_base_repo(git_dir.path());
+    let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+    let _h = commit_branch_change(git_dir.path(), &base, "hb-holder", "a.txt", "a\n");
+    let _c = commit_branch_change(git_dir.path(), &base, "hb-cand", "b.txt", "b\n");
+
+    let db_dir = TempDir::new("claim-hb-sig");
+    let shared = Mutex::new(Ledger::open(db_dir.path()).unwrap());
+    let (holder_id, cand_id) = {
+        let mut db = shared.lock().unwrap();
+        (
+            add_scoped_git_entry(&mut db, "holder", &[], Some(git_dir.path()), None, Some("hb-holder")),
+            add_scoped_git_entry(&mut db, "cand", &[], Some(git_dir.path()), None, Some("hb-cand")),
+        )
+    };
+    let held = execute(&shared, Op::Claim, Some(&holder_id), by("pc-a"), Caller::Local, &|| at(0)).unwrap();
+    let lease = held.1["lease_id"].clone();
+
+    struct HeartbeatOnce<'a> { shared: &'a Mutex<Ledger>, calls: usize, holder_id: String, lease: Value }
+    impl LedgerAccess for HeartbeatOnce<'_> {
+        fn with_ledger<T>(&mut self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
+            self.calls += 1;
+            if self.calls == 2 {
+                let mut db = self.shared.lock().unwrap();
+                let hb = execute(&mut *db, Op::Heartbeat, Some(&self.holder_id), json!({"lease_id": self.lease, "extend_ttl_s": 120}), Caller::Local, &|| at(10)).unwrap();
+                assert_eq!(hb.0, 200);
+            }
+            let mut db = self.shared.lock().unwrap();
+            action(&mut db)
+        }
+    }
+    let mut access = HeartbeatOnce { shared: &shared, calls: 0, holder_id, lease };
+    let worker = Worker::new(&Caller::Local, Some("pc-b".into()), "w-b".into(), Some(60), &()).unwrap();
+    let reply = claim_with_probe_access(&mut access, &cand_id, &worker, &Caller::Local, &|| at(11), None).unwrap();
+    assert_eq!(reply.0, 200);
+    assert_eq!(access.calls, 2, "heartbeat alone must not force a re-probe retry");
+}

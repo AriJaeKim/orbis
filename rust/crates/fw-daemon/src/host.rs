@@ -178,10 +178,13 @@ pub fn parse_proc_stat_cpu(text: &str) -> Option<CpuTimes> {
     })
 }
 
+/// Maximum age of a valid CPU counter delta before `sample_cpu_pct` expires to `None`.
+pub const CPU_SAMPLE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Default)]
 struct CpuSampleState {
     prev: Option<CpuTimes>,
-    last_pct: Option<f64>,
+    last_pct: Option<(f64, std::time::Instant)>,
 }
 
 static CPU_SAMPLE_STATE: std::sync::Mutex<CpuSampleState> =
@@ -190,31 +193,65 @@ static CPU_SAMPLE_STATE: std::sync::Mutex<CpuSampleState> =
         last_pct: None,
     });
 
-/// Non-blocking host CPU usage percentage sample.
+fn sample_cpu_reading_at(
+    state: &mut CpuSampleState,
+    cur: CpuTimes,
+    now: std::time::Instant,
+) -> Option<(f64, std::time::Instant)> {
+    let Some(prev) = state.prev else {
+        state.prev = Some(cur);
+        return None;
+    };
+    let regressed = cur.total < prev.total
+        || cur.idle < prev.idle
+        || (cur.idle - prev.idle) > (cur.total - prev.total);
+    if regressed {
+        state.prev = Some(cur);
+        state.last_pct = None;
+        return None;
+    }
+    if cur.total > prev.total {
+        return match cpu_used_percent_from_deltas(prev, cur) {
+            Some(pct) => {
+                state.prev = Some(cur);
+                state.last_pct = Some((pct, now));
+                Some((pct, now))
+            }
+            None => {
+                state.prev = Some(cur);
+                state.last_pct = None;
+                None
+            }
+        };
+    }
+    if let Some((pct, sampled_at)) = state.last_pct
+        && now.saturating_duration_since(sampled_at) < CPU_SAMPLE_MAX_AGE
+    {
+        return Some((pct, sampled_at));
+    }
+    state.last_pct = None;
+    None
+}
+
+/// Non-blocking host CPU usage percentage and the timestamp of its last valid counter delta.
 ///
-/// The first call records a baseline and returns `None`; subsequent calls return the
-/// percentage since the previous sample (or the most recent non-zero-delta sample if
-/// OS counters haven't ticked yet). Never blocks or fabricates `0` when unavailable.
-pub fn sample_cpu_pct() -> Option<f64> {
+/// Expires readings once `CPU_SAMPLE_MAX_AGE` elapses without a new valid counter delta, and
+/// invalidates cached readings immediately on counter regression/reset.
+pub(crate) fn sample_cpu_reading() -> Option<(f64, std::time::Instant)> {
     let cur = platform::sample_cpu_times()?;
     let mut guard = CPU_SAMPLE_STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(prev) = guard.prev else {
-        guard.prev = Some(cur);
-        return None;
-    };
-    if cur.total > prev.total
-        && let Some(pct) = cpu_used_percent_from_deltas(prev, cur)
-    {
-        guard.prev = Some(cur);
-        guard.last_pct = Some(pct);
-        return Some(pct);
-    }
-    if cur.total < prev.total {
-        guard.prev = Some(cur);
-    }
-    guard.last_pct
+    sample_cpu_reading_at(&mut guard, cur, std::time::Instant::now())
+}
+
+/// Non-blocking host CPU usage percentage sample.
+///
+/// The first call records a baseline and returns `None`; subsequent calls return the
+/// percentage since the previous sample (or the most recent non-zero-delta sample while it
+/// remains within `CPU_SAMPLE_MAX_AGE`). Never blocks or fabricates `0` when unavailable.
+pub fn sample_cpu_pct() -> Option<f64> {
+    sample_cpu_reading().map(|(pct, _)| pct)
 }
 
 /// This computer's name, or `local` when the OS does not report one.
@@ -598,6 +635,56 @@ mod tests {
         assert_eq!(parsed.total, 1000);
         assert_eq!(parse_proc_stat_cpu("intr 1 2 3\n"), None);
         assert_eq!(parse_proc_stat_cpu("cpu  bad 1 2 3\n"), None);
+    }
+
+    #[test]
+    fn sample_cpu_expires_from_last_delta_and_invalidates_resets() {
+        let mut state = CpuSampleState::default();
+        let t0 = std::time::Instant::now();
+        // Baseline returns None.
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 100, total: 200 }, t0), None);
+        // Valid delta at t=0 establishes reading timestamp t0.
+        let r0 = sample_cpu_reading_at(&mut state, CpuTimes { idle: 150, total: 400 }, t0).unwrap();
+        assert_eq!((r0.0, r0.1), (75.0, t0));
+        // Frozen counters at 5 s and 10 s keep original timestamp t0.
+        for secs in [5, 10] {
+            let at = t0 + std::time::Duration::from_secs(secs);
+            let r = sample_cpu_reading_at(&mut state, CpuTimes { idle: 150, total: 400 }, at).unwrap();
+            assert_eq!((r.0, r.1), (75.0, t0));
+        }
+        // At 15 s without a new delta, CPU expires to None.
+        assert_eq!(
+            sample_cpu_reading_at(&mut state, CpuTimes { idle: 150, total: 400 }, t0 + CPU_SAMPLE_MAX_AGE),
+            None
+        );
+        // Fresh reading followed by counter regression invalidates immediately, then recovers.
+        let t2 = t0 + std::time::Duration::from_secs(20);
+        assert_eq!(
+            sample_cpu_reading_at(&mut state, CpuTimes { idle: 200, total: 500 }, t2).map(|(p, _)| p),
+            Some(50.0)
+        );
+        let t3 = t2 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 10, total: 50 }, t3), None);
+        let t4 = t3 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            sample_cpu_reading_at(&mut state, CpuTimes { idle: 35, total: 100 }, t4),
+            Some((50.0, t4))
+        );
+        // Idle regression while total increases must invalidate cached CPU and rebaseline.
+        let t5 = t4 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 20, total: 150 }, t5), None);
+        let t6 = t5 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 20, total: 150 }, t6), None);
+        let t7 = t6 + std::time::Duration::from_secs(1);
+        assert_eq!(
+            sample_cpu_reading_at(&mut state, CpuTimes { idle: 45, total: 200 }, t7),
+            Some((50.0, t7))
+        );
+        // idle_delta > total_delta must also invalidate cached CPU and rebaseline.
+        let t8 = t7 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 100, total: 210 }, t8), None);
+        let t9 = t8 + std::time::Duration::from_secs(1);
+        assert_eq!(sample_cpu_reading_at(&mut state, CpuTimes { idle: 100, total: 210 }, t9), None);
     }
 
     #[test]
