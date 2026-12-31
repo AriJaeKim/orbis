@@ -464,8 +464,8 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected, flag_source):
     api = (authenticated(http_bundle(daemon), "V1_HOOK_MODULES_TOGGLE_PATH", "HooksToggle", "POST", "respond_hooks_toggle")
            and has(daemon("web_host_routes"), 'V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle"',
                    f'HOOKS_TOGGLES_FILE_NAME: &str = "{TOGGLES_FILE}"')
-           and "ALLOWED_HOOK_NAMES.contains(&hook)" in fn(toggle, "is_valid_hook_name")
-           and has(fn(toggle, "respond_hooks_toggle"), "is_valid_hook_name(&req.hook)", "dir.join(HOOKS_TOGGLES_FILE_NAME)",
+           and "ALLOWED_HOOK_NAMES.contains(&hook)" in fn(toggle, "is_valid_hook_name") and "is_valid_hook_name(hook)" in fn(toggle, "is_toggleable")
+           and has(fn(toggle, "respond_hooks_toggle"), "is_toggleable(&req.hook)", "dir.join(HOOKS_TOGGLES_FILE_NAME)",
                    "state.hooks.insert(req.hook.clone(), req.enabled)", "atomic(&store_path, &encoded, None)"))
     editor = hook_editor(page, scripts)
     custom = custom_hooks(page, scripts, daemon)
