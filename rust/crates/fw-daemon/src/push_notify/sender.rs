@@ -1,24 +1,26 @@
 use super::{Payload, PushError, Registry, Severity, registry::Lease};
 use crate::{
-    browser_url_policy::{UrlResolveError, resolve_public_addrs_with_deadline},
+    browser_url_policy::{UrlResolveError, resolve_url},
     preview_routes::fetch::DeadlineTcpStream,
     tls::Mode,
 };
 use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
+    collections::{BTreeMap, VecDeque},
     io::{self, Read, Write},
     net::TcpStream,
     path::Path,
     sync::{
-        Arc,
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use url::{Position, Url};
 
-const QUEUE_CAPACITY: usize = 256;
+const DEVICE_QUEUE_CAPACITY: usize = 256;
+const ESTOP_RESERVE: usize = 1;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(450)];
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -34,12 +36,14 @@ struct Job {
     result: SyncSender<Result<u16, PushError>>,
 }
 
-/// A single bounded worker owns the network. Dropping a receipt never stalls
-/// the worker. Dropping the sender cancels outstanding deliveries.
+/// A device has at most one in-flight request. Workers exit when their
+/// queue drains, so idle registrations cost no threads.
+type Queues = Arc<Mutex<BTreeMap<String, VecDeque<Job>>>>;
+
 pub struct PushSender {
     registry: Arc<Registry>,
-    queue: Option<SyncSender<Job>>,
-    worker: Option<JoinHandle<()>>,
+    queues: Queues,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl PushSender {
@@ -47,23 +51,60 @@ impl PushSender {
         Self::start(Registry::open(dir, false)?)
     }
 
+    /// Only the daemon owner may supply the relay configuration.
+    pub fn open_with_relays(dir: &Path, relays: super::RelayAllowlist) -> Result<Self, PushError> {
+        Self::start(Registry::with_relays(dir, false, relays)?)
+    }
+
     pub(super) fn start(registry: Registry) -> Result<Self, PushError> {
-        let registry = Arc::new(registry);
-        let store = registry.clone();
-        let (queue, pending) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
-        let worker = thread::Builder::new()
-            .name("orbis-push".into())
-            .spawn(move || {
-                for job in pending {
-                    let _ = job.result.send(job.deliver(&store));
-                }
-            })
-            .map_err(|_| PushError::Unavailable)?;
         Ok(Self {
-            registry,
-            queue: Some(queue),
-            worker: Some(worker),
+            registry: Arc::new(registry),
+            queues: Arc::default(),
+            workers: Mutex::default(),
         })
+    }
+
+    fn enqueue(&self, job: Job) -> Result<(), PushError> {
+        let mut queues = self.queues.lock().map_err(|_| PushError::Unavailable)?;
+        if let Some(queue) = queues.get_mut(&job.id) {
+            // A replacement never waits for a full queue of obsolete jobs.
+            if queue
+                .front()
+                .is_some_and(|old| !Arc::ptr_eq(&old.lease, &job.lease))
+            {
+                for old in queue.drain(..) {
+                    let _ = old.result.send(Err(PushError::Cancelled));
+                }
+            }
+            let urgent = job.payload.severity == Severity::Estop;
+            let capacity = DEVICE_QUEUE_CAPACITY + if urgent { ESTOP_RESERVE } else { 0 };
+            if queue.len() >= capacity {
+                return Err(PushError::Busy);
+            }
+            let index = if urgent {
+                queue.partition_point(|j| j.payload.severity == Severity::Estop)
+            } else {
+                queue.len()
+            };
+            queue.insert(index, job);
+        } else {
+            // Also bound churn from unregistering and adding new IDs.
+            if queues.len() >= super::registry::MAX_DEVICES {
+                return Err(PushError::Busy);
+            }
+            let mut workers = self.workers.lock().map_err(|_| PushError::Unavailable)?;
+            workers.retain(|handle| !handle.is_finished());
+            let registry = self.registry.clone();
+            let pending = self.queues.clone();
+            let id = job.id.clone();
+            let worker = thread::Builder::new()
+                .name("orbis-push".into())
+                .spawn(move || run_device(&id, pending, registry))
+                .map_err(|_| PushError::Unavailable)?;
+            workers.push(worker);
+            queues.insert(job.id.clone(), VecDeque::from([job]));
+        }
+        Ok(())
     }
 
     pub fn registry(&self) -> &Registry {
@@ -75,20 +116,13 @@ impl PushSender {
     pub fn try_send(&self, id: &str, payload: &Payload) -> Result<Delivery, PushError> {
         self.registry.admit(id, payload.event_id(), |url, lease| {
             let (result, receipt) = mpsc::sync_channel(1);
-            self.queue
-                .as_ref()
-                .ok_or(PushError::Unavailable)?
-                .try_send(Job {
-                    id: id.to_owned(),
-                    lease,
-                    url,
-                    payload: payload.clone(),
-                    result,
-                })
-                .map_err(|err| match err {
-                    TrySendError::Full(_) => PushError::Busy,
-                    TrySendError::Disconnected(_) => PushError::Unavailable,
-                })?;
+            self.enqueue(Job {
+                id: id.to_owned(),
+                lease,
+                url,
+                payload: payload.clone(),
+                result,
+            })?;
             Ok(receipt)
         })
     }
@@ -97,10 +131,30 @@ impl PushSender {
 impl Drop for PushSender {
     fn drop(&mut self) {
         self.registry.cancel_all();
-        self.queue.take();
-        if let Some(worker) = self.worker.take() {
+        for worker in self
+            .workers
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
             let _ = worker.join();
         }
+    }
+}
+
+fn run_device(id: &str, queues: Queues, registry: Arc<Registry>) {
+    loop {
+        let job = {
+            let mut queues = queues.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = queues.get_mut(id).and_then(VecDeque::pop_front) else {
+                queues.remove(id);
+                return;
+            };
+            job
+        };
+        let result = job.deliver(&registry);
+        let result = job.lease.finish(job.payload.event_id(), result);
+        let _ = job.result.send(result);
     }
 }
 
@@ -109,7 +163,7 @@ impl Job {
         let mut delays = BACKOFF.into_iter();
         loop {
             self.lease.check()?;
-            let result = self.attempt();
+            let result = self.attempt(registry);
             self.lease.detach();
             self.lease.check()?;
             match result {
@@ -131,7 +185,7 @@ impl Job {
         }
     }
 
-    fn attempt(&self) -> Result<u16, PushError> {
+    fn attempt(&self, registry: &Registry) -> Result<u16, PushError> {
         let deadline = Instant::now() + ATTEMPT_TIMEOUT;
         let url = &self.url;
         let addrs = if cfg!(test) && url.scheme() == "http" {
@@ -139,7 +193,7 @@ impl Job {
             url.socket_addrs(|| None)
                 .map_err(|_| PushError::InvalidRegistration)?
         } else {
-            resolve_public_addrs_with_deadline(url, deadline).map_err(|err| match err {
+            resolve_url(registry.relays.policy(url), url, deadline).map_err(|err| match err {
                 UrlResolveError::Blocked(_) => PushError::InvalidRegistration,
                 _ => PushError::Transport,
             })?

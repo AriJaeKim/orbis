@@ -4,12 +4,14 @@
 
 mod payload;
 mod registry;
+mod relay;
 mod sender;
 #[cfg(test)]
 mod tests;
 
 pub use payload::{Payload, Severity, validate_payload};
 pub use registry::Registry;
+pub use relay::RelayAllowlist;
 pub use sender::{Delivery, PushSender};
 
 /// Deliberately carries no URL, device identifier, token or transport details.

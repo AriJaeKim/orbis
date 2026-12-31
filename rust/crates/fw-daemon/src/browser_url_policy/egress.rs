@@ -57,6 +57,8 @@ const PRIVATE_HOST_SUFFIXES: [&str; 6] = [
 pub enum EgressPolicy {
     /// Public internet only: URLs that a model or a web page can choose.
     Public,
+    /// Only Tailscale addresses for an owner-selected HTTPS relay.
+    TailnetRelay,
     /// Also loopback, LAN and Tailscale: pages the user previews.
     Preview,
     /// Like `Preview`, minus addresses no service can listen on (unspecified, broadcast,
@@ -68,6 +70,13 @@ impl EgressPolicy {
     /// Check one address, including any IPv4 address carried inside an IPv6 one.
     pub fn check_ip(self, ip: IpAddr) -> Result<(), UrlBlock> {
         match (self, ip) {
+            (Self::TailnetRelay, ip) => {
+                if !fw_core::tailnet_dispatch::is_tailnet_ip(ip) {
+                    return Err(UrlBlock::PrivateAddress);
+                }
+                // The CGNAT range also contains a cloud metadata address.
+                Self::Preview.check_ip(ip)
+            }
             (Self::Public, IpAddr::V4(v4)) => check_public_v4(v4),
             (Self::Public, IpAddr::V6(v6)) => check_public_v6(v6),
             (Self::Preview, IpAddr::V4(v4)) => check_preview_v4(v4),
@@ -139,7 +148,7 @@ impl EgressPolicy {
     }
 
     /// Accept or refuse the addresses `name` resolved to.
-    pub(super) fn check_resolved(
+    pub(crate) fn check_resolved(
         self,
         name: &str,
         mut addrs: Vec<SocketAddr>,

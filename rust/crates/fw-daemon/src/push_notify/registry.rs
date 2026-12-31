@@ -1,9 +1,9 @@
-use super::PushError;
-use crate::{browser_url_policy::EgressPolicy, storage};
+use super::{PushError, RelayAllowlist};
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::{Shutdown, TcpStream},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -11,52 +11,17 @@ use std::{
 };
 use url::Url;
 
-const MAX_ENDPOINT_BYTES: usize = 4096;
 const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_DEVICES: usize = 256;
+pub(super) const MAX_DEVICES: usize = 256;
 const MAX_RECENT_IDS: usize = 256;
 const BAD: PushError = PushError::InvalidRegistration;
-
-pub(super) fn endpoint(raw: &str, test_loopback: bool) -> Result<Url, PushError> {
-    if raw.len() > MAX_ENDPOINT_BYTES
-        || raw
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'#' | b'"' | b'<' | b'>' | b'`'))
-    {
-        return Err(BAD);
-    }
-    let (_, rest) = raw.split_once("://").ok_or(BAD)?;
-    let authority = rest.split(['/', '?']).next().ok_or(BAD)?;
-    if authority.is_empty() || authority.contains('@') || authority.ends_with(':') {
-        return Err(BAD);
-    }
-    let url = Url::parse(raw).map_err(|_| BAD)?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-        || url.as_str().len() > MAX_ENDPOINT_BYTES
-    {
-        return Err(BAD);
-    }
-    if raw.starts_with("https://") {
-        EgressPolicy::Public
-            .check_host(&url.host().ok_or(BAD)?)
-            .map_err(|_| BAD)?;
-    } else if !(cfg!(test)
-        && test_loopback
-        && raw.starts_with("http://")
-        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-        && authority == &url[url::Position::BeforeHost..url::Position::AfterPort])
-    {
-        return Err(BAD);
-    }
-    Ok(url)
-}
 
 #[derive(Default)]
 struct Activity {
     cancelled: bool,
     socket: Option<TcpStream>,
+    pending: BTreeSet<String>,
+    delivered: VecDeque<String>,
 }
 
 /// A fresh lease on replacement prevents stale deliveries and stale 410s.
@@ -67,13 +32,38 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    fn cancel(&self) {
+    fn cancel(&self) -> VecDeque<String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
         if let Some(socket) = state.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
         self.wake.notify_all();
+        state.pending.clear();
+        state.delivered.clone()
+    }
+
+    // A replacement inherits only acknowledged IDs. An old worker finishing
+    // later can only release reservations on its own lease.
+    pub(super) fn finish(
+        &self,
+        event_id: &str,
+        result: Result<u16, PushError>,
+    ) -> Result<u16, PushError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(event_id);
+        if result.is_ok() {
+            // Serialize the last cancellation check and acknowledgement with
+            // the transfer of delivered IDs to a replacement.
+            if state.cancelled {
+                return Err(PushError::Cancelled);
+            }
+            if state.delivered.len() == MAX_RECENT_IDS {
+                state.delivered.pop_front();
+            }
+            state.delivered.push_back(event_id.to_owned());
+        }
+        result
     }
 
     pub(super) fn check(&self) -> Result<(), PushError> {
@@ -124,8 +114,6 @@ struct Registration {
     revoked: bool,
     #[serde(skip)]
     lease: Arc<Lease>,
-    #[serde(skip)]
-    recent: VecDeque<String>,
 }
 
 type Devices = BTreeMap<String, Registration>;
@@ -136,6 +124,9 @@ pub struct Registry {
     _lock: storage::FileLock,
     devices: Mutex<Devices>,
     test_loopback: bool,
+    pub(super) relays: RelayAllowlist,
+    #[cfg(test)]
+    pub(super) fail_after_publish: std::sync::atomic::AtomicBool,
 }
 
 fn valid_device(id: &str) -> bool {
@@ -144,6 +135,14 @@ fn valid_device(id: &str) -> bool {
 
 impl Registry {
     pub(super) fn open(dir: &Path, test_loopback: bool) -> Result<Self, PushError> {
+        Self::with_relays(dir, test_loopback, RelayAllowlist::default())
+    }
+
+    pub(super) fn with_relays(
+        dir: &Path,
+        test_loopback: bool,
+        relays: RelayAllowlist,
+    ) -> Result<Self, PushError> {
         let storage_error = |_| PushError::Storage;
         storage::verify_local_path(dir, false).map_err(storage_error)?;
         storage::verify_dir_no_reparse(dir).map_err(storage_error)?;
@@ -168,18 +167,23 @@ impl Registry {
                 ..Default::default()
             };
             let doc = fw_core::json::parse_strict(&data, limits).map_err(|_| PushError::Storage)?;
-            let records: Devices = serde_json::from_value(doc).map_err(|_| PushError::Storage)?;
+            let mut records: Devices =
+                serde_json::from_value(doc).map_err(|_| PushError::Storage)?;
             if records.len() > MAX_DEVICES {
                 return Err(PushError::Storage);
             }
-            for (id, entry) in &records {
+            for (id, entry) in &mut records {
                 if !valid_device(id)
                     || entry.token_hash.len() != 64
                     || !entry.token_hash.bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     return Err(PushError::Storage);
                 }
-                endpoint(&entry.endpoint_url, test_loopback)?;
+                // A policy change quarantines this device only. Structural
+                // corruption still rejects the entire file.
+                if relays.endpoint(&entry.endpoint_url, test_loopback).is_err() {
+                    entry.revoked = true;
+                }
             }
             records
         } else {
@@ -190,15 +194,27 @@ impl Registry {
             _lock: lock,
             devices: Mutex::new(devices),
             test_loopback,
+            relays,
+            #[cfg(test)]
+            fail_after_publish: false.into(),
         })
     }
 
-    fn persist(&self, devices: &Devices) -> Result<(), PushError> {
+    fn persist(&self, devices: &Devices, published: &mut bool) -> Result<(), PushError> {
         let data = serde_json::to_vec(devices).map_err(|_| PushError::Storage)?;
         if data.len() > MAX_REGISTRY_BYTES {
             return Err(PushError::Storage);
         }
-        storage::atomic_private_local(&self.path, &data).map_err(|_| PushError::Storage)
+        storage::atomic_private_local_checked(&self.path, &data, || Ok(()), published)
+            .map_err(|_| PushError::Storage)?;
+        #[cfg(test)]
+        if self
+            .fail_after_publish
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PushError::Storage);
+        }
+        Ok(())
     }
 
     /// Only the digest of the caller's high-entropy registration token is
@@ -207,16 +223,12 @@ impl Registry {
         if !valid_device(id) || token.is_empty() || token.len() > 4096 {
             return Err(BAD);
         }
-        let url = endpoint(raw, self.test_loopback)?;
+        let url = self.relays.endpoint(raw, self.test_loopback)?;
         let mut devices = self.devices.lock().map_err(|_| PushError::Storage)?;
         if devices.len() >= MAX_DEVICES && !devices.contains_key(id) {
             return Err(PushError::Busy);
         }
-        // Token refresh must not make an already delivered event eligible again.
-        let recent = devices
-            .get(id)
-            .map(|entry| entry.recent.clone())
-            .unwrap_or_default();
+        let lease = Arc::<Lease>::default();
         let old = devices.insert(
             id.to_owned(),
             Registration {
@@ -224,21 +236,26 @@ impl Registry {
                 token_hash: hex::encode(Sha256::digest(token)),
                 registered_at_ms: chrono::Utc::now().timestamp_millis(),
                 revoked: false,
-                lease: Arc::default(),
-                recent,
+                lease: lease.clone(),
             },
         );
-        if let Err(err) = self.persist(&devices) {
+        // A directory sync failure after rename still published the replacement.
+        // Keep it active and report the durability error to the owner.
+        let mut published = false;
+        let result = self.persist(&devices, &mut published);
+        if !published {
             devices.remove(id);
             if let Some(prev) = old {
                 devices.insert(id.to_owned(), prev);
             }
-            return Err(err);
+        } else if let Some(prev) = old {
+            lease
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delivered = prev.lease.cancel();
         }
-        if let Some(prev) = old {
-            prev.lease.cancel();
-        }
-        Ok(())
+        result
     }
 
     pub fn revoke(&self, id: &str) -> Result<(), PushError> {
@@ -260,17 +277,16 @@ impl Registry {
         if expected.is_some_and(|lease| !Arc::ptr_eq(lease, &entry.lease)) {
             return Err(PushError::Cancelled);
         }
-        entry.lease.cancel();
+        let _ = entry.lease.cancel();
         entry.revoked = true;
         // A failed write leaves a disabled entry so the caller can retry.
         let removed = if remove { devices.remove(id) } else { None };
-        if let Err(err) = self.persist(&devices) {
-            if let Some(old) = removed {
-                devices.insert(id.to_owned(), old);
-            }
-            return Err(err);
+        let mut published = false;
+        let result = self.persist(&devices, &mut published);
+        if !published && let Some(old) = removed {
+            devices.insert(id.to_owned(), old);
         }
-        Ok(())
+        result
     }
 
     /// Serialize duplicate detection with admission. A full queue consumes no ID.
@@ -285,17 +301,16 @@ impl Registry {
             .get_mut(id)
             .filter(|e| !e.revoked)
             .ok_or(PushError::Inactive)?;
-        if entry.recent.iter().any(|e| e == event_id) {
+        let mut state = entry.lease.state.lock().map_err(|_| PushError::Cancelled)?;
+        if state.pending.contains(event_id) || state.delivered.iter().any(|e| e == event_id) {
             return Err(PushError::Duplicate);
         }
         let result = enqueue(
-            endpoint(&entry.endpoint_url, self.test_loopback)?,
+            self.relays
+                .endpoint(&entry.endpoint_url, self.test_loopback)?,
             entry.lease.clone(),
         )?;
-        if entry.recent.len() == MAX_RECENT_IDS {
-            entry.recent.pop_front();
-        }
-        entry.recent.push_back(event_id.to_owned());
+        state.pending.insert(event_id.to_owned());
         Ok(result)
     }
 
@@ -306,7 +321,7 @@ impl Registry {
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
-            entry.lease.cancel();
+            let _ = entry.lease.cancel();
         }
     }
 }

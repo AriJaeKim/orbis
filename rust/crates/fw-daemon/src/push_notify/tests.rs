@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod regressions;
+
 const WAIT: Duration = Duration::from_secs(4);
 const TOKEN: &[u8] = b"fixture-only-registration-token";
 
@@ -90,17 +92,20 @@ fn restricts_destinations_and_requires_explicit_literal_loopback() {
         "https:///example.org",
         "https://example.org\\x",
     ] {
-        assert!(registry::endpoint(bad, true).is_err(), "{bad}");
+        assert!(
+            RelayAllowlist::default().endpoint(bad, true).is_err(),
+            "{bad}"
+        );
     }
     for local in ["http://127.0.0.1:1234/x", "http://[::1]/topic"] {
-        assert!(registry::endpoint(local, false).is_err());
-        assert!(registry::endpoint(local, true).is_ok());
+        assert!(RelayAllowlist::default().endpoint(local, false).is_err());
+        assert!(RelayAllowlist::default().endpoint(local, true).is_ok());
     }
     let mut url = String::from("https://push.example.org/");
     url.push_str(&"x".repeat(4096 - url.len()));
-    assert!(registry::endpoint(&url, false).is_ok());
+    assert!(RelayAllowlist::default().endpoint(&url, false).is_ok());
     url.push('x');
-    assert!(registry::endpoint(&url, false).is_err());
+    assert!(RelayAllowlist::default().endpoint(&url, false).is_err());
 }
 
 struct Mock {
@@ -219,6 +224,7 @@ fn delivers_100_once_each_across_all_priorities_and_none_to_revoked() {
         );
         pending.push((p, r));
     }
+    pending.sort_by_key(|(p, _)| p.severity != Severity::Estop);
     for (p, r) in pending {
         mock.reply(&p, 200);
         assert_eq!(receipt(r), Ok(200));
@@ -240,12 +246,16 @@ fn rejects_redirects_and_client_errors_without_retry_and_revokes_gone() {
         let r = sender.try_send("phone", &p).unwrap();
         mock.reply(&p, status);
         assert_eq!(receipt(r), Err(PushError::Rejected(status)));
-        let expected = if matches!(status, 404 | 410) {
-            PushError::Inactive
+        if matches!(status, 404 | 410) {
+            assert_eq!(
+                sender.try_send("phone", &p).unwrap_err(),
+                PushError::Inactive
+            );
         } else {
-            PushError::Duplicate
-        };
-        assert_eq!(sender.try_send("phone", &p).unwrap_err(), expected);
+            let retry = sender.try_send("phone", &p).unwrap();
+            mock.reply(&p, 200);
+            assert_eq!(receipt(retry), Ok(200));
+        }
         drop(sender);
         mock.assert_empty();
         if matches!(status, 404 | 410) {
@@ -355,7 +365,11 @@ fn owner_only_store_hashes_token_and_revalidates_on_open() {
         raw.replace("https://push.example.org", "http://127.0.0.1"),
     )
     .unwrap();
-    assert!(PushSender::open(dir.path()).is_err());
+    let sender = PushSender::open(dir.path()).unwrap();
+    assert_eq!(
+        sender.registry().admit("phone", "x", |_, _| Ok(())),
+        Err(PushError::Inactive)
+    );
 }
 
 #[test]
@@ -368,15 +382,19 @@ fn fifo_is_per_device_and_stale_gone_cannot_revoke_replacement() {
     }
     let old = store.admit("a", "0", |_, lease| Ok(lease)).unwrap();
     store.admit("b", "0", |_, _| Ok(())).unwrap();
+    old.finish("0", Ok(200)).unwrap();
     for n in 1..256 {
         store.admit("a", &n.to_string(), |_, _| Ok(())).unwrap();
+        old.finish(&n.to_string(), Ok(200)).unwrap();
     }
     assert_eq!(
         store.admit("a", "0", |_, _| Ok(())),
         Err(PushError::Duplicate)
     );
     store.admit("a", "256", |_, _| Ok(())).unwrap();
+    old.finish("256", Ok(200)).unwrap();
     store.admit("a", "0", |_, _| Ok(())).unwrap();
+    old.finish("0", Ok(200)).unwrap();
     store.register("a", url, TOKEN).unwrap();
     assert_eq!(
         store.disable("a", Some(&old), false),
@@ -412,6 +430,13 @@ fn queue_is_bounded_and_refused_work_does_not_consume_id() {
             PushError::Busy
         );
     }
+    // A saturated non-emergency queue still has room for an estop.
+    let urgent = Payload::generate(Severity::Estop).unwrap();
+    receipts.push(sender.try_send("phone", &urgent).unwrap());
+    assert_eq!(
+        sender.try_send("phone", &p).unwrap_err(),
+        PushError::Duplicate
+    );
     sender.registry().revoke("phone").unwrap();
     assert_eq!(receipt(first), Err(PushError::Cancelled));
     for r in receipts {
