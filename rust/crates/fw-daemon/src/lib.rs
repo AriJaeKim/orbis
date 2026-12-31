@@ -33,6 +33,7 @@ pub mod colab_keepwarm;
 pub mod colab_pacing;
 mod colab_redact;
 pub mod colab_routes;
+pub mod collab_blackboard;
 pub mod concurrency;
 pub mod context_policy;
 pub mod custom_scripts;

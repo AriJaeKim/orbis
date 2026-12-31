@@ -376,6 +376,8 @@ class StoreRegistry(unittest.TestCase):
             ("peer_reconciliation", "reconcile.sqlite3", "CanonicalSqlite", "http::peer_reconciliation"),
             # Written when 1-Bit Binary Compact RAG indexes or queries symbols.
             ("rag_binary_compact", "index/binary_compact.sqlite3", "CanonicalSqlite", "rag_binary_compact"),
+            # Created on the first blackboard append only.
+            ("collab_blackboard", "blackboard.sqlite3", "CanonicalSqlite", "collab_blackboard"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])
