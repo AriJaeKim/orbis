@@ -442,9 +442,7 @@ fn current_pct(window: &Window, seen: f64, now: f64, span: f64) -> Option<f64> {
     // A value without a reset may describe a current meter observation, but cannot
     // establish the window or calibrate a budget.
     window.pct.filter(|_| {
-        window.reset.is_none_or(|end| {
-            end > now && end - span <= now && placed(Some(end), seen, span).is_some()
-        })
+        window.reset.is_none_or(|end| fw_core::pacing::observation_in_window(seen, now, end, span))
     })
 }
 
@@ -1415,6 +1413,22 @@ mod tests {
         assert_eq!(s["weekly_pct"], 2.0);
         assert_eq!(s["weekly_left_m"], 196.0);
         assert_eq!(s["level"], "OK");
+    }
+
+    #[test]
+    fn w18_membership_keeps_resetless_controls_and_checks_each_window_independently() {
+        let now = FRI_14 + 1.0;
+        let mut reading = Reading {
+            seen: FRI_14 - 1.0,
+            five_hour: window(99.0, FRI_14 + HOUR),
+            seven_day: window(10.0, FRI_14 + WEEK_S),
+        };
+        let ledger = reading.as_ledger(&Config::default().zone, now, FRI_14 - DAY);
+        assert_eq!((ledger.weekly, ledger.session), (None, Some(99.0)));
+        reading.seven_day.reset = None;
+        assert_eq!(current_pct(&reading.seven_day, reading.seen, now, WEEK_S), Some(10.0));
+        assert_eq!(current_pct(&reading.five_hour, now + 1.0, now, WINDOW_S), None);
+        assert_eq!(current_pct(&window(1.0, now + WINDOW_S), now, now, WINDOW_S), Some(1.0));
     }
 
     #[test]

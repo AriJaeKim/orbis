@@ -279,6 +279,8 @@ enum WindowReading {
 pub(crate) struct QuotaWindow {
     pub(crate) pct: f64,
     pub(crate) reset_in_s: Option<f64>,
+    // Conflicting or out-of-range resets cannot fall back to reset-less burn controls.
+    reset_advertised: bool,
 }
 
 impl QuotaWindow {
@@ -286,6 +288,7 @@ impl QuotaWindow {
         Self {
             pct,
             reset_in_s: None,
+            reset_advertised: false,
         }
     }
 }
@@ -363,6 +366,7 @@ fn resolve_window_group(
                 return Ok(Some(QuotaWindow {
                     pct,
                     reset_in_s: reset_countdown_s(slot, now_s, duration_mins),
+                    reset_advertised: !slot["resets_at"].is_null() || !slot["resets_at_epoch"].is_null(),
                 }));
             }
             WindowReading::Expired => return Err("stale_telemetry"),

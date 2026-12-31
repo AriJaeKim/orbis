@@ -24,6 +24,16 @@ pub fn poll_has_usable_meters(status: &Map<String, Value>) -> bool {
         && status.get("error").is_none_or(|v| v.is_null() || v == NO_CLAUDE_USAGE)
 }
 
+/// The original observation and the decision must share the advertised window.
+#[must_use]
+pub fn observation_in_window(observed_s: f64, now_s: f64, reset_s: f64, duration_s: f64) -> bool {
+    let open_s = reset_s - duration_s;
+    [open_s, observed_s, now_s, reset_s, duration_s].into_iter().all(f64::is_finite)
+        && open_s <= observed_s
+        && observed_s <= now_s
+        && now_s < reset_s
+}
+
 /// A heartbeat or a failed check can disprove freshness after a clock rollback.
 /// Neither can replace the original observation or extend its lifetime.
 pub fn meter_observation_s(
@@ -448,6 +458,27 @@ pub fn spend_gap(
 #[cfg(test)]
 mod pre_reset_tests {
     use super::*;
+
+    #[test]
+    fn w18_membership_includes_open_and_excludes_reset() {
+        assert!(observation_in_window(10., 10., 20., 10.));
+        assert!(observation_in_window(10., 19., 20., 10.));
+        assert!(!observation_in_window(9.999, 11., 20., 10.));
+        assert!(!observation_in_window(12., 11., 20., 10.));
+        assert!(!observation_in_window(12., 20., 20., 10.));
+        assert!(!observation_in_window(12., 12., 20., 0.));
+    }
+
+    #[test]
+    fn w18_membership_requires_finite_times_including_open() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!observation_in_window(bad, 11., 20., 10.));
+            assert!(!observation_in_window(10., bad, 20., 10.));
+            assert!(!observation_in_window(10., 11., bad, 10.));
+            assert!(!observation_in_window(10., 11., 20., bad));
+        }
+        assert!(!observation_in_window(-f64::MAX, -f64::MAX, -1e308, f64::MAX));
+    }
 
     #[test]
     fn queue_gate_requires_fresh_quota_for_both_windows() {
