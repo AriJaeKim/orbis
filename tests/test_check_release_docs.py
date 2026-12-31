@@ -67,3 +67,84 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertTrue(gate.check(self.root))
         self.write("docs/custom-core.schema.json", '{"type":"object"}')
         self.assertEqual(gate.check(self.root), [])
+
+    def _write_native(self, version, android_code, ios_code,
+                      short_ver="$(MARKETING_VERSION)", bundle_ver="$(CURRENT_PROJECT_VERSION)"):
+        self.write(
+            gate.NATIVE_ANDROID_MANIFEST,
+            f'<manifest xmlns:android="http://schemas.android.com/apk/res/android"'
+            f' package="com.fleetwatch.app" android:versionCode="{android_code}"'
+            f' android:versionName="{version}" />',
+        )
+        self.write(
+            gate.NATIVE_IOS_PROJECT,
+            f'settings:\n  base:\n    MARKETING_VERSION: "{version}"\n    CURRENT_PROJECT_VERSION: "{ios_code}"\n',
+        )
+        self.write(
+            gate.NATIVE_IOS_PLIST,
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict>'
+            f'<key>CFBundleShortVersionString</key><string>{short_ver}</string>'
+            f'<key>CFBundleVersion</key><string>{bundle_ver}</string>'
+            '</dict></plist>\n',
+        )
+
+    def test_native_version_parity_and_monotonic_counters(self):
+        def fake_git(base_manifest, base_project, tags):
+            def run(*args):
+                if args == ("tag", "--list", "v*"):
+                    return "\n".join(tags) + "\n"
+                if args == ("show", f"v0.8.0:{gate.NATIVE_ANDROID_MANIFEST}"):
+                    return base_manifest
+                if args == ("show", f"v0.8.0:{gate.NATIVE_IOS_PROJECT}"):
+                    return base_project
+                raise AssertionError(f"unexpected git args: {args}")
+            return run
+
+        base_manifest = (
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android"'
+            ' package="com.fleetwatch.app" android:versionCode="16" android:versionName="0.8.0" />'
+        )
+        base_project = (
+            'settings:\n  base:\n    MARKETING_VERSION: "0.8.0"\n    CURRENT_PROJECT_VERSION: "7"\n'
+        )
+        # Keep Expo counter independent (e.g., 99) while native advances 16/7 -> 17/8.
+        self.write("mobile/app.json", '{"expo":{"version":"0.8.1","android":{"versionCode":99}}}')
+        self.write("VERSION", "0.8.1")
+        self._write_native("0.8.1", 17, 8)
+        # Rerunning v0.8.1 excludes v0.8.1 and selects v0.8.0 again.
+        self.assertEqual(
+            gate.check_native_versions(
+                self.root, "0.8.1", strict=True, candidate_tag="v0.8.1",
+                git_runner=fake_git(base_manifest, base_project, ["v0.7.0", "v0.8.0", "v0.8.1"]),
+            ),
+            [],
+        )
+        # Reusing or lowering either counter fails.
+        for a_code, i_code in ((16, 8), (15, 8), (17, 7), (17, 6)):
+            with self.subTest(android=a_code, ios=i_code):
+                self._write_native("0.8.1", a_code, i_code)
+                errs = gate.check_native_versions(
+                    self.root, "0.8.1", strict=True, candidate_tag="v0.8.1",
+                    git_runner=fake_git(base_manifest, base_project, ["v0.8.0", "v0.8.1"]),
+                )
+                self.assertTrue(errs)
+        # Changing marketing version fails.
+        self._write_native("0.8.0", 17, 8)
+        self.assertTrue(gate.check_native_versions(self.root, "0.8.1"))
+        # Breaking either Info.plist binding fails.
+        self._write_native("0.8.1", 17, 8, short_ver="0.8.1")
+        self.assertIn("CFBundleShortVersionString", "\n".join(gate.check_native_versions(self.root, "0.8.1")))
+        self._write_native("0.8.1", 17, 8, bundle_ver="8")
+        self.assertIn("CFBundleVersion", "\n".join(gate.check_native_versions(self.root, "0.8.1")))
+        # Missing baseline blocks strict release.
+        self._write_native("0.8.1", 17, 8)
+        errs = gate.check_native_versions(
+            self.root, "0.8.1", strict=True, candidate_tag="v0.8.1",
+            git_runner=fake_git(base_manifest, base_project, ["v0.8.1"]),
+        )
+        self.assertIn("baseline tag is missing", "\n".join(errs))
+
+    def test_repo_native_versions_pass_against_preceding_tag(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertEqual(gate.check_native_versions(repo_root, strict=True), [])

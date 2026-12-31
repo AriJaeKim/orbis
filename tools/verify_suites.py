@@ -42,6 +42,7 @@ SUITES = {
     "docs": ("docs",),
     "python": ("python",),
     "web": ("web_node",),
+    "mobile": ("mobile",),
 }
 
 

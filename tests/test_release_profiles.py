@@ -344,7 +344,11 @@ class ReleaseProfileTests(unittest.TestCase):
             subprocess.check_call(["git", "init", "-q"])
             Path("src").mkdir()
             Path("src/lib.rs").write_bytes(b"fixture")
-            subprocess.check_call(["git", "add", "src"])
+            for name in uu.NOTICE_FILES:
+                doc = Path(name)
+                doc.parent.mkdir(parents=True, exist_ok=True)
+                doc.write_text(f"notice fixture for {name}\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "src", *uu.NOTICE_FILES])
             subprocess.check_call(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.com",
                                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"])
             os.environ["GITHUB_SHA"] = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
@@ -363,8 +367,10 @@ class ReleaseProfileTests(unittest.TestCase):
                     image = name.encode() + uu.FRAME_START + identity + uu.FRAME_END
                     (build / "release" / file).write_bytes(image)
                     (stage / file).write_bytes(image)
-                for name in ["LICENSE", "NOTICE"]:
-                    (stage / name).write_text("test")
+                for name in uu.NOTICE_FILES:
+                    dest = stage / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(Path(name).read_bytes())
             yield stages
 
     def test_native_archives_use_staged_bytes_and_exclude_build_control(self):
@@ -379,7 +385,35 @@ class ReleaseProfileTests(unittest.TestCase):
                     names = z.namelist() if suffix == ".zip" else z.getnames()
                     self.assertIn(stage.name + "/" + uu.GOLDEN_FILE, names)
                     self.assertNotIn(stage.name + "/" + uu.BUILD_RECORD, names)
+                    for rel in uu.NOTICE_FILES:
+                        member = stage.name + "/" + rel
+                        self.assertIn(member, names)
+                        archived = z.read(member) if suffix == ".zip" else z.extractfile(member).read()
+                        self.assertEqual(archived, Path(rel).read_bytes())
                 self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], uu.sha256_file(archive))
+
+    def test_native_archives_reject_missing_or_altered_notice_files(self):
+        uu = release.UU
+        apache = "docs/licenses/Apache-2.0-security-guidance.txt"
+        self.assertIn(apache, uu.NOTICE_FILES)
+        self.assertIn(apache, release.RELEASE_DOCS)
+        for mode in ("missing", "altered"):
+            for target in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
+                with self.subTest(mode=mode, target=target), tempfile.TemporaryDirectory() as sub:
+                    old_root = self.root
+                    self.root = Path(sub)
+                    try:
+                        with self.native_build([target]) as (stage,):
+                            target_file = stage / apache
+                            if mode == "missing":
+                                target_file.unlink()
+                            else:
+                                target_file.write_bytes(target_file.read_bytes() + b"\ntampered\n")
+                            with self.assertRaises(uu.Refused):
+                                uu.sign_native()
+                            self.assertFalse((Path("release-out")).exists() and list(Path("release-out").iterdir()))
+                    finally:
+                        self.root = old_root
 
     def test_native_disk_full_leaves_no_partial_outputs_and_signing_can_retry(self):
         import errno
@@ -403,7 +437,7 @@ class ReleaseProfileTests(unittest.TestCase):
                     self.assertEqual(list(Path("release-out").iterdir()), [])
                     for stage in stages:
                         self.assertFalse((stage / uu.GOLDEN_FILE).exists())
-                        self.assertFalse(any(p.is_dir() for p in stage.iterdir()))
+                        self.assertFalse(any(p.is_dir() and p.name != "docs" for p in stage.iterdir()))
 
             os.environ["ORBIS_GOLDEN_RELEASE_SEED"] = seed
             uu.sign_native()

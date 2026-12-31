@@ -13,6 +13,18 @@ from tools import verify_android_apk as apk  # noqa: E402
 
 VERSION = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
 GOOD = f"package: name='com.orbis.mobile' versionCode='16' versionName='{VERSION}' platformBuildVersionName='36'"
+GOOD_MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.orbis.mobile"
+    android:versionCode="17"
+    android:versionName="{VERSION}">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission-sdk-23 android:name="android.permission.USE_BIOMETRIC" />
+    <application android:allowBackup="false" android:usesCleartextTraffic="true" />
+</manifest>
+"""
 SIGNER = "Signer #1 certificate DN: CN=Orbis, O=Release"
 
 
@@ -49,9 +61,14 @@ class AndroidRelease(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 apk.check_metadata(bad)
 
+    @patch.object(apk.shutil, "which", return_value="apkanalyzer")
     @patch.object(apk.subprocess, "run")
-    def test_expected_version_override(self, sdk):
-        sdk.return_value = subprocess.CompletedProcess([], 0, GOOD.replace(VERSION, "99.0.0"))
+    def test_expected_version_override(self, sdk, _which):
+        manifest = GOOD_MANIFEST.replace(VERSION, "99.0.0").replace('versionCode="17"', 'versionCode="16"')
+        sdk.side_effect = [
+            subprocess.CompletedProcess([], 0, GOOD.replace(VERSION, "99.0.0")),
+            subprocess.CompletedProcess([], 0, manifest),
+        ]
         with patch("sys.argv", ["verify", str(self.source), "--expected-version", "99.0.0",
                                 "--output-dir", str(self.output)]):
             apk.main()
@@ -98,24 +115,73 @@ class AndroidRelease(unittest.TestCase):
     @patch.object(apk.shutil, "which", return_value="apksigner")
     @patch.object(apk.subprocess, "run")
     def test_signature_failure_does_not_publish(self, sdk, _which):
-        sdk.side_effect = [subprocess.CompletedProcess([], 0, GOOD), subprocess.CalledProcessError(1, "apksigner")]
+        sdk.side_effect = [
+            subprocess.CompletedProcess([], 0, GOOD),
+            subprocess.CompletedProcess([], 0, GOOD_MANIFEST.replace('versionCode="17"', 'versionCode="16"')),
+            subprocess.CalledProcessError(1, "apksigner"),
+        ]
         with self.assertRaises(subprocess.CalledProcessError):
             apk.package(self.source, self.output, True)
         self.assertEqual(list(self.output.iterdir()), [])
 
-    @patch.object(apk.shutil, "which", return_value="apksigner")
+    @patch.object(apk.shutil, "which", side_effect=lambda tool: tool)
     @patch.object(apk.subprocess, "run")
     def test_release_copy_and_checksums(self, sdk, _which):
-        sdk.side_effect = [subprocess.CompletedProcess([], 0, out) for out in (GOOD, SIGNER, GOOD)]
+        manifest = GOOD_MANIFEST.replace('versionCode="17"', 'versionCode="16"')
+        sdk.side_effect = [subprocess.CompletedProcess([], 0, out) for out in (GOOD, manifest, SIGNER, GOOD, manifest)]
         for required in (True, False):
             apk.package(self.source, self.output, required)
             data = self.source.read_bytes()
             self.assertEqual((self.output / apk.NAME).read_bytes(), data)
             expected = hashlib.sha256(data).hexdigest() + "  Orbis-android.apk\n"
             self.assertEqual((self.output / "SHA256SUMS.txt").read_bytes(), expected.encode())
-        self.assertEqual(sdk.call_count, 3)
+        self.assertEqual(sdk.call_count, 5)
         self.assertEqual(sdk.call_args_list[0].args[0][:3], ["aapt", "dump", "badging"])
-        self.assertEqual(sdk.call_args_list[1].args[0][:3], ["apksigner", "verify", "--print-certs"])
+        self.assertEqual(sdk.call_args_list[1].args[0][:3], ["apkanalyzer", "manifest", "print"])
+        self.assertEqual(sdk.call_args_list[2].args[0][:3], ["apksigner", "verify", "--print-certs"])
+
+    def test_manifest_xml_accepts_valid_profiles_and_rejects_violations(self):
+        info = apk.check_manifest_xml(GOOD_MANIFEST, expected_version=VERSION, expected_code=17)
+        self.assertEqual(info["package"], "com.orbis.mobile")
+        self.assertEqual(info["versionCode"], 17)
+        self.assertEqual(info["targetSdkVersion"], 35)
+        https_xml = GOOD_MANIFEST.replace('usesCleartextTraffic="true"', 'usesCleartextTraffic="false"')
+        apk.check_manifest_xml(https_xml, expected_version=VERSION, expected_code=17, profile="https-only")
+
+        bad_cases = (
+            ("code 16 for 17", GOOD_MANIFEST.replace('versionCode="17"', 'versionCode="16"')),
+            ("wrong package fleetwatch", GOOD_MANIFEST.replace("com.orbis.mobile", "com.fleetwatch.app")),
+            ("wrong versionName", GOOD_MANIFEST.replace(VERSION, "0.0.1")),
+            ("lower targetSdk", GOOD_MANIFEST.replace('targetSdkVersion="35"', 'targetSdkVersion="34"')),
+            ("flipped allowBackup", GOOD_MANIFEST.replace('allowBackup="false"', 'allowBackup="true"')),
+            ("flipped cleartext", GOOD_MANIFEST.replace('usesCleartextTraffic="true"', 'usesCleartextTraffic="false"')),
+            ("extra permission", GOOD_MANIFEST.replace(
+                "<application", '<uses-permission android:name="android.permission.CAMERA" />\n    <application')),
+            ("extra sdk23 permission", GOOD_MANIFEST.replace(
+                "<application", '<uses-permission-sdk-23 android:name="android.permission.RECORD_AUDIO" />\n    <application')),
+            ("missing INTERNET", GOOD_MANIFEST.replace('<uses-permission android:name="android.permission.INTERNET" />', "")),
+            ("capped INTERNET", GOOD_MANIFEST.replace(
+                'android.permission.INTERNET" />', 'android.permission.INTERNET" android:maxSdkVersion="32" />')),
+            ("unreadable XML", "<manifest><broken"),
+            ("empty XML", "   "),
+        )
+        for label, xml in bad_cases:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                apk.check_manifest_xml(xml, expected_version=VERSION, expected_code=17)
+
+    @patch.object(apk.shutil, "which", return_value="apkanalyzer")
+    @patch.object(apk.subprocess, "run")
+    def test_manifest_rejection_blocks_staging_and_checksums(self, sdk, _which):
+        badging = GOOD.replace("versionCode='16'", "versionCode='17'")
+        bad_manifest = GOOD_MANIFEST.replace(
+            "<application", '<uses-permission android:name="android.permission.READ_CONTACTS" />\n    <application')
+        sdk.side_effect = [
+            subprocess.CompletedProcess([], 0, badging),
+            subprocess.CompletedProcess([], 0, bad_manifest),
+        ]
+        with self.assertRaisesRegex(ValueError, "READ_CONTACTS"):
+            apk.package(self.source, self.output, expected_code=17)
+        self.assertEqual(list(self.output.iterdir()), [])
 
     @patch.object(apk.shutil, "which", return_value="sdk/apksigner.bat")
     @patch.object(apk.subprocess, "run")
