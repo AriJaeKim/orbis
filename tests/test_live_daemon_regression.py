@@ -102,6 +102,22 @@ def inline_classic_scripts(html):
     return out
 
 
+def external_classic_script_srcs(html):
+    out = []
+    for match in re.finditer(r"<script\b([^>]*)>[\s\S]*?</script>", html, re.I):
+        attrs = match.group(1)
+        if re.search(r"""type\s*=\s*["']?(?!text/javascript|application/javascript)""", attrs, re.I):
+            continue  # JSON-LD, import maps, module scripts and other non-classic payloads
+        src_match = re.search(r"""\bsrc\s*=\s*["']([^"']+)["']""", attrs, re.I)
+        if not src_match:
+            continue
+        src = src_match.group(1).strip()
+        if not src or src.startswith(("http://", "https://", "//")):
+            continue
+        out.append(src if src.startswith("/") else "/" + src.lstrip("./"))
+    return out
+
+
 class DaemonLookupTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -291,6 +307,11 @@ class LiveDaemonTest(unittest.TestCase):
         for script_id in ("fwNetwork", "fwVisibleTimers", "chatContextScript"):
             self.assertIn('<script id="%s"' % script_id, html)
         scripts = inline_classic_scripts(html)
+        for src in external_classic_script_srcs(html):
+            s_status, s_headers, s_raw = self._raw("GET", src)
+            self.assertEqual(s_status, 200, f"failed to fetch classic script {src}")
+            self.assertIn("javascript", s_headers.get("content-type", "").lower(), src)
+            scripts.append(s_raw.decode("utf-8"))
         self.assertGreater(len(scripts), 20)
         errors = node_syntax_errors(scripts)
         if errors is None:
