@@ -222,17 +222,7 @@ fn prune_shard(
     if rows.peek().is_none() {
         return Ok(());
     }
-    // Legacy caches use opaque scopes and belong to their producer.
-    let managed: bool = crate::rag_sqlite::open_readonly_sqlite(shard, deadline)
-        .ok_or("unsafe_vector_index")?
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE name='collection_info' AND type IN ('table','view'))",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| "invalid_vector_index")?;
-    if !managed {
+    if !managed_shard(shard, deadline)? {
         return Ok(());
     }
     rag_rebuild::write_immediate(shard, deadline, "sync_timeout", IndexKind::Vectors, |db| {
@@ -245,6 +235,83 @@ fn prune_shard(
             "DELETE FROM vectors WHERE digest COLLATE BINARY IN (SELECT digest FROM temp.forgotten)",
             [],
         )?;
+        Ok(())
+    })
+}
+
+fn managed_shard(shard: &Path, deadline: Instant) -> std::result::Result<bool, &'static str> {
+    // Legacy caches use opaque scopes and belong to their producer.
+    let managed: bool = crate::rag_sqlite::open_readonly_sqlite(shard, deadline)
+        .ok_or("unsafe_vector_index")?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE name='collection_info' AND type IN ('table','view'))",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "invalid_vector_index")?;
+    Ok(managed)
+}
+
+// A lost pending queue cannot enumerate orphaned digests. Compare every managed
+// shard against the current source under the same lock order as prune_vectors.
+// Keep shared global digests and leave custom or opaque collections alone.
+pub(super) fn reconcile_vectors(
+    symbols: &Path,
+    docs: &Path,
+    fw_dir: &Path,
+) -> std::result::Result<(), &'static str> {
+    let vectors = fw_dir.join(crate::rag_vector_provider::VECTORS_SUBDIR);
+    for (path, kind, table) in [
+        (symbols, IndexKind::Symbols, "symbols"),
+        (docs, IndexKind::Docs, "chunks"),
+    ] {
+        if !storage::regular_exists_no_follow(path).map_err(|_| "unsafe_index")? {
+            if kind == IndexKind::Symbols {
+                return Err("missing_symbol_index");
+            }
+            // Missing document inventory is not permission to discard a shard.
+            require_no_managed_docs(&vectors, Instant::now() + SYNC_TIMEOUT)?;
+            continue;
+        }
+        let deadline = Instant::now() + SYNC_TIMEOUT;
+        rag_rebuild::write_immediate(path, deadline, "sync_timeout", kind, |tx| {
+            let (source, domain) = if kind == IndexKind::Symbols {
+                ("repo", "symbols")
+            } else {
+                if !has_column(tx, table, "embed_digest")? {
+                    return require_no_managed_docs(&vectors, deadline).map_err(|_| Error::InvalidQuery);
+                }
+                (columns(tx, table)?.0, "docs")
+            };
+            let mut live = tx.prepare(&format!(
+                "SELECT embed_digest FROM {table} WHERE embed_digest <> ''
+                 AND (?1 IS NULL OR {source} COLLATE BINARY=?1)"
+            ))?;
+            rag_collections::prune_shards(&vectors, domain, |shard, project| {
+                if !managed_shard(shard, deadline)? {
+                    return Ok(());
+                }
+                rag_rebuild::write_immediate(shard, deadline, "sync_timeout", IndexKind::Vectors, |db| {
+                    db.execute_batch("CREATE TEMP TABLE retained(digest TEXT PRIMARY KEY) WITHOUT ROWID")?;
+                    let mut insert = db.prepare("INSERT OR IGNORE INTO temp.retained VALUES(?)")?;
+                    for digest in live.query_map([project], |row| row.get::<_, String>(0))? {
+                        insert.execute([digest?])?;
+                    }
+                    db.execute("DELETE FROM vectors WHERE digest COLLATE BINARY NOT IN (SELECT digest FROM temp.retained)", [])?;
+                    Ok(())
+                })
+            }).map_err(|_| Error::InvalidQuery)
+        })?;
+    }
+    Ok(())
+}
+
+fn require_no_managed_docs(vectors: &Path, deadline: Instant) -> std::result::Result<(), &'static str> {
+    rag_collections::prune_shards(vectors, "docs", |shard, _| {
+        if managed_shard(shard, deadline)? {
+            return Err("document_inventory_unavailable");
+        }
         Ok(())
     })
 }
@@ -320,6 +387,8 @@ pub(super) fn documents(
             return Ok((0, false));
         }
         let registry = tx.table_exists(None, "roots")?;
+        let recovering = storage::regular_exists_no_follow(&path.with_file_name(crate::store_quarantine::RECONCILE))
+            .map_err(io_error)?;
         let registered;
         let roots = if registry {
             registered = file_policy::registered_roots(tx, "roots")?;
@@ -365,6 +434,11 @@ pub(super) fn documents(
                 let Some(base) =
                     root.or_else(|| personal_rag::valid_path(&source).then(|| Path::new(&source)))
                 else {
+                    // A manual registration may have been lost. Never infer
+                    // deletion from an unresolvable label or claim a clean sync.
+                    if recovering {
+                        return Err(Error::InvalidQuery);
+                    }
                     continue;
                 };
                 if !Path::new(&file)

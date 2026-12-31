@@ -45,6 +45,20 @@ fn run(
         )?;
         return Ok(progress);
     }
+    // Recovery and a full reconciliation must not race to replace/clear the
+    // same marker. A failed sync leaves it in place for the next attempt.
+    let marker = path.with_file_name(crate::store_quarantine::RECONCILE);
+    let reconcile = path.ends_with("symbols.sqlite3")
+        && storage::regular_exists_no_follow(&marker).map_err(|_| "unsafe_reconcile_marker")?;
+    let _recovery = if reconcile {
+        let quarantine = path.with_file_name("quarantine");
+        storage::private_dir(&quarantine, true).map_err(|_| "recovery_lock_failed")?;
+        let lock = quarantine.join(".recovery.lock");
+        Some(storage::lock(&lock).map_err(|_| "recovery_lock_failed")?.ok_or("recovery_busy")?)
+    } else {
+        None
+    };
+    let force = force || reconcile;
     let (repos, edges, removed, pruned, active) = sync_index(path, deadline, |tx| {
         policy.revalidate()?;
         let active = projects::register(tx, store.state_dir(), &policy)?;
@@ -491,5 +505,16 @@ fn run(
             }
         }
     }
-    failure.map_or(Ok(progress), Err)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if reconcile {
+        purge::reconcile_vectors(path, &docs, fw_dir.ok_or("vector_root_unavailable")?)?;
+        storage::remove_if_present(&marker).map_err(|_| "reconcile_marker_failed")?;
+    } else if path.ends_with("symbols.sqlite3")
+        && storage::regular_exists_no_follow(&marker).map_err(|_| "unsafe_reconcile_marker")?
+    {
+        return Err("reconciliation_required");
+    }
+    Ok(progress)
 }

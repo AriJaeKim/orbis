@@ -52,12 +52,12 @@ pub(crate) fn detect_local_rag_index(
         candidates.push(daemon_dir.join("index").join(db_name));
         candidates.push(skill_dir.join("index").join(db_name));
     }
-    for path in candidates {
-        if verify_parent_no_reparse(&path).is_ok()
-            && matches!(regular_exists_no_follow(&path), Ok(true))
-        {
-            return Some(path);
-        }
-    }
-    None
+    candidates.into_iter().find(|path| {
+        verify_parent_no_reparse(path).is_ok()
+            && match regular_exists_no_follow(path) {
+                Ok(true) => true,
+                Ok(false) => crate::store_quarantine::has_snapshot(path).unwrap_or(false),
+                Err(_) => false,
+            }
+    })
 }

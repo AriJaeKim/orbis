@@ -19,7 +19,7 @@ use crate::{
     harness_api::HarnessService,
     hook_timers::{HookTimerAccess, HookTimerWorker},
     http::Snapshot,
-    live_routes::{LiveServices, LocalRagBackend, TailscalePeersBackend},
+    live_routes::{LiveServices, LocalRagBackend, RagBackend, TailscalePeersBackend},
     runner::{AgentRunner, SessionService},
     schedules::{ScheduleAccess, SchedulerWorker},
     slot_refill_publisher,
@@ -270,9 +270,10 @@ where
         live_services = live_services.with_fw_dir(&fw_dir);
         live_services.rag_root = Some(rag_root.clone());
         mailbox_live = Some(live_services.clone());
-        let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
+        let local_rag_backend: Option<Arc<dyn RagBackend>> =
             rag_path.clone().map(|rag_index| {
-                Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
+                let roots = [dir, skill_dir.as_path(), fw_dir.as_path()].map(|p| p.join("index"));
+                Arc::new(LocalRagBackend::for_profile(rag_index, roots)) as Arc<dyn RagBackend>
             });
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));
@@ -280,7 +281,7 @@ where
         // The owner runs a worker (idle while off) so `POST /v1/rag/sync/config` can retune it live.
         if let Some(path) = local_rag_backend
             .as_deref()
-            .and_then(crate::live_routes::RagBackend::sync_path)
+            .and_then(RagBackend::sync_path)
             .map(Path::to_owned)
         {
             live_services.sync.set_auto_interval(options.rag_auto_sync);

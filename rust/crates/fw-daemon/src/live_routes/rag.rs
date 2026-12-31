@@ -288,6 +288,7 @@ impl Drop for RagProbeInFlightGuard {
 #[derive(Clone)]
 pub struct LocalRagBackend {
     index_path: PathBuf,
+    owned_root: Option<PathBuf>,
     prober: Option<Arc<dyn RagSqliteProbeRunner>>,
     ttl: Duration,
     state: Arc<Mutex<RagStatsCacheState>>,

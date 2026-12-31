@@ -81,8 +81,8 @@ fn open_readonly_sqlite_applies_exact_pragmas_for_each_device_tier() {
     let (dir, db_path) = pragma_db("fw-native-rag-sqlite-tier-pragmas");
     let mmap = |non_windows: i64| if cfg!(windows) { 0 } else { non_windows };
     let expected = [
-        (SqliteMemoryTier::Desktop, 2, -8_000, mmap(16 * 1024 * 1024)),
-        (SqliteMemoryTier::Mobile, 2, -2_048, mmap(4 * 1024 * 1024)),
+        (SqliteMemoryTier::Desktop, 2, -1_024, mmap(16 * 1024 * 1024)),
+        (SqliteMemoryTier::Mobile, 2, -1_024, mmap(4 * 1024 * 1024)),
         (SqliteMemoryTier::SmartGlasses, 1, -512, 0),
     ];
     for (tier, temp_store, cache_size, mmap_size) in expected {

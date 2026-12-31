@@ -9,7 +9,9 @@ use std::{
     },
 };
 
-const MAX_IDLE: usize = 8;
+pub(crate) mod recovery;
+
+const MAX_IDLE: usize = 4;
 type Pool = Mutex<VecDeque<Reader>>;
 static IDLE: Pool = Mutex::new(VecDeque::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -136,15 +138,26 @@ pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
             super::reset_deadline(&mut r.conn, deadline)?;
             r
         }
-        None => Reader {
-            conn: open_readonly_sqlite(path, deadline)?,
-            path: path.to_owned(),
-            stamp: before,
-            profile,
-            version: -1,
-            generation: 0,
-            meta: Metadata::default(),
-        },
+        None => {
+            // SQLite may reset shared memory before reporting a bad header on
+            // Windows. POSIX must never close a raw fd while SQLite holds locks.
+            #[cfg(windows)]
+            if matches!(before, Some(Stamp(_, Some(_))))
+                && crate::store_quarantine::RebuildableStore::RagIndex.accepts(path)
+                && crate::store_quarantine::invalid_header(path).ok()?
+            {
+                return None;
+            }
+            Reader {
+                conn: open_readonly_sqlite(path, deadline)?,
+                path: path.to_owned(),
+                stamp: before,
+                profile,
+                version: -1,
+                generation: 0,
+                meta: Metadata::default(),
+            }
+        }
     };
     // data_version is comparable only on the same connection. It catches
     // same-length WAL rewrites even on filesystems with coarse timestamps.
@@ -251,6 +264,39 @@ pub(super) fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_readers_share_at_most_four_mib_of_page_cache() {
+        let dir = crate::storage::tests::TempDir::new("rag-idle");
+        FIXTURE_POOL.set(Some(Default::default()));
+        for n in 0..9 {
+            let path = dir.path().join(format!("index-{n}.sqlite3"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x)")
+                .unwrap();
+            drop(checkout(&path, Instant::now() + Duration::from_secs(2)).unwrap());
+        }
+        let pool = FIXTURE_POOL.take().unwrap().into_inner().unwrap();
+        assert_eq!(pool.len(), 4);
+        let mut total = 0;
+        for reader in pool {
+            let pragma = |name| {
+                reader
+                    .conn
+                    .pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let size = pragma("cache_size");
+            assert!((-1024..0).contains(&size));
+            total -= size;
+            assert_eq!(pragma("trusted_schema"), 0);
+            assert!((1..=500).contains(&pragma("busy_timeout")));
+            #[cfg(windows)]
+            assert_eq!(pragma("mmap_size"), 0);
+        }
+        assert!(total <= 4096);
+    }
 
     #[test]
     fn wal_commit_invalidates_cached_roots_and_schema() {

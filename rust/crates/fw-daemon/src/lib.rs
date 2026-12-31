@@ -173,6 +173,7 @@ pub mod sse;
 pub mod standalone_cutover_route;
 mod storage;
 pub mod store_migration;
+pub mod store_quarantine;
 pub mod store_registry;
 pub mod subprocess_runner;
 mod t3_integration;
