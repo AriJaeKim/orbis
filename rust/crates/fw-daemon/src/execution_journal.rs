@@ -213,7 +213,15 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             if !retain(prior) {
                 continue;
             }
-            if prior.pinned || prior.finished_ms.is_some() {
+            if prior.pinned || prior.phase == Phase::OutcomeUnknown {
+                // The snapshot already holds the archive DB write lock. Check
+                // the v0.9 spill directly instead of nesting archived().
+                if prior.pinned || !archive::matching_spill(dir, prior)? {
+                    recovered.push(prior.clone());
+                }
+                continue;
+            }
+            if prior.finished_ms.is_some() {
                 return Ok(Successor::Reject);
             }
             // A v0.9 release leaves no proof that dispatch never happened.
@@ -225,6 +233,10 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             recovered.push(claim);
             continue;
         };
+        // A pruned key can name an entirely new execution.
+        if row.prepared_ms > prior.prepared_ms && !retain(prior) {
+            continue;
+        }
         if row.fingerprint != prior.fingerprint
             || row.root != prior.root
             || row.prepared_ms != prior.prepared_ms
@@ -232,6 +244,11 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             || row.owner.heartbeat_ms < prior.owner.heartbeat_ms
             || prior.submitted_ms.is_some_and(|t| row.submitted_ms != Some(t))
             || prior.finished_ms.is_some_and(|t| {
+                if prior.phase == Phase::OutcomeUnknown && row.phase == Phase::Confirmed {
+                    return row.finished_ms < Some(t)
+                        || !(prior.peer.is_some() && prior.peer == row.peer
+                            || worker::resolved(prior, row));
+                }
                 row.finished_ms != Some(t) || row.phase != prior.phase || row.status != prior.status
             })
         {

@@ -467,8 +467,13 @@ fn reported_gateway_failure_survives_ttl_and_can_be_reconciled() {
         assert_eq!(row.root, "first");
     }
     assert_eq!(worker::active_count(&dir).unwrap(), 1);
-    let row = worker::report(&dir, "original", binding(), Some(outcome(200)))
+    // A rollback writer resolves the 502 using only the JSON export.
+    let legacy = temp_root("t3-gateway-v09");
+    std::fs::copy(dir.join(JOURNAL), legacy.join(JOURNAL)).unwrap();
+    let row = worker::report(&legacy, "original", binding(), Some(outcome(200)))
         .unwrap().unwrap();
+    std::fs::copy(legacy.join(JOURNAL), dir.join(JOURNAL)).unwrap();
+    reconcile(&dir).unwrap();
     assert_eq!(worker::active_count(&dir).unwrap(), 0);
     assert_eq!(row.phase, Phase::Confirmed);
 }

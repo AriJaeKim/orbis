@@ -36,6 +36,20 @@ pub(crate) struct Binding {
     pub worktree: bool,
 }
 
+pub(super) fn resolved(prior: &Receipt, row: &Receipt) -> bool {
+    let (Some(old), Some(new)) = (&prior.worker, &row.worker) else {
+        return false;
+    };
+    old.worker_id == new.worker_id
+        && old.provider == new.provider
+        && old.model == new.model
+        && old.worktree == new.worktree
+        && old.task_kind == new.task_kind
+        && old.probe == new.probe
+        && new.outcome.is_some()
+        && row.status != Some(502)
+}
+
 fn active_assignment(row: &Receipt) -> Option<&Assignment> {
     // Older daemon restarts and gateway failures can leave a live worker unknown.
     row.worker.as_deref().filter(|_| matches!(row.phase, Phase::Submitted | Phase::OutcomeUnknown))

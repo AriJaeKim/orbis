@@ -311,12 +311,13 @@ fn v09_release_recovers_unknown_in_both_copies_and_fences_replay() {
     fs::remove_file(&path).unwrap();
     assert!(matches!(claim().unwrap(), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
     assert_eq!(fs::read(&path).unwrap(), repaired);
-    fs::copy(export, path).unwrap();
-    assert!(reconcile(root).is_err());
+    fs::copy(export, &path).unwrap();
+    reconcile(root).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), repaired);
 }
 
 #[test]
-fn v09_cannot_drop_pinned_or_unexpired_claims() {
+fn v09_restores_missing_pins_but_rejects_missing_fresh_confirmations() {
     use super::{Admission, JOURNAL, T3_REPLY_SCOPE, Ticket, reconcile};
     for scope in [T3_REPLY_SCOPE, "scope"] {
         let dir = TempDir::new("v09-protected");
@@ -330,6 +331,129 @@ fn v09_cannot_drop_pinned_or_unexpired_claims() {
             ticket.confirm(200).unwrap();
         }
         fs::write(root.join(JOURNAL), br#"{"version":1,"entries":[]}"#).unwrap();
+        if scope == T3_REPLY_SCOPE {
+            reconcile(root).unwrap();
+            let saved = super::decode_journal(&fs::read(root.join(JOURNAL)).unwrap()).unwrap();
+            assert!(saved.entries[0].pinned);
+            assert_eq!(saved.entries[0].phase, super::Phase::Submitted);
+        } else {
+            assert!(reconcile(root).is_err());
+        }
+    }
+}
+
+#[test]
+fn v09_cannot_replace_a_fresh_confirmation_or_an_expired_pin() {
+    use super::{Admission, JOURNAL, Phase, T3_REPLY_SCOPE, Ticket, decode_journal, reconcile};
+    for scope in ["scope", T3_REPLY_SCOPE] {
+        let dir = TempDir::new("v09-protected-key");
+        let root = dir.path();
+        let path = root.join(JOURNAL);
+        let Admission::New(ticket) =
+            Ticket::begin_submitted(root, scope, "id", &"body", "root", None).unwrap()
+        else {
+            panic!()
+        };
+        ticket.confirm(200).unwrap();
+        if scope == T3_REPLY_SCOPE {
+            expire_confirmations(root);
+        }
+        let mut journal = decode_journal(&fs::read(&path).unwrap()).unwrap();
+        let row = &mut journal.entries[0];
+        row.phase = Phase::Submitted;
+        row.prepared_ms = row.finished_ms.take().unwrap() + 1;
+        row.submitted_ms = Some(row.prepared_ms);
+        row.owner.heartbeat_ms = row.prepared_ms;
+        row.status = None;
+        let replacement = serde_json::to_vec(&journal).unwrap();
+        decode_journal(&replacement).unwrap();
+        fs::write(&path, replacement).unwrap();
         assert!(reconcile(root).is_err());
+        if scope == T3_REPLY_SCOPE {
+            fs::write(&path, br#"{"version":1,"entries":[]}"#).unwrap();
+            reconcile(root).unwrap();
+            let restored = decode_journal(&fs::read(path).unwrap()).unwrap();
+            assert!(restored.entries[0].pinned);
+            assert_eq!(restored.entries[0].phase, Phase::Confirmed);
+        }
+    }
+}
+
+#[test]
+fn v09_reuses_expired_key_for_a_new_execution() {
+    use super::{Admission, JOURNAL, Ticket, reconcile};
+    let dir = TempDir::new("v09-reuse");
+    let root = dir.path();
+    let Admission::New(ticket) =
+        Ticket::begin_submitted(root, "scope", "id", &"old", "first", None).unwrap()
+    else {
+        panic!()
+    };
+    ticket.confirm(200).unwrap();
+    expire_confirmations(root);
+    let legacy = TempDir::new("v09-reuse-writer");
+    let path = root.join(JOURNAL);
+    let export = legacy.path().join(JOURNAL);
+    fs::copy(&path, &export).unwrap();
+    let claim = |dir: &Path| Ticket::begin_submitted(dir, "scope", "id", &"new", "second", None);
+    assert!(matches!(claim(legacy.path()).unwrap(), Admission::New(_)));
+    fs::copy(export, path).unwrap();
+    reconcile(root).unwrap();
+    assert!(matches!(claim(root).unwrap(), Admission::Replay(r) if r.root == "second"));
+}
+
+#[test]
+fn v09_resolves_unknown_peer_but_cannot_reverse_confirmation() {
+    use super::{Admission, JOURNAL, Phase, Ticket, decode_journal, reconcile};
+    let dir = TempDir::new("v09-peer");
+    let root = dir.path();
+    let claim = || Ticket::begin_submitted(root, "delegate/p", "id", &"body", "child", None);
+    let Admission::New(ticket) = claim().unwrap() else {
+        panic!()
+    };
+    ticket.bind_peer("peer.test", 8444, None).unwrap();
+    ticket.unknown().unwrap();
+    let path = root.join(JOURNAL);
+    let unknown = fs::read(&path).unwrap();
+    let legacy = TempDir::new("v09-peer-writer");
+    let export = legacy.path().join(JOURNAL);
+    fs::write(&export, &unknown).unwrap();
+    Ticket::lookup(legacy.path(), &decode_journal(&unknown).unwrap().entries[0])
+        .resolve_peer(200)
+        .unwrap();
+    fs::copy(export, &path).unwrap();
+    reconcile(root).unwrap();
+    assert!(matches!(claim().unwrap(), Admission::Replay(r) if r.phase == Phase::Confirmed));
+    fs::write(path, unknown).unwrap();
+    assert!(reconcile(root).is_err());
+}
+
+#[test]
+fn v09_only_matching_spill_can_replace_inline_unknown() {
+    use super::{Admission, JOURNAL, Phase, Ticket, decode_journal, overflow_path, reconcile};
+    for matching in [true, false] {
+        let dir = TempDir::new("v09-spill");
+        let root = dir.path();
+        let claim = || Ticket::begin_submitted(root, "scope", "id", &"body", "original", None);
+        let Admission::New(ticket) = claim().unwrap() else {
+            panic!()
+        };
+        ticket.unknown().unwrap();
+        let path = root.join(JOURNAL);
+        let read = || decode_journal(&fs::read(&path).unwrap()).unwrap().entries;
+        let mut row = read().pop().unwrap();
+        if !matching {
+            row.root = "different".into();
+        }
+        fs::write(
+            overflow_path(root, &row.key),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        fs::write(&path, br#"{"version":1,"entries":[]}"#).unwrap();
+        reconcile(root).unwrap();
+        assert_eq!(read().is_empty(), matching);
+        assert!(matches!(claim().unwrap(), Admission::Replay(r)
+            if r.phase == Phase::OutcomeUnknown && r.root == "original"));
     }
 }

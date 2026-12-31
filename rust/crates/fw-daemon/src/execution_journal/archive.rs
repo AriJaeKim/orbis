@@ -15,6 +15,19 @@ fn decode(key: &str, bytes: &[u8]) -> io::Result<Receipt> {
     Ok(row)
 }
 
+pub(super) fn matching_spill(dir: &Path, prior: &Receipt) -> io::Result<bool> {
+    if !inline_unknown(prior) {
+        return Ok(false);
+    }
+    let Some(bytes) = legacy(&overflow_path(dir, &prior.key), MAX_BYTES)? else {
+        return Ok(false);
+    };
+    let Ok(row) = decode(&prior.key, &bytes) else {
+        return Ok(false);
+    };
+    Ok(serde_json::to_vec(&row)? == serde_json::to_vec(prior)?)
+}
+
 fn keys(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>> {
     Ok(std::fs::read_dir(dir)?.filter_map(|entry| {
         let entry = match entry {
