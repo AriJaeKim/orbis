@@ -59,11 +59,38 @@ test("input cannot forge a token or leak HTML", () => {
 const attributes = html => {
   assert.doesNotMatch(html, /\u0000/);
   const found = [];
-  const rest = html.replace(/<\/?[a-z][a-z0-9-]*((?: [a-z0-9-]+(?:="[^"<>]*")?)*)>/g, (_, attrs) => {
-    for (const [, name] of attrs.matchAll(/ ([a-z0-9-]+)(?:="[^"]*")?/g)) found.push(name);
-    return "";
-  });
-  assert.doesNotMatch(rest, /[<>"]/, html);
+  let i = 0;
+  while (i < html.length) {
+    const ch = html[i];
+    if (ch !== "<") {
+      assert.ok(ch !== ">" && ch !== '"', html);
+      i += 1;
+      continue;
+    }
+    const end = html.indexOf(">", i + 1);
+    assert.notEqual(end, -1, html);
+    const inside = html.slice(i + 1, end);
+    assert.ok(!inside.includes("<"), html);
+    let pos = inside.startsWith("/") ? 1 : 0;
+    const tagMatch = /^[a-z][a-z0-9-]*/.exec(inside.slice(pos));
+    assert.ok(tagMatch, html);
+    pos += tagMatch[0].length;
+    while (pos < inside.length) {
+      assert.equal(inside[pos], " ", html);
+      pos += 1;
+      const nameMatch = /^[a-z0-9-]+/.exec(inside.slice(pos));
+      assert.ok(nameMatch, html);
+      found.push(nameMatch[0]);
+      pos += nameMatch[0].length;
+      if (inside[pos] === "=") {
+        assert.equal(inside[pos + 1], '"', html);
+        const closeQuote = inside.indexOf('"', pos + 2);
+        assert.notEqual(closeQuote, -1, html);
+        pos = closeQuote + 1;
+      }
+    }
+    i = end + 1;
+  }
   return found;
 };
 const code = text => `<code class="fw-md-code">${text}</code>`;
