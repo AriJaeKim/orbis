@@ -1,7 +1,7 @@
 //! Native `usage_hook` (`UserPromptSubmit`, `PostToolUse`, `SessionStart`) matching `usage_hook.py`.
 //!
 //! Intentional parity exception (Blueprint Trap 5): if `hook_seen.lock` cannot be acquired within
-//! the 2-second deadline, the hook still computes any context read-only and skips writing
+//! the 350 ms lock budget, the hook still computes any context read-only and skips writing
 //! `hook_seen.json` so the lock holder's cursor stays intact.
 
 use crate::core_compat::json::{
@@ -27,7 +27,7 @@ pub const MAX_LINES: usize = 5;
 pub const MAX_READ: usize = 256 * 1024;
 pub const EVENTS_WITH_CONTEXT: [&str; 3] = ["UserPromptSubmit", "PostToolUse", "SessionStart"];
 pub const MAX_JSON_DEPTH: usize = 64;
-const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_WAIT: Duration = Duration::from_millis(350);
 const LOCK_POLL: Duration = Duration::from_millis(20);
 const MAX_STDIN_BYTES: usize = 16 << 20;
 
@@ -342,7 +342,7 @@ where
     let seen_path = d.join("hook_seen.json");
     let lock_path = d.join("hook_seen.lock");
 
-    // Blueprint Trap 5: acquire sidecar lock up to lock_wait (2s); if lock cannot be acquired,
+    // Blueprint Trap 5: acquire sidecar lock up to lock_wait; if lock cannot be acquired,
     // proceed read-only and skip writing hook_seen.json so the cursor stays intact.
     let lock_guard = lock_sidecar(&lock_path, lock_wait, LOCK_POLL).ok();
     let lock_acquired = lock_guard.is_some();

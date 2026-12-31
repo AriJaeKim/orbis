@@ -114,6 +114,7 @@ pub(super) fn parse_store_bytes(bytes: &[u8]) -> Result<LessonStore, String> {
     }
 
     Ok(LessonStore {
+        persisted_events: events.len(),
         generation,
         events,
         lessons,

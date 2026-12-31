@@ -154,6 +154,7 @@ impl Lesson {
 #[derive(Debug, Clone)]
 pub(super) struct LessonStore {
     pub(super) generation: String,
+    persisted_events: usize,
     pub(super) events: Vec<StoreEvent>,
     pub(super) lessons: BTreeMap<String, Lesson>,
     pub(super) rubric_holds: HashSet<(String, u64)>,
@@ -163,6 +164,7 @@ impl LessonStore {
     fn empty(seed: &str) -> Self {
         Self {
             generation: sha256_hex(seed.as_bytes()),
+            persisted_events: 0,
             events: Vec::new(),
             lessons: BTreeMap::new(),
             rubric_holds: HashSet::new(),
@@ -357,6 +359,17 @@ pub(super) fn save_store_atomic(cfg: &CoachConfig, store: &LessonStore) -> Resul
         return Err("lesson store path rejected (symlink or reparse point)".to_owned());
     }
 
+    // Check new events before either backend writes. Historical entries must
+    // remain replayable so an owner can retire a disallowed lesson.
+    for event in &store.events[store.persisted_events..] {
+        if ["claim", "category", "op"]
+            .iter()
+            .filter_map(|key| event.payload.get(*key)?.as_str())
+            .any(|text| !fw_core::coach_sqlite::lesson_text_allowed(text))
+        {
+            return Err("lesson_text_policy_violation".to_owned());
+        }
+    }
     let holds_json: Vec<Value> = store
         .rubric_holds
         .iter()

@@ -75,12 +75,18 @@ impl Wire {
 // An input error can leave only a prefix of the envelope. Inspect complete
 // top-level fields only, never a nested payload or a substring in the prompt.
 pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
+    let (wire, submit, _) = inspect_prefix(data);
+    (wire, submit)
+}
+
+pub(crate) fn inspect_prefix(data: &[u8]) -> (Wire, bool, bool) {
     use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 
     #[derive(Default)]
     struct Header {
         fields: Map<String, Value>,
         submit: bool,
+        pre_tool: bool,
     }
     impl<'de> Visitor<'de> for &mut Header {
         type Value = ();
@@ -99,14 +105,16 @@ pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
                         seen_name = true;
                         self.submit = false;
                         let name = map.next_value::<String>()?;
+                        self.pre_tool |= name == "PreToolUse";
                         self.submit = !ambiguous
                             && matches!(name.as_str(), "UserPromptSubmit" | "PreInvocation");
                         self.fields.insert(key, Value::String(name));
                     }
                     "toolCall" => {
                         self.fields.insert(key, Value::Null);
+                        ambiguous = true;
                         self.submit = false;
-                        return Ok(());
+                        map.next_value::<IgnoredAny>()?;
                     }
                     "tool_name" | "tool_input" | "toolName" | "toolInput" => {
                         ambiguous = true;
@@ -129,7 +137,7 @@ pub(crate) fn prefix(data: &[u8]) -> (Wire, bool) {
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     // The rest of the object may be incomplete after an I/O error.
     let _ = serde_json::Deserializer::from_slice(data).deserialize_map(&mut header);
-    (Wire::detect(&Value::Object(header.fields)), header.submit)
+    (Wire::detect(&Value::Object(header.fields)), header.submit, header.pre_tool)
 }
 
 pub(crate) fn decode(event: Value) -> Option<(Wire, Value)> {

@@ -646,37 +646,10 @@ pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
 
+pub mod deadline;
 #[cfg(test)]
-thread_local! {
-    static RUNNER_REQUIRE_BLOOM_OVERRIDE: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-fn require_bloom_for_runner() -> bool {
-    #[cfg(test)]
-    if let Some(override_val) = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(std::cell::Cell::get) {
-        return override_val;
-    }
-    write_security_scan::require_bloom_enabled(&|k| std::env::var(k).ok())
-}
-
-#[cfg(test)]
-pub(crate) fn run_with_reader_env(
-    cli: &GuardCli,
-    reader: impl Read,
-    env_get: &impl Fn(&str) -> Option<String>,
-) -> String {
-    struct ResetGuard(Option<bool>);
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.set(self.0));
-        }
-    }
-    let next = Some(write_security_scan::require_bloom_enabled(env_get));
-    let prev = RUNNER_REQUIRE_BLOOM_OVERRIDE.with(|cell| cell.replace(next));
-    let _reset = ResetGuard(prev);
-    run_with_reader(cli, reader)
-}
+pub(crate) use deadline::run_with_reader_env;
+use deadline::require_bloom_for_runner;
 
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let mut data = Vec::new();
@@ -703,6 +676,7 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
         let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)
             .map_err(|_| "invalid guard configuration schema")?;
         if cfg.enabled && cli.module == write_security_scan::MODULE_NAME {
+            deadline::set_enforcing(require_bloom_for_runner() || cfg.opts["on_error"] != "allow");
             cfg.waivers = desktop::waivers(cli);
         }
         Ok((cfg, overlay))
@@ -753,9 +727,7 @@ fn read_guard(cli: &GuardCli, reader: impl Read, data: &mut Vec<u8>) -> String {
         };
         wire.line(reply)
     };
-    let read = reader
-        .take((cfg.input_limit + 1) as u64)
-        .read_to_end(data);
+    let read = deadline::read_input(cli, &cfg, reader, data);
     if read.is_err() || data.len() > cfg.input_limit {
         return input_error(crate::event::prefix(data));
     }

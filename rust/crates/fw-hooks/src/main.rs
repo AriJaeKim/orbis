@@ -25,7 +25,7 @@ fn deadline(mode: &Mode) -> Option<(Duration, bool)> {
         Mode::UsageHook { .. } => (USAGE_MS, false),
         Mode::LessonPromptInject { .. } => (COACH_MS, false),
         Mode::RagInject { .. } => (RAG_MS, false),
-        Mode::Guard(cli) => (GUARD_MS, cli.module != fw_hooks::surgical_read_guard::MODULE_NAME),
+        Mode::Guard(cli) => (GUARD_MS, guards::deadline::initial_timeout_policy(cli)),
         Mode::DispatchGateHook { .. } => (GUARD_MS, true),
         _ => return None,
     };
@@ -38,8 +38,9 @@ fn arm_deadline(start: Instant, mode: &Mode) {
     };
     // A watchdog in the one-shot shim also covers blocked stdin, filesystem
     // calls and lock acquisition. Never join a stalled hook on the timeout path.
-    let expire = move || {
-        if enforcing {
+    guards::deadline::set_enforcing(enforcing);
+    let expire = || {
+        if guards::deadline::enforcing() {
             let _ = writeln!(io::stderr(), "PreToolUse guard deadline exceeded. Tool call blocked.");
             std::process::exit(2);
         }
@@ -79,11 +80,7 @@ fn main() {
         return;
     }
     let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
-    let mode = parse_cli(args).map(|(_, mode)| mode);
-    if let Some(mode) = &mode {
-        arm_deadline(start, mode);
-    }
-    match mode {
+    match parse_cli(args).map(|(_, mode)| mode).inspect(|mode| arm_deadline(start, mode)) {
         Some(Mode::PostBuildHygiene { config, skill_dir }) => {
             fw_hooks::post_build_hygiene::run(config.as_deref(), skill_dir.as_deref());
         }
