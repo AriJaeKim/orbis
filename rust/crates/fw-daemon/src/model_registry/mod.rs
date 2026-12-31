@@ -18,14 +18,15 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const FILE: &str = "model_registry.json";
 const RECENT_HOURS: i64 = 24;
-const MAX_REGISTRY_CACHE_ENTRIES: usize = 16;
+const MAX_REGISTRY_CACHE_ENTRIES: usize = 64;
+const MODEL_REGISTRY_CACHE_TTL_SECS: u64 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -105,6 +106,7 @@ impl FileStamp {
 
 struct CachedRegistryDoc {
     stamp: FileStamp,
+    cached_at: Instant,
     doc: Arc<Document>,
 }
 
@@ -137,14 +139,30 @@ fn invalidate_cached_doc(path: &Path) {
     cache.remove(path);
 }
 
-fn store_cached_doc(path: PathBuf, stamp: FileStamp, doc: Arc<Document>) {
+fn store_cached_doc(path: PathBuf, stamp: FileStamp, cached_at: Instant, doc: Arc<Document>) {
     let mut cache = registry_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES && !cache.contains_key(&path) {
-        cache.clear();
+        let ttl = Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS);
+        cache.retain(|_, entry| cached_at.saturating_duration_since(entry.cached_at) < ttl);
+        if cache.len() >= MAX_REGISTRY_CACHE_ENTRIES
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.cached_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
     }
-    cache.insert(path, CachedRegistryDoc { stamp, doc });
+    cache.insert(
+        path,
+        CachedRegistryDoc {
+            stamp,
+            cached_at,
+            doc,
+        },
+    );
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -343,6 +361,10 @@ impl ModelRegistry {
     }
 
     fn load_cached(&self) -> Result<Arc<Document>> {
+        self.load_cached_at(Instant::now())
+    }
+
+    fn load_cached_at(&self, now: Instant) -> Result<Arc<Document>> {
         let path = self.dir.join(FILE);
         storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
         if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
@@ -356,12 +378,14 @@ impl ModelRegistry {
         let stamp = std::fs::symlink_metadata(&path)
             .ok()
             .and_then(|meta| FileStamp::from_metadata(&meta));
+        let ttl = Duration::from_secs(MODEL_REGISTRY_CACHE_TTL_SECS);
         if let Some(current_stamp) = stamp {
             let cache = registry_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cache.get(&path)
                 && entry.stamp == current_stamp
+                && now.saturating_duration_since(entry.cached_at) < ttl
             {
                 return Ok(Arc::clone(&entry.doc));
             }
@@ -373,7 +397,7 @@ impl ModelRegistry {
             .and_then(|meta| FileStamp::from_metadata(&meta))
             .filter(|s| loaded_stamp == Some(*s))
         {
-            store_cached_doc(path, final_stamp, Arc::clone(&doc));
+            store_cached_doc(path, final_stamp, now, Arc::clone(&doc));
         }
         Ok(doc)
     }
@@ -392,16 +416,19 @@ impl ModelRegistry {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Unavailable);
         }
-        let path = self.dir.join(FILE);
-        if bytes != prior {
-            storage::atomic(&path, &bytes, None).map_err(|_| Error::Unavailable)?;
+        let changed = bytes != prior;
+        if changed {
+            storage::atomic(&self.dir.join(FILE), &bytes, None).map_err(|_| Error::Unavailable)?
+        }
+        if changed {
+            let path = self.dir.join(FILE);
             invalidate_cached_doc(&path);
             doc.mark_sundowned();
             if let Some(stamp) = std::fs::symlink_metadata(&path)
                 .ok()
                 .and_then(|meta| FileStamp::from_metadata(&meta))
             {
-                store_cached_doc(path, stamp, Arc::new(doc));
+                store_cached_doc(path, stamp, Instant::now(), Arc::new(doc));
             }
         }
         Ok(result)

@@ -283,6 +283,80 @@ fn probe_cache_single_flight_deduplicates_misses_and_records_completion_timestam
 }
 
 #[test]
+fn panicking_probe_does_not_cause_waiter_to_accept_expired_cached_result() {
+    use std::sync::mpsc;
+
+    struct StagedProbe {
+        calls: AtomicUsize,
+        panic_started: Mutex<Option<mpsc::Sender<()>>>,
+        panic_release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl LoopbackHealthProbe for StagedProbe {
+        fn is_healthy(&self, _base_url: &str, _timeout: Duration) -> bool {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => true,
+                1 => {
+                    if let Some(tx) = self.panic_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.panic_release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(3));
+                    }
+                    panic!("simulated refresh probe panic");
+                }
+                _ => false,
+            }
+        }
+    }
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let staged = Arc::new(StagedProbe {
+        calls: AtomicUsize::new(0),
+        panic_started: Mutex::new(Some(started_tx)),
+        panic_release: Mutex::new(Some(release_rx)),
+    });
+    let ttl = Duration::from_millis(50);
+    let probe = Arc::new(CachedLoopbackHealthProbe::new(
+        Arc::clone(&staged) as Arc<dyn LoopbackHealthProbe>,
+        Duration::from_millis(LOCAL_PROBE_TIMEOUT_MS),
+        ttl,
+    ));
+
+    // Populate initial cached result `true` at t0.
+    let t0 = Instant::now();
+    assert!(probe.is_healthy_at("http://127.0.0.1:8096", t0));
+    assert_eq!(staged.calls.load(Ordering::SeqCst), 1);
+
+    // At t1 (past TTL), Thread 1 starts a refresh probe that will panic.
+    let t1 = Instant::now() + ttl + Duration::from_millis(10);
+    let probe_panicker = Arc::clone(&probe);
+    let panicker_handle = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_panicker.is_healthy_at("http://127.0.0.1:8096", t1)
+        }))
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("panicking probe should start");
+
+    // Thread 2 arrives while Thread 1 is in flight and waits on the condvar.
+    let probe_waiter = Arc::clone(&probe);
+    let waiter_handle =
+        std::thread::spawn(move || probe_waiter.is_healthy_at("http://127.0.0.1:8096", t1));
+
+    // Give Thread 2 a brief moment to enter `cv.wait`, then release Thread 1 to panic.
+    std::thread::sleep(Duration::from_millis(25));
+    release_tx.send(()).unwrap();
+
+    assert!(panicker_handle.join().unwrap().is_err());
+    // Waiter MUST NOT accept the expired `true`; it must run a fresh probe and observe `false`.
+    assert!(!waiter_handle.join().unwrap());
+    assert_eq!(staged.calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn resolve_auto_route_with_policy_enforces_risk_tiers_concurrency_and_capability() {
     let endpoints = sample_endpoints();
     let probe = CachedLoopbackHealthProbe::with_defaults(Arc::new(MockProbe::new(vec![

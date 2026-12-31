@@ -282,6 +282,81 @@ fn local_rag_backend_preserves_last_known_stats_on_transient_failure_and_recover
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn local_rag_backend_preserves_merged_stats_on_partial_db_transient_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DualDbPhaseProber(Arc<AtomicUsize>);
+
+    impl RagSqliteProbeRunner for DualDbPhaseProber {
+        fn probe_sqlite(&self, db_path: &Path) -> Option<RagSqliteStats> {
+            let is_docs = db_path.file_name() == Some(std::ffi::OsStr::new("docs.sqlite3"));
+            let stat = |name: &str, lang: &str, files: u64, chunks: u64, vectors: u64| {
+                Some(RagSqliteStats {
+                    files_indexed: Some(files),
+                    chunks: Some(chunks),
+                    vectors: Some(vectors),
+                    sources: vec![json!({"name": name, "files": files, "chunks": chunks})],
+                    files: vec![],
+                    files_truncated: false,
+                    languages: BTreeMap::from([(lang.to_owned(), files)]),
+                })
+            };
+            match (self.0.load(Ordering::SeqCst), is_docs) {
+                (0, false) | (1, false) => stat("code", "rust", 10, 100, 40),
+                (0, true) | (2, true) => stat("docs", "markdown", 5, 50, 20),
+                (1, true) | (2, false) => None,
+                (_, false) => stat("code", "rust", 12, 120, 50),
+                (_, true) => stat("docs", "markdown", 6, 60, 25),
+            }
+        }
+    }
+
+    let dir = crate::storage::tests::temp_root("fw-live-rag-partial-fail");
+    let sym_db = dir.join("symbols.sqlite3");
+    std::fs::write(&sym_db, b"stub-sym").unwrap();
+    std::fs::write(dir.join("docs.sqlite3"), b"stub-docs").unwrap();
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let backend = LocalRagBackend::with_prober_and_ttl(
+        &sym_db,
+        Some(Arc::new(DualDbPhaseProber(Arc::clone(&phase)))),
+        Duration::from_secs(60),
+    );
+    let wait_until = |pred: &dyn Fn(&RagContentsReport) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let r = backend.contents(false);
+            if !backend.probe_in_flight() && pred(&r) {
+                return r;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        backend.contents(false)
+    };
+
+    // Phase 0: initial merged stats = 15 files, 150 chunks, 60 vectors, stats_stale = false.
+    let _ = backend.contents(false);
+    let initial = wait_until(&|r| r.total_files == Some(15) && !r.stats_stale);
+    assert_eq!((initial.total_files, initial.total_chunks, initial.vectors, initial.stats_stale), (Some(15), Some(150), Some(60), false));
+
+    // Phase 1 (docs fails) & Phase 2 (symbols fails): preserve merged 15/150/60 with stats_stale=true.
+    for fail_phase in [1usize, 2] {
+        phase.store(fail_phase, Ordering::SeqCst);
+        let _ = backend.contents(true);
+        let degraded = wait_until(&|r| r.stats_stale);
+        assert_eq!((degraded.total_files, degraded.total_chunks, degraded.vectors, degraded.stats_stale), (Some(15), Some(150), Some(60), true));
+    }
+
+    // Phase 3: both DBs recover -> updates to 18/180/75 and clears stats_stale.
+    phase.store(3, Ordering::SeqCst);
+    let _ = backend.contents(true);
+    let recovered = wait_until(&|r| r.total_files == Some(18) && !r.stats_stale);
+    assert_eq!((recovered.total_files, recovered.total_chunks, recovered.vectors, recovered.stats_stale), (Some(18), Some(180), Some(75), false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 #[test]
 fn coach_activity_requires_recent_success_and_configuration() {

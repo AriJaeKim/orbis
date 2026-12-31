@@ -485,5 +485,5 @@ fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
 #[cfg(test)]
 mod tests;
 
-include!("model_catalog_routes/cache.rs");
 include!("model_catalog_routes/discovery.rs");
+include!("model_catalog_routes/cache.rs");

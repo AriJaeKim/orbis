@@ -114,7 +114,6 @@ impl Drop for ProbeFlightGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = guard.get_mut(&self.key) {
                 entry.in_flight = false;
-                entry.flight_id = entry.flight_id.wrapping_add(1);
             }
             self.cv.notify_all();
         }

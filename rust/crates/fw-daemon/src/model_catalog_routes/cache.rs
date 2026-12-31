@@ -28,6 +28,19 @@ struct CatalogCacheEntry {
     cached_at: Option<Instant>,
     in_flight: bool,
     version: u64,
+    commit_lock: Arc<Mutex<()>>,
+}
+
+impl CatalogCacheEntry {
+    fn new() -> Self {
+        Self {
+            snapshot: None,
+            cached_at: None,
+            in_flight: false,
+            version: 0,
+            commit_lock: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 struct CatalogInFlightGuard {
@@ -67,6 +80,22 @@ impl ModelCatalogCache {
             .get_or_init(|| Self::new(Duration::from_secs(MODEL_CATALOG_CACHE_TTL_SECS)))
     }
 
+    fn commit_lock_for(&self, key: &CatalogCacheKey) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(key) {
+            guard.retain(|_, entry| entry.in_flight);
+        }
+        Arc::clone(
+            &guard
+                .entry(key.clone())
+                .or_insert_with(CatalogCacheEntry::new)
+                .commit_lock,
+        )
+    }
+
     fn store_fresh(&self, key: &CatalogCacheKey, payload: Value) {
         let mut guard = self
             .entries
@@ -75,21 +104,20 @@ impl ModelCatalogCache {
         if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(key) {
             guard.retain(|_, entry| entry.in_flight);
         }
-        let entry = guard.entry(key.clone()).or_insert(CatalogCacheEntry {
-            snapshot: None,
-            cached_at: None,
-            in_flight: false,
-            version: 0,
-        });
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(CatalogCacheEntry::new);
         entry.snapshot = Some(payload);
         entry.cached_at = Some(Instant::now());
         entry.version = entry.version.wrapping_add(1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_refresh<P>(
         &self,
         key: CatalogCacheKey,
         expected_version: u64,
+        commit_lock: Arc<Mutex<()>>,
         probe: P,
         models: Option<crate::model_registry::ModelRegistry>,
         drift: Option<crate::model_drift::ModelDriftStore>,
@@ -106,18 +134,37 @@ impl ModelCatalogCache {
             .name("fw-model-catalog-refresh".into())
             .spawn(move || {
                 let _guard = in_flight_guard;
-                let response = discover_with_drift(
+                let Ok(outcome) = collect_discovery(
                     &probe,
                     false,
                     b"",
+                    models.is_some(),
+                    drift.is_some(),
+                ) else {
+                    return;
+                };
+                let _commit_guard = commit_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let still_current = {
+                    let guard = entries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .get(&key)
+                        .is_some_and(|entry| entry.version == expected_version)
+                };
+                if !still_current {
+                    return;
+                }
+                if let Ok(payload) = commit_discovery(
+                    outcome,
+                    false,
                     models.as_ref(),
                     drift.as_ref(),
                     events.as_ref(),
                     Utc::now(),
-                );
-                if response.status == 200
-                    && let Ok(payload) = serde_json::from_slice::<Value>(&response.body)
-                {
+                ) {
                     let mut guard = entries
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -149,17 +196,30 @@ impl ModelCatalogCache {
         P: ModelCatalogProbe + Send + 'static,
     {
         if refresh {
-            let response =
-                discover_with_drift(&refresh_probe, true, body, models, drift, events, now);
-            if response.status == 200
-                && let Ok(payload) = serde_json::from_slice::<Value>(&response.body)
-            {
-                self.store_fresh(&key, payload);
-            }
-            return response;
+            let outcome = match collect_discovery(
+                &refresh_probe,
+                true,
+                body,
+                models.is_some(),
+                drift.is_some(),
+            ) {
+                Ok(outcome) => outcome,
+                Err(resp) => return resp,
+            };
+            let commit_lock = self.commit_lock_for(&key);
+            let _commit_guard = commit_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match commit_discovery(outcome, true, models, drift, events, now) {
+                Ok(payload) => {
+                    self.store_fresh(&key, payload.clone());
+                    json_response(200, &payload)
+                }
+                Err(resp) => resp,
+            };
         }
 
-        let (cached_payload, spawn_version) = {
+        let (cached_payload, spawn_info) = {
             let mut guard = self
                 .entries
                 .lock()
@@ -167,23 +227,24 @@ impl ModelCatalogCache {
             match guard.get_mut(&key) {
                 Some(entry) if entry.snapshot.is_some() => {
                     let fresh = entry.cached_at.is_some_and(|at| at.elapsed() < self.ttl);
-                    let spawn_version = if !fresh && !entry.in_flight {
+                    let spawn_info = if !fresh && !entry.in_flight {
                         entry.in_flight = true;
-                        Some(entry.version)
+                        Some((entry.version, Arc::clone(&entry.commit_lock)))
                     } else {
                         None
                     };
-                    (entry.snapshot.clone(), spawn_version)
+                    (entry.snapshot.clone(), spawn_info)
                 }
                 _ => (None, None),
             }
         };
 
         if let Some(payload) = cached_payload {
-            if let Some(version) = spawn_version {
+            if let Some((version, commit_lock)) = spawn_info {
                 self.spawn_refresh(
                     key,
                     version,
+                    commit_lock,
                     refresh_probe,
                     models.cloned(),
                     drift.cloned(),
@@ -196,7 +257,7 @@ impl ModelCatalogCache {
         // Cold miss: serve disk-only catalog snapshot with zero synchronous local runtime probes
         // and zero synchronous registry/drift writes, then trigger single-flight background refresh.
         let response = discover_with_drift(cold_probe, false, body, None, None, None, now);
-        let spawn_version = {
+        let spawn_info = {
             let mut guard = self
                 .entries
                 .lock()
@@ -204,29 +265,28 @@ impl ModelCatalogCache {
             if guard.len() >= MAX_CATALOG_CACHE_ENTRIES && !guard.contains_key(&key) {
                 guard.retain(|_, entry| entry.in_flight);
             }
-            let entry = guard.entry(key.clone()).or_insert(CatalogCacheEntry {
-                snapshot: None,
-                cached_at: None,
-                in_flight: false,
-                version: 0,
-            });
+            let entry = guard
+                .entry(key.clone())
+                .or_insert_with(CatalogCacheEntry::new);
             if entry.snapshot.is_none()
                 && response.status == 200
                 && let Ok(payload) = serde_json::from_slice::<Value>(&response.body)
             {
                 entry.snapshot = Some(payload);
             }
-            if !entry.in_flight {
+            let fresh = entry.cached_at.is_some_and(|at| at.elapsed() < self.ttl);
+            if !fresh && !entry.in_flight {
                 entry.in_flight = true;
-                Some(entry.version)
+                Some((entry.version, Arc::clone(&entry.commit_lock)))
             } else {
                 None
             }
         };
-        if let Some(version) = spawn_version {
+        if let Some((version, commit_lock)) = spawn_info {
             self.spawn_refresh(
                 key,
                 version,
+                commit_lock,
                 refresh_probe,
                 models.cloned(),
                 drift.cloned(),
@@ -556,5 +616,151 @@ mod cache_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(healthy_probes.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn stale_background_refresh_does_not_overwrite_newer_refresh_registry_observations() {
+        use std::sync::mpsc;
+
+        struct BlockingCatalogProbe {
+            started: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+            model_id: String,
+        }
+
+        impl ModelCatalogProbe for BlockingCatalogProbe {
+            fn providers(&self) -> Vec<String> {
+                vec!["codex".into()]
+            }
+
+            fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+                if provider != "codex" {
+                    return None;
+                }
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                Some(ProviderDiscovery {
+                    models: vec![DiscoveredModel {
+                        sundowned: false,
+                        superseded_by: None,
+                        id: self.model_id.clone(),
+                        label: self.model_id.clone(),
+                        supported_effort_levels: vec!["medium".into()],
+                        tier: Some("standard".into()),
+                        capabilities: Default::default(),
+                        option_keys: vec!["reasoningEffort".into()],
+                        raw_observed_efforts: Some(vec!["medium".into()]),
+                    }],
+                    fetched_at: Utc::now(),
+                    live: true,
+                })
+            }
+        }
+
+        let root = crate::storage::tests::temp_root("catalog-cache-stale-bg");
+        let registry = crate::model_registry::ModelRegistry::new(&root);
+        let drift = crate::model_drift::ModelDriftStore::new(&root);
+        let cache = ModelCatalogCache::new(Duration::from_secs(60));
+        let key = test_key("stale-bg");
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cold_probe = BlockingCatalogProbe {
+            started: Mutex::new(None),
+            release: Mutex::new(None),
+            model_id: "gpt-cold".into(),
+        };
+        let stale_bg_probe = BlockingCatalogProbe {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+            model_id: "gpt-stale-bg".into(),
+        };
+
+        // Cold GET spawns the slow background refresh with expected_version = 0.
+        let cold = cache.respond_with_probes(
+            key.clone(),
+            &cold_probe,
+            stale_bg_probe,
+            false,
+            b"",
+            Some(&registry),
+            Some(&drift),
+            None,
+            Utc::now(),
+        );
+        assert_eq!(cold.status, 200);
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("background refresh should start");
+
+        // Synchronous POST /v1/models/refresh completes first and bumps version to 1.
+        let newer_probe = BlockingCatalogProbe {
+            started: Mutex::new(None),
+            release: Mutex::new(None),
+            model_id: "gpt-newer-refresh".into(),
+        };
+        let refreshed = cache.respond_with_probes(
+            key.clone(),
+            &cold_probe,
+            newer_probe,
+            true,
+            b"{}",
+            Some(&registry),
+            Some(&drift),
+            None,
+            Utc::now(),
+        );
+        assert_eq!(refreshed.status, 200);
+
+        // Release the older background refresh and wait for it to finish.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let done = {
+                let guard = cache.entries.lock().unwrap();
+                guard.get(&key).is_some_and(|e| !e.in_flight)
+            };
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Registry must contain ONLY the newer refresh model, never the stale background model.
+        let ids: Vec<String> = registry
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+        assert_eq!(ids, vec!["gpt-newer-refresh"]);
+
+        // Cached snapshot must also retain the newer refresh model.
+        let warm = cache.respond_with_probes(
+            key,
+            &cold_probe,
+            BlockingCatalogProbe {
+                started: Mutex::new(None),
+                release: Mutex::new(None),
+                model_id: "gpt-unused".into(),
+            },
+            false,
+            b"",
+            Some(&registry),
+            Some(&drift),
+            None,
+            Utc::now(),
+        );
+        let warm_body: Value = serde_json::from_slice(&warm.body).unwrap();
+        assert_eq!(
+            warm_body["providers"][0]["models"][0]["id"],
+            "gpt-newer-refresh"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

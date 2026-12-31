@@ -131,15 +131,21 @@ pub(crate) fn discover(
     discover_with_drift(probe, refresh, body, models, None, None, now)
 }
 
-pub(crate) fn discover_with_drift(
+struct DiscoveryOutcome {
+    payload: Value,
+    discovered: Vec<(String, String, crate::model_registry::Capabilities)>,
+    drift_observations: Vec<crate::model_drift::CatalogObservation>,
+    invalid_provider: bool,
+    selected: Option<String>,
+}
+
+fn collect_discovery(
     probe: &impl ModelCatalogProbe,
     refresh: bool,
     body: &[u8],
-    models: Option<&crate::model_registry::ModelRegistry>,
-    drift: Option<&crate::model_drift::ModelDriftStore>,
-    events: Option<&crate::sse::EventBus>,
-    now: DateTime<Utc>,
-) -> Response {
+    collect_models: bool,
+    collect_drift: bool,
+) -> Result<DiscoveryOutcome, Response> {
     let ids = probe.providers();
     let mut selected = None;
     if refresh && !body.is_empty() {
@@ -154,7 +160,7 @@ pub(crate) fn discover_with_drift(
             Ok(Selection::One { provider }) if ids.contains(&provider) => {
                 selected = Some(provider);
             }
-            _ => return error(400, "invalid_request"),
+            _ => return Err(error(400, "invalid_request")),
         }
     }
     let mut discovered = Vec::new();
@@ -171,7 +177,7 @@ pub(crate) fn discover_with_drift(
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
-                    if drift.is_some() {
+                    if collect_drift {
                         drift_observations.extend(allowed_models.iter().map(|m| {
                             crate::model_drift::CatalogObservation {
                                 provider: provider.clone(),
@@ -185,7 +191,7 @@ pub(crate) fn discover_with_drift(
                         }));
                     }
                     reconcile(&mut allowed_models);
-                    if models.is_some() && !allowed_models.is_empty() {
+                    if collect_models && !allowed_models.is_empty() {
                         if !crate::model_registry::valid_id(provider) {
                             invalid_provider = true;
                         } else {
@@ -199,7 +205,7 @@ pub(crate) fn discover_with_drift(
                                 if !m.supported_effort_levels.is_empty() {
                                     caps.supports_reasoning_effort.get_or_insert(true);
                                 }
-                                (provider.as_str(), m.id.clone(), caps)
+                                (provider.clone(), m.id.clone(), caps)
                             }));
                         }
                     }
@@ -225,31 +231,74 @@ pub(crate) fn discover_with_drift(
             }
         })
         .collect();
+    Ok(DiscoveryOutcome {
+        payload: json!({
+            "schema_version": SCHEMA_VERSION,
+            "providers": providers,
+        }),
+        discovered,
+        drift_observations,
+        invalid_provider,
+        selected,
+    })
+}
+
+fn commit_discovery(
+    outcome: DiscoveryOutcome,
+    refresh: bool,
+    models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
+    now: DateTime<Utc>,
+) -> Result<Value, Response> {
     // Commit valid discoveries even when a different provider was invalid.
-    let failed = !discovered.is_empty()
-        && models.is_some_and(|store| store.ingest_catalog(discovered, now).is_err());
-    if failed || invalid_provider {
-        return error(503, "model_registry_unavailable");
+    let failed = !outcome.discovered.is_empty()
+        && models.is_some_and(|store| {
+            store
+                .ingest_catalog(
+                    outcome
+                        .discovered
+                        .iter()
+                        .map(|(provider, id, caps)| (provider.as_str(), id.as_str(), caps.clone())),
+                    now,
+                )
+                .is_err()
+        });
+    if failed || outcome.invalid_provider {
+        return Err(error(503, "model_registry_unavailable"));
     }
     // Fail-safe: catalog drift detection, SSE emission, and webhook triggers
     // never fail the catalog response.
     if let Some(drift_store) = drift
-        && !drift_observations.is_empty()
+        && !outcome.drift_observations.is_empty()
     {
-        let _ = drift_store.observe_catalog_models(&drift_observations, now, events);
+        let _ = drift_store.observe_catalog_models(&outcome.drift_observations, now, events);
     }
     // Refresh can spend at most one registry probe. Cached GETs never invoke
     // a runner. Probe failures leave evidence pending and the catalog usable.
     if refresh && let Some(store) = models {
-        let _ = store.probe_pending(selected.as_deref(), now);
+        let _ = store.probe_pending(outcome.selected.as_deref(), now);
     }
-    json_response(
-        200,
-        &json!({
-            "schema_version": SCHEMA_VERSION,
-            "providers": providers,
-        }),
-    )
+    Ok(outcome.payload)
+}
+
+pub(crate) fn discover_with_drift(
+    probe: &impl ModelCatalogProbe,
+    refresh: bool,
+    body: &[u8],
+    models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
+    now: DateTime<Utc>,
+) -> Response {
+    let outcome = match collect_discovery(probe, refresh, body, models.is_some(), drift.is_some()) {
+        Ok(outcome) => outcome,
+        Err(resp) => return resp,
+    };
+    match commit_discovery(outcome, refresh, models, drift, events, now) {
+        Ok(payload) => json_response(200, &payload),
+        Err(resp) => resp,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

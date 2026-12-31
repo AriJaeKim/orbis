@@ -67,10 +67,15 @@ impl LocalRagBackend {
                 .spawn(move || {
                     let _guard = in_flight_guard;
                     let primary = prober.probe_sqlite(&owned_path);
-                    let secondary = sibling_docs_path(&owned_path)
-                        .ok()
-                        .flatten()
-                        .and_then(|docs_path| prober.probe_sqlite(&docs_path));
+                    let (secondary, secondary_failed) = match sibling_docs_path(&owned_path) {
+                        Ok(Some(docs_path)) => match prober.probe_sqlite(&docs_path) {
+                            Some(s) => (Some(s), false),
+                            None => (None, true),
+                        },
+                        Ok(None) => (None, false),
+                        Err(()) => (None, true),
+                    };
+                    let any_existing_failed = primary.is_none() || secondary_failed;
                     let probed = match (primary, secondary) {
                         (Some(p), Some(s)) => Some(merge_rag_sqlite_stats(p, s)),
                         (Some(p), None) | (None, Some(p)) => Some(p),
@@ -80,17 +85,17 @@ impl LocalRagBackend {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.cached_at = Some(Instant::now());
-                    match probed {
-                        Some(fresh) => {
-                            guard.stats = Some(fresh);
-                            guard.stats_stale = false;
+                    if any_existing_failed {
+                        // Preserve last complete cached snapshot on partial or full transient DB failure.
+                        if guard.stats.is_some() {
+                            guard.stats_stale = true;
+                        } else if let Some(partial) = probed {
+                            guard.stats = Some(partial);
+                            guard.stats_stale = true;
                         }
-                        None => {
-                            // Preserve last-known valid stats on transient probe failure.
-                            if guard.stats.is_some() {
-                                guard.stats_stale = true;
-                            }
-                        }
+                    } else if let Some(fresh) = probed {
+                        guard.stats = Some(fresh);
+                        guard.stats_stale = false;
                     }
                 });
             let guard = self

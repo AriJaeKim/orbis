@@ -12,7 +12,7 @@ pub(crate) fn apply_live_runtime_probes(
     let mut probed_tiers: std::collections::BTreeMap<&'static str, &'static str> =
         std::collections::BTreeMap::new();
     let mut probe_once = |tier: GpuTier| -> &'static str {
-        *probed_tiers
+        probed_tiers
             .entry(probe::endpoint(tier))
             .or_insert_with(|| probe_fn(tier))
     };

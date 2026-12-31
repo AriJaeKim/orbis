@@ -171,6 +171,11 @@ impl BgeEmbedderCache {
         }
         let loaded = Arc::new(loader(model_dir));
         if let Ok(mut guard) = self.entries.lock() {
+            if !loaded.is_ready()
+                && let Some(CachedEmbedderEntry::Ready(existing)) = guard.get(&key)
+            {
+                return Arc::clone(existing);
+            }
             if guard.len() >= MAX_CACHED_BGE_EMBEDDERS && !guard.contains_key(&key) {
                 guard.retain(|_, entry| match entry {
                     CachedEmbedderEntry::Ready(_) => true,
@@ -503,7 +508,7 @@ mod tests {
         };
 
         let t0 = Instant::now();
-        let first = cache.get_or_load_at(dir.path(), t0, ttl, &make_embedder);
+        let first = cache.get_or_load_at(dir.path(), t0, ttl, make_embedder);
         assert!(!first.is_ready());
         assert_eq!(loads.load(Ordering::SeqCst), 1);
 
@@ -512,20 +517,75 @@ mod tests {
             dir.path(),
             t0 + Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS - 1),
             ttl,
-            &make_embedder,
+            make_embedder,
         );
         assert!(!cached_neg.is_ready());
         assert_eq!(loads.load(Ordering::SeqCst), 1);
 
         // After negative TTL elapses and model/fallback becomes ready, cache recovers automatically.
         ready_now.store(true, Ordering::SeqCst);
-        let recovered = cache.get_or_load_at(dir.path(), t0 + ttl, ttl, &make_embedder);
+        let recovered = cache.get_or_load_at(dir.path(), t0 + ttl, ttl, make_embedder);
         assert!(recovered.is_ready());
         assert_eq!(loads.load(Ordering::SeqCst), 2);
 
         // Once ready, subsequent calls stay cached past TTL without reloading.
-        let still_ready = cache.get_or_load_at(dir.path(), t0 + ttl * 3, ttl, &make_embedder);
+        let still_ready = cache.get_or_load_at(dir.path(), t0 + ttl * 3, ttl, make_embedder);
         assert!(still_ready.is_ready());
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unavailable_embedder_publish_never_overwrites_concurrent_ready_entry() {
+        use std::sync::mpsc;
+
+        let cache = Arc::new(BgeEmbedderCache::default());
+        let dir = TempDir::new("fw-bge-ready-wins");
+        let path = dir.path().to_path_buf();
+        let ttl = Duration::from_secs(EMBEDDER_NEGATIVE_CACHE_TTL_SECS);
+        let t0 = Instant::now();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let cache_bg = Arc::clone(&cache);
+        let path_bg = path.clone();
+        let failing_loader = std::thread::spawn(move || {
+            cache_bg.get_or_load_at(&path_bg, t0, ttl, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                LocalBgeEmbedder {
+                    model_id: DEFAULT_EMBED_MODEL.to_owned(),
+                    #[cfg(feature = "onnx-decision")]
+                    model: None,
+                    fallback: None,
+                }
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("failing loader should enter");
+
+        // Concurrent loader succeeds and publishes a Ready entry.
+        let ready = cache.get_or_load_at(&path, t0, ttl, |_| LocalBgeEmbedder {
+            model_id: DEFAULT_EMBED_MODEL.to_owned(),
+            #[cfg(feature = "onnx-decision")]
+            model: None,
+            fallback: Some(
+                LoopbackHttpQueryEmbedder::new("http://127.0.0.1:8096", DEFAULT_EMBED_MODEL)
+                    .unwrap(),
+            ),
+        });
+        assert!(ready.is_ready());
+
+        // Release the slower unavailable loader; it must NOT overwrite the Ready entry.
+        release_tx.send(()).unwrap();
+        let slower_result = failing_loader.join().unwrap();
+        assert!(slower_result.is_ready());
+
+        let after = cache.get_or_load_at(&path, t0 + ttl * 2, ttl, |_| {
+            panic!("cached ready embedder should not be reloaded")
+        });
+        assert!(after.is_ready());
     }
 }

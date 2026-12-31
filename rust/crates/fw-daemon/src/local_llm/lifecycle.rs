@@ -47,13 +47,10 @@ impl LocalLlm {
             // Snapshot managed process state and release the lifecycle mutex BEFORE
             // executing config reads, endpoint probes, or filesystem discovery.
             let (snapshot, child_unverified) = {
-                let mut state = self.state.try_lock().map_err(|_| {
-                    ApiError(
-                        503,
-                        "local_llm_busy",
-                        "Another Local LLM request is in progress. Try again.",
-                    )
-                })?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let child_unverified = state.refresh_child().is_err();
                 (state.snapshot(), child_unverified)
             };
