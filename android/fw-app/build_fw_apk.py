@@ -310,13 +310,17 @@ def main(argv: list[str] | None = None) -> int:
         env,
     )
 
-    class_files: list[str] = []
-    for dp, _, fns in os.walk(classes_dir):
-        for fn in sorted(fns):
-            if fn.endswith(".class"):
-                class_files.append(os.path.join(dp, fn))
+    # One input keeps d8.bat below the Windows command-line limit in deep worktrees.
+    classes_jar = os.path.join(obj_dir, "classes.jar")
+    with zipfile.ZipFile(classes_jar, "w") as jar:
+        for dp, dirs, fns in os.walk(classes_dir):
+            dirs.sort()
+            for fn in sorted(fns):
+                if fn.endswith(".class"):
+                    path = os.path.join(dp, fn)
+                    jar.write(path, os.path.relpath(path, classes_dir))
 
-    run([d8, "--min-api", MIN_SDK, "--lib", android_jar, "--output", dex_dir, *class_files], env)
+    run([d8, "--min-api", MIN_SDK, "--lib", android_jar, "--output", dex_dir, classes_jar], env)
 
     dex_path = os.path.join(dex_dir, "classes.dex")
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_DEFLATED) as zf:

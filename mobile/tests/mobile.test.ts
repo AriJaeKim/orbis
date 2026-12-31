@@ -541,6 +541,7 @@ test('secure connection store forwards device-only keychain options and app conf
     { op: 'set', key: 'orbis.connection.v2', options: opts },
     { op: 'del', key: 'orbis.connection.v1', options: opts },
     { op: 'get', key: 'orbis.connection.v2', options: opts },
+    { op: 'del', key: 'orbis.connection.v1', options: opts },
     { op: 'del', key: 'orbis.connection.v2', options: opts },
     { op: 'del', key: 'orbis.connection.v1', options: opts },
   ]);
@@ -751,4 +752,21 @@ test('prompt HTTP failures preserve daemon codes and safely fall back without JS
     ...response(null, 503), json: async () => { throw new SyntaxError(); },
   }));
   await assert.rejects(api.sendPrompt('chat', 'Hello'), /temporarily unavailable/);
+});
+
+test('literal ports, IPv6 loopback and partial legacy clear', async () => {
+  for (const url of ['https://example.com:00080', 'http://localhost:080', 'https://example.com:0443']) {
+    assert.throws(() => validateServerUrl(url));
+  }
+  assert.equal(validateServerUrl('http://[::1]:8080'), 'http://[::1]:8080');
+  const removed: string[] = [];
+  const store = createLegacyConnectionStore({
+    async getItemAsync() { return null; }, async setItemAsync() {},
+    async deleteItemAsync(key) {
+      removed.push(key);
+      if (key.endsWith('v2')) throw new Error('locked');
+    },
+  });
+  await assert.rejects(store.clear(), /locked/);
+  assert.deepEqual(removed, ['orbis.connection.v2', 'orbis.connection.v1']);
 });

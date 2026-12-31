@@ -36,3 +36,10 @@ The first command produces a standalone APK. The second targets an iOS simulator
 4. On a trusted private LAN or tailnet, **Allow private HTTP** also permits a literal RFC 1918 or Tailscale IPv4 address. HTTP has no TLS. Use HTTPS for remote hostnames. On iOS, allow local network access when using a LAN host.
 
 Pull down to refresh Monitor, Console, or Fleet. A dash means a reading is missing or unavailable. After a prompt times out, refresh the thread before resending because the daemon may still be processing it. Standing Grants saves replace the daemon document. The app checks for edits before sending the update, and the daemon's current API has no conditional write.
+
+Android enables cleartext traffic because hosts are user-configured at runtime.
+The client accepts HTTP only on localhost, 127.0.0.1 or [::1], or with
+explicit opt-in for private IPv4 and carrier-grade NAT addresses. Other origins
+require HTTPS. SecureStore backup exclusion is explicit. Appearance and drafts
+use local SQLite. Drafts, including uploaded file IDs, stay in the host cache
+until cleared, queued, or removed with the host or an address change.

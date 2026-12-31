@@ -22,6 +22,10 @@ function pause(ms: number, signal: AbortSignal) {
   });
 }
 
+export function unauthorized(error: unknown) {
+  return error instanceof DaemonError && error.status === 401;
+}
+
 export function bindHost(
   profile: HostProfile, token: string, transport: DaemonFetch, uuid: () => string,
   lifetime: AbortSignal, access: Access, settle: Access, markConnected: () => Promise<HostProfile>,
@@ -48,7 +52,7 @@ export function bindHost(
       let page;
       try { page = await client.fetchThreadPage(thread.id, undefined, signal); }
       catch (error) {
-        if (signal.aborted || !(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
+        if (signal.aborted || unauthorized(error) || !(error instanceof DaemonError || error instanceof InvalidDaemonResponse)) throw error;
         // Keep the last tail until a later sync, even if updated_at hasn't moved.
         thread.tailStale = true;
         continue;
@@ -132,6 +136,7 @@ export function bindHost(
           if (!signal.aborted) onChange(new DaemonError('Event stream disconnected.'));
         } catch (error) {
           if (!signal.aborted) onChange(error);
+          if (unauthorized(error)) return;
         } finally {
           scheduleRetry = undefined;
           clearTimeout(timer);

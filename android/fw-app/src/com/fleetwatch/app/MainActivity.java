@@ -2,7 +2,6 @@ package com.fleetwatch.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.Manifest;
 import android.content.pm.PackageManager;
@@ -10,7 +9,6 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInstaller;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -64,7 +62,6 @@ import com.fleetwatch.app.ConnectionStateDecider.Transport;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -131,7 +128,6 @@ public final class MainActivity extends Activity {
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 20_000;
     private static final int RESPONSE_BUFFER_BYTES = 4096;
-    private static final int INSTALL_BUFFER_BYTES = 16384;
     private static final int MAX_REDIRECTS = 2;
     private static final int REQUEST_FILE_CHOOSER = 4001;
     private static final int MENU_ITEM_SETTINGS = 1;
@@ -140,7 +136,19 @@ public final class MainActivity extends Activity {
     private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
     private static final String STATE_PENDING_FLOAT_BUBBLE = "pending_float_bubble";
     private static final String STATE_PENDING_BUBBLE_SETTINGS = "pending_bubble_settings";
-    private volatile boolean updating = false;
+    private static final java.util.concurrent.atomic.AtomicBoolean UPDATING =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final UpdateGuard updateGuard = new UpdateGuard();
+    private AlertDialog activeDialog;
+
+    private void showDialogTracked(AlertDialog dialog) {
+        if (activeDialog != null) activeDialog.dismiss();
+        activeDialog = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (activeDialog == closed) activeDialog = null;
+        });
+        dialog.show();
+    }
 
     private WebView webView;
     private android.window.OnBackInvokedCallback backInvokedCallback;
@@ -421,6 +429,16 @@ public final class MainActivity extends Activity {
         WebShellClient webShell = new WebShellClient(this);
         view.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView web, android.webkit.RenderProcessGoneDetail detail) {
+                return WebViewRecovery.rendererGone(webView, web, () -> {
+                    webView = null;
+                    WebViewLifecycle.rendererGone(web);
+                }, () -> {
+                    WebViewLifecycle.recover(MainActivity.this);
+                });
+            }
+
+            @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
                 Uri uri = request != null ? request.getUrl() : null;
                 String saved = savedUrl(MainActivity.this);
@@ -603,7 +621,7 @@ public final class MainActivity extends Activity {
                         Toast.LENGTH_SHORT).show();
             });
         }
-        new AlertDialog.Builder(this)
+        showDialogTracked(new AlertDialog.Builder(this)
                 .setTitle("Orbis v" + APP_VERSION + " — Settings")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
                     if (which >= 0 && which < actions.size()) {
@@ -611,7 +629,7 @@ public final class MainActivity extends Activity {
                     }
                 })
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .create());
     }
 
     private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
@@ -847,7 +865,7 @@ public final class MainActivity extends Activity {
                     else setter.set(true);
                 });
         if (enabled) dialog.setNeutralButton("Disable", (d, w) -> setter.set(false));
-        dialog.show();
+        showDialogTracked(dialog.create());
     }
 
     private void openBubbleSettings() {
@@ -1043,6 +1061,7 @@ public final class MainActivity extends Activity {
     }
 
     private void triggerApkUpdate() {
+        if (isFinishing() || isDestroyed()) return;
         String base = savedUrl(this);
         if (!isValidUrl(base)) {
             Toast.makeText(
@@ -1067,20 +1086,23 @@ public final class MainActivity extends Activity {
             Intent intent = new Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + getPackageName()));
-            startActivity(intent);
+            if (!UpdateGuard.launch(() -> startActivity(intent))) {
+                Toast.makeText(this, "Cannot open installation settings", Toast.LENGTH_LONG).show();
+            }
             return;
         }
-        if (updating) {
+        if (!UPDATING.compareAndSet(false, true)) {
             Toast.makeText(this, "Update already in progress...", Toast.LENGTH_SHORT).show();
             return;
         }
-        updating = true;
         Toast.makeText(this, "Updating Fleet Watch...", Toast.LENGTH_SHORT).show();
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
         final String trustedBase = base;
-        new Thread(() -> downloadAndInstallApk(trustedBase), "fw-apk-updater").start();
+        Context app = getApplicationContext();
+        UpdateGuard guard = updateGuard;
+        new Thread(() -> downloadAndInstallApk(app, guard, trustedBase), "fw-apk-updater").start();
     }
 
     private static final class ValidatedConnection {
@@ -1093,7 +1115,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private ValidatedConnection openValidatedConnection(String trustedOriginUrl, String initialUrl)
+    private static ValidatedConnection openValidatedConnection(String trustedOriginUrl, String initialUrl)
             throws IOException {
         String currentUrl = initialUrl;
         for (int redirects = 0; ; redirects++) {
@@ -1124,7 +1146,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String readBoundedText(InputStream in, long maxBytes) throws IOException {
+    private static String readBoundedText(InputStream in, long maxBytes) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[RESPONSE_BUFFER_BYTES];
         long total = 0L;
@@ -1142,9 +1164,8 @@ public final class MainActivity extends Activity {
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private void downloadAndInstallApk(String trustedBaseUrl) {
+    private static void downloadAndInstallApk(Context app, UpdateGuard guard, String trustedBaseUrl) {
         File stagedApk = null;
-        PackageInstaller.Session session = null;
         try {
             if (!ApkUpdateVerifier.isValidHttpsUrl(trustedBaseUrl)) {
                 throw new SecurityException("In-app APK updates require an https:// Orbis URL");
@@ -1167,7 +1188,8 @@ public final class MainActivity extends Activity {
             URI apkUri = ApkUpdateVerifier.resolveAndValidateUrl(
                     trustedBaseUrl, finalManifestUrl, targetApk);
 
-            stagedApk = File.createTempFile("fw-update-", ".apk", getCacheDir());
+            if (!guard.active()) return;
+            stagedApk = File.createTempFile("fw-update-", ".apk", app.getCacheDir());
             ValidatedConnection apkConn = openValidatedConnection(trustedBaseUrl, apkUri.toString());
             try (InputStream in = apkConn.conn.getInputStream();
                  OutputStream stagedOut = new FileOutputStream(stagedApk)) {
@@ -1181,53 +1203,20 @@ public final class MainActivity extends Activity {
                 apkConn.conn.disconnect();
             }
 
-            long stagedLength = stagedApk.length();
-            PackageInstaller installer = getPackageManager().getPackageInstaller();
-            PackageInstaller.SessionParams params =
-                    new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(getPackageName());
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+            if (guard.active()) {
+                ApkInstaller.install(app, app.getPackageManager().getPackageInstaller(), guard, stagedApk);
             }
-            int sessionId = installer.createSession(params);
-            session = installer.openSession(sessionId);
-            try (InputStream verifiedIn = new FileInputStream(stagedApk);
-                 OutputStream out = session.openWrite("fleet-watch-update.apk", 0, stagedLength)) {
-                byte[] buf = new byte[INSTALL_BUFFER_BYTES];
-                int n;
-                while ((n = verifiedIn.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                }
-                session.fsync(out);
-            }
-            Intent callback = new Intent(this, InstallResultReceiver.class);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                flags |= PendingIntent.FLAG_MUTABLE;
-            }
-            PendingIntent pi = PendingIntent.getBroadcast(this, sessionId, callback, flags);
-            session.commit(pi.getIntentSender());
-            session.close();
-            session = null;
         } catch (Exception e) {
-            if (session != null) {
-                try {
-                    session.abandon();
-                } catch (Exception ignored) {
-                }
-            }
             final String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            runOnUiThread(() -> Toast.makeText(
-                    MainActivity.this,
-                    "Update failed: " + err,
-                    Toast.LENGTH_LONG).show());
+            new Handler(Looper.getMainLooper()).post(() -> guard.runIfActive(() ->
+                    Toast.makeText(app, "Update failed: " + err, Toast.LENGTH_LONG).show()));
         } finally {
             if (stagedApk != null) {
                 // Best-effort cleanup of staged APK after PackageInstaller copy or failure.
                 //noinspection ResultOfMethodCallIgnored
                 stagedApk.delete();
             }
-            updating = false;
+            UPDATING.set(false);
         }
     }
 
@@ -1579,7 +1568,7 @@ public final class MainActivity extends Activity {
             });
             choices.addView(choice);
         }
-        dialog.show();
+        showDialogTracked(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String candidate = input.getText().toString().trim();
             if (!isValidUrl(candidate)) {
@@ -1684,13 +1673,19 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void unregister(ReconnectCallback callback) {
+        if (callback == null || connectivity == null) return;
+        try { connectivity.unregisterNetworkCallback(callback); }
+        catch (IllegalArgumentException ignored) { /* Already unregistered. */ }
+    }
+
     @Override
     protected void onPause() {
         lastBackMs = -1;
         healthHandler.removeCallbacks(healthTick);
         connectionState.setForeground(false);
-        if (networkCallback != null) connectivity.unregisterNetworkCallback(networkCallback);
-        if (vpnCallback != null) connectivity.unregisterNetworkCallback(vpnCallback);
+        unregister(networkCallback);
+        unregister(vpnCallback);
         networkCallback = vpnCallback = null;
         connectivity = null;
         super.onPause();
@@ -1705,6 +1700,9 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        updateGuard.cancel();
+        if (activeDialog != null) activeDialog.dismiss();
+        activeDialog = null;
         connectionState.setForeground(false);
         healthHandler.removeCallbacks(healthTick);
         healthWorker.shutdownNow();

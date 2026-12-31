@@ -1,10 +1,15 @@
 import { InvalidDaemonResponse, type DeliveredMode, type ThreadMessage } from '../api/contracts';
 import { DaemonError, type DaemonClient } from '../api/daemonClient';
 import { threadImages } from '../api/threadImages';
-import { permanentRejection, UNBOUND_STEER, unboundSteer } from '../storage/durableOutbox';
-import type { DurableOutbox, OutboxItem, Requeued } from '../storage/types';
+import { permanentRejection, UNBOUND_STEER } from '../storage/durableOutbox';
+import type { Draft, DurableOutbox, OutboxItem, Requeued } from '../storage/types';
 import type { PendingReply } from './threadPreviews';
 
+import { restoreOutbox, ID_CONFLICTS, ID_CONFLICT_TEXT,
+  type Submission, type FailedSubmission, type OutboxState } from './outboxState';
+export type { Submission, FailedSubmission, Notice, OutboxState } from './outboxState';
+
+const LIVE_PROBE_MS = 1_000;
 const MAX_AUTO_CHARS = 160;
 const MAX_SENT_RECEIPTS = 5;
 export const AUTO_RETRY_MS = 15_000;
@@ -16,33 +21,7 @@ export function canSteer(text: string, uploadIds?: readonly string[]) {
     && !/attached file:|!\[|(?:^|[\s/])uploads\/att-/i.test(text) && !threadImages(text).length;
 }
 
-export type Submission = Readonly<{
-  id: string; text: string; previousId?: string; uploadIds?: readonly string[];
-  // A late submission must never steer a different, subsequent turn.
-  steerFor?: string; probeOnBusy: boolean; steer?: boolean; deliveredMode?: DeliveredMode;
-  /** Set on a held message the device could not delete. It is still held. */
-  discardFailed?: boolean;
-}>;
-// A rejected ID can never be reused. Every other retry keeps the original ID,
-// which is what lets the daemon recognize a message it already has.
-export type FailedSubmission = Submission & Readonly<{ error: string; needsNewId: boolean }>;
-export type Notice = Readonly<{ id: string; text: string; error?: string; deliveredMode?: DeliveredMode }>;
-export type OutboxState = Readonly<{
-  draft: string; revision: number; prompt?: Submission; steering?: Submission;
-  /** Being written to SQLite. Nothing leaves this list for the network. */
-  saving: readonly Submission[];
-  queue: readonly Submission[];
-  /** Written for an earlier server address. Only release('blocked') may queue these. */
-  blocked: readonly Submission[];
-  failed: readonly FailedSubmission[];
-  sent: readonly Submission[];
-  notices: readonly Notice[]; reply?: PendingReply;
-  held?: 'busy' | 'unreached' | 'unconfirmed'; heldReason?: string;
-}>;
-
 export const DISCARD_FAILED = 'Could not remove this message from the device.';
-const ID_CONFLICTS = new Set(['prompt_id_conflict', 'client_request_id_conflict', 'prompt_id_already_used']);
-const ID_CONFLICT_TEXT = 'The daemon already used this message ID. Retry sends it with a new one.';
 const UNCONFIRMED = ' Delivery unconfirmed. Check history.';
 const NOT_PERSISTED = ' Could not record this on the device. It can send again after a restart.';
 // The client reports a lost connection and an uncoded refusal with the same class.
@@ -70,20 +49,11 @@ function selfExplanatory(error: unknown) {
     || (status >= 400 && status < 500 && !AMBIGUOUS_4XX.includes(status));
 }
 const without = <T extends { id: string }>(items: readonly T[], id: string) => items.filter(item => item.id !== id);
-const fromRow = ({ clientRequestId, prompt, uploadIds, deliveryMode, expectedRequestId }: OutboxItem): Submission =>
-  ({ id: clientRequestId, text: prompt, uploadIds, probeOnBusy: false,
-    ...(deliveryMode === 'steer' && { steer: true, steerFor: expectedRequestId ?? undefined }) });
-function failedRow(row: OutboxItem): FailedSubmission {
-  const needsNewId = ID_CONFLICTS.has(row.error ?? '');
-  // flush() stores a bare code. This class stores the sentence it showed.
-  const error = needsNewId ? ID_CONFLICT_TEXT
-    : !row.error ? 'Not sent.' : /^[a-z\d_]+$/.test(row.error) ? 'Failed: ' + row.error + '.' : row.error;
-  return { ...fromRow(row), needsNewId, error };
-}
-
 export type OutboxDependencies = {
   client: Pick<DaemonClient, 'sendPrompt' | 'steerThread'>;
-  durable: Pick<DurableOutbox, 'enqueue' | 'discard' | 'markFailed' | 'requeue' | 'setDelivery' | 'resumeThread'>;
+  durable: Pick<DurableOutbox, 'enqueue' | 'discard' | 'markFailed' | 'requeue' | 'setDelivery' | 'resumeThread'>
+    & Partial<Pick<DurableOutbox, 'drafts'>>;
+  drafts?: readonly Draft[];
   /** Rows of this thread that survived an earlier process or session. */
   rows?: readonly OutboxItem[];
   /** The same thread's box from an invalidated session. Carries unsent text only. */
@@ -97,6 +67,8 @@ export type OutboxDependencies = {
 export class ThreadOutbox {
   private state: OutboxState;
   private listeners = new Set<() => void>();
+  private epoch = 0;
+  private authRequired = false;
   private online = false;
   private forced = false;
   private disposed = false;
@@ -108,26 +80,12 @@ export class ThreadOutbox {
   private readonly durable: OutboxDependencies['durable'];
   private readonly now: () => number;
 
-  constructor(readonly threadId: string, { client, durable, rows = [], previous, now = Date.now }: OutboxDependencies) {
+  constructor(readonly threadId: string, { client, durable, rows = [], drafts = [], previous, now = Date.now }: OutboxDependencies) {
     this.client = client;
     this.durable = durable;
     this.now = now;
-    const carried = previous?.snapshot();
-    // A failure that could not be written, such as one that raced the switch, still counts.
-    const unwritten = (row: OutboxItem) =>
-      row.state === 'pending' ? carried?.failed.find(item => item.id === row.clientRequestId) : undefined;
-    const stranded = rows.filter(row => unboundSteer(row) && !unwritten(row));
-    const queue = rows.filter(row => row.state === 'pending' && !unwritten(row) && !unboundSteer(row)).map(fromRow);
-    this.state = {
-      draft: carried?.draft ?? '', revision: 0, saving: [], sent: [], queue,
-      blocked: rows.filter(row => row.state === 'held').map(fromRow),
-      failed: rows.flatMap(row => row.state === 'failed' ? failedRow(row) : unwritten(row)
-        ?? (stranded.includes(row) ? { ...fromRow(row), needsNewId: false, error: UNBOUND_STEER } : [])),
-      // Follow-ups must not overtake a stranded steer without the user.
-      held: rows.some(row => row.unconfirmed || unwritten(row)) || (stranded.length && queue.length)
-        ? 'unconfirmed' : undefined,
-      notices: carried?.notices.filter(item => item.error) ?? [],
-    };
+    const { state, unwritten, stranded } = restoreOutbox(rows, drafts, previous?.snapshot(), !!durable.drafts);
+    this.state = state;
     for (const row of rows) {
       const item = unwritten(row);
       if (item) void this.persistFailure(item.id, item.needsNewId ? 'prompt_id_conflict' : item.error);
@@ -146,8 +104,11 @@ export class ThreadOutbox {
     for (const listener of this.listeners) listener();
   }
 
-  setOnline(online: boolean) {
+  setOnline(online: boolean, authRequired = false) {
+    this.authRequired = authRequired;
+    if (authRequired) this.forced = false;
     if (this.online === online) return;
+    this.epoch++;
     this.online = online;
     if (!online) return clearTimeout(this.timer);
     if (this.state.held && this.state.held !== 'unconfirmed') this.release('held');
@@ -166,11 +127,25 @@ export class ThreadOutbox {
     clearTimeout(this.timer);
   }
 
-  edit = (draft: string) => this.update({ draft, revision: this.state.revision + 1 });
+  edit = (draft: string, uploadIds = this.state.uploadIds) => {
+    if (this.disposed) return;
+    const draftId = this.state.draftId ?? this.durable.drafts?.id();
+    const revision = this.state.revision + 1;
+    this.update({ draft, draftId, uploadIds, revision, draftError: false });
+    if (draftId) void this.durable.drafts?.save({ id: draftId, threadId: this.threadId, text: draft, uploadIds })
+      .catch(() => { if (revision === this.state.revision) this.update({ draftError: true }); });
+  };
+
+  private canProbe(item: Submission) {
+    return this.online && !this.disposed && item.probeEpoch === this.epoch && this.now() <= (item.probeUntil ?? 0);
+  }
 
   submit(revision: number, previousId?: string, uploadIds?: readonly string[]) {
     const { draft, prompt, steering, queue, held, saving } = this.state;
     if (this.disposed || revision !== this.state.revision || !draft.trim()) return;
+    if (uploadIds !== undefined) this.edit(draft, uploadIds);
+    const { draftId } = this.state;
+    uploadIds ??= this.state.uploadIds;
     const auto = canSteer(draft, uploadIds);
     const item: Submission = {
       id: 'saving-' + (++sequence), text: draft.trim(), previousId, uploadIds: uploadIds?.slice(),
@@ -179,22 +154,27 @@ export class ThreadOutbox {
       // behind queued work is still a prompt until it actually gets a turn.
       steer: auto && !!prompt && !steering && !held && !queue.length && !saving.length,
       // Only a standalone submission may target a turn started elsewhere.
-      probeOnBusy: auto && !prompt && !steering && !held && !queue.length && !saving.length,
+      probeEpoch: this.epoch, probeUntil: this.now() + LIVE_PROBE_MS,
+      probeOnBusy: this.online && auto && !prompt && !steering && !held && !queue.length && !saving.length,
     };
     // Consume the exact revision synchronously, before a second tap or any await.
-    this.update({ draft: '', revision: revision + 1, saving: [...saving, item] });
-    this.saves = this.saves.then(() => this.save(item));
+    this.update({
+      draft: '', draftId: undefined, draftError: false, uploadIds: undefined,
+      revision: this.state.revision + 1, saving: [...saving, item],
+    });
+    this.saves = this.saves.then(() => this.save(item, draftId, draft));
   }
 
-  private async save(item: Submission) {
+  private async save(item: Submission, draftId: string | undefined, text: string) {
     let id: string;
     try {
       id = await this.durable.enqueue({ threadId: this.threadId, prompt: item.text, uploadIds: item.uploadIds,
-        deliveryMode: item.steer ? 'steer' : 'prompt', expectedRequestId: item.steerFor });
+        deliveryMode: item.steer ? 'steer' : 'prompt', expectedRequestId: item.steerFor }, draftId);
     } catch {
+      const recovery = { id: draftId ?? item.id, threadId: this.threadId, text, uploadIds: item.uploadIds };
       this.update({
         saving: without(this.state.saving, item.id),
-        notices: [...this.state.notices, { id: item.id, text: item.text, error: 'Not saved on this device and not sent.' }],
+        notices: [...this.state.notices, { id: recovery.id, text, recovery, error: 'Not queued and not sent.' }],
       });
       return;
     }
@@ -207,6 +187,9 @@ export class ThreadOutbox {
   }
 
   dismiss(id: string) {
+    const recovery = this.state.notices.find(item => item.id === id)?.recovery;
+    if (recovery) void this.durable.drafts?.save({ ...recovery, text: '', uploadIds: [] })
+      .catch(() => this.update({ draftError: true }));
     this.update({ notices: without(this.state.notices, id), sent: without(this.state.sent, id) });
   }
 
@@ -222,13 +205,17 @@ export class ThreadOutbox {
   copyToDraft(id: string) {
     const item = this.state.notices.find(notice => notice.id === id && notice.error)
       ?? this.state.failed.find(failure => failure.id === id);
-    if (item && !this.state.draft) this.edit(item.text);
+    if (!item || this.state.draft || this.state.uploadIds?.length) return;
+    if ('recovery' in item && item.recovery) {
+      this.update({ draftId: item.id, notices: without(this.state.notices, id) });
+      this.edit(item.text, item.recovery.uploadIds);
+    } else this.edit(item.text);
   }
 
   /** The user asked for an attempt now, so make one even without an event stream. */
   resume = async () => {
     const { prompt, steering, held } = this.state;
-    if (this.disposed || prompt || steering || (!held && this.online)) return;
+    if (this.authRequired || this.disposed || prompt || steering || (!held && this.online)) return;
     if (held === 'unconfirmed') {
       try { await this.durable.resumeThread(this.threadId); }
       catch { return; }
@@ -239,7 +226,7 @@ export class ThreadOutbox {
 
   retry = async (id: string) => {
     const item = this.state.failed.find(failure => failure.id === id);
-    if (!item || this.disposed) return;
+    if (!item || this.disposed || this.authRequired) return;
     const { error: _, needsNewId, ...rest } = item;
     this.update({ failed: without(this.state.failed, id) });
     const known = new Set(this.state.failed.map(failure => failure.id));
@@ -341,7 +328,7 @@ export class ThreadOutbox {
   private drain() {
     const { prompt, steering, queue, held } = this.state;
     const [item, ...rest] = queue;
-    if (this.disposed || (!this.online && !this.forced) || held || steering || !item) return;
+    if (this.authRequired || this.disposed || (!this.online && !this.forced) || held || steering || !item) return;
     if (prompt && item.steerFor !== prompt.id) return;
     if (prompt || item.steer) {
       this.update({ prompt: prompt && { ...prompt, probeOnBusy: false }, steering: item, queue: rest });
@@ -422,7 +409,7 @@ export class ThreadOutbox {
       if (conflict(error, 'duplicate_request_id')) await this.delivered(item);
       else if (conflict(error, 'thread_prompt_already_running')) {
         // A turn may have started on another device. No local promise tracks its end.
-        if (this.online && !this.disposed && this.state.prompt?.probeOnBusy) {
+        if (this.canProbe(item) && this.state.prompt?.probeOnBusy) {
           const steer = { ...item, steer: true, probeOnBusy: false };
           // Take the steering slot before any await, so no follow-up can pass this message.
           this.update({ prompt: undefined, steering: steer });
@@ -433,7 +420,16 @@ export class ThreadOutbox {
             this.drain();
             return;
           }
-          if (!this.disposed) void this.steer(steer);
+          if (!this.canProbe(item)) {
+            try { await this.durable.setDelivery(item.id, 'prompt'); }
+            catch (failure) {
+              this.update({ steering: undefined });
+              this.failed(item, failure, true);
+              return;
+            }
+            this.update({ steering: undefined });
+            this.hold(item, 'busy');
+          } else void this.steer(steer);
           return;
         }
         this.hold(item, 'busy');
