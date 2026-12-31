@@ -19,7 +19,7 @@ fn holding(tx: &Transaction, id: &str, lease: &str, caller: &Caller) -> Result<s
     };
     refused(code, id, &row).map(Err)
 }
-fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
+pub(in crate::backlog) fn last_lease_event(tx: &Transaction, id: &str) -> Result<Option<String>> {
     let sql = "SELECT event_kind FROM backlog_events WHERE item_id=? AND event_kind IN
         ('lease_claimed','lease_expired','lease_released','lease_force_released')
         ORDER BY event_id DESC LIMIT 1";

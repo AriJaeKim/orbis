@@ -17,6 +17,7 @@ use std::time::Instant;
 mod conflicts;
 mod transitions;
 use conflicts::*;
+pub(super) use transitions::last_lease_event;
 use transitions::{complete, heartbeat, release, split};
 
 const MAX_WORKER_BYTES: usize = 128;
@@ -225,13 +226,17 @@ fn lease_now(db: &Connection, _label: DateTime<Utc>) -> Result<DateTime<Utc>> {
 
 /// Keep the same anchor while leases are live unless the schema moves all
 /// deadlines together. The transaction uses one tick for sweep and mutation.
-pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+pub(super) fn clock_tick(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let has_active = tx.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])?
         || tx.prepare("SELECT 1 FROM refill_claims")?.exists([])?;
     if !has_active || schema::clock_due(tx)? {
         schema::follow_clock(tx)?;
     }
-    let now = lease_now(tx, label)?;
+    lease_now(tx, label)
+}
+
+pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let now = clock_tick(tx, label)?;
     reap_expired(tx, now, REAP_BATCH)?;
     Ok(now)
 }
@@ -243,8 +248,7 @@ impl Ledger {
     /// Call again after a full batch. The shared boot clock accounts for wall-clock steps.
     pub fn reap_orphans(&mut self, limit: usize) -> Result<usize> {
         self.write(|tx| {
-            schema::follow_clock(tx)?;
-            reap_expired(tx, lease_now(tx, Utc::now())?, limit.min(REAP_BATCH))
+            reap_expired(tx, clock_tick(tx, Utc::now())?, limit.min(REAP_BATCH))
         })
     }
 }
