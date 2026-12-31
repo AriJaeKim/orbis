@@ -108,6 +108,18 @@ pub(crate) fn invoke(raw: &[String], stream: Option<&mut dyn Write>) -> CliOutpu
         ("compact-output", Some(out)) => crate::compact_output::run_streaming(&args[1..], out),
         _ => dispatch(&args),
     };
+    // Existing dashboard readers compare the complete status document. A global
+    // --json opts into the envelope, as do the health and readiness probes.
+    if command == "status"
+        && json
+        && !leading
+        && result.exit_code == EXIT_OK
+        && !args
+            .iter()
+            .any(|s| matches!(s.as_str(), "--check-health" | "--check-ready"))
+    {
+        return result;
+    }
     // watch already emitted each frame as an envelope, including for buffered calls.
     if !json
         || (command == "watch"

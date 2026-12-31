@@ -227,7 +227,8 @@ fn run_status_cmd(args: &[String]) -> CliOutput {
             "-h" | "--help" => {
                 return ok_out(format!(
                     "Usage: {BINARY_NAME} status [--json] [--check-health | --check-ready [--max-snapshot-age SECONDS]] [--compact] [--skill-dir DIR] [--now ISO]\n\n\
-                     Inspect the saved watcher snapshot and meter states (exit 5 on unhealthy or corrupt/missing files).\n\
+                     Inspect the saved watcher snapshot and meter states. --check-health exits 5 if unhealthy.\n\
+                     status --json returns the dashboard document. Use --json status for the result envelope.\n\
                      --check-ready is a strict readiness probe: exit 0 only if status.json has a valid zoned snapshot_at\n\
                      no older than --max-snapshot-age (default {:.0} s, finite and > 0), else exit 5.\n\
                      --compact (or FW_COMPACT_CLI=1) prints one line: minified JSON with --json, else a terse summary.",
@@ -957,7 +958,11 @@ mod tests {
         );
         assert!(out.stdout.ends_with('\n'));
         assert!(out.stderr.is_empty(), "stderr must stay empty in --json mode: {}", out.stderr);
-        let doc = json_strict::parse_strict(out.stdout.as_bytes()).expect("stdout must be strict JSON");
+        json_strict::parse_strict(out.stdout.as_bytes()).expect("stdout must be strict JSON")
+    }
+
+    fn assert_envelope(out: &CliOutput) -> Value {
+        let doc = assert_pure_ascii_json(out);
         assert_eq!(doc["code"], out.exit_code);
         assert_eq!(doc["ok"], out.exit_code == EXIT_OK);
         doc["data"].clone()
@@ -969,7 +974,7 @@ mod tests {
         skill.write_status(&healthy_status());
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_OK);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], true);
         assert_eq!(doc["health"], "healthy");
         assert_eq!(doc["schema"], 1);
@@ -992,7 +997,7 @@ mod tests {
         let now = status::parse_zoned_iso(NOW_ISO).unwrap();
         let lib = status::run_status(&skill.path, now, true);
         assert_eq!(out.exit_code, lib.exit_code);
-        assert_eq!(assert_pure_ascii_json(&out), lib.json_output);
+        assert_eq!(assert_envelope(&out), lib.json_output);
     }
 
     #[test]
@@ -1009,7 +1014,7 @@ mod tests {
         for escaped in [r"\u00fc", r"\u2014", r"\u65e5", r"\ud83d\ude00", r"\u2716"] {
             assert!(out.stdout.contains(escaped), "missing {escaped} in:\n{}", out.stdout);
         }
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "degraded");
         assert_eq!(doc["error"], UNICODE_ERROR);
@@ -1041,7 +1046,7 @@ mod tests {
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
         assert!(out.stdout.contains(r"\u00b7"));
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "stale");
         assert_eq!(doc["watcher"], "not running");
@@ -1056,7 +1061,7 @@ mod tests {
         skill.write_status(&status);
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "unknown");
     }
@@ -1066,7 +1071,7 @@ mod tests {
         let skill = TempSkill::new("missing");
         let out = status_json_health(&skill);
         assert_eq!(out.exit_code, EXIT_ERROR);
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["health"], "unknown");
         assert_eq!(doc["error_code"], "status_missing");
@@ -1074,13 +1079,13 @@ mod tests {
         fs::write(skill.status_path(), b"{\"level\": \"OK\",").unwrap();
         let bad = status_json_health(&skill);
         assert_eq!(bad.exit_code, EXIT_ERROR);
-        assert_eq!(assert_pure_ascii_json(&bad)["error_code"], "status_malformed");
+        assert_eq!(assert_envelope(&bad)["error_code"], "status_malformed");
 
         let gone = skill.path.join("no-such-dir-\u{e9}");
         let gone_arg = gone.to_string_lossy().into_owned();
         let none = run(&["status", "--json", "--check-health", "--skill-dir", &gone_arg, "--now", NOW_ISO]);
         assert_eq!(none.exit_code, EXIT_ERROR);
-        assert_eq!(assert_pure_ascii_json(&none)["error_code"], "skill_dir_missing");
+        assert_eq!(assert_envelope(&none)["error_code"], "skill_dir_missing");
     }
 
     #[test]
@@ -1134,7 +1139,7 @@ mod tests {
         let out = run(&["status", "--json", "--b\u{f6}gus"]);
         assert_eq!(out.exit_code, EXIT_INVALID_ARGS);
         assert!(out.stdout.contains(r"\u00f6"));
-        let doc = assert_pure_ascii_json(&out);
+        let doc = assert_envelope(&out);
         assert_eq!(doc["ok"], false);
         assert_eq!(doc["error"]["code"], "invalid_arguments");
         assert_eq!(doc["error"]["message"], "unknown option for status: --b\u{f6}gus");

@@ -6,11 +6,10 @@ use crate::{
     take_value, CliOutput, EXIT_INVALID_ARGS, EXIT_REFUSED, EXIT_RUNTIME,
 };
 use chrono::{DateTime, Utc};
-use fw_core::{daemon_fs, secrets};
+use fw_core::{daemon_fs, secrets, storage::VerifiedDir};
 use serde_json::{json, Map, Value};
 use std::{
-    fs::OpenOptions,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -79,13 +78,15 @@ fn export(path: &Path, output: Option<&Path>) -> Result<Value> {
     let bundle = json!({"schema_version": VERSION, "exported_at": Utc::now().to_rfc3339(), "settings": settings});
     if let Some(out) = output {
         let (safe, _) = path_safety::prepare_safe_path(out, false).map_err(|_| BAD_PATH)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(safe)
-            .map_err(io_error)?;
-        writeln!(file, "{bundle:#}").map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
+        let parent = safe.parent().ok_or(BAD_PATH)?;
+        let name = safe.file_name().and_then(|s| s.to_str()).ok_or(BAD_PATH)?;
+        let dir = VerifiedDir::strict(parent).map_err(io_error)?;
+        if !dir
+            .create_exclusive(name, format!("{bundle:#}\n").as_bytes())
+            .map_err(io_error)?
+        {
+            return Err((EXIT_INVALID_ARGS, "output already exists"));
+        }
     }
     Ok(bundle)
 }

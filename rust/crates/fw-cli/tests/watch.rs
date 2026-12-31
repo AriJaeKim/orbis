@@ -146,7 +146,7 @@ fn once_json_is_single_ndjson_line_matching_status_and_pace() {
 
     let status = run_fw(&["status", "--json", "--skill-dir", s, "--now", NOW_ISO]);
     let pace = run_fw(&["pace", "--json", "--skill-dir", s, "--now", NOW_ISO]);
-    assert_eq!(doc["status"], serde_json::from_slice::<Value>(&status.stdout).unwrap()["data"]);
+    assert_eq!(doc["status"], serde_json::from_slice::<Value>(&status.stdout).unwrap());
     assert_eq!(doc["pace"], serde_json::from_slice::<Value>(&pace.stdout).unwrap()["data"]);
 }
 

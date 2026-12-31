@@ -1,4 +1,4 @@
-use super::{fs, json, run_fw, TempDir, Value};
+use super::{fs, json, run_fw, TempDir, Value, NOW_ISO};
 
 fn invoke(args: &[&str], code: i32) -> Value {
     let out = run_fw(args, &[]);
@@ -28,6 +28,23 @@ fn process_envelopes_cover_all_exit_classes() {
         &["status", "--check-health", "--skill-dir", root, "--json"],
         5,
     );
+}
+
+#[test]
+fn dashboard_json_is_the_payload_of_global_json_status() {
+    let dir = TempDir::new("dashboard");
+    let root = dir.path().to_str().unwrap();
+    let legacy = run_fw(
+        &["status", "--json", "--skill-dir", root, "--now", NOW_ISO],
+        &[],
+    );
+    assert!(legacy.status.success());
+    let dashboard: Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    let wrapped = invoke(
+        &["--json", "status", "--skill-dir", root, "--now", NOW_ISO],
+        0,
+    );
+    assert_eq!(wrapped["data"], dashboard);
 }
 
 #[test]
@@ -74,18 +91,17 @@ fn export_drops_credentials_and_invalid_values_even_under_allowed_names() {
         "unknown":"secret-marker", "reset_hour":17, "auto_reset":true
     });
     fs::write(&source, input.to_string()).unwrap();
-    let doc = invoke(
-        &[
-            "config",
-            "export",
-            "--skill-dir",
-            dir.path().to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-            "--json",
-        ],
-        0,
-    );
+    let args = &[
+        "config",
+        "export",
+        "--skill-dir",
+        dir.path().to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+        "--json",
+    ];
+    let doc = invoke(args, 0);
+    invoke(args, 2);
     let file: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
     assert_eq!(file, doc["data"]);
     assert_eq!(file["settings"], json!({"reset_hour":17,"auto_reset":true}));
