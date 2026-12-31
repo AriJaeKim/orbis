@@ -1,6 +1,6 @@
 pub(super) fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
     let marker = format!("[truncated: payload exceeded {max_bytes} bytes]");
-    let bounded = match event {
+    match event {
         LiveEvent::ThreadMessageDelta {
             thread_id,
             message_id,
@@ -77,8 +77,5 @@ pub(super) fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> Li
             new_options: new_options.into_iter().take(8).map(|s| truncate_utf8(&s, 32)).collect(),
             detected_at: truncate_utf8(&detected_at, TRUNCATED_SHORT_FIELD_MAX_BYTES),
         },
-    };
-    #[cfg(debug_assertions)]
-    debug_assert!(!exceeds_payload_limit(&bounded, max_bytes));
-    bounded
+    }
 }

@@ -29,20 +29,22 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod broadcast;
+use broadcast::Broadcast;
 mod open_requests;
 mod replay_ring;
 mod stream_query;
 pub use open_requests::{OPEN_REQUESTS_EVENT, OPEN_REQUESTS_MAX_BYTES, OPEN_REQUESTS_REFRESH};
 pub(crate) use open_requests::{OpenRequestFeed, OpenRequestHub};
-use replay_ring::{ReplayEntry, ReplayRing};
+use replay_ring::ReplayRing;
 pub(crate) use stream_query::stream_cursor;
 
 /// Canonical route for the bearer-authenticated SSE event stream.
 pub const SSE_STREAM_PATH: &str = "/v1/events/stream";
-/// Default number of recent sequenced events retained for `Last-Event-ID` replay.
+/// Default and maximum number of recent sequenced events retained for `Last-Event-ID` replay.
 /// Gaps beyond this window require a fresh snapshot.
 pub const DEFAULT_REPLAY_CAPACITY: usize = 512;
-/// Default byte bound on retained events. A full replay, one `open_requests` frame
+/// Hard byte bound on retained frames. A full replay, one `open_requests` frame
 /// ([`OPEN_REQUESTS_MAX_BYTES`]) and 64 KiB of other frames fit the 512 KiB the desktop
 /// client reads at once.
 pub const DEFAULT_REPLAY_MAX_BYTES: usize = 384 * 1024;
@@ -64,8 +66,8 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_WRITE_TI
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 250;
 /// Hard per-event serialized JSON byte cap enforced before retaining or broadcasting.
 pub const MAX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024;
-/// Room for the `id:`/`event:`/`data:` framing around one payload.
-const MAX_FRAME_OVERHEAD_BYTES: usize = 128;
+/// Independent of the replay window and the configured live queue depth.
+const MAX_SUBSCRIBER_QUEUE_BYTES: usize = 384 * 1024;
 /// Control SSE `event:` name emitted when `Last-Event-ID` cannot be seamlessly resumed.
 pub const STREAM_RESET_EVENT: &str = "stream_reset";
 /// Recovery metadata for a missing cursor or slow reader.
@@ -89,9 +91,9 @@ pub use stream::*;
 /// Bounds controlling memory and concurrency of an [`EventBus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusConfig {
-    /// Maximum number of recent events retained for `Last-Event-ID` replay (`0` disables replay).
+    /// Replay window, capped at 512 events (`0` disables replay).
     pub replay_capacity: usize,
-    /// Maximum encoded bytes of the events retained for replay. A larger event empties the ring.
+    /// Encoded replay budget, capped at 384 KiB. A larger event empties the ring.
     pub replay_max_bytes: usize,
     /// Maximum unread live events queued per subscriber before clean eviction (must be >= 1).
     pub subscriber_queue_capacity: usize,
@@ -149,28 +151,6 @@ impl fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-struct BoundedByteCounter {
-    written: usize,
-    limit: usize,
-}
-
-impl Write for BoundedByteCounter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.written = self.written.saturating_add(buf.len());
-        if self.written > self.limit {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "event payload exceeded byte limit",
-            ));
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Outcome of polling or waiting on an [`EventSubscription`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecvOutcome {
@@ -184,19 +164,6 @@ pub enum RecvOutcome {
     Closed,
 }
 
-// Preserve the owned public receive API. Live writers and replay cursors
-// share one immutable payload and one lazily encoded frame outside the bus lock.
-struct Broadcast {
-    event: SequencedEvent,
-    frame: std::sync::OnceLock<String>,
-}
-
-impl Broadcast {
-    fn frame(&self) -> &str {
-        self.frame.get_or_init(|| self.event.to_sse_frame())
-    }
-}
-
 enum Delivery {
     Event(Arc<Broadcast>),
     Timeout,
@@ -207,6 +174,7 @@ enum Delivery {
 use crate::live_stream_coalescer::{EntityFamily, LiveStreamCoalescer};
 
 struct SubscriberQueue {
+    replay: VecDeque<Arc<Broadcast>>,
     queue: LiveStreamCoalescer<(), Arc<Broadcast>>,
     last_reading: Option<DateTime<FixedOffset>>,
     closed: bool,
@@ -219,13 +187,11 @@ struct SubscriberInner {
 }
 
 impl SubscriberInner {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, replay: VecDeque<Arc<Broadcast>>) -> Self {
         Self {
             state: Mutex::new(SubscriberQueue {
-                queue: LiveStreamCoalescer::new(
-                    capacity,
-                    capacity.saturating_mul(MAX_EVENT_PAYLOAD_BYTES + MAX_FRAME_OVERHEAD_BYTES),
-                ),
+                replay,
+                queue: LiveStreamCoalescer::new(capacity, MAX_SUBSCRIBER_QUEUE_BYTES),
                 last_reading: None,
                 closed: false,
                 lagged: false,

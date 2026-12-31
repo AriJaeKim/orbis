@@ -65,8 +65,7 @@ fn fanout_and_replay_share_a_single_encoded_frame() {
         _ => panic!("missing event"),
     };
     let first = receive(&mut a);
-    assert!(first.frame.get().is_none());
-    assert_eq!(first.frame(), original.to_sse_frame());
+    assert_eq!(&*first.frame, original.to_sse_frame().as_bytes());
     assert!(Arc::ptr_eq(&first, &receive(&mut b)));
     assert!(Arc::ptr_eq(&first, &receive(&mut replay)));
 }

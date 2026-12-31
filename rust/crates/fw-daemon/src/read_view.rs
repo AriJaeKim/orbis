@@ -6,7 +6,7 @@ pub(crate) enum ReadView<'a> {
     Full,
     Compact,
     Summary,
-    Fields(Vec<&'a str>),
+    Fields(&'a str),
 }
 
 impl<'a> ReadView<'a> {
@@ -20,27 +20,57 @@ impl<'a> ReadView<'a> {
                 let Some(list) = q.strip_prefix("fields=") else {
                     return Err(error(400, "unknown_query_parameter"));
                 };
-                let mut fields = Vec::new();
-                for key in list.split(',') {
-                    if !allowed.contains(&key) || fields.contains(&key) {
+                // Route schemas are small. Borrow the validated query for projection.
+                for (i, key) in list.split(',').enumerate() {
+                    if !allowed.contains(&key) || list.split(',').take(i).any(|prev| prev == key) {
                         return Err(error(400, "invalid_fields"));
                     }
-                    fields.push(key);
                 }
-                Ok(Self::Fields(fields))
+                Ok(Self::Fields(list))
             }
         }
     }
 
     pub(crate) fn project(&self, row: &mut Value, compact: &[&str], summary: &[&str]) {
-        let keys = match self {
-            Self::Full => return,
-            Self::Compact => compact,
-            Self::Summary => summary,
-            Self::Fields(keys) => keys,
-        };
         if let Some(map) = row.as_object_mut() {
-            map.retain(|key, _| keys.contains(&key.as_str()));
+            match self {
+                Self::Full => {}
+                Self::Compact => map.retain(|key, _| compact.contains(&key.as_str())),
+                Self::Summary => map.retain(|key, _| summary.contains(&key.as_str())),
+                Self::Fields(list) => {
+                    map.retain(|key, _| list.split(',').any(|field| field == key))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selectors_borrow_fields_and_project_without_copying_values() {
+        let query = "fields=id,name";
+        let allowed = ["id", "name", "body"];
+        let view = ReadView::parse(Some(query), &allowed).unwrap();
+        let ReadView::Fields(list) = view else {
+            panic!("missing fields")
+        };
+        assert!(std::ptr::eq(list, &query["fields=".len()..]));
+        let mut row = json!({"id": 1, "name": "first", "body": "text"});
+        let name = row["name"].as_str().unwrap().as_ptr();
+        view.project(&mut row, &[], &[]);
+        assert_eq!(row, json!({"id": 1, "name": "first"}));
+        assert_eq!(row["name"].as_str().unwrap().as_ptr(), name);
+        for invalid in [
+            "fields=",
+            "fields=id,id",
+            "fields=name,id,name",
+            "fields=unknown",
+        ] {
+            assert!(ReadView::parse(Some(invalid), &allowed).is_err());
         }
     }
 }
