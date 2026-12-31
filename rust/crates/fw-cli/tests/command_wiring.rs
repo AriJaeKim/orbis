@@ -118,7 +118,7 @@ mod hook_modes {
     const LEGACY_CONFIG: &str = "hooks.json";
     const DENY_PATTERN: &str = "deploy prod";
     /// Every mode with the events it must register on a host that supports them all.
-    const EXPECTED: [(&str, &[&str]); 14] = [
+    const EXPECTED: [(&str, &[&str]); 15] = [
         ("guard_protected_branches", &["PreToolUse"]),
         ("guard_paths", &["PreToolUse"]),
         ("guard_commands", &["PreToolUse"]),
@@ -134,6 +134,7 @@ mod hook_modes {
         ("auto_refill", &["PreToolUse"]),
         ("rag_inject", &["UserPromptSubmit"]),
         ("lesson_prompt_inject", &["UserPromptSubmit"]),
+        ("polymath_research", &["UserPromptSubmit"]),
         (
             "handoff_snapshot",
             &[

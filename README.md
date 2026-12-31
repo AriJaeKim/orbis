@@ -124,7 +124,7 @@ Orbis reads provider usage and reset times from configured sources. A missing re
 
 The [feature catalog](docs/FEATURE_CATALOG.md) tracks implementation and wiring separately. The [daemon map](docs/ARCHITECTURE_MAP.md) lists **73 API families / 318 paths / 405 operations** across the /v1 namespace, excluding HEAD.
 
-The repository contains **11 Rust crates**, **74 canonical MCP tools**, **19 CLI commands**, **15 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
+The repository contains **11 Rust crates**, **74 canonical MCP tools**, **19 CLI commands**, **16 hook modes**, and **16 curated loops**. See the [generated test suite file counts](docs/FEATURE_CATALOG.md#test-suites).
 
 | Area | What Orbis includes |
 | --- | --- |
@@ -135,7 +135,7 @@ The repository contains **11 Rust crates**, **74 canonical MCP tools**, **19 CLI
 | **Schedules & loops** | Cron/interval scheduler, 16 editable & custom-creatable 24/7 loops, Polymath starter packs (`music`, `math`, `science`, `racing`, `video_games`), custom scripts, and [Coach lessons (L2.5)](docs/COACH_LESSONS.md). |
 | **Meters & pacing** | Per-provider usage ledgers, cache-miss tracking, reset windows, token economics, delegation balance, Colab pacing, and nine provider pacing modes in Desktop and the daemon write route (`auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`). Missing readings stay `unknown`. |
 | **RAG & memory** | Local SQLite FTS5 lexical + compact int8 vector Hybrid RRF search, incremental file sync with configurable cadence, Live Query Playground, Editable Source Manager, thread search, project rules, and memory files. Project Memory stores editable entries with optional evidence and a commit SHA. Workers receive up to five matching entries from their parent thread's project. |
-| **Safety & hooks** | 15 `fw-hook-shim` modes (`auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
+| **Safety & hooks** | 16 `fw-hook-shim` modes (`auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `polymath_research`, `post_build_hygiene`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline`, `write_security_scan`), file visibility policy, hash-verified grants, skill frontmatter/link validator + local guard, and CLI repetition guard. |
 | **Clients** | **Web & Mobile Webview** (5 tabs: `Chats`, `Project`, `Orbis` (3D visualizer), `Monitor`, `Fleet`; 76 settings groups; Theme Studio); **Tauri Desktop** (8 views, 35 panels, 79 IPC commands, including XREAL HUD); **Android APK** (`com.fleetwatch.app`, Bubbles API), **iOS WebView shell**, and **Expo Mobile**. |
 
 <details>
@@ -159,7 +159,7 @@ The repository contains **11 Rust crates**, **74 canonical MCP tools**, **19 CLI
 | --- | --- |
 | `fw-daemon` | Collects state, runs routing/RAG/schedules, and serves the canonical local `/v1/*` API & Web UI |
 | `fleet-watch` | Inspects health, usage, licenses, ops, and diagnostics from the terminal (18 commands) |
-| `fw-hook-shim` | Handles 15 configured guard, pacing, RAG, handoff and build cleanup modes |
+| `fw-hook-shim` | Handles 16 configured guard, pacing, RAG, handoff and build cleanup modes |
 | `fw-mcp` | Registers 74 tools over stdio MCP. Availability depends on daemon configuration |
 | `fw-core` / `fw-contract` / `fw-meters` | Shared pacing, int8 RAG, skills/safety validators, typed OpenAPI v1 schemas, and usage ledgers |
 | Tauri desktop & Mobile | Presents dashboards, 3D Orbit, Theme Studio, diagnostics, and private Tailscale mobile console |

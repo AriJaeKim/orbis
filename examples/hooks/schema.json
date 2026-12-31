@@ -1072,6 +1072,16 @@
             "enabled": {"type": "boolean", "default": false}
           }
         },
+        "polymath_research": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Names enabled Polymath Packs that match a substantive prompt, once per session. Advisory text only. hooks.polymath_research in daemon/hooks_toggles.json overrides enabled.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 16, "default": 3},
+            "max_chars": {"type": "integer", "minimum": 64, "maximum": 20000, "default": 2000}
+          }
+        },
         "child_checkpoint": {
           "type": "object",
           "additionalProperties": false,

@@ -9,9 +9,9 @@ exit code 2 and a diagnostic on stderr. Surgical read advice times out silently.
 The prompt cache guard blocks on timeout only for a strict `PreToolUse` event.
 The write scanner allows timeouts by default. Setting `on_error` to `ask` or
 requiring Bloom checks makes a timeout block the tool call.
-The three prompt advisories run as separate processes, so they split a two-second
-budget even when the host invokes them serially. Usage gets one second, Coach and
-RAG get 500 ms each. Each limit includes configuration, input, lock waits and
+The prompt advisories run as separate processes, so usage, Coach and RAG split a
+two-second budget even when the host invokes them serially. Usage gets one second,
+Coach and RAG get 500 ms each. The opt-in Polymath hook adds up to 500 ms. Each limit includes configuration, input, lock waits and
 network work. A timed-out advisory exits successfully without waiting for results.
 Host process launch and scheduling overhead are outside these limits.
 
@@ -25,6 +25,7 @@ Host process launch and scheduling overhead are outside these limits.
 - `--module dispatch_gate_hook --skill-dir DIR`
 - `--module auto_refill --skill-dir DIR`
 - `--module rag_inject [--config PATH] [--skill-dir DIR]`
+- `--module polymath_research [--config PATH] [--skill-dir DIR]`
 - `--module handoff_snapshot [--config PATH] [--skill-dir DIR]` ([compaction events](../../../docs/hooks.md#snapshot-around-compaction))
 - `--version`
 

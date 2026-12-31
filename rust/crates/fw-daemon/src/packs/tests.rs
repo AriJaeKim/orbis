@@ -524,3 +524,36 @@ fn waivers_name_one_line_and_never_travel_with_a_pack() {
     assert_eq!(send(&store, "PUT", "/v1/packs/one/waivers", &json!({"waivers":[]})).0, 200);
     assert!(!has_brief(&store, "one"));
 }
+
+#[test]
+fn the_research_hook_and_the_daemon_agree_on_usable_packs() {
+    use fw_hooks::polymath_research::{PolymathConfig, evaluate_event};
+    let store = CustomProviderStore::new(temp_root("packs-hook"));
+    let cfg = PolymathConfig {
+        enabled: true,
+        skill_dir: Some(store.state_dir().to_path_buf()),
+        ..PolymathConfig::default()
+    };
+    let event = json!({"hook_event_name":"UserPromptSubmit","prompt":"Audit the kubernetes ingress manifests"});
+    let agree = |id: &str, shown: bool| {
+        let text = evaluate_event(&event, &cfg).map(|v| v.to_string()).unwrap_or_default();
+        assert_eq!(text.contains(&format!("[{id}]")), shown, "hook: {text}");
+        assert_eq!(has_brief(&store, id), shown, "daemon");
+    };
+    let mut pack = pinned("one", "Work carefully.");
+    pack["description"] = json!("Audit kubernetes ingress manifests.");
+    pack["connectors"] = json!([]);
+    assert_eq!(send(&store, "POST", "/v1/packs", &pack).0, 200);
+    agree("one", true);
+    // Content changed behind the pin.
+    let path = store.state_dir().join("polymath-packs.json");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, saved.replace("Work carefully.", "Work quickly.")).unwrap();
+    agree("one", false);
+    std::fs::write(&path, &saved).unwrap();
+    agree("one", true);
+    let removal = json!({"schema_version":1,"entries":[
+        {"id":"other","match":"id_or_repo","repo":REPO,"reason":"Withdrawn."}]});
+    std::fs::write(store.state_dir().join("pack-removals.json"), removal.to_string()).unwrap();
+    agree("one", false);
+}

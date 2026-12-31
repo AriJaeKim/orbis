@@ -85,6 +85,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `peer_identity/replay_cache.json.lock` | state_dir | LockOrLog | `peer_identity::replay` |
 | `peer_identity/trust_store.json` | state_dir | CanonicalJson | `peer_identity::trust` |
 | `peer_identity/trust_store.json.lock` | state_dir | LockOrLog | `peer_identity::trust` |
+| `polymath-research-dedup.json` | state_dir | CanonicalJson | `fw_hooks::polymath_research` |
+| `polymath-research-dedup.lock` | state_dir | LockOrLog | `fw_hooks::polymath_research` |
 | `pr-wake-events.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr-wake-outbox.json` | state_dir | CanonicalJson | `wake_inbox::durable` |
 | `pr_watches.json` | state_dir | CanonicalJson | `pr_watch` |

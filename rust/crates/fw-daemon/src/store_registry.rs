@@ -180,6 +180,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
     store!("backlog_queue", "<fw>/backlog-queue.json", ExternalJson, "backlog::queue", None),
     store!("hook_outputs", "<spill-dir>/<session>/*.txt", ExternalText, "fw_hooks::output_spill", None),
+    store!("polymath_research_dedup", "polymath-research-dedup.json", CanonicalJson, "fw_hooks::polymath_research", None),
+    store!("polymath_research_dedup_lock", "polymath-research-dedup.lock", LockOrLog, "fw_hooks::polymath_research", None),
     store!("secret_pending", "<secret-spool>/fw-secret-*.pending", ExternalText, "secrets_prompt::spool", None),
     store!("secret_claimed", "<secret-spool>/fw-secret-*.tmp", ExternalText, "secrets_prompt::spool", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
