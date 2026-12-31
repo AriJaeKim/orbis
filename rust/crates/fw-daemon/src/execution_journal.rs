@@ -201,6 +201,29 @@ fn decode_journal(bytes: &[u8]) -> io::Result<Journal> {
     Ok(journal)
 }
 
+fn expired_worker(row: &Receipt, at: i64) -> bool {
+    !row.pinned && row.phase == Phase::Confirmed && row.worker.is_some()
+        && row.status != Some(502)
+        && row.finished_ms.is_some_and(|t| at.saturating_sub(t) >= TTL_MS)
+}
+
+// A rollback writer may have finished and spilled this submission at a
+// different time than our deterministic crash recovery would choose.
+fn spilled_submission(dir: &Path, prior: &Receipt) -> io::Result<bool> {
+    if prior.phase != Phase::Submitted || prior.delegate || prior.peer.is_some() || prior.worker.is_some() {
+        return Ok(false);
+    }
+    let Some(bytes) = state_store::legacy(&overflow_path(dir, &prior.key), MAX_BYTES)? else {
+        return Ok(false);
+    };
+    Ok(serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|row| {
+        row.valid() && inline_unknown(&row) && row.key == prior.key
+            && row.fingerprint == prior.fingerprint && row.root == prior.root
+            && row.prepared_ms == prior.prepared_ms && row.submitted_ms == prior.submitted_ms
+            && row.owner.epoch == prior.owner.epoch
+    }))
+}
+
 fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<state_store::Successor> {
     use state_store::Successor;
     let now = Utc::now().timestamp_millis();
@@ -223,10 +246,7 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             }
             // The rollback writer can project a completed worker and then
             // prune it. A 502 still represents an unresolved launch.
-            if prior.phase == Phase::Confirmed && prior.worker.is_some()
-                && prior.status != Some(502)
-                && prior.finished_ms.is_some_and(|t| now.saturating_sub(t) >= TTL_MS)
-            {
+            if expired_worker(prior, now) || spilled_submission(dir, prior)? {
                 continue;
             }
             if prior.finished_ms.is_some() {
@@ -248,7 +268,9 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
                 || (prior.phase == Phase::OutcomeUnknown
                     && (prior.peer.is_some() || prior.worker.is_some())))
             && row.prepared_ms.saturating_sub(prior.prepared_ms) >= TTL_MS;
-        if row.prepared_ms > prior.prepared_ms && (!retain(prior) || settled_by_legacy) {
+        if row.prepared_ms > prior.prepared_ms
+            && (!retain(prior) || settled_by_legacy || expired_worker(prior, row.prepared_ms))
+        {
             continue;
         }
         if row.fingerprint != prior.fingerprint
@@ -258,10 +280,14 @@ fn journal_successor(dir: &Path, old: &Journal, new: &Journal) -> io::Result<sta
             || row.owner.heartbeat_ms < prior.owner.heartbeat_ms
             || prior.submitted_ms.is_some_and(|t| row.submitted_ms != Some(t))
             || prior.finished_ms.is_some_and(|t| {
-                if prior.phase == Phase::OutcomeUnknown && row.phase == Phase::Confirmed {
+                if prior.phase == Phase::OutcomeUnknown
+                    && (row.phase == Phase::Confirmed
+                        || (row.phase == Phase::OutcomeUnknown && prior.status.is_none()
+                            && row.status == Some(502)))
+                {
                     return row.finished_ms < Some(t)
                         || !(prior.peer.is_some() && prior.peer == row.peer
-                            || worker::resolved(prior, row));
+                            || worker::reported(prior, row));
                 }
                 row.finished_ms != Some(t) || row.phase != prior.phase || row.status != prior.status
             })

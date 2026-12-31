@@ -36,7 +36,7 @@ pub(crate) struct Binding {
     pub worktree: bool,
 }
 
-pub(super) fn resolved(prior: &Receipt, row: &Receipt) -> bool {
+pub(super) fn reported(prior: &Receipt, row: &Receipt) -> bool {
     let Some(old) = &prior.worker else {
         return false;
     };
@@ -50,7 +50,7 @@ pub(super) fn resolved(prior: &Receipt, row: &Receipt) -> bool {
         && old.task_kind == new.task_kind
         && old.probe == new.probe
         && new.outcome.is_some()
-        && row.status != Some(502)
+        && (row.status != Some(502) || (old.outcome.is_none() && row.phase == Phase::OutcomeUnknown))
 }
 
 fn active_assignment(row: &Receipt) -> Option<&Assignment> {

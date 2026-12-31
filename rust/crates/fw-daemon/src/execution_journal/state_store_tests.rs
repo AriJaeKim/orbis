@@ -458,7 +458,7 @@ fn v09_only_matching_spill_can_replace_inline_unknown() {
     }
 }
 
-fn complete_worker(dir: &Path) {
+fn complete_worker(dir: &Path, status: u16) {
     use super::worker;
     let binding = || worker::Binding {
         run_id: "first".into(),
@@ -468,8 +468,8 @@ fn complete_worker(dir: &Path) {
         worktree: false,
     };
     let outcome = crate::model_registry::WorkerOutcome {
-        http_status: 200,
-        success: true,
+        http_status: status,
+        success: status == 200,
         accepted: None,
         latency_ms: None,
         input_tokens: None,
@@ -483,7 +483,7 @@ fn complete_worker(dir: &Path) {
 #[test]
 fn v09_unbound_unknown_worker_can_decline_or_bind_and_complete() {
     use super::{Admission, JOURNAL, Phase, Ticket, reconcile, tests, worker};
-    for started in [false, true] {
+    for status in [204, 200, 502] {
         let dir = TempDir::new("unbound");
         let root = dir.path();
         let claim = || Ticket::begin_submitted(root, worker::SCOPE, "id", &"old", "first", None);
@@ -495,16 +495,16 @@ fn v09_unbound_unknown_worker_can_decline_or_bind_and_complete() {
         let legacy = TempDir::new("unbound-writer");
         let export = legacy.path().join(JOURNAL);
         fs::write(&export, &unknown).unwrap();
-        if started {
-            complete_worker(legacy.path());
+        if status != 204 {
+            complete_worker(legacy.path(), status);
         } else {
             worker::not_started(legacy.path(), "id", "first").unwrap().unwrap();
         }
         fs::copy(export, &path).unwrap();
         reconcile(root).unwrap();
         let Admission::Replay(row) = claim().unwrap() else { panic!() };
-        assert_eq!(row.phase, Phase::Confirmed);
-        assert_eq!(row.status, Some(if started { 200 } else { 204 }));
+        assert_eq!(row.phase, if status == 502 { Phase::OutcomeUnknown } else { Phase::Confirmed });
+        assert_eq!(row.status, Some(status));
         fs::write(path, unknown).unwrap();
         assert!(reconcile(root).is_err());
     }
@@ -551,7 +551,7 @@ fn v09_reuses_settled_worker_204_completed_worker_and_peer_after_ttl() {
                     Ticket::lookup(legacy.path(), &prior.entries[0]).resolve_peer(200).unwrap();
                 }
                 "204" => { worker::not_started(legacy.path(), "id", "first").unwrap().unwrap(); }
-                _ => complete_worker(legacy.path()),
+                _ => complete_worker(legacy.path(), 200),
             }
             expire_confirmations(legacy.path());
         }
@@ -570,43 +570,64 @@ fn v09_reuses_settled_worker_204_completed_worker_and_peer_after_ttl() {
 #[test]
 fn v09_prunes_expired_worker_after_crash_before_projection() {
     use super::{Admission, JOURNAL, Ticket, mutate, reconcile, tests, worker};
-    let dir = TempDir::new("projection");
-    let root = dir.path();
-    let Admission::New(ticket) =
-        Ticket::begin_submitted(root, worker::SCOPE, "id", &"old", "first", None).unwrap()
-    else { panic!() };
-    ticket.assign(tests::t3_assignment(false)).unwrap();
-    complete_worker(root);
-    expire_confirmations(root);
-    mutate(root, |rows, _| {
-        rows[0].worker.as_mut().unwrap().projected = false;
-        Ok(((), true))
-    }).unwrap();
-    fs::write(root.join(JOURNAL), br#"{"version":1,"entries":[]}"#).unwrap();
-    reconcile(root).unwrap();
-    assert_eq!(worker::active_count(root).unwrap(), 0);
+    for reuse in [false, true] {
+        let dir = TempDir::new("projection");
+        let root = dir.path();
+        let Admission::New(ticket) =
+            Ticket::begin_submitted(root, worker::SCOPE, "id", &"old", "first", None).unwrap()
+        else { panic!() };
+        ticket.assign(tests::t3_assignment(false)).unwrap();
+        complete_worker(root, 200);
+        expire_confirmations(root);
+        mutate(root, |rows, _| {
+            rows[0].worker.as_mut().unwrap().projected = false;
+            Ok(((), true))
+        }).unwrap();
+        let legacy = TempDir::new("projection-writer");
+        let claim = |dir: &Path| Ticket::begin_submitted(dir, worker::SCOPE, "id", &"new", "second", None);
+        if reuse {
+            assert!(matches!(claim(legacy.path()).unwrap(), Admission::New(_)));
+            fs::copy(legacy.path().join(JOURNAL), root.join(JOURNAL)).unwrap();
+        } else {
+            fs::write(root.join(JOURNAL), br#"{"version":1,"entries":[]}"#).unwrap();
+        }
+        reconcile(root).unwrap();
+        assert_eq!(worker::active_count(root).unwrap(), 0);
+        if reuse {
+            assert!(matches!(claim(root).unwrap(), Admission::Replay(r) if r.root == "second"));
+        }
+    }
 }
 
 #[test]
 fn v09_full_refill_spills_recovered_claim_without_reopening_replay() {
     use super::{Admission, JOURNAL, MAX_TRACKED_REQUEST_IDS, Phase, Ticket, decode_journal, digest, reconcile};
-    let dir = TempDir::new("refill");
-    let root = dir.path();
-    let claim = |payload| Ticket::begin_submitted(root, "scope", "id", &payload, "first", None);
-    assert!(matches!(claim("old").unwrap(), Admission::New(_)));
-    let path = root.join(JOURNAL);
-    let mut journal = decode_journal(&fs::read(&path).unwrap()).unwrap();
-    let original = journal.entries.pop().unwrap();
-    for i in 0..MAX_TRACKED_REQUEST_IDS {
-        let mut row = original.clone();
-        row.key = digest(&i).unwrap();
-        journal.entries.push(row);
+    for existing in [false, true] {
+        let dir = TempDir::new("refill");
+        let root = dir.path();
+        let claim = |payload| Ticket::begin_submitted(root, "scope", "id", &payload, "first", None);
+        assert!(matches!(claim("old").unwrap(), Admission::New(_)));
+        let path = root.join(JOURNAL);
+        let mut journal = decode_journal(&fs::read(&path).unwrap()).unwrap();
+        let original = journal.entries.pop().unwrap();
+        let spill = super::overflow_path(root, &original.key);
+        if existing {
+            let mut unknown = original.clone();
+            unknown.phase = Phase::OutcomeUnknown;
+            unknown.finished_ms = Some(original.owner.heartbeat_ms.max(original.submitted_ms.unwrap()) + 42);
+            fs::write(&spill, serde_json::to_vec(&unknown).unwrap()).unwrap();
+        }
+        for i in 0..MAX_TRACKED_REQUEST_IDS {
+            let mut row = original.clone();
+            row.key = digest(&i).unwrap();
+            journal.entries.push(row);
+        }
+        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        reconcile(root).unwrap();
+        let repaired = decode_journal(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(repaired.entries.len(), MAX_TRACKED_REQUEST_IDS);
+        assert!(spill.is_file());
+        assert!(matches!(claim("old").unwrap(), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
+        assert!(matches!(claim("other").unwrap(), Admission::Conflict));
     }
-    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-    reconcile(root).unwrap();
-    let repaired = decode_journal(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(repaired.entries.len(), MAX_TRACKED_REQUEST_IDS);
-    assert!(super::overflow_path(root, &original.key).is_file());
-    assert!(matches!(claim("old").unwrap(), Admission::Replay(r) if r.phase == Phase::OutcomeUnknown));
-    assert!(matches!(claim("other").unwrap(), Admission::Conflict));
 }
