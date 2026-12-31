@@ -3064,7 +3064,7 @@ pub(crate) mod tests {
     fn optional_fts_aborts_on_sqlite_interrupt_but_allows_schema_fallback() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         assert!(matches!(optional_fts(conn.prepare("SELECT * FROM missing")), Some(None)));
-        conn.progress_handler(1, Some(|| true));
+        conn.progress_handler(1, Some(|| true)).unwrap();
         let result = conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0));
         assert_eq!(optional_fts(result), None);
     }
