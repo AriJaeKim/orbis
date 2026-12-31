@@ -4,6 +4,12 @@ import { isLiveTauri } from "../../api";
 import { V1_ROUTES } from "../../generated/v1-client";
 
 type Stop = { active: boolean; corrupt?: boolean; reason?: string | null; activated_at?: string; activated_by?: string };
+type StopListener = (status: Stop) => void;
+const stopListeners = new Set<StopListener>();
+
+function notifyStopListeners(status: Stop) {
+  for (const listener of stopListeners) listener(status);
+}
 
 // Never fall back to a browser origin. The native bridge only targets this computer.
 function localRequest(method: "GET" | "POST" | "DELETE", expected?: Stop) {
@@ -51,6 +57,12 @@ export function LocalEstopBanner({
       });
     };
     poll();
+    const onStopUpdate: StopListener = (next) => {
+      if (!active) return;
+      seq.current += 1;
+      setStatus(next);
+    };
+    stopListeners.add(onStopUpdate);
     const onFocus = () => poll();
     const onVisibility = () => {
       if (typeof document !== "undefined" && !document.hidden) poll();
@@ -59,6 +71,7 @@ export function LocalEstopBanner({
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
+      stopListeners.delete(onStopUpdate);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -115,6 +128,7 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
           if (!current.active || current.corrupt || current.activated_at !== record.activated_at ||
               current.activated_by !== record.activated_by) {
             setStatus(current);
+            notifyStopListeners(current);
             setError("Stop changed. Review the latest record before resuming.");
             return;
           }
@@ -131,6 +145,7 @@ export function useLocalEstop(connected: boolean, visible: boolean) {
       const latest = await readStop();
       if (session !== connection.current) return;
       setStatus(latest);
+      notifyStopListeners(latest);
       setError(latest.corrupt ? "The stop record is unreadable. New work is blocked." :
         failed || (desired.current !== undefined && desired.current !== latest.active)
           ? "Change unconfirmed. Showing the latest daemon reading." : "");

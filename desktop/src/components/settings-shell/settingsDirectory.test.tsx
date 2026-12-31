@@ -170,4 +170,35 @@ describe("Local emergency stop", () => {
     fireEvent(window, new Event("focus"));
     await waitFor(() => expect(screen.getByTestId("local-estop-banner").textContent).toContain("unreadable on this computer"));
   });
+
+  it("updates LocalEstopBanner immediately when useLocalEstop toggles stop status without focus", async () => {
+    let active = false;
+    ipc.mockImplementation(async (_command, args) => {
+      const { method } = (args as { request: { method: string } }).request;
+      if (method !== "GET") active = method === "POST";
+      return active ? { active: true, reason: "drill", ...identity } : { active: false, ...identity };
+    });
+    render(
+      <>
+        <LocalEstopBanner connected />
+        <LocalEstop connected />
+      </>,
+    );
+    await screen.findByText("Local stop inactive");
+    expect(screen.queryByTestId("local-estop-banner")).toBeNull();
+    const initialCalls = ipc.mock.calls.length;
+
+    fireEvent.click(screen.getByText("Stop new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm stop"));
+    const banner = await screen.findByTestId("local-estop-banner");
+    expect(banner.textContent).toContain("drill");
+    // Only POST + useLocalEstop readback GET; banner updated via subscriber without re-polling.
+    expect(ipc).toHaveBeenCalledTimes(initialCalls + 2);
+
+    fireEvent.click(await screen.findByText("Resume new work on this computer"));
+    fireEvent.click(screen.getByText("Confirm resume"));
+    await waitFor(() => expect(screen.queryByTestId("local-estop-banner")).toBeNull());
+    // Only resume safety GET + DELETE + useLocalEstop readback GET.
+    expect(ipc).toHaveBeenCalledTimes(initialCalls + 5);
+  });
 });

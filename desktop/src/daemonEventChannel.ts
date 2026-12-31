@@ -51,6 +51,7 @@ export function processSseBatch(
       if (!options.onError) options.onEvent(invalidation);
       return { cursor, delivered, needsSnapshot, recovery: invalidation };
     }
+    const isRecovery = decoded?.event.type === "stream_reset" || decoded?.event.type === "lagged";
     if (decoded?.event.type === "stream_reset" || decoded?.event.type === "lagged") {
       // Tauri echoes the rejected request id in last_event_id. Consume the
       // daemon's two adjacent controls as one, even when the second is corrupt.
@@ -76,7 +77,7 @@ export function processSseBatch(
     }
     if (decoded === null) continue;
     options.onEvent(decoded);
-    if (advanceOnlyWhenApplied && frame.id) updateCursor(frame.id);
+    if (advanceOnlyWhenApplied && !isRecovery && frame.id) updateCursor(frame.id);
     delivered = true;
   }
   return { cursor, delivered, needsSnapshot, recovery: null };
@@ -99,6 +100,8 @@ export function startDaemonEventChannelStream(options: DaemonChannelStreamOption
 
   const scheduleReconnect = (err: unknown, expectedGen: number) => {
     if (!active || expectedGen !== gen) return;
+    gen += 1;
+    clearTimeout(retryTimer);
     const stopPrev = unsubscribe;
     unsubscribe = null;
     if (stopPrev) void stopPrev().catch(() => {});

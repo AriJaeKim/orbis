@@ -26,7 +26,7 @@ import {
   type ParsedSseEvent,
 } from "./daemonApi";
 import { type DaemonStreamMessage } from "./daemonEvents";
-import { startDaemonEventChannelStream } from "./daemonEventChannel";
+import { processSseBatch, startDaemonEventChannelStream } from "./daemonEventChannel";
 
 const { invokeMock, isTauriMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -607,4 +607,111 @@ it("resumes channel stream strictly at the last applied event ID and resets on r
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("ignores late messages after error/reconnect, runs only one retry timer, and disposes stale unsubscribe", async () => {
+  vi.useFakeTimers();
+  try {
+    const handlers: Array<(msg: DaemonStreamMessage) => void> = [];
+    const stopFns = [vi.fn(async () => {}), vi.fn(async () => {})];
+    let resolveFirstSub!: (stop: () => Promise<void>) => void;
+    const subscribe = vi.fn((onMessage: (msg: DaemonStreamMessage) => void) => {
+      handlers.push(onMessage);
+      if (handlers.length === 1) {
+        return new Promise<() => Promise<void>>((resolve) => {
+          resolveFirstSub = resolve;
+        });
+      }
+      return Promise.resolve(stopFns[handlers.length - 1]);
+    });
+    const onEvent = vi.fn();
+    const onError = vi.fn();
+
+    const handle = startDaemonEventChannelStream({
+      lastEventId: "ep1-0",
+      subscribe,
+      onEvent,
+      onError,
+    });
+
+    // Trigger error before subscribe #1 resolves.
+    handlers[0]({ type: "error", error: new Error("stream dropped") });
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Late queued batch, error, and EOF on the dying channel must be ignored.
+    handlers[0]({
+      type: "batch",
+      last_event_id: "ep1-5",
+      eof: false,
+      frames: [
+        { id: "ep1-5", event: null, data: JSON.stringify({ type: "heartbeat", timestamp: "late" }) },
+      ],
+    });
+    handlers[0]({ type: "error", error: new Error("late error") });
+    handlers[0]({ type: "eof", last_event_id: "ep1-9" });
+
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(handle.lastEventId()).toBe("ep1-0");
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Late subscribe #1 resolution must dispose itself instead of overwriting unsubscribe.
+    resolveFirstSub(stopFns[0]);
+    await Promise.resolve();
+    expect(stopFns[0]).toHaveBeenCalledTimes(1);
+
+    // Exactly one reconnect timer fires.
+    await vi.runOnlyPendingTimersAsync();
+    expect(subscribe).toHaveBeenCalledTimes(2);
+    handle.stop();
+    expect(stopFns[1]).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not clobber the computed recovery cursor when a non-terminal stream_reset carries frame.id", () => {
+  const cursorsWithPair: Array<string | null> = [];
+  const onEvent = vi.fn();
+  const pairOutcome = processSseBatch(
+    {
+      last_event_id: "ep1-0",
+      eof: false,
+      frames: [
+        { id: "ep1-0", event: "stream_reset", data: JSON.stringify({ reason: "epoch_changed" }) },
+        { id: null, event: "resnapshot_required", data: JSON.stringify({ reason: "epoch_changed", current_cursor: "ep2-7" }) },
+        { id: null, event: "heartbeat", data: JSON.stringify({ type: "heartbeat", timestamp: "t1" }) },
+      ],
+    },
+    "ep1-0",
+    "ep1-0",
+    () => true,
+    { onEvent },
+    true,
+    (next) => cursorsWithPair.push(next),
+  );
+  expect(pairOutcome.needsSnapshot).toBe(true);
+  expect(pairOutcome.cursor).toBe("ep2-7");
+  expect(cursorsWithPair).toEqual(["ep2-7"]);
+
+  const cursorsWithoutPair: Array<string | null> = [];
+  const soloOutcome = processSseBatch(
+    {
+      last_event_id: "ep1-0",
+      eof: false,
+      frames: [
+        { id: "ep1-0", event: "stream_reset", data: JSON.stringify({ reason: "epoch_changed" }) },
+      ],
+    },
+    "ep1-0",
+    "ep1-0",
+    () => true,
+    { onEvent: vi.fn() },
+    true,
+    (next) => cursorsWithoutPair.push(next),
+  );
+  expect(soloOutcome.needsSnapshot).toBe(true);
+  expect(soloOutcome.cursor).toBeNull();
+  expect(cursorsWithoutPair).toEqual([null]);
 });
