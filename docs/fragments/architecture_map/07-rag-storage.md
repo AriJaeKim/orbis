@@ -98,6 +98,8 @@ Unregistered SQLite stores (`index/symbols.sqlite3`,
 | `prompt-turns.sqlite3` | state_dir | CanonicalSqlite | `web_host_routes::durable_turn` |
 | `provider-capabilities.v1.bak` | state_dir | CanonicalJson | `provider_eval::migration` |
 | `provider-outages.sqlite3` | state_dir | CanonicalSqlite | `provider_outage::store` |
+| `push_registrations.json` | state_dir | CanonicalJson | `push_notify::registry` |
+| `push_registrations.lock` | state_dir | LockOrLog | `push_notify::registry` |
 | `rag-engine.json` | state_dir | CanonicalJson | `modular_choices::store` |
 | `reconcile.sqlite3` | state_dir | CanonicalSqlite | `http::peer_reconciliation` |
 | `restart-intent.json` | state_dir | LockOrLog | `service::relaunch` |

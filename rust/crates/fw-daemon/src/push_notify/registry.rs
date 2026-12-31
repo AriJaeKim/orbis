@@ -227,9 +227,17 @@ impl Registry {
         }
         let url = self.relays.endpoint(raw, self.test_loopback)?;
         let mut devices = self.devices.lock().map_err(|_| PushError::Storage)?;
-        if devices.len() >= MAX_DEVICES && !devices.contains_key(id) {
-            return Err(PushError::Busy);
-        }
+        let evicted = if devices.len() >= MAX_DEVICES && !devices.contains_key(id) {
+            let victim = devices
+                .iter()
+                .filter(|(_, r)| r.revoked)
+                .min_by_key(|(_, r)| r.registered_at_ms)
+                .map(|(key, _)| key.clone())
+                .ok_or(PushError::Busy)?;
+            devices.remove_entry(&victim)
+        } else {
+            None
+        };
         let lease = Arc::<Lease>::default();
         let old = devices.insert(
             id.to_owned(),
@@ -247,6 +255,9 @@ impl Registry {
         let result = self.persist(&devices, &mut published);
         if !published {
             devices.remove(id);
+            if let Some((key, record)) = evicted {
+                devices.insert(key, record);
+            }
             if let Some(prev) = old {
                 devices.insert(id.to_owned(), prev);
             }
@@ -355,4 +366,46 @@ impl Registry {
             let _ = entry.lease.cancel();
         }
     }
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(super) fn while_locked(&self, action: impl FnOnce()) {
+        let _guard = self.devices.lock().unwrap();
+        action();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capacity_reclaims_only_revoked_records() {
+    let dir = crate::storage::tests::TempDir::new("push-reclaim");
+    let registry = Registry::open(dir.path(), false).unwrap();
+    let url = "https://push.example.org/topic";
+    {
+        let mut devices = registry.devices.lock().unwrap();
+        for n in 0..MAX_DEVICES {
+            devices.insert(
+                n.to_string(),
+                Registration {
+                    endpoint_url: url.into(),
+                    token_hash: "a".repeat(64),
+                    registered_at_ms: n as i64,
+                    revoked: false,
+                    lease: Arc::default(),
+                },
+            );
+        }
+    }
+    assert_eq!(
+        registry.register("new", url, b"token"),
+        Err(PushError::Busy)
+    );
+    registry.revoke("2").unwrap();
+    registry.register("new", url, b"token").unwrap();
+    drop(registry);
+    let reopened = Registry::open(dir.path(), false).unwrap();
+    let devices = reopened.devices.lock().unwrap();
+    assert_eq!(devices.len(), MAX_DEVICES);
+    assert!(devices.contains_key("new") && !devices.contains_key("2"));
 }

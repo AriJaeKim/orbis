@@ -12,6 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -44,6 +45,7 @@ pub struct PushSender {
     registry: Arc<Registry>,
     queues: Queues,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    retrying_estop: AtomicBool,
 }
 
 impl PushSender {
@@ -61,6 +63,7 @@ impl PushSender {
             registry: Arc::new(registry),
             queues: Arc::default(),
             workers: Mutex::default(),
+            retrying_estop: AtomicBool::new(false),
         })
     }
 
@@ -93,18 +96,78 @@ impl PushSender {
     }
 
     /// Never wait for a relay or let a failed registration block other devices.
-    pub(crate) fn alert(&self, severity: Severity) {
-        let Ok(ids) = self.registry.active_ids() else {
+    pub(crate) fn alert(self: &Arc<Self>, severity: Severity) {
+        let Ok(payload) = Payload::generate(severity) else {
+            if severity == Severity::Estop {
+                eprintln!("ESTOP push dropped: payload generation failed");
+            }
             return;
         };
-        if ids.is_empty() {
+        let Err(mut pending) = self.fan_out(&payload, None) else {
+            return;
+        };
+        if severity != Severity::Estop {
             return;
         }
-        let Ok(payload) = Payload::generate(severity) else {
+        if self.retrying_estop.swap(true, Ordering::AcqRel) {
+            eprintln!("ESTOP push dropped: busy and retry worker occupied");
             return;
+        }
+        eprintln!("ESTOP push busy: retrying admission");
+        let weak = Arc::downgrade(self);
+        let worker = thread::Builder::new()
+            .name("orbis-estop-retry".into())
+            .spawn(move || {
+                for delay in BACKOFF {
+                    thread::sleep(delay);
+                    let Some(sender) = weak.upgrade() else {
+                        eprintln!("ESTOP push dropped: sender stopped");
+                        return;
+                    };
+                    match sender.fan_out(&payload, pending) {
+                        Ok(()) => {
+                            sender.retrying_estop.store(false, Ordering::Release);
+                            return;
+                        }
+                        Err(remaining) => pending = remaining,
+                    }
+                }
+                if let Some(sender) = weak.upgrade() {
+                    sender.retrying_estop.store(false, Ordering::Release);
+                }
+                eprintln!("ESTOP push dropped: admission retries exhausted");
+            });
+        if worker.is_err() {
+            self.retrying_estop.store(false, Ordering::Release);
+            eprintln!("ESTOP push dropped: retry worker unavailable");
+        }
+    }
+
+    // None retries discovery. Once enumerated, retry only busy devices with
+    // the original event ID, even if another device has already acknowledged.
+    fn fan_out(
+        &self,
+        payload: &Payload,
+        pending: Option<Vec<String>>,
+    ) -> Result<(), Option<Vec<String>>> {
+        let ids = match pending {
+            Some(ids) => ids,
+            None => self.registry.active_ids().map_err(|_| None)?,
         };
+        let mut busy = Vec::new();
         for id in ids {
-            let _ = self.try_send(&id, &payload);
+            match self.try_send(&id, payload) {
+                Err(PushError::Busy) => busy.push(id),
+                Err(err) if payload.severity == Severity::Estop => {
+                    eprintln!("ESTOP push admission failed: {err:?}")
+                }
+                _ => {}
+            }
+        }
+        if busy.is_empty() {
+            Ok(())
+        } else {
+            Err(Some(busy))
         }
     }
 
@@ -196,14 +259,44 @@ fn run_device(id: &str, queues: Queues, registry: Arc<Registry>) {
             };
             job
         };
-        let result = job.deliver(&registry);
-        let result = job.lease.finish(job.payload.event_id(), result);
-        let _ = job.result.send(result);
+        job.complete(&registry, &queues);
     }
 }
 
 impl Job {
-    fn deliver(&self, registry: &Registry) -> Result<u16, PushError> {
+    fn complete(self, registry: &Registry, queues: &Queues) {
+        let result = self.deliver(registry, queues);
+        let result = self.lease.finish(self.payload.event_id(), result);
+        if self.payload.severity == Severity::Estop
+            && let Err(err) = result
+        {
+            eprintln!("ESTOP push delivery failed: {err:?}");
+        }
+        let _ = self.result.send(result);
+    }
+
+    fn serve_urgent(&self, registry: &Registry, queues: &Queues) {
+        // Only approvals yield. An ESTOP never recurses or resets the
+        // interrupted job's retry budget.
+        if self.payload.severity != Severity::Approval {
+            return;
+        }
+        loop {
+            let urgent = queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&self.id)
+                .filter(|q| {
+                    q.front()
+                        .is_some_and(|j| j.payload.severity == Severity::Estop)
+                })
+                .and_then(VecDeque::pop_front);
+            let Some(job) = urgent else { return };
+            job.complete(registry, queues);
+        }
+    }
+
+    fn deliver(&self, registry: &Registry, queues: &Queues) -> Result<u16, PushError> {
         let mut delays = BACKOFF.into_iter();
         loop {
             self.lease.check()?;
@@ -218,7 +311,9 @@ impl Job {
                 }
                 Ok(500..=599) | Err(PushError::Transport) => {
                     if let Some(delay) = delays.next() {
+                        self.serve_urgent(registry, queues);
                         self.lease.backoff(delay)?;
+                        self.serve_urgent(registry, queues);
                     } else {
                         return result.and_then(|s| Err(PushError::Rejected(s)));
                     }

@@ -488,6 +488,8 @@ pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
     if active {
         run_stop_action(bus, engaged);
     }
+    drop(last);
+    push_if_engaged(bus, engaged);
 }
 
 /// Run `action` every time this process sees an active ESTOP. It must not block.
@@ -500,12 +502,15 @@ pub(crate) fn on_active(bus: &crate::sse::EventBus, action: impl Fn() + Send + S
 fn run_stop_action(bus: &crate::sse::EventBus, engaged: bool) {
     if engaged {
         crate::t3_chat::close_sessions();
-        if let Some(push) = bus.push.upgrade() {
-            push.alert(crate::push_notify::Severity::Estop);
-        }
     }
     if let Some(action) = bus.on_estop.get() {
         action();
+    }
+}
+
+fn push_if_engaged(bus: &crate::sse::EventBus, engaged: bool) {
+    if engaged && let Some(push) = bus.push.upgrade() {
+        push.alert(crate::push_notify::Severity::Estop);
     }
 }
 
@@ -520,7 +525,10 @@ fn publish_marker(bus: &crate::sse::EventBus, active: bool) {
 
 pub(crate) fn poll(dir: &Path, bus: &crate::sse::EventBus) {
     let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
-    observe(dir, bus, &mut last);
+    let was_active = *last;
+    let current = observe(dir, bus, &mut last);
+    drop(last);
+    push_if_engaged(bus, current && !was_active);
 }
 
 fn observe(dir: &Path, bus: &crate::sse::EventBus, last: &mut bool) -> bool {
@@ -543,11 +551,15 @@ pub(crate) fn publish_reading(
     mut snapshot: serde_json::Value,
 ) {
     let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
-    snapshot["estop"] = serde_json::json!({"active": observe(dir, bus, &mut last)});
+    let was_active = *last;
+    let current = observe(dir, bus, &mut last);
+    snapshot["estop"] = serde_json::json!({"active": current});
     bus.publish(crate::sse::LiveEvent::LocalReadingUpdated {
         updated_at: snapshot["updated_at"].as_str().map(str::to_owned),
         snapshot,
     });
+    drop(last);
+    push_if_engaged(bus, current && !was_active);
 }
 
 #[cfg(test)]

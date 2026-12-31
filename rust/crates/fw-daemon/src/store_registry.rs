@@ -68,6 +68,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("peer_identity_replay_cache", "peer_identity/replay_cache.json", CanonicalJson, "peer_identity::replay", None),
     store!("peer_identity_replay_cache_lock", "peer_identity/replay_cache.json.lock", LockOrLog, "peer_identity::replay", None),
     // Sealed JSON. Written at every first start, so an old bearer is adopted only once.
+    store!("push_registrations", "push_registrations.json", CanonicalJson, "push_notify::registry", None),
+    store!("push_registrations_lock", "push_registrations.lock", LockOrLog, "push_notify::registry", None),
     store!("device_credentials", "device-credentials/devices.enc", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
     store!("device_credentials_key", "device-credentials/devices.key", CanonicalJson, "fw_auth::auth_store::device_credentials", None),
     store!("device_credentials_lock", "device-credentials/auth.lock", LockOrLog, "fw_auth::auth_store::device_credentials", None),

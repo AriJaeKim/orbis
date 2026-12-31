@@ -234,3 +234,64 @@ fn tightened_policy_quarantines_only_bad_endpoint_and_corrupt_json_fails_closed(
         Err(PushError::Storage)
     ));
 }
+
+#[test]
+fn estop_discovery_retries_after_registry_contention() {
+    let dir = TempDir::new("push-busy");
+    let mock = Mock::new();
+    let sender = std::sync::Arc::new(mock.sender(&dir));
+    sender
+        .registry()
+        .while_locked(|| sender.alert(Severity::Estop));
+    let deadline = Instant::now() + WAIT;
+    let mut socket = loop {
+        match mock.listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => panic!("missing ESTOP retry {e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut body = Vec::new();
+    for line in (&mut reader)
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|s| !s.is_empty())
+    {
+        if let Some(len) = line.strip_prefix("Content-Length: ") {
+            body.resize(len.parse().unwrap(), 0);
+        }
+    }
+    reader.read_exact(&mut body).unwrap();
+    validate_payload(&body).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["severity"],
+        "estop"
+    );
+    socket
+        .write_all(b"HTTP/1.1 202 OK\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+}
+
+#[test]
+fn queued_estop_precedes_approval_retry_without_losing_approval() {
+    let dir = TempDir::new("push-preempt");
+    let mock = Mock::new();
+    let sender = mock.sender(&dir);
+    let approval = Payload::generate(Severity::Approval).unwrap();
+    let estop = Payload::generate(Severity::Estop).unwrap();
+    let a = sender.try_send("phone", &approval).unwrap();
+    let mut stream = mock.request(&approval);
+    let e = sender.try_send("phone", &estop).unwrap();
+    stream
+        .write_all(b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    mock.reply(&estop, 202);
+    assert_eq!(receipt(e), Ok(202));
+    mock.reply(&approval, 200);
+    assert_eq!(receipt(a), Ok(200));
+}
