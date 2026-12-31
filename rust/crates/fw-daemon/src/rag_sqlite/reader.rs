@@ -9,7 +9,9 @@ use std::{
     },
 };
 
-const MAX_IDLE: usize = 8;
+mod recovery;
+
+const MAX_IDLE: usize = 4;
 type Pool = Mutex<VecDeque<Reader>>;
 static IDLE: Pool = Mutex::new(VecDeque::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -125,6 +127,10 @@ pub(crate) fn release_fixture(path: &Path) {
 }
 
 pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
+    checkout_once(path, deadline, true)
+}
+
+fn checkout_once(path: &Path, deadline: Instant, can_recover: bool) -> Option<Lease> {
     if Instant::now() >= deadline || crate::dynamic_rag::cancel::cancelled() {
         return None;
     }
@@ -137,7 +143,14 @@ pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
             r
         }
         None => Reader {
-            conn: open_readonly_sqlite(path, deadline)?,
+            conn: match open_readonly_sqlite(path, deadline) {
+                Some(conn) => conn,
+                None if can_recover => {
+                    recovery::failed_open(path, deadline)?;
+                    return checkout_once(path, deadline, false);
+                }
+                None => return None,
+            },
             path: path.to_owned(),
             stamp: before,
             profile,
@@ -148,10 +161,20 @@ pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
     };
     // data_version is comparable only on the same connection. It catches
     // same-length WAL rewrites even on filesystems with coarse timestamps.
-    let version = reader
+    let version = match reader
         .conn
         .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        .ok()?;
+    {
+        Ok(version) => version,
+        Err(error) => {
+            drop(reader);
+            if !can_recover {
+                return None;
+            }
+            recovery::rebuild(path, deadline, error.sqlite_error_code()?)?;
+            return checkout_once(path, deadline, false);
+        }
+    };
     if version != reader.version {
         reader.version = version;
         reader.generation = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -251,6 +274,39 @@ pub(super) fn fill_file_tokens(conn: &Connection, fcols: &[String], hits: &mut [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_readers_share_at_most_four_mib_of_page_cache() {
+        let dir = crate::storage::tests::TempDir::new("rag-idle");
+        FIXTURE_POOL.set(Some(Default::default()));
+        for n in 0..9 {
+            let path = dir.path().join(format!("index-{n}.sqlite3"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x)")
+                .unwrap();
+            drop(checkout(&path, Instant::now() + Duration::from_secs(2)).unwrap());
+        }
+        let pool = FIXTURE_POOL.take().unwrap().into_inner().unwrap();
+        assert_eq!(pool.len(), 4);
+        let mut total = 0;
+        for reader in pool {
+            let pragma = |name| {
+                reader
+                    .conn
+                    .pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let size = pragma("cache_size");
+            assert!((-1024..0).contains(&size));
+            total -= size;
+            assert_eq!(pragma("trusted_schema"), 0);
+            assert!((1..=500).contains(&pragma("busy_timeout")));
+            #[cfg(windows)]
+            assert_eq!(pragma("mmap_size"), 0);
+        }
+        assert!(total <= 4096);
+    }
 
     #[test]
     fn wal_commit_invalidates_cached_roots_and_schema() {
