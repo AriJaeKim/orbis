@@ -4,7 +4,7 @@ impl AnalyticsStore {
         f: impl FnOnce(&Transaction<'_>) -> Result<T, AnalyticsError>,
     ) -> Result<T, AnalyticsError> {
         let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut conn, SCHEMA_VERSION)?;
         let res = f(&tx)?;
         tx.commit()?;
         Ok(res)

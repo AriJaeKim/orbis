@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(windows)]
+pub fn assert_owner_only_dacl(path: &Path) {
+    let actual = private_file::test_support::dacl_sddl(path);
+    let expected = private_file::owner_only_sddl().unwrap();
+    assert!(actual == expected || actual == expected.replace("D:P(", "D:PAI("));
+}
+
 pub fn temp_root(prefix: &str) -> PathBuf {
     let base = std::env::temp_dir();
     #[cfg(target_os = "macos")]

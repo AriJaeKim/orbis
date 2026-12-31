@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::sqlite_pool::{self, Durability};
-use rusqlite::{Connection, OpenFlags, Result, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Result, params};
 
 const MAX_SPANS: i64 = 100_000;
 const CAPACITY: usize = 256;
@@ -171,11 +171,14 @@ impl Store {
         )?;
         sqlite_pool::configure(&db, sqlite_pool::MIN_BUSY_TIMEOUT, Durability::Full)?;
         sqlite_pool::enable_wal(&db, sqlite_pool::MIN_BUSY_TIMEOUT)?;
-        db.execute_batch(SCHEMA)?;
-        Ok(Self {
+        let mut store = Self {
             db,
             pending: Vec::with_capacity(CAPACITY),
-        })
+        };
+        let tx = sqlite_pool::write_transaction(&mut store.db, 0)?;
+        tx.execute_batch(SCHEMA)?;
+        tx.commit()?;
+        Ok(store)
     }
 
     pub fn record(&mut self, span: Span) -> Result<()> {
@@ -195,9 +198,7 @@ impl Store {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut self.db, 0)?;
         let mut buckets = BTreeSet::new();
         {
             let mut insert = tx.prepare(
@@ -322,6 +323,30 @@ mod tests {
                 assert_eq!(n, MAX_SPANS - 2 - (id - MAX_SPANS));
             }
         }
+    }
+
+    #[test]
+    fn flush_rejects_external_upgrade_without_losing_the_pending_batch() {
+        let dir = crate::storage::tests::TempDir::new("fw-trace-upgrade");
+        let mut store = Store::open(dir.path()).unwrap();
+        store.record(span(1)).unwrap();
+        let other = Connection::open(dir.path().join("telemetry.sqlite")).unwrap();
+        other.pragma_update(None, "user_version", 1).unwrap();
+        use crate::db_maintenance::store_migration::MigrationError;
+        let err = store.flush().unwrap_err();
+        let rusqlite::Error::FromSqlConversionFailure(_, _, cause) = err else {
+            panic!("unexpected flush error: {err}");
+        };
+        assert!(matches!(
+            cause.downcast_ref::<MigrationError>(),
+            Some(MigrationError::SchemaVersionTooNew { found: 1, supported: 0 })
+        ));
+        assert!(store.db.is_autocommit());
+        assert_eq!(store.pending.len(), 1);
+        assert_eq!(count(&store, "spans"), 0);
+        assert_eq!(count(&store, "rollups"), 0);
+        let version: i64 = other.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
     }
 
     #[test]

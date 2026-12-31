@@ -302,12 +302,9 @@ pub fn private_dir(path: &Path, reuse: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{atomic, atomic_private, tests::temp_root};
-
-    #[cfg(windows)]
-    fn dacl_sddl(path: &std::path::Path) -> String {
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub(super) mod test_support {
+    pub(in crate::daemon_fs) fn dacl_sddl(path: &std::path::Path) -> String {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
@@ -350,6 +347,13 @@ mod tests {
             out
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{atomic, atomic_private, tests::temp_root};
+    #[cfg(windows)]
+    use super::test_support::dacl_sddl;
 
     #[test]
     fn t3_provider_directory_is_private_at_creation_and_on_reuse() {
