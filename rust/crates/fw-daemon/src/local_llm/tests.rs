@@ -315,6 +315,7 @@ fn managed_fixture(root: &Path) -> (LocalLlm, u32) {
         endpoint: Endpoint::from_config(&config),
         started_at: Utc::now(),
         model_name: "synthetic".into(),
+        runtime: "llama.cpp",
     });
     let deadline = Instant::now() + Duration::from_millis(LOCAL_LLM_STOP_TIMEOUT_MS);
     while !marker.exists() && Instant::now() < deadline {

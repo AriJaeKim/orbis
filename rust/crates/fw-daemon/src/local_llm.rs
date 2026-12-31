@@ -1,4 +1,4 @@
-//! Local llama-server configuration and ownership through an OS child handle.
+//! Local inference configuration and ownership through an OS child handle.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod colibri;
 mod dflash2;
 
 const CONFIG_FILE: &str = "local-llm.json";
@@ -398,6 +399,7 @@ struct Managed {
     endpoint: Endpoint,
     started_at: DateTime<Utc>,
     model_name: String,
+    runtime: &'static str,
 }
 
 #[derive(Default)]

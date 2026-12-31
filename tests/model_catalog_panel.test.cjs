@@ -190,6 +190,7 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
     return controls.get(id);
   }
   let managed = false;
+  let profile = {model_name:"qwen4-35b-a3b-colibri", model_label:"Qwen4 35B A3B · Colibri", port:8096};
   let pollFn = null;
   let nextStatusError = null;
   let nextStartError = null;
@@ -216,7 +217,7 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
     }
     if (url === V1_ROUTES.postLocalLlmStop) managed = false;
     return {ok:true, status:200, headers:{get:name => name === "X-Orbis-Local-LLM-Bearer" ? bearerValue : null}, json:async () => ({
-      status:managed ? "running" : "stopped", managed_pid:managed ? 1 : null
+      ...profile, status:managed ? "running" : "stopped", managed_pid:managed ? 1 : null
     })};
   };
   const form = byId("localLlmForm");
@@ -230,16 +231,26 @@ test("local runtime uses /v1/local-llm/* with scoped bearer headers and recovers
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
   assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
+  const summary = byId("localLlmSummary");
+  assert.equal(summary.textContent, "Qwen4 35B A3B · Colibri · Port 8096");
+  assert.equal(summary.title, profile.model_name);
+  assert.match(panel.summary({}, {}, profile), /Qwen4 35B A3B · Colibri/);
   for (const action of ["start", "stop"]) {
     await byId("localLlmToggle").click();
     await settle();
     assert.deepEqual(calls.at(-2), ["/v1/local-llm/" + action, "POST", "Bearer scoped", undefined]);
     assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
   }
+  profile = {can_start:false, message:"Incomplete Colibri installation."};
   form.submit({preventDefault() {}});
   await settle();
   assert.deepEqual(calls.at(-2), ["/v1/local-llm/config", "PUT", "Bearer scoped", "application/json"]);
   assert.deepEqual(calls.at(-1), ["/v1/local-llm/status", undefined, undefined, undefined]);
+
+  assert.equal(byId("localLlmToggle").disabled, true);
+  assert.equal(summary.textContent, profile.message);
+  assert.equal(summary.title, "");
+  profile = {};
 
   // Status poll failure clears bearer and disables controls; next poll recovers.
   nextStatusError = "daemon restarting";
