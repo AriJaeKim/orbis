@@ -116,15 +116,22 @@ pub fn run_json(program: &OsString, args: &[OsString], limits: Limits) -> Result
 // ---------------------------------------------------------------------------------------------- locations
 
 /// Overrides, read from the environment: the usage-ledger skill folder and the Python interpreter.
+/// Precedence mirrors `fw_core::skill_dir::SKILL_DIR_ENV_VARS`.
+pub const FW_SKILL_DIR_ENV: &str = "FW_SKILL_DIR";
 pub const SKILL_DIR_ENV: &str = "FLEET_WATCH_SKILL_DIR";
+pub const SKILL_DIR_ENV_VARS: [&str; 2] = [FW_SKILL_DIR_ENV, SKILL_DIR_ENV];
 #[cfg(test)]
 pub const PYTHON_ENV: &str = "FLEET_WATCH_PYTHON";
 /// The user configuration folder and default relative data directory.
 const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const DEFAULT_CONFIG_DIR: &str = ".claude";
 const SKILL_SUBDIR: [&str; 2] = ["skills", "usage-ledger"];
+/// Folder name below the skill directory where `fw-daemon` keeps its state.
+pub const DAEMON_STATE_SUBDIR: &str = "daemon";
+/// Folder name below the home directory used by older `fleet-watch` releases.
+pub const LEGACY_HOME_SUBDIR: &str = ".fleet-watch";
 /// The daemon endpoint record inside a skill folder; its presence marks a native `fw-daemon` install.
-pub const LOCAL_API_SUBPATH: [&str; 2] = ["daemon", "local-api.json"];
+pub const LOCAL_API_SUBPATH: [&str; 2] = [DAEMON_STATE_SUBDIR, "local-api.json"];
 pub const LICENSE_FILE: &str = "license.json";
 pub const CONFIG_FILE: &str = "config.json";
 /// Largest config.json read.
@@ -144,16 +151,55 @@ pub fn home_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     keys.iter().find_map(|k| non_empty(env(k))).map(PathBuf::from)
 }
 
-/// Locate the Fleet Watch data directory, including existing installations:
-/// $FLEET_WATCH_SKILL_DIR, else $CLAUDE_CONFIG_DIR/skills/usage-ledger, else ~/.claude/skills/usage-ledger.
-pub fn skill_dir_candidate(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(dir) = non_empty(env(SKILL_DIR_ENV)) {
-        return Some(PathBuf::from(dir));
+/// First non-blank `FW_SKILL_DIR` / `FLEET_WATCH_SKILL_DIR` override (mirrors `fw_core::skill_dir::skill_dir_from`,
+/// preserving non-empty non-UTF-8 values on Unix so they never silently fall through to another profile).
+fn skill_dir_override(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    SKILL_DIR_ENV_VARS.iter().find_map(|name| {
+        let value = env(name)?;
+        match value.to_str() {
+            Some(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            }
+            None => (!value.is_empty()).then(|| PathBuf::from(value)),
+        }
+    })
+}
+
+/// Pure form of [`skill_dir_candidate`] mirroring `fw_core::skill_dir::resolve_default_skill_dir`:
+/// `FW_SKILL_DIR`, then `FLEET_WATCH_SKILL_DIR`, else `<CLAUDE_CONFIG_DIR or ~/.claude>/skills/usage-ledger`,
+/// falling back to legacy `~/.fleet-watch` only while the canonical folder does not exist yet.
+pub fn skill_dir_candidate_with(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = skill_dir_override(env) {
+        return Some(dir);
     }
+    let home = home_dir(env);
     let config = non_empty(env(CONFIG_DIR_ENV))
         .map(PathBuf::from)
-        .or_else(|| home_dir(env).map(|h| h.join(DEFAULT_CONFIG_DIR)))?;
-    Some(join(&config, &SKILL_SUBDIR))
+        .or_else(|| home.as_ref().map(|h| h.join(DEFAULT_CONFIG_DIR)))?;
+    let canonical = join(&config, &SKILL_SUBDIR);
+    if !is_dir(&canonical) {
+        if let Some(legacy) = home.map(|h| h.join(LEGACY_HOME_SUBDIR)) {
+            if is_dir(&legacy) {
+                return Some(legacy);
+            }
+        }
+    }
+    Some(canonical)
+}
+
+/// Locate the Fleet Watch data directory using the same resolution rules as `fw-daemon` / `fw-core`
+/// (`is_dir_non_reparse` ensures symlinked or reparse legacy folders are never selected).
+pub fn skill_dir_candidate(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    skill_dir_candidate_with(env, crate::is_dir_non_reparse)
+}
+
+/// The daemon state-directory candidate (`<skill dir>/daemon`), mirroring `fw_core::skill_dir::default_daemon_state_dir`.
+pub fn daemon_state_dir_candidate(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    skill_dir_candidate(env).map(|dir| dir.join(DAEMON_STATE_SUBDIR))
 }
 
 /// The data folder when a daemon endpoint, saved status or configuration is present.
@@ -161,6 +207,11 @@ pub fn skill_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, Shel
     skill_dir_candidate(env)
         .filter(|dir| join(dir, &LOCAL_API_SUBPATH).is_file() || dir.join("daemon/status.json").is_file() || dir.join(CONFIG_FILE).is_file())
         .ok_or_else(|| ShellError::new(ShellErrorCode::SkillDirMissing))
+}
+
+/// The resolved `<skill dir>/daemon` state directory for an existing Fleet Watch install.
+pub fn daemon_state_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, ShellError> {
+    skill_dir(env).map(|dir| dir.join(DAEMON_STATE_SUBDIR))
 }
 
 /// The interpreter: $FLEET_WATCH_PYTHON, else `python` on Windows and `python3` elsewhere (found on PATH).
@@ -188,11 +239,48 @@ mod tests {
     fn skill_dir_precedence() {
         let explicit = env_of(&[(SKILL_DIR_ENV, "/opt/fw"), (CONFIG_DIR_ENV, "/cfg"), ("HOME", "/h"), ("USERPROFILE", "/h")]);
         assert_eq!(skill_dir_candidate(&explicit), Some(PathBuf::from("/opt/fw")));
+        let fw_beats_legacy = env_of(&[(FW_SKILL_DIR_ENV, " /opt/primary "), (SKILL_DIR_ENV, "/opt/fw"), ("HOME", "/h"), ("USERPROFILE", "/h")]);
+        assert_eq!(skill_dir_candidate_with(&fw_beats_legacy, |_| unreachable!("override must not probe")), Some(PathBuf::from("/opt/primary")));
+        let blank_fw_skipped = env_of(&[(FW_SKILL_DIR_ENV, "   "), (SKILL_DIR_ENV, " /opt/fw "), ("HOME", "/h"), ("USERPROFILE", "/h")]);
+        assert_eq!(skill_dir_candidate_with(&blank_fw_skipped, |_| unreachable!("override must not probe")), Some(PathBuf::from("/opt/fw")));
         let config = env_of(&[(SKILL_DIR_ENV, ""), (CONFIG_DIR_ENV, "/cfg"), ("HOME", "/h"), ("USERPROFILE", "/h")]);
         assert_eq!(skill_dir_candidate(&config), Some(join(Path::new("/cfg"), &SKILL_SUBDIR)));
         let home = env_of(&[("HOME", "/h"), ("USERPROFILE", "/h")]);
-        assert_eq!(skill_dir_candidate(&home), Some(join(Path::new("/h"), &[".claude", "skills", "usage-ledger"])));
+        assert_eq!(skill_dir_candidate_with(&home, |_| false), Some(join(Path::new("/h"), &[".claude", "skills", "usage-ledger"])));
+        assert_eq!(daemon_state_dir_candidate(&fw_beats_legacy), Some(Path::new("/opt/primary").join(DAEMON_STATE_SUBDIR)));
         assert_eq!(skill_dir_candidate(&env_of(&[])), None);
+        assert_eq!(daemon_state_dir_candidate(&env_of(&[])), None);
+    }
+
+    #[test]
+    fn legacy_home_folder_is_used_only_while_canonical_is_absent() {
+        let home_env = env_of(&[("HOME", "/h"), ("USERPROFILE", "/h")]);
+        let legacy = Path::new("/h").join(LEGACY_HOME_SUBDIR);
+        let canonical = join(Path::new("/h"), &[".claude", "skills", "usage-ledger"]);
+        assert_eq!(skill_dir_candidate_with(&home_env, |p| p == legacy.as_path()), Some(legacy));
+        assert_eq!(skill_dir_candidate_with(&home_env, |_| true), Some(canonical));
+    }
+
+    #[test]
+    fn skill_dir_and_daemon_state_dir_accept_fw_skill_dir_and_legacy_home() {
+        let base = std::env::temp_dir().join(format!("fw-runner-canonical-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join(LEGACY_HOME_SUBDIR);
+        std::fs::create_dir_all(legacy.join(DAEMON_STATE_SUBDIR)).unwrap();
+        std::fs::write(legacy.join(DAEMON_STATE_SUBDIR).join("local-api.json"), b"{}").unwrap();
+        let home_str = base.to_string_lossy().to_string();
+        let home_env = env_of(&[("HOME", &home_str), ("USERPROFILE", &home_str)]);
+        assert_eq!(skill_dir(&home_env).unwrap(), legacy);
+        assert_eq!(daemon_state_dir(&home_env).unwrap(), legacy.join(DAEMON_STATE_SUBDIR));
+
+        let custom = base.join("custom");
+        std::fs::create_dir_all(custom.join(DAEMON_STATE_SUBDIR)).unwrap();
+        std::fs::write(custom.join(DAEMON_STATE_SUBDIR).join("local-api.json"), b"{}").unwrap();
+        let custom_str = format!("  {}  ", custom.to_string_lossy());
+        let override_env = env_of(&[(FW_SKILL_DIR_ENV, &custom_str), (SKILL_DIR_ENV, "/ignored"), ("HOME", &home_str), ("USERPROFILE", &home_str)]);
+        assert_eq!(skill_dir(&override_env).unwrap(), custom);
+        assert_eq!(daemon_state_dir(&override_env).unwrap(), custom.join(DAEMON_STATE_SUBDIR));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

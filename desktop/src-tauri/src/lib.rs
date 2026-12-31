@@ -633,12 +633,17 @@ async fn daemon_poll_events(
 #[tauri::command]
 async fn daemon_close_events(
     events: tauri::State<'_, daemon_client::EventStream>,
+    channels: tauri::State<'_, daemon_client::event_channel::EventChannelRegistry>,
     stream_id: String,
 ) -> Result<(), daemon_client::DaemonClientError> {
     let events = events.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || events.close(&stream_id))
-        .await
-        .map_err(|_| daemon_client::DaemonClientError::new(daemon_client::DaemonErrorCode::Unconfigured))
+    let channels = channels.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        channels.close(&stream_id);
+        events.close(&stream_id);
+    })
+    .await
+    .map_err(|_| daemon_client::DaemonClientError::new(daemon_client::DaemonErrorCode::Unconfigured))
 }
 
 #[tauri::command]
@@ -746,6 +751,7 @@ pub fn run() {
     };
     tauri::Builder::default()
         .manage(daemon_client::EventStream::default())
+        .manage(daemon_client::event_channel::EventChannelRegistry::default())
         .manage(human_ipc::OwnerJar::default())
         .manage(window_shell::ShellState::new(startup_view))
         .register_asynchronous_uri_scheme_protocol(media_protocol::SCHEME, media_protocol::handle)
@@ -781,6 +787,7 @@ pub fn run() {
             daemon_read_image,
             media_ipc::daemon_probe_media, media_ipc::daemon_prepare_html_preview, media_ipc::daemon_download_media, media_ipc::daemon_read_workspace_file, media_ipc::open_external_url,
             daemon_poll_events,
+            daemon_client::event_channel::daemon_stream_events,
             daemon_close_events,
             daemon_get_toggles,
             daemon_patch_toggles,

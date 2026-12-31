@@ -40,6 +40,14 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+[profile.dev]
+# Emit line tables for dev backtraces without full PDB/DWARF debug overhead.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from third-party dependencies to cut MSVC PDB/link overhead.
+debug = false
+
 [profile.test]
 # Emit line tables for test backtraces without full PDB/DWARF debug overhead.
 debug = "line-tables-only"

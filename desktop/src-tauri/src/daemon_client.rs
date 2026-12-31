@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::contract::{DashboardSnapshot, ShellError, ShellErrorCode};
 use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, providers};
 
+pub(crate) mod event_channel;
 pub(crate) mod media;
 mod peer_config;
 pub(crate) mod steer;
@@ -31,7 +32,7 @@ pub use delegate_directory::list_delegate_directory;
 pub use thread_summaries::list_thread_summaries;
 
 /// Folder under the skill directory that holds the daemon's private state.
-pub const DAEMON_DIR: &str = "daemon";
+pub const DAEMON_DIR: &str = crate::runner::DAEMON_STATE_SUBDIR;
 /// The daemon's private endpoint record.
 pub const LOCAL_API_FILE: &str = "local-api.json";
 /// The only host the endpoint record may name (when it names one at all).
