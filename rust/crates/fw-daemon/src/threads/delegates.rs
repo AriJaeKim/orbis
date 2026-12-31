@@ -155,6 +155,11 @@ impl ThreadStore {
         read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
     }
 
+    pub(crate) fn delegate_record_active(expected_id: &str, bytes: &[u8]) -> bool {
+        Self::parse_delegate(expected_id, bytes)
+            .map_or(true, |loaded| !loaded.delegate.state.is_terminal())
+    }
+
     pub(super) fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<LoadedDelegate, StoreError> {
         let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {

@@ -713,17 +713,20 @@ pub(crate) fn read_cloud_meter(status: &Value, provider: ProviderKind, now: Date
         return MeterReading::Unusable("unknown_telemetry");
     }
 
-    let limit_reached = meter["limit_reached"] == true || meter
-        .get("limit_reached")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
-
     MeterReading::Known {
         session: session_pct,
         weekly: weekly_pct,
-        limit_reached,
+        limit_reached: limit_reached_flag(meter),
     }
+}
+
+fn limit_reached_flag(meter: &Value) -> bool {
+    meter["limit_reached"] == true
+        || meter
+            .get("limit_reached")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
 }
 
 /// The lowest of the worker cap, the registry caps and the `saved` 5h and weekly caps.
@@ -750,20 +753,35 @@ pub(crate) fn known_quota_exhausted(
     if is_demo_object(status) || !provider.has_weekly_quota() {
         return false;
     }
-    match read_cloud_meter(status, provider, now) {
-        MeterReading::Known {
-            session,
-            weekly,
-            limit_reached,
-        } => {
-            limit_reached
-                || [session, weekly]
-                    .into_iter()
-                    .flatten()
-                    .any(|w| w.pct >= QUOTA_EXHAUSTED_PCT)
+    if provider == ProviderKind::Claude && !status["meters"].is_object() {
+        if !status["error"].is_null()
+            || status["stale"] == Value::Bool(true)
+            || status["reset_invalid"] == Value::Bool(true)
+            || is_timestamp_stale(&status["snapshot_at"], now)
+        {
+            return false;
         }
-        MeterReading::Unusable(_) => false,
+        return [
+            valid_pct(&status["session_pct"]),
+            valid_pct(&status["weekly_pct"]),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|pct| pct >= QUOTA_EXHAUSTED_PCT);
     }
+    let Some(meter) = cloud_meter(status, provider) else {
+        return false;
+    };
+    let Ok(selected) = select_quota_windows(meter, provider, now) else {
+        return false;
+    };
+    // Preserve an exhausted window or explicit limit flag even when the
+    // companion window reading is missing or unusable.
+    limit_reached_flag(meter)
+        || [selected.session, selected.weekly]
+            .into_iter()
+            .filter_map(|result| result.ok().flatten())
+            .any(|w| w.pct >= QUOTA_EXHAUSTED_PCT)
 }
 
 fn default_pre_reset_burn_window_mins(provider: ProviderKind) -> u64 {

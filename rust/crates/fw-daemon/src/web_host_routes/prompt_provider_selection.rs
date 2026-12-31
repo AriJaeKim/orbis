@@ -318,8 +318,12 @@ pub(super) fn select_provider(
         explicit_permission_mode,
     } = preferences;
     let is_auto = matches!(raw_provider, None | Some("auto"));
+    let attachment_reqs = classify_attachments(&req.attachments);
     let mut auto_route_policy = if is_auto {
-        Some(effective_auto_policy(req, services, snap, toggle_state, managed, orchestrator))
+        let mut policy = effective_auto_policy(req, services, snap, toggle_state, managed, orchestrator);
+        policy.requirements.requires_vision = attachment_reqs.has_image || has_image;
+        policy.requirements.requires_raw_media = attachment_reqs.has_raw_media || has_image;
+        Some(policy)
     } else {
         None
     };

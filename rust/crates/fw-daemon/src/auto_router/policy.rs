@@ -42,6 +42,15 @@ impl AutoRouteTier {
     }
 }
 
+/// Input, tool, and context capability constraints required for initial model selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ModelRequirements {
+    pub(crate) requires_vision: bool,
+    pub(crate) requires_raw_media: bool,
+    pub(crate) requires_tools: bool,
+    pub(crate) min_context_tokens: Option<u64>,
+}
+
 /// Policy and capability constraints applied during `"auto"` route selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoRoutePolicy {
@@ -57,6 +66,7 @@ pub struct AutoRoutePolicy {
     pub allowed_providers: Vec<String>,
     pub max_concurrent_local_requests: usize,
     pub capability_scores: BTreeMap<(String, String), f64>,
+    pub(crate) requirements: ModelRequirements,
     /// Recorded Auto attempts resolve the actual loopback model inside the executor.
     pub(crate) restore_windows: BTreeMap<(String, String), u64>,
     pub(crate) unregistered_window: Option<u64>,
@@ -81,6 +91,7 @@ impl Default for AutoRoutePolicy {
             ],
             max_concurrent_local_requests: MAX_CONCURRENT_LOCAL_REQUESTS,
             capability_scores: BTreeMap::new(),
+            requirements: ModelRequirements::default(),
             restore_windows: BTreeMap::new(),
             unregistered_window: None,
             loopback_history: LoopbackHistory::Initial,

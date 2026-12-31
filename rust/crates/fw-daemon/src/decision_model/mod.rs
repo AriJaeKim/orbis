@@ -20,6 +20,11 @@ use std::time::Instant;
 pub const MAX_DECISION_QUESTIONS: usize = 32;
 pub const MIN_CONFIDENCE_THRESHOLD: f64 = 0.80;
 pub(crate) const MAX_PROMPT_BYTES: usize = 16 * 1024;
+/// Upper bound on a single advisory model classification call so a stalled
+/// runtime cannot block Auto routing or hold the denial breaker.
+#[cfg(feature = "onnx-decision")]
+pub(crate) const DECISION_INFERENCE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_LABELS: usize = 128;
 

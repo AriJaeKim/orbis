@@ -308,6 +308,25 @@ fn inline_unknown(r: &Receipt) -> bool {
     r.phase == Phase::OutcomeUnknown && !r.delegate && r.peer.is_none() && r.worker.is_none()
 }
 
+/// Fail closed: keep a local delegate receipt past the 5-minute replay TTL
+/// while its delegate record is still active (non-terminal) or unreadable.
+fn local_delegate_active(dir: &Path, root: &str) -> bool {
+    if crate::threads::validate_id(root).is_err() {
+        return false;
+    }
+    let delegates_dir = dir.join("sessions").join("delegates");
+    if storage::verify_dir_no_reparse(&delegates_dir).is_err() {
+        return true;
+    }
+    let path = delegates_dir.join(format!("{root}.json"));
+    let bytes = match storage::read(&path, crate::threads::MAX_DELEGATE_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    crate::threads::ThreadStore::delegate_record_active(root, &bytes)
+}
+
 // Lookup never creates a new claim. An explicit recovery attempt can read a
 // receipt beyond its normal retention window if it has not been pruned yet.
 fn previous(
@@ -363,6 +382,7 @@ impl Ticket {
                     || r.pinned
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                    || (r.delegate && r.peer.is_none() && local_delegate_active(dir, &r.root))
                     || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
                         .as_ref().map_or(true, |keys| keys.contains(&r.key)))
             });

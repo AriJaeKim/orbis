@@ -28,24 +28,126 @@ pub(crate) fn is_vision_provider(provider: &str) -> bool {
         || fw_core::providers::codex_api_id(provider).is_some()
 }
 
-pub(crate) fn is_image_attachment(attachment: &Value) -> bool {
-    let has_image_extension = |name: &str| {
-        Path::new(name)
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|ext| matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" |
-                "svg" | "ico" | "avif" | "heic" | "heif"
-            ))
-    };
-    ["type", "mime", "mime_type", "content_type"].into_iter().any(|key| {
-        attachment[key].as_str().is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
-    }) || attachment["data_url"].as_str().is_some_and(|url| url.starts_with("data:image/"))
-        || ["name", "filename", "upload_id", "saved_path"].into_iter().any(|key| {
-            attachment[key].as_str().is_some_and(has_image_extension)
+/// Input requirements derived from prompt attachments while keeping raw media
+/// bytes distinct from text transcripts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentRequirements {
+    pub(crate) has_image: bool,
+    pub(crate) has_raw_media: bool,
+    pub(crate) has_transcript_only: bool,
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn has_extension(name: &str, exts: &[&str]) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            exts.contains(&lower.as_str())
         })
-        || attachment.as_str().is_some_and(has_image_extension)
+}
+
+fn has_raw_media_data_url(attachment: &Value, prefixes: &[&str]) -> bool {
+    attachment["data_url"]
+        .as_str()
+        .is_some_and(|url| prefixes.iter().any(|p| starts_with_ignore_ascii_case(url, p)))
+}
+
+fn has_mime_prefix(attachment: &Value, prefixes: &[&str]) -> bool {
+    ["type", "mime", "mime_type", "content_type"]
+        .into_iter()
+        .any(|key| {
+            attachment[key].as_str().is_some_and(|mime| {
+                let lower = mime.to_ascii_lowercase();
+                prefixes.iter().any(|p| lower.starts_with(p))
+            })
+        })
+}
+
+fn is_transcript_representation(attachment: &Value) -> bool {
+    const MEDIA_URLS: &[&str] = &["data:image/", "data:audio/", "data:video/"];
+    if has_raw_media_data_url(attachment, MEDIA_URLS) {
+        return false;
+    }
+    let explicit_kind = ["type", "kind"].into_iter().any(|key| {
+        attachment[key]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("transcript"))
+    });
+    let text_mime = has_mime_prefix(attachment, &["text/"]);
+    let has_text_body = ["transcript", "text", "content"].into_iter().any(|key| {
+        attachment[key]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    explicit_kind || text_mime || has_text_body && !has_mime_prefix(attachment, &["image/", "audio/", "video/"])
+}
+
+pub(crate) fn classify_attachments(attachments: &[Value]) -> AttachmentRequirements {
+    let mut out = AttachmentRequirements::default();
+    let mut saw_transcript = false;
+    for attachment in attachments {
+        let req = classify_attachment(attachment);
+        out.has_image |= req.has_image;
+        out.has_raw_media |= req.has_raw_media;
+        saw_transcript |= req.has_transcript_only;
+    }
+    out.has_transcript_only = saw_transcript && !out.has_raw_media;
+    out
+}
+
+fn classify_attachment(attachment: &Value) -> AttachmentRequirements {
+    const IMAGE_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "ico", "avif", "heic",
+        "heif",
+    ];
+    const AV_EXTS: &[&str] = &[
+        "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "mp4", "webm", "mov", "mkv", "avi",
+    ];
+    if is_transcript_representation(attachment) {
+        return AttachmentRequirements {
+            has_image: false,
+            has_raw_media: false,
+            has_transcript_only: true,
+        };
+    }
+    let name_has = |exts: &[&str]| {
+        ["name", "filename", "upload_id", "saved_path"]
+            .into_iter()
+            .any(|key| attachment[key].as_str().is_some_and(|n| has_extension(n, exts)))
+            || attachment.as_str().is_some_and(|n| has_extension(n, exts))
+    };
+    let is_image = has_mime_prefix(attachment, &["image/"])
+        || has_raw_media_data_url(attachment, &["data:image/"])
+        || name_has(IMAGE_EXTS);
+    if is_image {
+        return AttachmentRequirements {
+            has_image: true,
+            has_raw_media: true,
+            has_transcript_only: false,
+        };
+    }
+    let is_av = has_mime_prefix(attachment, &["audio/", "video/"])
+        || has_raw_media_data_url(attachment, &["data:audio/", "data:video/"])
+        || name_has(AV_EXTS);
+    if is_av {
+        return AttachmentRequirements {
+            has_image: false,
+            has_raw_media: true,
+            has_transcript_only: false,
+        };
+    }
+    AttachmentRequirements::default()
+}
+
+pub(crate) fn is_image_attachment(attachment: &Value) -> bool {
+    classify_attachment(attachment).has_image
 }
 
 pub(crate) fn select_vision_candidate_from_map(
@@ -60,6 +162,8 @@ pub(crate) fn select_vision_candidate_from_map(
     // Override tier preference for vision, retaining task, isolation and managed policy.
     let mut policy = task_policy.clone();
     policy.is_high_risk = false;
+    policy.requirements.requires_vision = true;
+    policy.requirements.requires_raw_media = true;
     policy.allowed_providers = ["claude", "codex", "antigravity"]
         .into_iter()
         .filter(|provider| {
@@ -98,4 +202,68 @@ pub(crate) fn select_vision_candidate_from_map(
         effort: route.effort,
         alternatives: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_raw_media_requirements_from_text_transcripts() {
+        let ocr_transcript = json!({
+            "name": "screenshot.png",
+            "mime_type": "text/plain",
+            "transcript": "button says Save"
+        });
+        assert!(!is_image_attachment(&ocr_transcript));
+        assert_eq!(
+            classify_attachments(std::slice::from_ref(&ocr_transcript)),
+            AttachmentRequirements {
+                has_image: false,
+                has_raw_media: false,
+                has_transcript_only: true,
+            }
+        );
+
+        let typed_transcript = json!({"type": "transcript", "name": "meeting.wav", "content": "hi"});
+        assert_eq!(
+            classify_attachments(&[typed_transcript]),
+            AttachmentRequirements {
+                has_image: false,
+                has_raw_media: false,
+                has_transcript_only: true,
+            }
+        );
+
+        let raw_audio = json!({
+            "name": "note.m4a",
+            "mime_type": "audio/mp4",
+            "data_url": "data:audio/mp4;base64,AAAA"
+        });
+        assert!(!is_image_attachment(&raw_audio));
+        assert_eq!(
+            classify_attachments(std::slice::from_ref(&raw_audio)),
+            AttachmentRequirements {
+                has_image: false,
+                has_raw_media: true,
+                has_transcript_only: false,
+            }
+        );
+
+        // Raw media payload always takes precedence over an accompanying transcript field.
+        let image_with_transcript = json!({
+            "name": "shot.png",
+            "data_url": "DATA:IMAGE/PNG;base64,iVBORw0KGgo=",
+            "transcript": "caption text"
+        });
+        assert!(is_image_attachment(&image_with_transcript));
+        assert_eq!(
+            classify_attachments(&[ocr_transcript, image_with_transcript]),
+            AttachmentRequirements {
+                has_image: true,
+                has_raw_media: true,
+                has_transcript_only: false,
+            }
+        );
+    }
 }

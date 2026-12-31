@@ -550,3 +550,54 @@ fn a_t3_reply_claim_outlives_the_ttl_until_t3_closes_the_request() {
     assert!(Ticket::inspect_root(&dir, T3_REPLY_SCOPE, "one", "root").is_err());
     assert!(Ticket::phases(&dir, T3_REPLY_SCOPE, &["one".into()]).is_err());
 }
+
+#[test]
+fn local_delegate_stays_bound_across_five_minute_replay_boundary_until_terminal() {
+    use crate::threads::{DelegateState, MAIN_CONSOLE_THREAD_ID, NewDelegate, ThreadStore};
+    let dir = temp_root("local-delegate-replay-boundary");
+    let store = ThreadStore::open(&dir).unwrap();
+    let run = store
+        .create_delegate(
+            NewDelegate {
+                id: Some("del-local-1".into()),
+                parent_thread_id: MAIN_CONSOLE_THREAD_ID.into(),
+                provider: "codex".into(),
+                model: "gpt-6.2-sol".into(),
+                worktree: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let scope = format!("delegate/{MAIN_CONSOLE_THREAD_ID}");
+    let claim = || Ticket::begin_submitted(&dir, &scope, "k-local", &"payload", &run.id, None).unwrap();
+    let Admission::New(ticket) = claim() else {
+        panic!("expected new claim");
+    };
+    ticket.confirm(201).unwrap();
+    let age_past_ttl = || {
+        mutate(&dir, |rows, now| {
+            let row = &mut rows[0];
+            let expired = now - TTL_MS - 1;
+            row.prepared_ms = expired;
+            row.submitted_ms = Some(expired);
+            row.finished_ms = Some(expired);
+            row.owner.heartbeat_ms = expired;
+            Ok(((), true))
+        })
+        .unwrap();
+    };
+    // Advance past the 5-minute replay TTL while the local delegate is still Starting.
+    age_past_ttl();
+    assert!(matches!(claim(), Admission::Replay(r) if r.root == run.id && r.phase == Phase::Confirmed));
+    // Unreadable/corrupt delegate file fails closed and retains the receipt past TTL.
+    let path = dir.join("sessions/delegates").join(format!("{}.json", run.id));
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{corrupt").unwrap();
+    assert!(matches!(claim(), Admission::Replay(r) if r.root == run.id));
+    std::fs::write(&path, saved).unwrap();
+    // Once the local delegate finishes, TTL expiry frees the receipt cleanly.
+    store
+        .transition_delegate(&run.id, DelegateState::Completed, Some("ok".into()), chrono::Utc::now())
+        .unwrap();
+    assert!(matches!(claim(), Admission::New(_)));
+}

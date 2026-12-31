@@ -482,3 +482,94 @@ fn burn_overlay_excludes_lightweight_models_even_if_explicitly_enabled() {
     overlay_pre_reset_burn_windows(&mut status, &state);
     assert_eq!(status["model_burn_modes"], json!({"gpt-6.2-sol":true}));
 }
+
+#[test]
+fn initial_model_selection_filters_by_required_inputs_tools_and_context() {
+    let status = healthy_meters(20., 20., 20.);
+    let providers = json!({
+        "claude": {"models": [
+            {
+                "id": "claude-sonnet-5-6",
+                "capabilities": {"supportsTools": false, "supportsVision": false, "contextWindow": 32000}
+            }
+        ]},
+        "codex": {"models": [
+            {
+                "id": "gpt-6.2-sol",
+                "capabilities": {"supportsTools": true, "supportsVision": true, "contextWindow": 200000}
+            }
+        ]},
+        "antigravity": {"enabled": false}
+    });
+    let task = req(TaskKind::Implementation, RiskLevel::Medium);
+    let select = |requirements: crate::auto_router::ModelRequirements| {
+        let policy = crate::auto_router::AutoRoutePolicy {
+            requirements,
+            ..Default::default()
+        };
+        evaluate_for_tier(
+            &task,
+            &status,
+            &providers,
+            None,
+            now(),
+            TierSelection {
+                policy: Some(&policy),
+                ..Default::default()
+            },
+            |_| true,
+        )
+    };
+    assert_eq!(
+        select(crate::auto_router::ModelRequirements {
+            requires_tools: true,
+            ..Default::default()
+        })
+        .provider,
+        Some(ProviderKind::Codex)
+    );
+    assert_eq!(
+        select(crate::auto_router::ModelRequirements {
+            requires_vision: true,
+            ..Default::default()
+        })
+        .provider,
+        Some(ProviderKind::Codex)
+    );
+    assert_eq!(
+        select(crate::auto_router::ModelRequirements {
+            min_context_tokens: Some(128_000),
+            ..Default::default()
+        })
+        .provider,
+        Some(ProviderKind::Codex)
+    );
+    assert!(!select(crate::auto_router::ModelRequirements {
+        min_context_tokens: Some(500_000),
+        ..Default::default()
+    })
+    .allowed);
+
+    // Discovery catalog metadata also filters initial choices when inline caps are absent.
+    let selector = Selector {
+        task: TaskKind::Implementation,
+        tier: ModelTier::MidWeight,
+        pin: None,
+        effort: EffortLevel::Medium,
+        policy: Some(&crate::auto_router::AutoRoutePolicy {
+            requirements: crate::auto_router::ModelRequirements {
+                requires_vision: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ml: false,
+        status: &status,
+        providers: &json!({}),
+    };
+    let mut claude_catalog = effort_matrix::fixture_catalog(ProviderKind::Claude).unwrap();
+    for m in &mut claude_catalog.models {
+        m.capabilities.supports_vision = Some(false);
+    }
+    assert!(selector.select(ProviderKind::Claude, None, Some(&claude_catalog), None, None).is_none());
+}
