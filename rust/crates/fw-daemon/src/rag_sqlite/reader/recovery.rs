@@ -42,7 +42,7 @@ pub(super) fn rebuild(path: &Path, deadline: Instant, code: ErrorCode) -> Option
                 return None;
             }
         }
-        fs::hard_link(&fresh, path).ok()
+        store_quarantine::move_exclusive(&fresh, path).ok()
     });
     let _ = fs::remove_file(fresh);
     result
@@ -51,10 +51,7 @@ pub(super) fn rebuild(path: &Path, deadline: Instant, code: ErrorCode) -> Option
 // The next normal sync registers project roots and fills these tables. Keep
 // the schema compatible with rag_indexer::sweep and rag_rebuild::write_index.
 fn initialize(path: &Path) -> rusqlite::Result<()> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = fw_core::coach_sqlite::open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     memory_profile::active_profile().apply_to_connection(&db)?;
     db.execute_batch(

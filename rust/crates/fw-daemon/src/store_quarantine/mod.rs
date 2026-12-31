@@ -1,9 +1,9 @@
 //! Recovery for derived SQLite files only. Never infer permission to move a store
 //! from an SQLite error alone.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use crate::storage;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{ErrorCode, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
@@ -77,17 +77,12 @@ impl From<io::Error> for QuarantineRefused {
 /// Force SQLite to read the header and parse the schema without running any
 /// application SQL. A transient failure is never evidence of corruption.
 pub(crate) fn corruption(path: &Path) -> Option<ErrorCode> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::ZERO).ok()?;
-    let error = db
-        .pragma_update(None, "trusted_schema", false)
-        .and_then(|()| db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())))
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let error = fw_core::coach_sqlite::open(path, flags)
+        .and_then(|db| {
+            db.busy_timeout(Duration::ZERO)?;
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+        })
         .err()?;
     error
         .sqlite_error_code()
@@ -175,7 +170,7 @@ fn publish_snapshot(
         // missing database with a stale WAL. Each rename stays on this volume.
         for src in files {
             let dst = stage.join(src.file_name().unwrap());
-            fs::rename(src, &dst)?;
+            move_exclusive(src, &dst)?;
             moved.push((src, dst.clone()));
             let mut file = storage::open_local_mirror(&dst)?;
             #[cfg(unix)]
@@ -195,14 +190,12 @@ fn publish_snapshot(
                 storage::atomic_private(&stage.join(RECEIPT), receipt.to_string().as_bytes())?;
             }
         }
-        fs::rename(&stage, &snapshot)
+        move_exclusive(&stage, &snapshot)
     };
     if let Err(error) = publish() {
         // Do not overwrite a replacement or discard the staging copy if rollback fails.
         for (src, dst) in moved.into_iter().rev() {
-            if matches!(storage::regular_exists_no_follow(src), Ok(false)) {
-                let _ = fs::rename(dst, src);
-            }
+            let _ = move_exclusive(&dst, src);
         }
         let _ = fs::remove_file(stage.join(RECEIPT));
         let _ = fs::remove_dir(stage);
@@ -243,6 +236,62 @@ fn snapshots(store: &Path, name: &str) -> io::Result<Vec<(u128, PathBuf)>> {
     }
     entries.sort_unstable();
     Ok(entries)
+}
+
+// Each move must fail if a competing recovery has already published the
+// destination. In particular rollback must never replace a live database.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use fw_core::storage::VerifiedDir;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn pin(path: &Path) -> io::Result<(VerifiedDir, Vec<u16>)> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| storage::invalid("missing parent"))?;
+        let guard = VerifiedDir::strict(parent)?;
+        let path = parent.canonicalize()?.join(
+            path.file_name()
+                .ok_or_else(|| storage::invalid("missing name"))?,
+        );
+        let wide = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        Ok((guard, wide))
+    }
+    let (_source, from) = pin(from)?;
+    let (_target, to) = pin(to)?;
+    // SAFETY: Both buffers are NUL-terminated and live through this call.
+    // Zero flags disallow replacement and cross-volume copy fallback.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(crate) fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let source = crate::unix_dir::open_root(from.parent().unwrap())?;
+    let target = crate::unix_dir::open_root(to.parent().unwrap())?;
+    renameat_with(
+        &source,
+        from.file_name().unwrap(),
+        &target,
+        to.file_name().unwrap(),
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+)))]
+pub(crate) fn move_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::other("exclusive rename unsupported"))
 }
 
 #[cfg(test)]

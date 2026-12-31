@@ -1,5 +1,6 @@
 use super::*;
 use AuthoritativeStore::*;
+use rusqlite::Connection;
 use storage::tests::TempDir;
 
 const RAG: StoreClass = StoreClass::Rebuildable(RebuildableStore::RagIndex);
