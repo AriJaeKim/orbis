@@ -174,7 +174,7 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_)
         | Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
-        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry, rw.and_then(|r| r.push.as_ref()));
+        return panels::respond(res, head, panel_dir(), now, snap, sessions, live_services, resource_telemetry, rw.and_then(|r| r.push.as_ref()), event_bus);
     }
     if matches!(res, Resource::Blackboard | Resource::BlackboardAck) {
         return blackboard_routes::respond(res, head, panel_dir(), now.timestamp_millis(), event_bus);

@@ -13,7 +13,6 @@ pub(super) struct Feed {
     bus: EventBus,
     subscription: EventSubscription,
     initial: Value,
-    tick: ScalarTick,
     scalars: bool,
     pub(super) theme_patch: bool,
 }
@@ -22,24 +21,51 @@ fn epoch(bus: &EventBus) -> u64 {
     u64::from_str_radix(bus.epoch(), 16).expect("bus epoch is 16 hex digits")
 }
 
-fn tick(status: &Value) -> ScalarTick {
-    let value = |key: &str| {
-        status[key]
-            .as_i64()
-            .and_then(|n| n.try_into().ok())
-            .unwrap_or_default()
-    };
-    ScalarTick {
-        tokens: value("tokens"),
-        quota_remaining: value("quota_remaining"),
-        reset_seconds: value("reset_seconds"),
-        pace_per_minute: value("pace_per_minute"),
-        queued: value("queued"),
-        active: status["active"]
-            .as_u64()
-            .and_then(|n| n.try_into().ok())
-            .unwrap_or_default(),
+// pace::project_status reports remaining weighted tokens in millions. Only
+// encode lossless changes. Missing, malformed or out-of-range values require
+// a full reading so the client can establish a new base (including nulls).
+fn remaining(value: &Value) -> Option<i32> {
+    let millions = value.as_f64()?;
+    let tokens = (millions * 1e6).round();
+    (tokens >= 0.0 && tokens <= f64::from(i32::MAX) && tokens / 1e6 == millions)
+        .then_some(tokens as i32)
+}
+
+fn reset_seconds(status: &Value) -> Option<i32> {
+    let parse = |key: &str| DateTime::parse_from_rfc3339(status[key].as_str()?).ok();
+    let reset = parse("reset")?;
+    let observed = parse("updated_at")?;
+    let seconds = reset.timestamp() - observed.timestamp();
+    i32::try_from(seconds).ok().filter(|s| *s >= 0)
+}
+
+fn scalar_delta(before: &Value, after: &Value) -> Option<Vec<u8>> {
+    let (old, new) = (before.as_object()?, after.as_object()?);
+    if old.len() != new.len() || !after["error"].is_null() {
+        return None;
     }
+    // These are differences only. An unset bit means unchanged, including
+    // unavailable pace, queue and activity data. No synthetic reading is sent.
+    let mut changes = ScalarTick::default();
+    for (key, next) in new {
+        let prev = old.get(key)?;
+        if prev == next {
+            continue;
+        }
+        match key.as_str() {
+            "session_left_m" => changes.tokens = remaining(next)? - remaining(prev)?,
+            "weekly_left_m" => changes.quota_remaining = remaining(next)? - remaining(prev)?,
+            "reset" => {
+                let delta = reset_seconds(after)? - reset_seconds(before)?;
+                if delta == 0 {
+                    return None;
+                }
+                changes.reset_seconds = delta;
+            }
+            _ => return None,
+        }
+    }
+    obp::encode_delta(ScalarTick::default(), changes)
 }
 
 fn sensitive(event: &SequencedEvent) -> bool {
@@ -61,7 +87,7 @@ impl Feed {
             epoch: epoch(bus),
             cursor: bus.latest_id(),
             schema_hash: Sha256::digest(
-                b"obp.v1/status+theme;sequenced_event;client_request_id+patch;revision",
+                b"obp.v1/status+theme;session_left+weekly_left+reset_s;sequenced_event+ui_theme_changed;client_request_id+patch;revision",
             )
             .into(),
             bundle_hash,
@@ -72,7 +98,6 @@ impl Feed {
             bus: bus.clone(),
             subscription,
             initial: sanitized_status(snap),
-            tick: ScalarTick::default(),
             scalars: false,
             theme_patch: false,
         })
@@ -120,7 +145,6 @@ impl Feed {
             }
         }
         self.initial = status.clone();
-        self.tick = tick(&status);
         packet(
             out,
             obp::SNAPSHOT,
@@ -182,23 +206,20 @@ impl Feed {
         if let LiveEvent::LocalReadingUpdated { snapshot, .. } = &event.event
             && snapshot["truncated"] != true
         {
-            let owner_change = ["estop", "approvals", "secrets"]
-                .iter()
-                .any(|k| snapshot.get(k).is_some() && snapshot[*k] != self.initial[*k]);
-            self.initial = snapshot.clone();
-            // Scalar clients opt out of full reading replacements. Their
-            // implicit base is discarded at every disconnect or cursor gap.
             if self.scalars {
-                let next = tick(snapshot);
-                if let Some(wire) = obp::encode_delta(self.tick, next) {
-                    websocket::send(out, 2, &wire)?;
+                if *snapshot == self.initial {
+                    self.hello.cursor = event.id;
+                    return Ok(());
                 }
-                self.tick = next;
-                if !owner_change {
+                if let Some(wire) = scalar_delta(&self.initial, snapshot) {
+                    websocket::send(out, 2, &wire)?;
+                    self.initial = snapshot.clone();
                     self.hello.cursor = event.id;
                     return Ok(());
                 }
             }
+            // Mixed changes and unknown transitions replace the scalar base.
+            self.initial = snapshot.clone();
         }
         let domain = match &event.event {
             LiveEvent::LocalReadingUpdated { snapshot, .. } if snapshot.get("estop").is_some() => {

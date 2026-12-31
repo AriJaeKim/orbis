@@ -27,6 +27,8 @@ pub enum LiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_at: Option<String>,
     },
+    /// Fetch /v1/ui/theme if the cached revision is older.
+    UiThemeChanged { revision: u64 },
     /// Terminal advisory. Only validated peer origins may appear on the wire.
     DaemonDraining { reason: String, peers: Vec<String> },
     /// Liveness heartbeat carrying an RFC 3339 UTC timestamp.
@@ -79,6 +81,7 @@ pub enum DeltaKey {
     Delegate(String),
     /// Local daemon status/meter snapshot (`reading:local`).
     LocalReading,
+    UiTheme,
     /// Native harness prompt lifecycle (`harness:<request_id>`).
     HarnessRequest(String),
     /// Live provider model catalog drift (`model_catalog:<provider>:<model_id>`).
@@ -93,6 +96,7 @@ impl DeltaKey {
             Self::Thread(id) => format!("thread:{id}"),
             Self::Delegate(id) => format!("delegate:{id}"),
             Self::LocalReading => "reading:local".to_owned(),
+            Self::UiTheme => "ui:theme".to_owned(),
             Self::HarnessRequest(id) => format!("harness:{id}"),
             Self::ModelCatalog(id) => format!("model_catalog:{id}"),
         }
@@ -107,6 +111,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { thread_id, .. } => Some(DeltaKey::Thread(thread_id.clone())),
             Self::DelegateStateChanged { task_id, .. } => Some(DeltaKey::Delegate(task_id.clone())),
             Self::LocalReadingUpdated { .. } => Some(DeltaKey::LocalReading),
+            Self::UiThemeChanged { .. } => Some(DeltaKey::UiTheme),
             Self::Heartbeat { .. } | Self::DaemonDraining { .. } => None,
             Self::HarnessPromptStarted { request_id, .. }
             | Self::HarnessPromptFinished { request_id, .. } => {
@@ -124,6 +129,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { .. } => "thread",
             Self::DelegateStateChanged { .. } => "delegate",
             Self::LocalReadingUpdated { .. } => "reading",
+            Self::UiThemeChanged { .. } => "ui_theme",
             Self::DaemonDraining { .. } => "daemon",
             Self::Heartbeat { .. } => "heartbeat",
             Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
@@ -138,6 +144,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { .. } => "thread_message_delta",
             Self::DelegateStateChanged { .. } => "delegate_state_changed",
             Self::LocalReadingUpdated { .. } => "local_reading_updated",
+            Self::UiThemeChanged { .. } => "ui_theme_changed",
             Self::Heartbeat { .. } => "heartbeat",
             Self::DaemonDraining { .. } => "daemon_draining",
             Self::HarnessPromptStarted { .. } => "harness_prompt_started",

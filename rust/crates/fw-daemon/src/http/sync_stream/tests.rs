@@ -160,13 +160,20 @@ fn sync_stream_reconnect_revocation_and_replay_100_cycles() {
         second.cursor = 0;
         write(&mut client, &second.encode().unwrap());
         assert_eq!(body(frame(&mut client, ENTITY_DELTA))["id"], live.id);
+        let theme = body(frame(&mut client, ENTITY_DELTA));
+        assert_eq!(theme["event"]["revision"], i + 1);
         write(&mut client, &wire);
         let receipt = body(frame(&mut client, RECEIPT));
         assert_eq!(receipt["body"]["revision"], i + 1);
         assert_eq!(receipt["body"]["client_request_id"], format!("update-{i}"));
         assert!(device_credentials::revoke(&dir, env, &device.id, now).unwrap());
-        write(&mut client, &command("forbidden", i + 1));
-        assert_eq!(body(frame(&mut client, ERROR))["status"], 401);
+        // Revocation can close the socket before the command reaches the worker.
+        let _ = client
+            .get_mut()
+            .write_all(&masked(0x82, &command("forbidden", i + 1)));
+        if client.fill_buf().unwrap().first() == Some(&0x82) {
+            assert_eq!(body(frame(&mut client, ERROR))["status"], 401);
+        }
         assert_eq!(receive(&mut client, 8), 1008u16.to_be_bytes());
         assert_eq!(store.load().unwrap().revision, i + 1);
         connect(&server, &request(&key), 401);
@@ -201,7 +208,7 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         false,
     );
     let snap = Snapshot {
-        status: &json!({}),
+        status: &json!({"weekly_left_m": 1.0}),
         providers: &Value::Null,
     };
     let bus = EventBus::with_config(BusConfig {
@@ -248,7 +255,7 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         let client = Hello::decode(&feed.hello.encode().unwrap()).unwrap();
         assert!(feed.negotiate(&mut out, &caller, client).unwrap());
         let reading = LiveEvent::LocalReadingUpdated {
-            snapshot: json!({"tokens": i}),
+            snapshot: json!({"weekly_left_m": f64::from(10 + i) / 10.0, "estop":{"active":false}}),
             updated_at: None,
         };
         out.clear();
@@ -256,8 +263,12 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         feed.poll(&mut out, &caller, Duration::ZERO).unwrap();
         let wire = receive(&mut out.as_slice(), 2);
         assert!(wire.len() <= 32);
-        let next = decode_delta(ScalarTick::default(), &wire).unwrap();
-        assert_eq!(next.tokens, i);
+        let base = ScalarTick {
+            quota_remaining: 1_000_000,
+            ..Default::default()
+        };
+        let next = decode_delta(base, &wire).unwrap();
+        assert_eq!(next.quota_remaining, 1_000_000 + i * 100_000);
         out.clear();
         bus.publish(reading);
         feed.poll(&mut out, &caller, Duration::ZERO).unwrap();
@@ -280,6 +291,169 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         assert!(!replacement.to_string().contains("stale-value"));
     }
     assert_eq!(UiThemeStore::new(dir).load().unwrap().revision, 0);
+}
+
+#[test]
+fn phone_feed_real_pace_projection_preserves_unknown_and_mixed_changes() {
+    use crate::pace::{Config, Reading, ResetTimes, Window, project_status};
+    let now = 1_796_421_600.0 + 116.0 * 3600.0;
+    let reading = Reading {
+        seen: now - 600.0,
+        five_hour: Window {
+            pct: Some(40.0),
+            reset: Some(now + 10800.0),
+        },
+        seven_day: Window {
+            pct: Some(62.0),
+            reset: Some(now + 52.0 * 3600.0),
+        },
+    };
+    let spend = [
+        (now - 86400.0, 104e6),
+        (now - 7200.0 + 60.0, 20e6),
+        (now - 60.0, 1e6),
+    ];
+    let mut status = Value::Object(project_status(
+        &Config::default(),
+        Some(&reading),
+        ResetTimes::from_reading(Some(&reading), now),
+        now,
+        Some((0.0, &spend)),
+        &Default::default(),
+    ));
+    status["updated_at"] = json!("2026-12-09T18:00:00Z");
+    assert_eq!(status["weekly_left_m"], 75.0);
+    assert_eq!(status["session_left_m"], 29.0);
+    let dir = crate::storage::tests::temp_root("obp-status");
+    let server = server(&dir);
+    let (mut client, greeting) = hello(&server, TOKEN);
+    write(&mut client, &greeting.encode().unwrap());
+    frame(&mut client, SNAPSHOT);
+    let publish = |value: &Value| {
+        crate::estop::publish_reading(&dir, server.event_bus(), value.clone());
+    };
+    publish(&status);
+    let full = body(frame(&mut client, ENTITY_DELTA));
+    assert_eq!(full["event"]["snapshot"]["weekly_left_m"], 75.0);
+    status["weekly_left_m"] = json!(74.9);
+    status["session_left_m"] = json!(28.9);
+    status["reset"] = json!("2026-12-11T22:01:00Z");
+    publish(&status);
+    let wire = receive(&mut client, 2);
+    assert_eq!(Frame::decode(&wire).unwrap().payload[0], 0b111);
+    let base = ScalarTick {
+        tokens: 29_000_000,
+        quota_remaining: 75_000_000,
+        reset_seconds: 52 * 3600,
+        ..Default::default()
+    };
+    let next = decode_delta(base, &wire).unwrap();
+    assert_eq!(
+        (next.tokens, next.quota_remaining, next.reset_seconds),
+        (28_900_000, 74_900_000, 52 * 3600 + 60)
+    );
+    for value in [Value::Null, json!(0.0), json!(3000.0), json!(74.8)] {
+        status["weekly_left_m"] = value.clone();
+        publish(&status);
+        let event = body(frame(&mut client, ENTITY_DELTA));
+        assert_eq!(
+            event["event"]["snapshot"].get("weekly_left_m"),
+            Some(&value)
+        );
+    }
+    status.as_object_mut().unwrap().remove("weekly_left_m");
+    publish(&status);
+    assert!(
+        body(frame(&mut client, ENTITY_DELTA))["event"]["snapshot"]
+            .get("weekly_left_m")
+            .is_none()
+    );
+    status["meters"] = json!({"codex":{"weekly_pct": 80.0}});
+    publish(&status);
+    assert_eq!(
+        body(frame(&mut client, ENTITY_DELTA))["event"]["snapshot"]["meters"],
+        status["meters"]
+    );
+    status["session_left_m"] = json!(28.8);
+    status["level"] = json!("HOLD");
+    publish(&status);
+    let mixed = body(frame(&mut client, ENTITY_DELTA));
+    assert_eq!(mixed["event"]["snapshot"]["level"], "HOLD");
+    assert_eq!(mixed["event"]["snapshot"]["session_left_m"], 28.8);
+}
+
+#[test]
+fn sync_stream_two_clients_converge_on_live_and_replayed_theme_changes() {
+    let dir = crate::storage::tests::temp_root("obp-theme");
+    let server = server(&dir);
+    let (mut observer, mut resume) = hello(&server, TOKEN);
+    let mut initial = Hello::decode(&resume.encode().unwrap()).unwrap();
+    initial.epoch = 0;
+    initial.capabilities_mask = 0;
+    write(&mut observer, &initial.encode().unwrap());
+    let snapshot = body(frame(&mut observer, SNAPSHOT));
+    assert_eq!(snapshot["theme"]["revision"], 0);
+    resume.cursor = snapshot["cursor"].as_u64().unwrap();
+    resume.capabilities_mask = 0;
+    drop(observer);
+
+    let (mut writer, greeting) = hello(&server, TOKEN);
+    write(&mut writer, &greeting.encode().unwrap());
+    frame(&mut writer, SNAPSHOT);
+    let payload = br#"{"client_request_id":"style","patch":{"expected_revision":0,"interface_style":"gallery"}}"#;
+    let wire = Frame::encode(COMMAND, CODEC_RAW, ENTITIES, payload).unwrap();
+    write(&mut writer, &wire);
+    assert_eq!(body(frame(&mut writer, RECEIPT))["body"]["revision"], 1);
+    let live = body(frame(&mut writer, ENTITY_DELTA));
+    assert_eq!(live["id"], resume.cursor + 1);
+    assert_eq!(
+        live["event"],
+        json!({"type":"ui_theme_changed","revision":1})
+    );
+    let (mut observer, _) = hello(&server, TOKEN);
+    write(&mut observer, &resume.encode().unwrap());
+    assert_eq!(body(frame(&mut observer, ENTITY_DELTA)), live);
+    let get = format!(
+        "GET /v1/ui/theme HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+    );
+    let theme: Value = serde_json::from_reader(connect(&server, &get, 200)).unwrap();
+    assert_eq!(theme["revision"], live["event"]["revision"]);
+    assert_eq!(theme["interface_style"], "gallery");
+    write(&mut writer, &wire);
+    assert_eq!(body(frame(&mut writer, RECEIPT))["body"]["revision"], 1);
+    assert_eq!(server.event_bus().latest_id(), resume.cursor + 1);
+    let patch = r#"{"expected_revision":1,"reset":true}"#;
+    let request = format!(
+        "PATCH /v1/ui/theme HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{patch}",
+        patch.len()
+    );
+    connect(&server, &request, 200);
+    assert_eq!(
+        body(frame(&mut observer, ENTITY_DELTA))["event"]["revision"],
+        2
+    );
+}
+
+#[test]
+fn sync_stream_in_flight_is_a_nonterminal_receipt() {
+    let dir = crate::storage::tests::temp_root("obp-pending");
+    let server = server(&dir);
+    let scope = format!("obp/theme/{}", hex::encode(Sha256::digest(TOKEN)));
+    let hash = hex::encode(Sha256::digest(br#"{"expected_revision":0,"reset":true}"#));
+    let claim = crate::idempotency_receipts::Claim::begin(&dir, &scope, "pending", &hash).unwrap();
+    let (mut client, greeting) = hello(&server, TOKEN);
+    write(&mut client, &greeting.encode().unwrap());
+    frame(&mut client, SNAPSHOT);
+    let wire = command("pending", 0);
+    write(&mut client, &wire);
+    let pending = body(frame(&mut client, RECEIPT));
+    assert_eq!(pending["status"], 202);
+    assert_eq!(pending["body"]["state"], "in_flight");
+    assert_eq!(pending["body"]["client_request_id"], "pending");
+    assert_eq!(server.event_bus().latest_id(), 0);
+    claim.release().unwrap();
+    write(&mut client, &wire);
+    assert_eq!(body(frame(&mut client, RECEIPT))["status"], 200);
 }
 
 #[test]
@@ -413,6 +587,10 @@ fn sync_stream_sensitive_and_conflicting_commands_fail_closed() {
     frame(&mut client, SNAPSHOT);
     write(&mut client, &command("same", 0));
     assert_eq!(body(frame(&mut client, RECEIPT))["body"]["revision"], 1);
+    assert_eq!(
+        body(frame(&mut client, ENTITY_DELTA))["event"]["revision"],
+        1
+    );
     for invalid in [command("same", 1), command("other", 0)] {
         write(&mut client, &invalid);
         assert_eq!(body(frame(&mut client, ERROR))["status"], 409);

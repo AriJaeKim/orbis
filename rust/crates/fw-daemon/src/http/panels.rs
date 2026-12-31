@@ -33,6 +33,7 @@ pub(super) fn respond(
     live: Option<&crate::live_routes::LiveServices>,
     telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     push: Option<&Arc<crate::push_notify::PushSender>>,
+    events: Option<&crate::sse::EventBus>,
 ) -> Response {
     // Runtime requests validate their own filter query.
     if head.query.is_some_and(|q| !q.is_empty()) && !matches!(route, Resource::RuntimeRequests) {
@@ -149,7 +150,7 @@ pub(super) fn respond(
         },
         Resource::UiTheme => match dir {
             None => error(503, "endpoint_unavailable"),
-            Some(dir) if head.method == "PATCH" => ui_theme::respond_ui_theme_patch(dir, head.body),
+            Some(dir) if head.method == "PATCH" => ui_theme::patch_with_events(dir, head.body, events),
             Some(dir) => ui_theme::respond_ui_theme_get(dir),
         },
         Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole => {

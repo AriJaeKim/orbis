@@ -14,6 +14,7 @@ struct Patch {
 
 pub(super) struct Caller {
     token: BearerToken,
+    events: crate::sse::EventBus,
     headers: Zeroizing<Vec<u8>>,
     source: String,
     root: Option<PathBuf>,
@@ -38,6 +39,7 @@ impl Caller {
         let rw = server.rw_options.as_ref();
         let live = server.live_services.as_ref();
         Self {
+            events: server.events.clone(),
             token: server
                 .token
                 .clone()
@@ -135,7 +137,7 @@ impl Caller {
             .map(|g| g.enter_accepted(WorkKind::Callback));
         let hash = hex::encode(Sha256::digest(&body));
         let claim = Claim::begin(dir, &scope, &key, &hash)?;
-        let response = ui_theme::respond_ui_theme_patch(dir, &body);
+        let response = ui_theme::patch_with_events(dir, &body, Some(&self.events));
         if response.status != 200 {
             claim.release()?;
             return Err(response);
@@ -143,10 +145,10 @@ impl Caller {
         let result: Value = serde_json::from_slice(&response.body)
             .map_err(|_| error(503, "invalid_theme_receipt"))?;
         let receipt = json!({"client_request_id": key, "revision": result["revision"]});
-        claim.complete(200, &receipt)?;
         if let Some(live) = &self.live {
             live.invalidate_live_cache();
         }
+        claim.complete(200, &receipt)?;
         Ok(json_response(200, &receipt))
     }
 

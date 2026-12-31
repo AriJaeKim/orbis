@@ -196,7 +196,7 @@ fn serve(
                         } else {
                             error(403, "write_not_negotiated")
                         };
-                        let kind = if response.status == 200 {
+                        let kind = if matches!(response.status, 200 | 202) {
                             obp::RECEIPT
                         } else {
                             obp::ERROR

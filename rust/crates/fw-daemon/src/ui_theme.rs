@@ -274,6 +274,14 @@ impl UiThemeStore {
     /// Applies a validated partial update atomically under the process and
     /// sidecar locks, incrementing `revision` on every write.
     pub fn patch(&self, patch: &UiThemePatch) -> Result<UiThemeState, UiThemeError> {
+        self.patch_and_publish(patch, None)
+    }
+
+    fn patch_and_publish(
+        &self,
+        patch: &UiThemePatch,
+        events: Option<&crate::sse::EventBus>,
+    ) -> Result<UiThemeState, UiThemeError> {
         let _guard = WRITE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -332,6 +340,11 @@ impl UiThemeStore {
         }
         storage::atomic_with(&self.path(), None, |file| file.write_all(&bytes))
             .map_err(|_| UiThemeError::Unavailable)?;
+        // Publish in commit order while the write lock is held. A receipt retry
+        // never reaches this point, even if receipt completion failed.
+        if let Some(bus) = events {
+            bus.publish(crate::sse::LiveEvent::UiThemeChanged { revision: next.revision });
+        }
         Ok(next)
     }
 }
@@ -366,11 +379,19 @@ pub fn respond_ui_theme_get(dir: &Path) -> Response {
 
 /// `PATCH /v1/ui/theme`: merges validated updates and echoes the persisted state.
 pub fn respond_ui_theme_patch(dir: &Path, body: &[u8]) -> Response {
+    patch_with_events(dir, body, None)
+}
+
+pub(crate) fn patch_with_events(
+    dir: &Path,
+    body: &[u8],
+    events: Option<&crate::sse::EventBus>,
+) -> Response {
     let patch = match parse_patch_body(body) {
         Ok(patch) => patch,
         Err(err) => return err.response(),
     };
-    match UiThemeStore::new(dir).patch(&patch) {
+    match UiThemeStore::new(dir).patch_and_publish(&patch, events) {
         Ok(state) => state_response(&state),
         Err(err) => err.response(),
     }
