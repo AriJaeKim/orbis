@@ -33,6 +33,7 @@ Tab IDs (Settings opens from the header, Orbit from Fleet) · `home`, `chats`, `
 - `assets/subthreads_tray.js`
 - `assets/thread_pages.js`
 - `assets/event_stream_cursor.js`
+- `assets/multitab_sse_mux.js`
 - `assets/delegate_events.js`
 - `assets/schedule-compute.js`
 - `assets/dispatch_preview.js`

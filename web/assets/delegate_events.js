@@ -9,7 +9,7 @@
   // Bursts (a batch spawn, a cancel cascade) collapse into one refresh.
   const COALESCE_MS = 250;
   // Every sequenced event moves the cursor, also those nothing here reacts to.
-  const CURSOR_ONLY = ["thread_message_delta",
+  const CURSOR_ONLY = ["thread_message_delta", "model_catalog_drift",
     "harness_prompt_started", "harness_prompt_finished"];
   const RETRY_MIN_MS = 5000;
   const RETRY_MAX_MS = 60000;
@@ -132,16 +132,22 @@
     const open = () => {
       retryTimer = null;
       if (closed) return;
-      source = new EventSource(cursor.urlFor());
+      source = root.FW_MULTITAB_SSE_MUX?.connect({
+        url: options.url, urlFor: cursor.urlFor, EventSource,
+        BroadcastChannel: options.BroadcastChannel, locks: options.locks,
+        enabled: options.mux, snapshot: "open_requests", onJoin: onGap,
+      }) ?? new EventSource(cursor.urlFor());
       source.addEventListener(EVENT_NAME, onEvent);
       for (const name of CURSOR_ONLY) source.addEventListener(name, fresh);
-      source.addEventListener("local_reading_updated", message => {
+      const onReading = message => {
         if (!fresh(message)) return;
         const payload = parseObject(message.data);
         if (payload && typeof options.onLocalReading === "function") {
           try { options.onLocalReading(payload); } catch (_) {}
         }
-      });
+      };
+      source.addEventListener("local_reading_updated", onReading);
+      source.addEventListener("estop_changed", onReading);
       // An idle keepalive has no ID of its own, so the browser repeats the last one it
       // saw. After a reset that ID is stale. Only a sequenced payload names its cursor.
       source.addEventListener("heartbeat", message => {
@@ -192,17 +198,31 @@
       };
     };
     // A tab that wakes or regains the network retries now, not after its backoff.
-    const wake = () => {
+    let suspended = false;
+    const suspend = () => {
+      if (!root.FW_MULTITAB_SSE_MUX) return;
+      suspended = true;
+      if (retryTimer != null) clearTimer(retryTimer);
+      retryTimer = null;
+      source?.close();
+    };
+    const wake = (event) => {
+      if (suspended && event?.type === "pageshow") {
+        suspended = false;
+        return open();
+      }
       if (closed || retryTimer == null || root.document?.visibilityState === "hidden") return;
       clearTimer(retryTimer);
       open();
     };
     const wakeOn = [[root, "online"], [root, "pageshow"], [root.document, "visibilitychange"]];
+    root.addEventListener?.("pagehide", suspend);
     for (const [target, name] of wakeOn) target?.addEventListener?.(name, wake);
     open();
     return {
       close() {
         closed = true;
+        root.removeEventListener?.("pagehide", suspend);
         for (const [target, name] of wakeOn) target?.removeEventListener?.(name, wake);
         if (flushTimer != null) clearTimer(flushTimer);
         if (retryTimer != null) clearTimer(retryTimer);
