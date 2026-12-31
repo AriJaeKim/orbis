@@ -128,6 +128,7 @@ pub mod provider_eval;
 pub mod provider_ingest;
 mod provider_outage;
 mod provider_outage_budget;
+pub mod push_notify;
 pub mod queued_run_order;
 mod rag_admin;
 pub mod rag_backend_select;
