@@ -25,7 +25,11 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
                 f.limit = Some(limit);
                 continue;
             }
-            "offset" if f.offset.is_none() => {
+            "cursor" if f.cursor.is_none() && f.offset.is_none() => {
+                f.cursor = Some(snapshot::Cursor::parse(&v)?);
+                continue;
+            }
+            "offset" if f.offset.is_none() && f.cursor.is_none() => {
                 let offset = v.parse().map_err(|_| Error::Invalid)?;
                 if !(0..=snapshot::MAX_LIST_OFFSET).contains(&offset) {
                     return Err(Error::Invalid);

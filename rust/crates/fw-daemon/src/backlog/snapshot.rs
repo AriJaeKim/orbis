@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Serialize)]
 pub(super) struct Item {
+    #[serde(skip)]
+    seq: i64,
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     dedupe_key: Option<String>,
@@ -32,9 +34,10 @@ struct Claim {
     claim_pr_url: Option<String>,
 }
 const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json,\
-        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url,dedupe_key,tags,routine FROM backlog_items";
+        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url,dedupe_key,tags,routine,seq FROM backlog_items";
 fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
+        seq: r.get(25)?,
         id: r.get(0)?,
         dedupe_key: r.get(22)?,
         tags: r.get::<_, Option<String>>(23)?.map(|raw| serde_json::from_str(&raw))
@@ -90,6 +93,7 @@ pub(super) struct Filter {
     pub source: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<i64>,
+    pub cursor: Option<Cursor>,
 }
 pub(super) const DEFAULT_LIST_LIMIT: u32 = 100;
 pub(super) const MAX_LIST_LIMIT: u32 = 250;
@@ -110,28 +114,89 @@ const FILTER: &str = "WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR priorit
  AND (?3 IS NULL OR repo=?3) AND (?4=0 OR terminal_receipt_json IS NULL)";
 const ACTIVE_COUNTS: &str = "SELECT status, priority, COUNT(*) FROM backlog_items
  WHERE terminal_receipt_json IS NULL GROUP BY status, priority";
-fn list_sql() -> String {
-    page_sql("")
+// The cursor mirrors idx_backlog_list_order. Never depend on the anchor still existing.
+const RANK: &str = "CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END";
+
+pub(super) struct Cursor {
+    rank: u8,
+    priority: String,
+    seq: i64,
 }
-fn page_sql(source_filter: &str) -> String {
-    format!(
-        "{SELECT} {FILTER}{source_filter}
- ORDER BY CASE WHEN priority='P0' THEN 0 WHEN status='orphan_no_pr' THEN 1 ELSE 2 END,priority,seq
- LIMIT ?5 OFFSET ?6"
-    )
+
+impl Cursor {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        let mut parts = raw.split('.');
+        let rank = match parts.next() {
+            Some("0") => 0,
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => return Err(Error::Invalid),
+        };
+        let priority = parts.next().ok_or(Error::Invalid)?;
+        let digits = parts.next().ok_or(Error::Invalid)?;
+        let seq = digits.parse::<i64>().map_err(|_| Error::Invalid)?;
+        if !valid_priority(priority) || (rank == 0) != (priority == "P0")
+            || seq <= 0 || digits != seq.to_string() || parts.next().is_some()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { rank, priority: priority.into(), seq })
+    }
 }
+
+enum PageRange {
+    Offset,
+    SamePriority,
+    LaterPriority,
+    LaterRank,
+}
+
+fn page_sql(range: PageRange) -> String {
+    // Ordering by a constant CASE expression can force a temporary sort.
+    let (predicate, order, offset) = match range {
+        PageRange::Offset => (String::new(), format!("{RANK},"), "OFFSET ?7"),
+        PageRange::SamePriority => (
+            format!("AND {RANK}=?7 AND priority=?8 AND seq>?9"), String::new(), "",
+        ),
+        PageRange::LaterPriority => (
+            format!("AND {RANK}=?7 AND priority>?8"), String::new(), "",
+        ),
+        PageRange::LaterRank => (format!("AND {RANK}>?7"), format!("{RANK},"), ""),
+    };
+    format!("{SELECT} {FILTER} AND (?5 IS NULL OR source=?5) {predicate}
+             ORDER BY {order}priority,seq LIMIT ?6 {offset}")
+}
+
 fn items(db: &Connection, f: &Filter, limit: u32) -> Result<Vec<Item>> {
-    let offset = f.offset.unwrap_or_default();
-    if !(0..=MAX_LIST_OFFSET).contains(&offset) {
-        return Err(Error::Invalid);
+    let mut rows = Vec::new();
+    let mut fetch = |range, keys: &[&dyn rusqlite::ToSql]| -> Result<bool> {
+        let remaining = limit - rows.len() as u32;
+        let mut values: Vec<&dyn rusqlite::ToSql> =
+            vec![&f.status, &f.priority, &f.repo, &false, &f.source, &remaining];
+        values.extend_from_slice(keys);
+        let mut stmt = db.prepare(&page_sql(range))?;
+        for row in stmt.query_map(values.as_slice(), read)? {
+            rows.push(row?);
+        }
+        Ok(rows.len() == limit as usize)
+    };
+    if let Some(c) = &f.cursor {
+        // SQLite cannot reliably seek through a tuple starting with an expression.
+        // Read disjoint suffixes in index order, stopping as soon as the page is full.
+        if !fetch(PageRange::SamePriority, &[&c.rank, &c.priority, &c.seq])?
+            && !fetch(PageRange::LaterPriority, &[&c.rank, &c.priority])?
+            && c.rank < 2
+        {
+            fetch(PageRange::LaterRank, &[&c.rank])?;
+        }
+    } else {
+        let offset = f.offset.unwrap_or_default();
+        if !(0..=MAX_LIST_OFFSET).contains(&offset) {
+            return Err(Error::Invalid);
+        }
+        fetch(PageRange::Offset, &[&offset])?;
     }
-    let sql = if f.source.is_some() { page_sql(" AND source=?7") } else { list_sql() };
-    let mut stmt = db.prepare(&sql)?;
-    let mut values: Vec<&dyn rusqlite::ToSql> = vec![&f.status, &f.priority, &f.repo, &false, &limit, &offset];
-    if let Some(source) = &f.source {
-        values.push(source);
-    }
-    Ok(stmt.query_map(values.as_slice(), read)?.collect::<rusqlite::Result<_>>()?)
+    Ok(rows)
 }
 
 #[derive(Default, Serialize)]
@@ -174,13 +239,20 @@ fn counts(db: &Connection, f: &Filter, active_only: bool) -> Result<Counts> {
 pub(super) fn list(db: &mut Connection, f: Filter) -> Result<Value> {
     let tx = db.transaction()?;
     let counts = counts(&tx, &f, false)?;
-    let rows = items(
-        &tx,
-        &f,
-        f.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_LIST_LIMIT),
-    )?;
+    let limit = f.limit.unwrap_or(DEFAULT_LIST_LIMIT).min(MAX_LIST_LIMIT);
+    let mut rows = items(&tx, &f, limit + 1)?;
+    let next_cursor = if rows.len() > limit as usize {
+        rows.pop();
+        let last = rows.last().ok_or(Error::Invalid)?;
+        Some(tx.query_row::<String, _, _>(
+            &format!("SELECT printf('%d.%s.%d',{RANK},priority,seq) FROM backlog_items WHERE seq=?"),
+            [last.seq], |r| r.get(0),
+        )?)
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(json!({"items":rows,"counts":counts}))
+    Ok(json!({"items":rows,"counts":counts,"next_cursor":next_cursor}))
 }
 fn compact(s: &str, n: usize) -> String {
     let mut escaped = String::new();
