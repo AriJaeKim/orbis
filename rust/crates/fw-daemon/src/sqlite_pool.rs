@@ -2,12 +2,18 @@
 //!
 //! Stores that open per call use [`configure`] and [`enable_wal`]. A store with
 //! concurrent readers uses [`DbPool`].
+//!
+//! The 16 MiB configured-slot budget excludes `rag_sqlite/reader.rs` until W3
+//! Lane C brings it under the unified budget. It is not a process memory cap.
+//! A blocked WAL switch fails closed with SQLITE_BUSY for file-backed stores
+//! except legacy vector shards. In-memory databases cannot enable WAL.
+//! W3b/W9 will wire the hot_backup and restore_verified APIs to CLI/HTTP callers.
 #![forbid(unsafe_code)]
 
 use crate::{
     db_maintenance::store_migration::verify_schema_version, ports::memory_profile, storage,
 };
-use rusqlite::{Connection, Error, OpenFlags, Result, TransactionBehavior};
+use rusqlite::{Connection, Error, OpenFlags, Result, Transaction, TransactionBehavior};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -31,7 +37,7 @@ const _: () =
 /// What a power loss may cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Durability {
-    /// Require full sync until WAL has been confirmed.
+    /// Require full sync in both rollback journal and WAL modes.
     Full,
     /// Recent commits may be lost. For data that can be rebuilt or done without.
     /// Safe from corruption only in WAL mode.
@@ -69,7 +75,10 @@ pub(crate) fn configure_connection(
 
 pub(crate) fn enable_wal(conn: &Connection, busy: Duration) -> Result<bool> {
     let enabled = fw_core::coach_sqlite::enable_wal(conn, busy.min(MAX_BUSY_TIMEOUT))?;
-    conn.pragma_update(None, "synchronous", if enabled { "NORMAL" } else { "FULL" })?;
+    // A successful switch preserves the synchronous policy set by configure.
+    if !enabled {
+        conn.pragma_update(None, "synchronous", "FULL")?;
+    }
     // In-memory schedules cannot use WAL. Legacy vector shards retry a
     // pinned rollback journal on the next write and keep FULL until then.
     if !enabled && let Some(path) = conn.path().filter(|p| !p.is_empty()) {
@@ -86,6 +95,13 @@ pub(crate) fn enable_wal(conn: &Connection, busy: Duration) -> Result<bool> {
         ));
     }
     Ok(enabled)
+}
+
+/// Lock out competing upgrades before reading the version used for DDL or writes.
+pub(crate) fn write_transaction(conn: &mut Connection, supported: i64) -> Result<Transaction<'_>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    verify_schema_version(&tx, supported)?;
+    Ok(tx)
 }
 
 /// One database file, opened on first use. Writers in this process take turns;
@@ -151,8 +167,7 @@ impl DbPool {
         let mut conn =
             self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
         enable_wal(&conn, self.busy)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema_version(&tx, 0)?;
+        let tx = write_transaction(&mut conn, 0)?;
         tx.execute_batch(self.schema)?;
         tx.commit()?;
         // Better query plans are optional, so a busy database is not an error.
@@ -184,8 +199,7 @@ impl DbPool {
             Some(conn) => conn,
             None => self.open_writer()?,
         };
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema_version(&tx, 0)?;
+        let tx = write_transaction(&mut conn, 0)?;
         let value = f(&tx)?;
         tx.commit()?;
         *slot = Some(conn);
@@ -258,10 +272,12 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             let db = Connection::open(&path).unwrap();
-            configure(&db, Duration::MAX, Durability::Full).unwrap();
-            assert!(enable_wal(&db, Duration::MAX).unwrap());
+            for (policy, expected) in [(Durability::Full, 2), (Durability::Relaxed, 1)] {
+                configure(&db, Duration::MAX, policy).unwrap();
+                assert!(enable_wal(&db, Duration::MAX).unwrap());
+                assert_eq!(number(&db, "synchronous"), expected);
+            }
             assert_eq!(number(&db, "busy_timeout"), 5000);
-            assert_eq!(number(&db, "synchronous"), 1);
             assert_eq!(
                 db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
                     .unwrap(),

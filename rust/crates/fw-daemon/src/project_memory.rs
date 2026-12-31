@@ -4,7 +4,7 @@ pub(crate) mod routine;
 use crate::{rag_sqlite, sqlite_pool, storage};
 use fw_contract::project_memory::{CreateProjectMemory, PatchProjectMemory, ProjectMemory};
 use fw_core::project_memory::*;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     cmp::Reverse,
     path::{Path, PathBuf},
@@ -127,7 +127,7 @@ impl Store {
             Access::Read | Access::WriteExisting => OpenFlags::SQLITE_OPEN_READ_WRITE,
             Access::Create => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         };
-        let db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        let mut db = Connection::open_with_flags(&self.0, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         sqlite_pool::configure(&db, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
         if matches!(access, Access::Read) {
             db.pragma_update(None, "query_only", true)?;
@@ -139,7 +139,9 @@ impl Store {
         )?;
         if create {
             sqlite_pool::enable_wal(&db, BUSY_TIMEOUT)?;
-            db.execute_batch(SCHEMA)?;
+            let tx = sqlite_pool::write_transaction(&mut db, 0)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
         } else if !db.table_exists(None, TABLE)? {
             return Ok(None);
         }
@@ -150,11 +152,13 @@ impl Store {
     // no-follow and trigger protections. A read must never initialize the schema.
     fn routine_connection(&self, access: Access) -> Result<Option<Connection>> {
         let create = matches!(access, Access::Create);
-        let Some(db) = self.open(access)? else {
+        let Some(mut db) = self.open(access)? else {
             return Ok(None);
         };
         if create {
-            db.execute_batch(routine::SCHEMA_SQL)?;
+            let tx = sqlite_pool::write_transaction(&mut db, 0)?;
+            tx.execute_batch(routine::SCHEMA_SQL)?;
+            tx.commit()?;
         } else if !db.table_exists(None, routine::TABLE_NAME)? {
             return Ok(None);
         }
@@ -184,7 +188,7 @@ impl Store {
         routine::scrub(&mut m);
         let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
         // Serialize the quota check with insertion, including across daemon processes.
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM project_memories WHERE project_id COLLATE BINARY = ?",
             [project],
@@ -215,7 +219,7 @@ impl Store {
             return Err(Error::Invalid);
         }
         let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         let mut m = tx
             .query_row(&format!("{SELECT} AND id = ?2"), [project, id], row)
             .optional()?
@@ -256,7 +260,7 @@ impl Store {
     pub(crate) fn delete(&self, project: &str, id: &str) -> Result<()> {
         scope(project)?;
         let mut db = self.open(Access::Create)?.ok_or(Error::Unavailable)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         if tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=? AND id=?",
             [project, id],
@@ -346,7 +350,7 @@ impl Store {
 pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Result<()> {
     scope(project_id)?;
     if let Some(mut db) = Store::new(state_dir).open(Access::WriteExisting)? {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
         routine::purge_project(&tx, project_id)?;
         tx.execute(
             "DELETE FROM project_memories WHERE project_id COLLATE BINARY=?",

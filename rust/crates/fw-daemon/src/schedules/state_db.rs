@@ -118,7 +118,7 @@ where
     StateError::Unreadable(err.into())
 }
 
-fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
+fn needs_schema(conn: &Connection, access: Access) -> Result<bool, StateError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let create = version == 0 && access == Access::Create;
     if version != SCHEMA_VERSION && !create {
@@ -130,11 +130,21 @@ fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
         // A database without its tables is damaged. Fail before the journal switch writes to it.
         conn.prepare("SELECT 1 FROM schedule_notepad, schedule_monitor_state")?;
     }
+    Ok(create)
+}
+
+fn initialize(conn: &mut Connection, access: Access) -> Result<(), StateError> {
+    let create = needs_schema(conn, access)?;
     if access != Access::Read {
         sqlite_pool::enable_wal(conn, BUSY_TIMEOUT)?;
     }
     if create {
-        conn.execute_batch(&format!("BEGIN IMMEDIATE;{SCHEMA}COMMIT;"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another opener may have initialized or upgraded the file during the WAL switch.
+        if needs_schema(&tx, access)? {
+            tx.execute_batch(SCHEMA)?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -166,9 +176,9 @@ fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
         sidecar.push(suffix);
         crate::storage::regular_exists_no_follow(Path::new(&sidecar)).map_err(unreadable)?;
     }
-    let conn = Connection::open_with_flags(path, access.flags())?;
+    let mut conn = Connection::open_with_flags(path, access.flags())?;
     sqlite_pool::configure(&conn, BUSY_TIMEOUT, sqlite_pool::Durability::Full)?;
-    initialize(&conn, access)?;
+    initialize(&mut conn, access)?;
     if access == Access::Read {
         conn.pragma_update(None, "query_only", true)?;
     }
@@ -230,6 +240,8 @@ impl ScheduleStore {
     ) -> Result<Option<T>, StateError> {
         let run = |conn: &mut Connection| {
             let tx = conn.transaction_with_behavior(access.behavior())?;
+            crate::db_maintenance::store_migration::verify_schema_version(&tx, SCHEMA_VERSION)
+                .map_err(rusqlite::Error::from)?;
             if access != Access::Read
                 && let Some(stale) = crate::backlog::fencing::advance(&tx, self.fleet_epoch().unwrap_or_default())?
             {
@@ -247,8 +259,8 @@ impl ScheduleStore {
             if access != Access::Create {
                 return Ok(None);
             }
-            let conn = Connection::open_in_memory()?;
-            initialize(&conn, access)?;
+            let mut conn = Connection::open_in_memory()?;
+            initialize(&mut conn, access)?;
             *memory = Some(conn);
         }
         memory.as_mut().map(run).transpose()

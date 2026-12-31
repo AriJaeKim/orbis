@@ -1,10 +1,23 @@
 use super::*;
-#[cfg(unix)]
+/// Flush a directory entry. Windows may reject either the directory handle or
+/// the flush, even when the caller can create files in the directory.
+#[cfg(any(unix, windows))]
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
         .open(dir)?
         .sync_all()
 }
@@ -132,8 +145,16 @@ pub fn atomic_with<T>(
 /// Atomically writes a token or credential file that only its owner can open,
 /// whatever the access of any earlier copy (see [`private_file`]).
 pub fn atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_private_with(path, |f| f.write_all(bytes))
+}
+
+/// Stream into a private file. Apply the owner-only policy before writing any bytes.
+pub fn atomic_private_with<T>(
+    path: &Path,
+    write_fn: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let policy = private_file::OwnerOnly::new()?;
-    replace_with(path, policy.permissions(), Some(&policy), |f| f.write_all(bytes), || Ok(()))
+    replace_with(path, policy.permissions(), Some(&policy), write_fn, || Ok(()))
 }
 
 /// Re-applies the user-only DACL to an existing private regular file on Windows.

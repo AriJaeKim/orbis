@@ -65,6 +65,41 @@ fn sqlite_hot_backup_survives_writer_exit_and_verified_restore() {
 }
 
 #[test]
+fn sqlite_restore_quarantines_corrupt_header_and_installs_private_file() {
+    let dir = TempDir::new("orbis-backup-corrupt");
+    let live = dir.path().join("live.db");
+    let copy = dir.path().join("saved.db");
+    let source = Connection::open_in_memory().unwrap();
+    source
+        .execute_batch("CREATE TABLE data(id); INSERT INTO data VALUES(42)")
+        .unwrap();
+    let expected = hot_backup(&source, &copy, 0).unwrap();
+    let damaged = [0x7f; 4096];
+    fs::write(&live, damaged).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    restore_verified(&copy, &expected, &live, 0).unwrap();
+    let quarantined: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "corrupt"))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), damaged);
+    assert_eq!(values(&live), [42]);
+    #[cfg(windows)]
+    storage::tests::assert_owner_only_dacl(&live);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(live.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}
+
+#[test]
 fn sqlite_restore_rejects_wrong_count_changed_record_damage_and_newer_target() {
     let dir = TempDir::new("orbis-backup-invalid");
     let live = dir.path().join("live.db");

@@ -13,7 +13,7 @@ use fw_core::{
     quantile_sketch::{QuantileSketch, SketchScale},
     redact::scrub_for_export_cow,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::{
     collections::HashMap,
     fmt,
@@ -341,12 +341,10 @@ impl AnalyticsStore {
         configure(&conn)?;
         sqlite_pool::enable_wal(&conn, BUSY)?;
         conn.execute_batch(PRAGMAS_RW)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        verify_schema_version(&tx, SCHEMA_VERSION).map_err(rusqlite::Error::from)?;
+        let tx = sqlite_pool::write_transaction(&mut conn, SCHEMA_VERSION)?;
         tx.execute_batch(SCHEMA)?;
+        schema::upgrade(&tx)?;
         tx.commit()?;
-        schema::upgrade(&mut conn)?;
-        verify_schema_version(&conn, SCHEMA_VERSION).map_err(rusqlite::Error::from)?;
         Ok(conn)
     }
 

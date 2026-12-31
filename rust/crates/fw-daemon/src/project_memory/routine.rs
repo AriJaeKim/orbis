@@ -126,7 +126,7 @@ impl Capture {
     }
 
     pub(crate) fn save(&self, now: i64, worker: Option<&str>) -> Result<()> {
-        let db = Store::new(&self.dir)
+        let mut db = Store::new(&self.dir)
             .routine_connection(Access::Create)?
             .ok_or(Error::Unavailable)?;
         let task = if self.task.is_empty() {
@@ -135,12 +135,14 @@ impl Capture {
             worker.unwrap_or(&self.task)
         };
         let id = crate::threads::generate_id("pref").map_err(|_| Error::Unavailable)?;
-        db.execute(
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
+        tx.execute(
             "INSERT INTO routine_memory (id,project,task,thread_id,preference,status,created_ms,changed_ms,origin)
              VALUES (?1,?2,?3,?4,?5,'active',?6,?6,'authenticated_user')
              ON CONFLICT(project,task,preference) WHERE status='active' DO UPDATE SET changed_ms=excluded.changed_ms",
             params![id, self.project, task, self.task, self.preference, now],
         )?;
+        tx.commit()?;
         // A fast worker can finish before the submission receipt reaches us.
         if let Some(id) = worker
             && !task.is_empty()
@@ -164,20 +166,23 @@ pub(super) fn purge_project(db: &Connection, project: &str) -> Result<()> {
 impl Store {
     pub(crate) fn archive_task(&self, task: &str) -> Result<()> {
         if !task.is_empty()
-            && let Some(db) = self.routine_connection(Access::WriteExisting)?
+            && let Some(mut db) = self.routine_connection(Access::WriteExisting)?
         {
-            db.execute("UPDATE routine_memory SET status='archived', changed_ms=? WHERE task=? AND status='active'",
+            let tx = sqlite_pool::write_transaction(&mut db, 0)?;
+            tx.execute("UPDATE routine_memory SET status='archived', changed_ms=? WHERE task=? AND status='active'",
                 params![chrono::Utc::now().timestamp_millis(),task])?;
+            tx.commit()?;
         }
         Ok(())
     }
 
     pub(crate) fn restore(&self, project: &str, id: &str, now: i64) -> Result<()> {
         scope(project)?;
-        let db = self.routine_connection(Access::WriteExisting)?.ok_or(Error::Missing)?;
+        let mut db = self.routine_connection(Access::WriteExisting)?.ok_or(Error::Missing)?;
         // A restored worker task belongs to the initiating thread, never a new
         // delegate with the same name or every prompt in this project.
-        let changed = db.execute(
+        let tx = sqlite_pool::write_transaction(&mut db, 0)?;
+        let changed = tx.execute(
             "UPDATE routine_memory SET status='active',task=thread_id,changed_ms=?
              WHERE project=? AND id=? AND status='archived'",
             params![now, project, id],
@@ -185,6 +190,7 @@ impl Store {
         if changed != 1 {
             return Err(Error::Missing);
         }
+        tx.commit()?;
         Ok(())
     }
 

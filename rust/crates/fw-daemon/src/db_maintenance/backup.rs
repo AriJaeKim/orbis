@@ -167,6 +167,22 @@ impl Stage {
     }
 }
 
+/// Publish without clobbering a sibling. On Unix, require a durable directory
+/// entry. Windows can reject directory opens or flushes even on a writable
+/// volume, so only the file flush is guaranteed there.
+fn publish_link(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::hard_link(source, destination)?;
+    #[cfg(unix)]
+    storage::sync_dir(parent)?;
+    #[cfg(windows)]
+    let _ = storage::sync_dir(parent);
+    Ok(())
+}
+
 /// VACUUM INTO includes committed WAL frames at a single SQLite snapshot.
 /// Measure that snapshot, never a second read of the changing live database.
 /// Publish without replacing any existing backup.
@@ -183,12 +199,20 @@ pub fn hot_backup(source: &Connection, backup: &Path, supported: i64) -> Result<
         .ok_or_else(|| rusqlite::Error::InvalidPath(stage.0.clone()))?;
     source.execute("VACUUM main INTO ?1", [filename])?;
     let manifest = stage.verify(supported)?;
-    fs::hard_link(&stage.0, backup)?;
+    publish_link(&stage.0, backup)?;
     Ok(manifest)
+}
+
+fn target_version(target: &Path, supported: i64) -> Result<i64> {
+    let db = coach_sqlite::open(target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(500))?;
+    verify_schema_version(&db, supported)
 }
 
 /// Restore a closed store. After a crash, first reopen and close the original
 /// through its owner for SQLite recovery. Never discard a journal to force a swap.
+/// If SQLite cannot read the version due to corruption, retain the original
+/// under a unique .corrupt sibling. Other errors, including newer versions, abort.
 pub fn restore_verified(
     backup: &Path,
     expected: &Manifest,
@@ -204,11 +228,25 @@ pub fn restore_verified(
         ));
     }
     if storage::regular_exists_no_follow(target)? {
-        let db = coach_sqlite::open(target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(Duration::from_millis(500))?;
-        verify_schema_version(&db, supported)?;
+        use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+        match target_version(target, supported) {
+            Ok(_) => {}
+            Err(MigrationError::Sqlite(e))
+                if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) =>
+            {
+                // Keep the live name intact if staging or the final rename fails.
+                standalone(target)?;
+                let suffix = format!(
+                    ".{}-{}.corrupt",
+                    chrono::Utc::now().timestamp_millis(),
+                    storage::nonce()?
+                );
+                publish_link(target, &sidecar_path(target, &suffix))?;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    storage::atomic_with(target, None, |output| {
+    storage::atomic_private_with(target, |output| {
         if copy_hashed(backup, output)? != expected.file_hash {
             return Err(storage::invalid("backup changed during restore"));
         }
