@@ -129,11 +129,38 @@ fn tiers_bill_the_whole_request_and_use_average_prompt_for_aggregate_turns() {
         cached_input: 100_000,
         cache_write: 10_000,
         output: 1_000,
+        model_calls: 1,
         ..Default::default()
     };
     close(priced(&table, &u).cost_usd, 0.0725);
+    // Combined 120k across 2 calls is ambiguous against the 100k threshold
+    // (could be 110k + 10k or 60k + 60k).
     u.model_calls = 2;
-    close(priced(&table, &u).cost_usd, 0.0375);
+    assert!(price_usage(&table, &u, None).is_none());
+    u.model_calls = 0;
+    assert!(price_usage(&table, &u, None).is_none());
+    // When supplied as two individual 60k calls, both stay in the base tier.
+    let split = [
+        Usage {
+            model: "claude",
+            uncached_input: 5_000,
+            cached_input: 50_000,
+            cache_write: 5_000,
+            output: 500,
+            model_calls: 1,
+            ..Default::default()
+        },
+        Usage {
+            model: "claude",
+            uncached_input: 5_000,
+            cached_input: 50_000,
+            cache_write: 5_000,
+            output: 500,
+            model_calls: 1,
+            ..Default::default()
+        },
+    ];
+    close(price_calls(&table, &split, None).unwrap().cost_usd, 0.0375);
     u.model_calls = 1;
     u.cached_input = 80_000;
     close(priced(&table, &u).cost_usd, 0.0355);
@@ -143,6 +170,7 @@ fn tiers_bill_the_whole_request_and_use_average_prompt_for_aggregate_turns() {
         uncached_input: 20_000,
         cached_input: 280_000,
         output: 1_000,
+        model_calls: 1,
         ..Default::default()
     };
     close(priced(&table, &u).cost_usd, 0.414);
@@ -317,4 +345,111 @@ fn cache_write_premium_needs_a_quoted_write_rate() {
         ..Usage::default()
     };
     assert_eq!(cache_write_premium_usd(&table, &idle), Some(0.0));
+}
+
+#[test]
+fn mixed_prompt_tiers_price_per_call_and_suppress_ambiguous_combined_buckets() {
+    let table = RateTable::parse(&json!({
+        "tiered": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 4e-6,
+            "cache_read_input_token_cost": 0.1e-6,
+            "cache_creation_input_token_cost": 1.25e-6,
+            "cache_creation_input_token_cost_above_1hr": 2e-6,
+            "input_cost_per_token_above_100k_tokens": 2e-6,
+            "output_cost_per_token_above_100k_tokens": 8e-6,
+            "cache_read_input_token_cost_above_100k_tokens": 0.2e-6,
+            "cache_creation_input_token_cost_above_100k_tokens": 2.5e-6,
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 4e-6
+        },
+        "flat": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6
+        }
+    }));
+
+    // 50k (base $1/M = $0.05) + 150k (high $2/M = $0.30) = $0.35.
+    let mixed = [
+        Usage {
+            model: "tiered",
+            uncached_input: 50_000,
+            model_calls: 1,
+            ..Usage::default()
+        },
+        Usage {
+            model: "tiered",
+            uncached_input: 150_000,
+            model_calls: 1,
+            ..Usage::default()
+        },
+    ];
+    close(price_calls(&table, &mixed, None).unwrap().cost_usd, 0.35);
+
+    // 100k + 100k (both at base threshold, <= 100k) = $0.20.
+    let equal = [
+        Usage {
+            model: "tiered",
+            uncached_input: 100_000,
+            model_calls: 1,
+            ..Usage::default()
+        },
+        Usage {
+            model: "tiered",
+            uncached_input: 100_000,
+            model_calls: 1,
+            ..Usage::default()
+        },
+    ];
+    close(price_calls(&table, &equal, None).unwrap().cost_usd, 0.20);
+
+    // Combined 200k with missing or multi-call count is ambiguous -> None.
+    for calls in [0, 2] {
+        let combined = Usage {
+            model: "tiered",
+            uncached_input: 200_000,
+            cache_write: 10_000,
+            cache_write_1h: 4_000,
+            model_calls: calls,
+            ..Usage::default()
+        };
+        assert!(price_usage(&table, &combined, None).is_none());
+        assert!(cache_write_premium_usd(&table, &combined).is_none());
+    }
+
+    // Combined prompt at or below lowest threshold is unambiguously base tier.
+    let small = Usage {
+        model: "tiered",
+        uncached_input: 80_000,
+        model_calls: 0,
+        ..Usage::default()
+    };
+    close(priced(&table, &small).cost_usd, 0.08);
+
+    // Flat quotes remain unambiguous even without model_calls.
+    let flat = Usage {
+        model: "flat",
+        uncached_input: 200_000,
+        output: 50_000,
+        reasoning: 20_000, // already inside output; must not double-count
+        model_calls: 0,
+        ..Usage::default()
+    };
+    close(priced(&table, &flat).cost_usd, 0.30);
+
+    // Reported cost survives ambiguous tier without inventing categories or savings.
+    let reported = price_usage(
+        &table,
+        &Usage {
+            model: "tiered",
+            uncached_input: 200_000,
+            model_calls: 2,
+            reported_cost_usd: Some(0.35),
+            ..Usage::default()
+        },
+        None,
+    )
+    .unwrap();
+    close(reported.cost_usd, 0.35);
+    assert_eq!(reported.source, CostSource::ProviderReported);
+    assert!(reported.categories.is_none());
 }

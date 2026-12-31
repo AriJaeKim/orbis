@@ -9,7 +9,8 @@ use fw_core::{
     json::{Limits, parse_strict},
     secrets,
     usage_pricing::{
-        NanoUsd, RateTable, Speed, Usage, cache_hit_pct, cache_write_premium_usd, price_usage,
+        NanoUsd, RateTable, Speed, Usage, cache_hit_pct, cache_write_premium_usd, price_calls,
+        price_usage,
     },
 };
 use fw_http_proto::SCHEMA_VERSION;
@@ -109,9 +110,39 @@ struct Bucket {
     /// one-hour write count; both are applied when present.
     #[serde(default)]
     speed: Option<String>,
-    /// Extra paid for cache writes over uncached input; `None` when unquoted.
+    /// Optional per-call usage splits so mixed prompt-size tiers price exactly.
+    #[serde(default, skip_serializing)]
+    calls: Option<Vec<CallUsage>>,
+    /// Extra paid for cache writes over uncached input; `None` when unquoted or ambiguous.
     #[serde(skip)]
     write_premium_usd: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallUsage {
+    #[serde(default)]
+    uncached_input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_tokens: u64,
+    #[serde(default)]
+    cache_creation_1h_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    reasoning_tokens: u64,
+    #[serde(default)]
+    speed: Option<String>,
+}
+
+fn parse_speed(raw: Option<&str>) -> Speed {
+    match raw {
+        Some("fast") => Speed::Fast,
+        Some("ultrafast") => Speed::Ultrafast,
+        _ => Speed::Standard,
+    }
 }
 
 impl Bucket {
@@ -125,17 +156,42 @@ impl Bucket {
             output: self.totals.output_tokens,
             reasoning: self.totals.reasoning_tokens,
             model_calls: self.model_calls,
-            speed: match self.speed.as_deref() {
-                Some("fast") => Speed::Fast,
-                Some("ultrafast") => Speed::Ultrafast,
-                _ => Speed::Standard,
-            },
+            speed: parse_speed(self.speed.as_deref()),
             ..Usage::default()
         }
     }
 
+    fn call_usages(&self) -> Option<Vec<Usage<'_>>> {
+        let calls = self.calls.as_deref().filter(|c| !c.is_empty())?;
+        Some(
+            calls
+                .iter()
+                .map(|c| Usage {
+                    model: &self.model,
+                    uncached_input: c.uncached_input_tokens,
+                    cached_input: c.cached_input_tokens,
+                    cache_write: c.cache_creation_tokens,
+                    cache_write_1h: c.cache_creation_1h_tokens,
+                    output: c.output_tokens,
+                    reasoning: c.reasoning_tokens,
+                    model_calls: 1,
+                    speed: parse_speed(c.speed.as_deref().or(self.speed.as_deref())),
+                    ..Usage::default()
+                })
+                .collect(),
+        )
+    }
+
     fn fill_write_premium(&mut self, rates: Option<&RateTable>) {
-        self.write_premium_usd = if self.totals.cache_write_tokens == 0 {
+        self.write_premium_usd = if let Some(calls) = self.call_usages() {
+            rates.and_then(|rates| {
+                let mut total = 0.0;
+                for call in &calls {
+                    total += cache_write_premium_usd(rates, call)?;
+                }
+                Some(total)
+            })
+        } else if self.totals.cache_write_tokens == 0 {
             Some(0.0)
         } else {
             rates.and_then(|rates| cache_write_premium_usd(rates, &self.usage()))
@@ -146,7 +202,12 @@ impl Bucket {
         if self.cost_usd.is_some() && !matches!(self.cost_source, Some(CostSource::Unpriced)) {
             return;
         }
-        let Some(priced) = price_usage(rates, &self.usage(), None) else {
+        let priced = if let Some(calls) = self.call_usages() {
+            price_calls(rates, &calls, None)
+        } else {
+            price_usage(rates, &self.usage(), None)
+        };
+        let Some(priced) = priced else {
             return;
         };
         let category = priced.categories.map(|cost| CategoryCost {

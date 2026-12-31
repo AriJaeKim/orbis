@@ -628,3 +628,122 @@ fn only_explicit_false_overrides_the_saved_history_policy() {
         }
     }
 }
+
+#[test]
+fn home_directories_are_scrubbed_from_tool_results_and_delegate_replies() {
+    let dir = TempDir::new("trace-home-scrub");
+    let live = PromptTraceStore::new();
+    live.attach_history(dir.path());
+    live.bind_thread("prompt-home", Some("thread-home"));
+
+    let payload = [
+        "win C:\\Users\\SyntheticWinUser\\project\\src\\lib.rs",
+        "mac /Users/SyntheticMacUser/Documents/notes.md",
+        "linux /home/SyntheticLinuxUser/.config/app.toml",
+        "safe relative/notes.md utf8 caf\u{00e9}",
+    ]
+    .join("\n");
+
+    let mut call = PromptTraceEvent::new("tool_call", "Bash", "input C:\\Users\\InputOnlyUser\\a", "running", 5);
+    call.tool_call_id = Some("call-home".into());
+    call.tool_name = Some("Bash".into());
+    live.push_event("prompt-home", call);
+
+    let mut res = PromptTraceEvent::new("tool_result", "Bash", &payload, "error", 25);
+    res.tool_call_id = Some("call-home".into());
+    res.tool_name = Some("Bash".into());
+    live.push_event("prompt-home", res);
+
+    DelegateEventSink::new(EventBus::default(), dir.path()).emit_with_reply(
+        CompletionEvent {
+            run_id: "run-home-del".into(),
+            parent_thread_id: "thread-home".into(),
+            provider: "codex".into(),
+            model: "m".into(),
+            state: DelegateState::Completed,
+            summary: Some("ok".into()),
+            emitted_at: "2026-12-29T00:00:00Z".into(),
+            survivors: None,
+        },
+        Some(&payload),
+    );
+
+    // Direct store write with both multiline PEM key and home paths verifies both
+    // redaction passes compose without dropping non-sensitive lines.
+    let history = TraceHistory::shared(dir.path());
+    let pem_and_home = [
+        "path /home/SyntheticPemUser/key.pem",
+        "-----BEGIN PRIVATE KEY-----",
+        "SUPER_SECRET_KEY_MATERIAL",
+        "-----END PRIVATE KEY-----",
+    ]
+    .join("\n");
+    history.record(&TraceRecord {
+        thread_id: Some("thread-pem"),
+        ..result("run-pem", "call-pem", &pem_and_home)
+    });
+
+    let rows = history.list(Some("thread-home"), None, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let (db_bytes, wal_bytes) = disk_bytes(dir.path());
+    for needle in [
+        "SyntheticWinUser",
+        "SyntheticMacUser",
+        "SyntheticLinuxUser",
+        "SyntheticPemUser",
+        "InputOnlyUser",
+        "SUPER_SECRET_KEY_MATERIAL",
+    ] {
+        assert!(!contains(&db_bytes, needle), "leaked {needle} in sqlite db");
+        assert!(!contains(&wal_bytes, needle), "leaked {needle} in sqlite wal");
+    }
+
+    for row in &rows {
+        let page = history.detail(row.id, 0, 4096).unwrap().unwrap();
+        let text = &page.output_chunk;
+        for needle in [
+            "SyntheticWinUser",
+            "SyntheticMacUser",
+            "SyntheticLinuxUser",
+            "InputOnlyUser",
+        ] {
+            assert!(!text.contains(needle), "leaked {needle} in detail: {text}");
+        }
+        assert!(text.contains("%USERPROFILE%\\project\\src\\lib.rs"), "{text}");
+        assert!(text.contains("~/Documents/notes.md"), "{text}");
+        assert!(text.contains("~/.config/app.toml"), "{text}");
+        assert!(text.contains("relative/notes.md utf8 caf\u{00e9}"), "{text}");
+    }
+    let pem_row = history.list(Some("thread-pem"), None, 10).unwrap().remove(0);
+    let pem_text = history.detail(pem_row.id, 0, 4096).unwrap().unwrap().output_chunk;
+    assert!(pem_text.contains("~/key.pem"), "{pem_text}");
+    assert!(!pem_text.contains("SyntheticPemUser"), "{pem_text}");
+    assert!(!pem_text.contains("SUPER_SECRET_KEY_MATERIAL"), "{pem_text}");
+}
+
+#[test]
+fn home_directory_straddling_byte_cutoff_is_scrubbed_before_truncation() {
+    let dir = TempDir::new("trace-home-cutoff");
+    let fixed_est = store::ROW_OVERHEAD + 64;
+    let max_bytes = fixed_est + 40;
+    let history = TraceHistory::new(
+        dir.path(),
+        TraceRetentionPolicy {
+            max_bytes,
+            ..TraceRetentionPolicy::default()
+        },
+    );
+    let prefix = "p".repeat(12);
+    let raw = format!("{prefix} /home/BoundaryUserNameThatExceedsLimit/file.txt");
+    history.record(&result("run-cut", "call-cut", &raw));
+
+    let (db_bytes, wal_bytes) = disk_bytes(dir.path());
+    assert!(!contains(&db_bytes, "BoundaryUser"));
+    assert!(!contains(&wal_bytes, "BoundaryUser"));
+
+    let row = history.list(Some("thread-1"), None, 10).unwrap().remove(0);
+    let page = history.detail(row.id, 0, 1024).unwrap().unwrap();
+    assert!(!page.output_chunk.contains("BoundaryUser"), "{}", page.output_chunk);
+    assert!(page.output_chunk.contains("~/"), "{}", page.output_chunk);
+}

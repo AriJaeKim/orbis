@@ -184,4 +184,113 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn chunks_fts_preserves_weighted_bm25_order_on_common_terms_in_both_insertion_orders() {
+        // Every row contains "common" so SQLite FTS5 floors IDF at 1e-6, producing
+        // tiny distinct BM25 ranks that previously collapsed to MIN_POSITIVE_SCORE.
+        // The better heading match sorts last alphabetically ("docs/z_head.md").
+        for reverse_insert in [false, true] {
+            let dir = crate::storage::tests::temp_root(&format!(
+                "fw-rag-chunks-bm25f-common-{reverse_insert}"
+            ));
+            let db_path = dir.join("docs.sqlite3");
+            let conn = Connection::open(&db_path).expect("create docs db");
+            conn.execute_batch(
+                "
+                CREATE TABLE chunks (
+                    id INTEGER PRIMARY KEY,
+                    root TEXT,
+                    path TEXT,
+                    kind TEXT,
+                    heading TEXT,
+                    text TEXT,
+                    start_line INTEGER,
+                    end_line INTEGER,
+                    token_estimate INTEGER
+                );
+                CREATE VIRTUAL TABLE chunks_fts USING fts5(heading, body, path, content='');
+                ",
+            )
+            .expect("create schema");
+            let rows = [
+                (
+                    1_i64,
+                    "docs/a_body.md",
+                    "Alpha Notes",
+                    "common reference guide body filler text",
+                ),
+                (
+                    2_i64,
+                    "docs/z_head.md",
+                    "Common Notes",
+                    "common reference guide body filler text",
+                ),
+                (
+                    3_i64,
+                    "docs/m_mid.md",
+                    "Middle Notes",
+                    "common reference guide body filler text extra words",
+                ),
+            ];
+            let iter: Vec<_> = if reverse_insert {
+                rows.into_iter().rev().collect()
+            } else {
+                rows.into_iter().collect()
+            };
+            for (seq, (_, path, heading, body)) in iter.into_iter().enumerate() {
+                let rowid = (seq + 1) as i64;
+                conn.execute(
+                    "INSERT INTO chunks VALUES (?1, 'docs', ?2, 'doc', ?3, ?4, 1, 10, 40)",
+                    rusqlite::params![rowid, path, heading, body],
+                )
+                .expect("insert chunk");
+                conn.execute(
+                    "INSERT INTO chunks_fts(rowid, heading, body, path) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![rowid, heading, body, path],
+                )
+                .expect("insert chunk fts");
+            }
+
+            let expected_paths: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT c.path FROM chunks_fts \
+                         JOIN chunks c ON c.id = chunks_fts.rowid \
+                         WHERE chunks_fts MATCH 'common' \
+                         AND chunks_fts.rank MATCH 'bm25(4.0, 1.0, 3.0)' \
+                         ORDER BY chunks_fts.rank",
+                    )
+                    .expect("prepare weighted sql");
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .expect("query weighted sql")
+                    .map(|r| r.expect("path"))
+                    .collect()
+            };
+            assert_eq!(expected_paths[0], "docs/z_head.md");
+            drop(conn);
+
+            for k in [1_usize, 2] {
+                let hits = NativeSqliteRagProber
+                    .query_terms(&db_path, None, &["common".into()], k)
+                    .expect("query common term");
+                let actual: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+                let expected: Vec<&str> = expected_paths.iter().take(k).map(String::as_str).collect();
+                assert_eq!(
+                    actual, expected,
+                    "reverse_insert={reverse_insert} k={k}"
+                );
+                if k == 2 {
+                    assert!(
+                        hits[0].score > hits[1].score,
+                        "expected strictly higher score for heading match: {:?} vs {:?}",
+                        hits[0].score,
+                        hits[1].score
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
