@@ -8,6 +8,13 @@ use crate::{
 use rusqlite::ErrorCode;
 use std::fs;
 
+pub(super) fn check_wal_header(path: &Path, deadline: Instant) -> Option<()> {
+    if RagIndex.accepts(path) && store_quarantine::invalid_header(path).ok()? {
+        rebuild(path, deadline, ErrorCode::NotADatabase)?;
+    }
+    Some(())
+}
+
 pub(super) fn failed_open(path: &Path, deadline: Instant) -> Option<()> {
     // The shared read-only opener returns Option. Obtain a typed SQLite error
     // before considering recovery, never infer corruption from None.

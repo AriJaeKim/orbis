@@ -74,9 +74,33 @@ impl From<io::Error> for QuarantineRefused {
     }
 }
 
+/// SQLite may initialize -shm even for a read-only connection. Check its
+/// 16-byte file signature first so a bad header leaves both sidecars intact.
+/// Zero bytes is a valid empty database. I/O failures are not corruption.
+pub(crate) fn invalid_header(path: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = storage::open_local_mirror(path)?;
+    let len = file.metadata()?.len().min(16) as usize;
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut header = [0; 16];
+    file.read_exact(&mut header[..len])?;
+    if &header == b"SQLite format 3\0" {
+        return Ok(false);
+    }
+    // An active SQLite byte-range lock on Windows precludes recovery.
+    #[cfg(windows)]
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(true)
+}
+
 /// Force SQLite to read the header and parse the schema without running any
 /// application SQL. A transient failure is never evidence of corruption.
 pub(crate) fn corruption(path: &Path) -> Option<ErrorCode> {
+    if invalid_header(path).ok()? {
+        return Some(ErrorCode::NotADatabase);
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let error = fw_core::coach_sqlite::open(path, flags)
         .and_then(|db| {

@@ -142,22 +142,27 @@ fn checkout_once(path: &Path, deadline: Instant, can_recover: bool) -> Option<Le
             super::reset_deadline(&mut r.conn, deadline)?;
             r
         }
-        None => Reader {
-            conn: match open_readonly_sqlite(path, deadline) {
-                Some(conn) => conn,
-                None if can_recover => {
-                    recovery::failed_open(path, deadline)?;
-                    return checkout_once(path, deadline, false);
-                }
-                None => return None,
-            },
-            path: path.to_owned(),
-            stamp: before,
-            profile,
-            version: -1,
-            generation: 0,
-            meta: Metadata::default(),
-        },
+        None => {
+            if can_recover && matches!(before, Some(Stamp(_, Some(_)))) {
+                recovery::check_wal_header(path, deadline)?;
+            }
+            Reader {
+                conn: match open_readonly_sqlite(path, deadline) {
+                    Some(conn) => conn,
+                    None if can_recover => {
+                        recovery::failed_open(path, deadline)?;
+                        return checkout_once(path, deadline, false);
+                    }
+                    None => return None,
+                },
+                path: path.to_owned(),
+                stamp: before,
+                profile,
+                version: -1,
+                generation: 0,
+                meta: Metadata::default(),
+            }
+        }
     };
     // data_version is comparable only on the same connection. It catches
     // same-length WAL rewrites even on filesystems with coarse timestamps.
