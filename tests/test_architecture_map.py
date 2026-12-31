@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs/ARCHITECTURE_MAP.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import atlas_inventory, daemon_routes, generate_architecture_map as atlas
+    from tools import atlas_inventory, daemon_routes, generate_architecture_map as atlas, generate_feature_catalog
 finally:
     sys.path.pop(0)
 
