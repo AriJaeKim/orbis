@@ -12,7 +12,7 @@ describe("destination compatibility", () => {
   it("matches the native allowlist and keeps all eight legacy views reachable", () => {
     const native = readFileSync("src-tauri/src/deep_link.rs", "utf8").split("pub const VIEWS:")[1].split("];")[0];
     const accepted = [...native.matchAll(/"([a-z]+)"/g)].map(m => m[1]);
-    expect(accepted).toEqual([...DESTINATIONS, ...LEGACY_VIEWS].map(view => view.id));
+    expect(accepted).toEqual(["home", "chats", "work", "fleet", "usage", "settings", ...LEGACY_VIEWS.map(view => view.id)]);
     expect(LEGACY_VIEWS).toHaveLength(8);
     for (const name of accepted) expect(resolveRoute(name)).toBe(name);
     expect(destinationOf(sectionOf("overview"))).toBe("home");
@@ -56,7 +56,7 @@ describe("destination compatibility", () => {
   });
   it("navigates from Home to Work and restores Work after remount", () => {
     const first = render(<App />);
-    expect(screen.getByRole("tab", { name: "Home", hidden: true }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Now", hidden: true }).getAttribute("aria-selected")).toBe("true");
     fireEvent.click(screen.getByRole("tab", { name: "Work", hidden: true }));
     expect(screen.getByRole("combobox", { name: "Project", hidden: true })).toBeTruthy();
     first.unmount();

@@ -68,7 +68,7 @@ function serve(scan: (cursor: unknown) => unknown, afterSend = () => page(32, 51
 it("reconciles a recorded completion once with 48 loaded messages and continues from the original cursor", async () => {
   const reads = serve(() => summaries("one"));
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   // The button mounts with the lazy Prompter list, whose first cold transform can outlast the 1 s default.
   fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }, { timeout: 4000 }));
   expect(await screen.findByText("History 2")).toBeTruthy();
@@ -87,7 +87,7 @@ it("keeps a confirmed send and retries only the history read without disturbing 
   const afterSend = vi.fn(() => page(32, 51)).mockImplementationOnce(() => { throw new Error("offline"); });
   const reads = serve(() => summaries("one"), afterSend);
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }, { timeout: 4000 }));
   expect(await screen.findByText("History 2")).toBeTruthy();
   const draft = screen.getByLabelText("Prompt");
@@ -130,7 +130,7 @@ it.each([false, true])("sends a queued identical prompt only after its predecess
     return original(cmd, args);
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49", {}, { timeout: 4000 });
   const draft = screen.getByLabelText("Prompt");
   const type = () => fireEvent.change(draft, { target: { value: "continue" } });
@@ -177,7 +177,7 @@ it("shows a repaired receipt before the repeated prompt posts and keeps it when 
     return original(cmd, args);
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49", {}, { timeout: 4000 });
   const draft = screen.getByLabelText("Prompt");
   const submit = () => {
@@ -232,7 +232,7 @@ it.each(["read", "append", "acknowledgement", "rollover"])("repairs the same lau
     };
   });
   const app = render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49", {}, { timeout: 4000 });
   fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Start once" } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -241,7 +241,7 @@ it.each(["read", "append", "acknowledgement", "rollover"])("repairs the same lau
   expect(ids).toEqual(failure === "read" ? [] : [requestId]);
   app.unmount();
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49");
   if (failure === "rollover") afterSend.mockReturnValueOnce(page(32, 51));
   fireEvent.click(await screen.findByRole("button", { name: "Refresh thread history" }));
@@ -274,14 +274,14 @@ it("lets a remounted App recover an append that finished after its initial page 
     return { message, receipt: { thread_id: row.id, updated_at: now, message_count: 50 } };
   });
   const first = render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49", {}, { timeout: 4000 });
   fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "Start a run" } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(finish).toBeTypeOf("function"));
   first.unmount();
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49");
   await act(async () => finish());
   expect(screen.queryByText(content)).toBeNull();
@@ -311,7 +311,7 @@ it("merges a generic retry after a transient completion read failure, preserving
     return original(cmd, args);
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }, { timeout: 4000 }));
   await screen.findByText("History 2");
   await waitFor(() => expect(poll).toBeTypeOf("function"));
@@ -345,7 +345,7 @@ it("keeps an in-flight completion page valid when a confirmed prompt's own read 
     return original(cmd, args);
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Chat" }));
   await screen.findByText("History 49", {}, { timeout: 4000 });
   await waitFor(() => expect(poll).toBeTypeOf("function"));
   poll({ frames: [{ id: "event", event: "message", data: JSON.stringify({
@@ -380,14 +380,14 @@ it("keeps both partial prefixes on repeated 409 and lets the user retry the list
     scans++;
     return scans > 2 ? summaries("done") : summaries("prefix" + scans, "more");
   });
-  render(<App />);
+  render(<App initialView="chats" />);
   fireEvent.click(await screen.findByRole("button", { name: /Threads/i }));
   const retry = await screen.findByRole("button", { name: "Retry thread list" });
-  expect(await screen.findByText("Thread prefix1")).toBeTruthy();
+  expect(await screen.findByText("Thread prefix1", { selector: ".threads-row-title" })).toBeTruthy();
   expect(screen.getByText("Thread prefix2")).toBeTruthy();
   expect(scans).toBe(2);
   fireEvent.click(retry);
-  expect(await screen.findByText("Thread done")).toBeTruthy();
+  expect(await screen.findByText("Thread done", { selector: ".threads-row-title" })).toBeTruthy();
   await waitFor(() => expect(screen.queryByText("Thread prefix1")).toBeNull());
   expect(screen.queryByRole("button", { name: "Retry thread list" })).toBeNull();
   expect(scans).toBe(3);

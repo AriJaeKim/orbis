@@ -138,7 +138,7 @@ afterEach(() => {
 describe("App SubagentInspectorDrawer mount & toggle", () => {
   it("toggles SubagentInspectorDrawer open and closed via the Subagents chip and Escape key", async () => {
     tauriMocks.isTauri.mockReturnValue(false);
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const toggle = screen.getByRole("button", { name: "Show subagent inspector" });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -189,7 +189,7 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
       }
     });
 
-    render(<App />);
+    render(<App initialView="chats" />);
 
     const toggle = await screen.findByRole("button", { name: "Show subagent inspector" }, { timeout: UI_WAIT_MS });
     await waitFor(() => {
@@ -236,7 +236,7 @@ describe("App SubagentInspectorDrawer mount & toggle", () => {
     });
 
     // Open Prompter and verify SideChatsStrip appears above the composer and clicking a subagent opens the inspector.
-    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     const strip = await screen.findByTestId("side-chats-strip", undefined, { timeout: UI_WAIT_MS });
     expect(strip).toBeTruthy();
 

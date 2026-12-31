@@ -30,23 +30,15 @@ async function readStop() {
  * Persistent host-specific ESTOP banner for the desktop shell outside Settings.
  * Renders nothing when inactive; shows a fail-closed alert when paused or corrupt.
  */
-export function LocalEstopBanner({
-  connected,
-  onOpenSettings,
-}: {
-  connected: boolean;
-  onOpenSettings?: () => void;
-}) {
+export function useLocalEstopMessage(connected: boolean) {
   const online = connected && isLiveTauri();
   const [status, setStatus] = useState<Stop | null>(null);
   const seq = useRef(0);
 
   // eslint-disable-next-line no-restricted-syntax -- poll this host's ESTOP state outside Settings on connect and focus.
   useEffect(() => {
-    if (!online) {
-      setStatus(null);
-      return;
-    }
+    // A disconnect cannot confirm a resume. Keep a known stop until a fresh read clears it.
+    if (!online) return;
     let active = true;
     const poll = () => {
       const id = ++seq.current;
@@ -77,11 +69,23 @@ export function LocalEstopBanner({
     };
   }, [online]);
 
-  if (!online || !status || (!status.active && !status.corrupt)) return null;
+  if (!status || (!status.active && !status.corrupt)) return null;
+  if (!online) return "Emergency stop last reported on this computer. Reconnect to verify before starting work.";
   const reason = typeof status.reason === "string" && status.reason.trim() ? ` Reason: ${status.reason.trim()}.` : "";
-  const message = status.corrupt
+  return status.corrupt
     ? "Emergency stop record unreadable on this computer — new work is paused fail-closed. Other computers are unaffected."
     : `Emergency stop active on this computer — new daemon work is paused.${reason} Other computers are unaffected.`;
+}
+
+export function LocalEstopBanner({
+  connected,
+  onOpenSettings,
+}: {
+  connected: boolean;
+  onOpenSettings?: () => void;
+}) {
+  const message = useLocalEstopMessage(connected);
+  if (!message) return null;
   return (
     <div
       className="banner error fw-estop-banner"

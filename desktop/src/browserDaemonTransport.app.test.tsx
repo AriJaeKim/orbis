@@ -162,7 +162,7 @@ describe("App browser hosted daemon mode", () => {
     expect(screen.getByText("Reconnecting · Cached data")).toBeTruthy();
     expect(screen.queryByText(/Demo data\./i)).toBeNull();
     expect(screen.getByTestId("cached-snapshot-pill")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     await act(async () => { await vi.dynamicImportSettled(); });
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).readOnly).toBe(true);
     host.reachable = true;
@@ -381,14 +381,14 @@ describe("App browser hosted daemon mode", () => {
       expect(urls).toContain(ROUTE_PROVIDERS);
     });
 
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.click(screen.getByRole("button", { name: /Threads/i }));
     await waitFor(() => {
-      expect(screen.getByText("Hosted Browser Thread")).toBeTruthy();
+      expect(screen.getByText("Hosted Browser Thread", { selector: ".threads-row-title" })).toBeTruthy();
       expect(screen.getByText("Second Browser Thread")).toBeTruthy();
     });
     expect(screen.queryByText("Daemon offline (read-only)")).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(false);
@@ -407,12 +407,12 @@ describe("App browser hosted daemon mode", () => {
       expect(screen.getAllByText(/Demo data\./i).length).toBeGreaterThan(0);
     });
 
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.click(screen.getByRole("button", { name: /Threads/i }));
     await waitFor(() => {
       expect(screen.getByText("Daemon offline (read-only)")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
     await waitFor(() => {
       const textarea = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
       expect(textarea.readOnly).toBe(true);

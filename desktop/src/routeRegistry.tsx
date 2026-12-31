@@ -8,44 +8,51 @@ import { getBrowserStorage } from "./shellState";
 import type { CreatedProjectPayload } from "./components/project-create";
 
 export const DESTINATIONS = [
-  { id: "home", label: "Home" }, { id: "chats", label: "Chats" },
-  { id: "work", label: "Work" }, { id: "fleet", label: "Fleet" },
-  { id: "usage", label: "Usage" }, { id: "settings", label: "Settings" },
+  { id: "home", label: "Now" }, { id: "chats", label: "Chat" },
+  { id: "work", label: "Work" }, { id: "system", label: "System" },
 ] as const;
 export type Destination = typeof DESTINATIONS[number]["id"];
 export const LEGACY_VIEWS = [
-  { id: "overview", label: "Home", destination: "home", catalog: "Overview" },
-  { id: "providers", label: "Limits & pacing", destination: "usage", catalog: "Timeline" },
-  { id: "graph", label: "Orbit", destination: "fleet", catalog: "Orbit" },
+  { id: "overview", label: "Overview", destination: "home", catalog: "Overview" },
+  { id: "providers", label: "Usage", destination: "system", catalog: "Timeline" },
+  { id: "graph", label: "Orbit", destination: "system", catalog: "Orbit" },
   { id: "flowchart", label: "Flowchart", destination: "work", catalog: "Flowchart" },
-  { id: "diagnostics", label: "Safety", destination: "settings", catalog: "Safety" },
-  { id: "updates", label: "Computers & services", destination: "fleet", catalog: "Fleet" },
+  { id: "diagnostics", label: "Safety", destination: "system", catalog: "Safety" },
+  { id: "updates", label: "Fleet", destination: "system", catalog: "Fleet" },
   { id: "schedules", label: "Schedules & loops", destination: "work", catalog: "Schedules" },
-  { id: "panels", label: "Settings directory", destination: "settings", catalog: "Panels" },
+  { id: "panels", label: "Settings", destination: "system", catalog: "Panels" },
 ] as const;
+const approvals = { id: "approvals", label: "Approvals", destination: "home" } as const;
+export const SECTIONS = [...LEGACY_VIEWS, approvals] as const;
 export const ROUTE_KEYWORDS: Partial<Record<Route, string[]>> = {
   home: ["overview", "dashboard", "telemetry"], chats: ["prompter"], work: ["projects"],
-  providers: ["timeline", "pacing"], graph: ["fleet", "topology"], flowchart: ["orbis", "dependencies"],
-  diagnostics: ["license", "hooks"], updates: ["fleet", "mesh", "tailscale"],
+  providers: ["timeline", "limits", "pacing"], graph: ["fleet", "topology"], flowchart: ["orbis", "dependencies"],
+  diagnostics: ["license", "hooks"], updates: ["computers", "services", "mesh", "tailscale"],
   schedules: ["cron", "tasks", "autopilot"],
 };
 
-type Legacy = typeof LEGACY_VIEWS[number]["id"];
-export type Route = Destination | Legacy;
-export type Section = Legacy | "work";
-const defaults: Record<Destination, Section> = {
-  home: "overview", chats: "overview", work: "work", fleet: "updates", usage: "providers", settings: "panels",
-};
+export type Section = typeof SECTIONS[number]["id"] | "work";
+const defaults = {
+  home: "overview", chats: "overview", work: "work", system: "panels",
+  fleet: "updates", usage: "providers", settings: "panels", orbit: "graph",
+} as const satisfies Record<string, Section>;
+export type Route = keyof typeof defaults | Section;
 const LAST_ROUTE = "orbis.desktop.destination";
 
+function hasDefault(name: unknown): name is keyof typeof defaults {
+  return typeof name === "string" && Object.prototype.hasOwnProperty.call(defaults, name);
+}
+
 export function resolveRoute(name: unknown): Route | undefined {
-  return [...DESTINATIONS, ...LEGACY_VIEWS].find(route => route.id === name)?.id;
+  if (name === "now") return "home";
+  if (name === "chat") return "chats";
+  return hasDefault(name) ? name : SECTIONS.find(route => route.id === name)?.id;
 }
 export function sectionOf(route: Route): Section {
-  return Object.prototype.hasOwnProperty.call(defaults, route) ? defaults[route as Destination] : route as Legacy;
+  return hasDefault(route) ? defaults[route] : route;
 }
 export function destinationOf(section: Section): Destination {
-  return LEGACY_VIEWS.find(view => view.id === section)?.destination ?? "work";
+  return SECTIONS.find(view => view.id === section)?.destination ?? "work";
 }
 export function restoreRoute(): Route {
   try { return resolveRoute(getBrowserStorage()?.getItem(LAST_ROUTE)) ?? "home"; }
@@ -71,10 +78,10 @@ const T3Pending = lazy(async () => {
 
 export function SectionLinks({ section, select }: { section: Section; select: (route: Route) => void }) {
   const destination = destinationOf(section);
-  const links: { id: Section; label: string }[] = LEGACY_VIEWS.filter(view => view.destination === destination);
+  const links: { id: Section; label: string }[] = SECTIONS.filter(view => view.destination === destination);
   if (destination === "work") links.unshift({ id: "work", label: "Projects" });
   if (links.length < 2) return null;
-  return <nav className="head-actions" aria-label={destination + " sections"}>
+  return <nav className="head-actions section-links" aria-label={destination + " sections"}>
     {links.map(link => <button type="button" key={link.id} className="btn"
       aria-current={link.id === section ? "page" : undefined} onClick={() => select(link.id)}>{link.label}</button>)}
   </nav>;

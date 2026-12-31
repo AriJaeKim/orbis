@@ -1,5 +1,9 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { ShellStatus, StatusSlot } from "./Banners";
+import { ONBOARDING_STORAGE_KEY } from "./shellState";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DashboardSnapshot, LicenseStatus, ProviderConfig, ShellError } from "./types";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -13,7 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { api, OFFLINE } from "./api";
-import { applyLoadResult, LicenseCard, loadResource, Overview, Providers } from "./App";
+import { App, applyLoadResult, LicenseCard, loadResource, Overview, Providers } from "./App";
 import { DEMO_LICENSE, DEMO_PROVIDERS, DEMO_SNAPSHOT } from "./demo";
 
 const LIVE_SNAPSHOT: DashboardSnapshot = {
@@ -201,5 +205,87 @@ describe("App error vs offline handling", () => {
     tauriMocks.invoke.mockResolvedValueOnce(LIVE_SNAPSHOT);
     const recovered = await loadResource(api.dashboard, () => DEMO_SNAPSHOT, failedRefresh);
     expect(recovered).toEqual({ data: LIVE_SNAPSHOT, offline: null, error: null, errorCode: null });
+  });
+});
+
+describe("desktop surfaces and alerts", () => {
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    tauriMocks.isTauri.mockReturnValue(false);
+    tauriMocks.invoke.mockReset();
+  });
+
+  it("moves the thread and inspector controls into Chat, including after a round trip", () => {
+    localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify({ completed: true }));
+    render(<App />);
+    const tabs = within(screen.getByRole("tablist", { name: "Sections" }));
+    expect(tabs.getAllByRole("tab").map(tab => tab.textContent)).toEqual(["Now", "Chat", "Work", "System"]);
+    expect(screen.queryByRole("group", { name: "Chat tools" })).toBeNull();
+    fireEvent.keyDown(tabs.getByText("Now"), { key: "ArrowRight" });
+    const chat = within(screen.getByRole("tabpanel", { name: "Chat" }));
+    expect(chat.getByRole("button", { name: /^Threads/ })).toBeTruthy();
+    expect(chat.getByRole("button", { name: "Show subagent inspector" })).toBeTruthy();
+    const header = within(screen.getByRole("navigation", { name: "Orbis" }));
+    expect(header.queryByText("Threads")).toBeNull();
+    expect(header.queryByText("Subagents")).toBeNull();
+    fireEvent.click(tabs.getByText("Work"));
+    expect(screen.queryByRole("group", { name: "Chat tools" })).toBeNull();
+    fireEvent.click(tabs.getByText("System"));
+    const sections = within(screen.getByRole("navigation", { name: "system sections" }));
+    expect(sections.getByText("Settings").getAttribute("aria-current")).toBe("page");
+    fireEvent.click(sections.getByText("Fleet"));
+    expect(sections.getByText("Fleet").getAttribute("aria-current")).toBe("page");
+    fireEvent.click(tabs.getByText("Chat"));
+    expect(screen.getByRole("group", { name: "Chat tools" })).toBeTruthy();
+  });
+
+  it("keeps one ESTOP above offline and error, including across a disconnect", async () => {
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.invoke.mockResolvedValue({ active: true, reason: "drill" });
+    const review = vi.fn();
+    const status = (connected: boolean) => <ShellStatus connected={connected} onOpenSettings={review}
+      loads={[["snapshot", { data: null, offline: "Disconnected", error: "Refresh timed out" }]]} />;
+    const view = render(status(true));
+    const stop = await screen.findByTestId("local-estop-banner");
+    expect(stop.textContent).toContain("drill");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByText(/Disconnected|Refresh timed out/)).toBeNull();
+    const toggle = screen.getByRole("button", { name: "+2 alerts" });
+    fireEvent.click(toggle);
+    const list = screen.getByRole("list", { name: "All alerts" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(3);
+    expect(list.textContent).toContain("Disconnected");
+    expect(list.textContent).toContain("Refresh timed out");
+    fireEvent.keyDown(toggle, { key: "Escape" });
+    expect(screen.queryByRole("list")).toBeNull();
+    view.rerender(status(false));
+    expect(stop.textContent).toContain("Reconnect to verify");
+    fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
+    expect(review).toHaveBeenCalledTimes(1);
+  });
+
+  it("promotes critical pressure, then errors, then advice, and removes the healthy slot", () => {
+    const pressure = { kind: "disk", level: "critical", key: "disk", dismiss: vi.fn() } as const;
+    const error = { data: null, offline: null, error: "No connection" };
+    const guide = { snap: DEMO_SNAPSHOT, mode: "pro", dismissed: false, minimized: false,
+      onToggleMinimize: vi.fn(), onRestore: vi.fn(), onDismiss: vi.fn() } as const;
+    const view = render(<StatusSlot loads={[["snapshot", error]]} pressure={pressure} guide={guide} />);
+    expect(screen.getByRole("alert").textContent).toContain("critically low");
+    view.rerender(<StatusSlot loads={[["snapshot", error]]} estop="Emergency stop" onOpenSettings={vi.fn()} pressure={pressure} />);
+    expect(screen.getByRole("alert").textContent).toBe("Emergency stop");
+    expect(screen.getByRole("button", { name: "+2 alerts" })).toBeTruthy();
+    view.rerender(<StatusSlot loads={[["snapshot", error]]} pressure={pressure} guide={guide} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(pressure.dismiss).toHaveBeenCalledOnce();
+    view.rerender(<StatusSlot loads={[["snapshot", error]]} guide={guide} />);
+    expect(screen.getByRole("alert").textContent).toContain("No connection");
+    view.rerender(<StatusSlot loads={[]} guide={guide} />);
+    expect(screen.getByRole("status").textContent).toBe(DEMO_SNAPSHOT.advice);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss GUIDE banner" }));
+    expect(guide.onDismiss).toHaveBeenCalledOnce();
+    view.rerender(<StatusSlot loads={[]} />);
+    expect(view.container.childElementCount).toBe(0);
   });
 });

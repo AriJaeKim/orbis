@@ -166,10 +166,10 @@ describe("FleetGraphView interaction", () => {
 });
 
 describe("Graph tab wiring", () => {
-  it("opens Graph within Fleet", () => {
-    expect(VIEWS.map((v) => v.id)).toContain("fleet");
+  it("opens Graph within System", () => {
+    expect(VIEWS.map((v) => v.id)).toContain("system");
     const html = renderToStaticMarkup(<App initialView="graph" />);
-    expect(html).toContain('id="tab-fleet" aria-selected="true" aria-controls="panel-fleet" tabindex="0"');
+    expect(html).toContain('id="tab-system" aria-selected="true" aria-controls="panel-system" tabindex="0"');
     expect(html).toContain(">Orbit</button>");
   });
 
