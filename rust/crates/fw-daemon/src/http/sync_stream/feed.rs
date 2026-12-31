@@ -47,33 +47,38 @@ fn scalar_delta(before: &Value, after: &Value) -> Option<Vec<u8>> {
     if old.len() != new.len() || !after["error"].is_null() {
         return None;
     }
-    // These are differences only. An unset bit means unchanged, including
-    // unavailable pace, queue and activity data. No synthetic reading is sent.
-    let mut changes = ScalarTick::default();
+    // SCALARS clients derive display summaries from counters and time.
+    // Full readings include them for reference, but ticks invalidate them.
+    // Only known-to-known summary changes qualify, never availability changes.
     for (key, next) in new {
         let prev = old.get(key)?;
         if prev == next {
             continue;
         }
         match key.as_str() {
-            "session_left_m" => changes.tokens = remaining(next)? - remaining(prev)?,
-            "weekly_left_m" => changes.quota_remaining = remaining(next)? - remaining(prev)?,
-            "reset" | "updated_at" => {}
+            "session_left_m" | "weekly_left_m" | "reset" | "updated_at" => {}
+            "pace_line" if prev.is_string() && next.is_string() => {}
+            "weekly_pct" | "session_pct" | "weekly_elapsed_pct"
+                if prev.is_number() && next.is_number() => {}
             _ => return None,
         }
     }
+    // Validate both complete bases, even when only one counter changed.
+    let (prev, old_seconds) = reset_seconds(before)?;
+    let (next, new_seconds) = reset_seconds(after)?;
     // Bit 2 tracks the countdown at each poll, even with a fixed deadline.
     // A changed deadline with no countdown change cannot be represented.
     let advanced = before["updated_at"] != after["updated_at"];
     let reset_changed = before["reset"] != after["reset"];
-    if advanced || reset_changed {
-        let (prev, old_seconds) = reset_seconds(before)?;
-        let (next, new_seconds) = reset_seconds(after)?;
-        if (advanced && next <= prev) || (reset_changed && new_seconds == old_seconds) {
-            return None;
-        }
-        changes.reset_seconds = new_seconds - old_seconds;
+    if (advanced && next <= prev) || (reset_changed && new_seconds == old_seconds) {
+        return None;
     }
+    let changes = ScalarTick {
+        tokens: remaining(&after["session_left_m"])? - remaining(&before["session_left_m"])?,
+        quota_remaining: remaining(&after["weekly_left_m"])? - remaining(&before["weekly_left_m"])?,
+        reset_seconds: new_seconds - old_seconds,
+        ..Default::default()
+    };
     // Polls within the same second can advance the base without wire bytes.
     Some(obp::encode_delta(ScalarTick::default(), changes).unwrap_or_default())
 }

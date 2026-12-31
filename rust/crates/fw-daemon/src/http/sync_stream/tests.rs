@@ -207,8 +207,12 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         server.local_addr().unwrap(),
         false,
     );
+    let status = json!({
+        "weekly_left_m": 1.0, "session_left_m": 1.0,
+        "updated_at": "2026-12-09T18:00:00Z", "reset": "2026-12-11T22:00:00Z"
+    });
     let snap = Snapshot {
-        status: &json!({"weekly_left_m": 1.0}),
+        status: &status,
         providers: &Value::Null,
     };
     let bus = EventBus::with_config(BusConfig {
@@ -254,8 +258,11 @@ fn phone_feed_gap_scalar_budget_and_sensitive_replays() {
         let mut feed = Feed::subscribe(&bus, &snap, [0; 32]).unwrap();
         let client = Hello::decode(&feed.hello.encode().unwrap()).unwrap();
         assert!(feed.negotiate(&mut out, &caller, client).unwrap());
+        let mut snapshot = status.clone();
+        snapshot["weekly_left_m"] = json!(f64::from(10 + i) / 10.0);
+        snapshot["estop"] = json!({"active":false});
         let reading = LiveEvent::LocalReadingUpdated {
-            snapshot: json!({"weekly_left_m": f64::from(10 + i) / 10.0, "estop":{"active":false}}),
+            snapshot,
             updated_at: None,
         };
         out.clear();
@@ -313,15 +320,23 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
         (now - 7200.0 + 60.0, 20e6),
         (now - 60.0, 1e6),
     ];
-    let mut status = Value::Object(project_status(
-        &Config::default(),
-        Some(&reading),
-        ResetTimes::from_reading(Some(&reading), now),
-        now,
-        Some((0.0, &spend)),
-        &Default::default(),
-    ));
-    status["updated_at"] = json!("2026-12-09T18:00:00Z");
+    let project = |at: i64, events: &[(f64, f64)]| {
+        let mut fields = project_status(
+            &Config::default(),
+            Some(&reading),
+            ResetTimes::from_reading(Some(&reading), at as f64),
+            at as f64,
+            Some((0.0, events)),
+            &Default::default(),
+        );
+        // Match the daemon poll stamp. The projection supplies all reading fields.
+        fields.insert(
+            "updated_at".into(),
+            json!(DateTime::from_timestamp(at, 0).unwrap().to_rfc3339()),
+        );
+        Value::Object(fields)
+    };
+    let status = project(now as i64, &spend);
     assert_eq!(status["weekly_left_m"], 75.0);
     assert_eq!(status["session_left_m"], 29.0);
     let dir = crate::storage::tests::temp_root("obp-status");
@@ -335,11 +350,23 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
     publish(&status);
     let full = body(frame(&mut client, ENTITY_DELTA));
     assert_eq!(full["event"]["snapshot"]["weekly_left_m"], 75.0);
-    status["weekly_left_m"] = json!(74.9);
-    status["session_left_m"] = json!(28.9);
-    status["reset"] = json!("2026-12-11T22:01:00Z");
+    let mut later = spend.to_vec();
+    later.push((now + 60.0, 200_000.0));
+    let mut status = {
+        let projected = project(now as i64 + 720, &later);
+        for key in [
+            "pace_line",
+            "weekly_pct",
+            "session_pct",
+            "weekly_elapsed_pct",
+        ] {
+            assert_ne!(status[key], projected[key], "{key}");
+        }
+        projected
+    };
     publish(&status);
     let wire = receive(&mut client, 2);
+    assert!(wire.len() <= 32);
     assert_eq!(Frame::decode(&wire).unwrap().payload[0], 0b111);
     let base = ScalarTick {
         tokens: 29_000_000,
@@ -350,21 +377,21 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
     let next = decode_delta(base, &wire).unwrap();
     assert_eq!(
         (next.tokens, next.quota_remaining, next.reset_seconds),
-        (28_900_000, 74_900_000, 52 * 3600 + 60)
+        (28_800_000, 74_800_000, 52 * 3600 - 720)
     );
     // daemon_loop stamps each poll with Utc::now().to_rfc3339().
-    status["updated_at"] = json!("2026-12-09T18:00:05.123456+00:00");
-    status["session_left_m"] = json!(28.85);
+    status["updated_at"] = json!("2026-12-09T18:12:05.123456+00:00");
+    status["session_left_m"] = json!(28.75);
     publish(&status);
     let wire = receive(&mut client, 2);
     assert!(wire.len() <= 32);
     let poll = decode_delta(next, &wire).unwrap();
-    assert_eq!(poll.tokens, 28_850_000);
+    assert_eq!(poll.tokens, 28_750_000);
     assert_eq!(poll.reset_seconds, next.reset_seconds - 5);
 
-    status["updated_at"] = json!("2026-12-09T18:00:05.987654+00:00");
+    status["updated_at"] = json!("2026-12-09T18:12:05.987654+00:00");
     publish(&status); // Same countdown, no frame.
-    status["updated_at"] = json!("2026-12-09T18:00:10.012345+00:00");
+    status["updated_at"] = json!("2026-12-09T18:12:10.012345+00:00");
     publish(&status);
     let wire = receive(&mut client, 2);
     assert!(wire.len() <= 32);
@@ -386,7 +413,7 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
     .into_iter()
     .enumerate()
     {
-        status["updated_at"] = json!(format!("2026-12-09T18:00:{}Z", 11 + i));
+        status["updated_at"] = json!(format!("2026-12-09T18:12:{}Z", 11 + i));
         status["weekly_left_m"] = value.clone();
         publish(&status);
         let event = body(frame(&mut client, ENTITY_DELTA));
@@ -395,7 +422,7 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
             Some(&value)
         );
     }
-    for stamp in ["2026-12-09T18:00:16Z", "bad", "2026-12-09T18:00:18Z"] {
+    for stamp in ["2026-12-09T18:12:16Z", "bad", "2026-12-09T18:12:18Z"] {
         status["updated_at"] = json!(stamp);
         publish(&status);
         assert_eq!(
@@ -403,7 +430,7 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
             stamp
         );
     }
-    status["updated_at"] = json!("2026-12-09T18:00:19Z");
+    status["updated_at"] = json!("2026-12-09T18:12:19Z");
     status.as_object_mut().unwrap().remove("weekly_left_m");
     publish(&status);
     assert!(
@@ -411,14 +438,20 @@ fn phone_feed_daemon_polls_track_freshness_and_preserve_unknown_and_mixed_change
             .get("weekly_left_m")
             .is_none()
     );
-    status["updated_at"] = json!("2026-12-09T18:00:20Z");
+    // A still-missing counter precludes even a countdown-only tick.
+    status["updated_at"] = json!("2026-12-09T18:12:20Z");
+    publish(&status);
+    frame(&mut client, ENTITY_DELTA);
+    status["weekly_left_m"] = json!(74.7);
+    publish(&status);
+    frame(&mut client, ENTITY_DELTA);
     status["meters"] = json!({"codex":{"weekly_pct": 80.0}});
     publish(&status);
     assert_eq!(
         body(frame(&mut client, ENTITY_DELTA))["event"]["snapshot"]["meters"],
         status["meters"]
     );
-    status["updated_at"] = json!("2026-12-09T18:00:21Z");
+    status["updated_at"] = json!("2026-12-09T18:12:21Z");
     status["session_left_m"] = json!(28.8);
     status["level"] = json!("HOLD");
     publish(&status);

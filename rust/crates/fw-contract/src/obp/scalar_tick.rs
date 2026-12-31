@@ -3,6 +3,13 @@ use super::{CODEC_SCALAR_BITMASK, Frame, ObpError, SCALAR_TICK, TELEMETRY};
 
 /// Mask bits 0..5 follow declaration order. Five 33-bit zigzag differences
 /// and one 17-bit difference cost at most 25 + 3 bytes, plus mask and header.
+///
+/// On /v1/sync/stream, SCALARS bits 0..2 track remaining session tokens,
+/// remaining weekly tokens and seconds to reset. Full readings establish
+/// the base. Their pace_line, weekly_pct, session_pct and weekly_elapsed_pct
+/// are display hints only. Clients must recompute them from counters, time
+/// and available calibration or hide them after a tick. Use entity mode
+/// for exact server summaries, including changes that produce no tick.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScalarTick {
     pub tokens: i32,
