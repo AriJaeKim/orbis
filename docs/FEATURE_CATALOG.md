@@ -136,6 +136,8 @@ Source-verified behavioral notes tracked in [feature_reality_manifest.json](feat
 | Workspace files & Git | `/v1/workspace/file`, `/v1/workspace/git`, `/v1/workspace/tree` |
 | Worktrees | `/v1/worktrees`, `/v1/worktrees/prune`, `/v1/worktrees/{id}`, `/v1/worktrees/{id}/diff` |
 
+**Zero Re-Pairing (Live & Wired).** Mobile exchanges the daemon token for an encrypted, individually revocable device key that expires after 90 idle days. Linked peers renew sessions with Ed25519 signatures. Browsers check saved sessions and report when verification is inconclusive. (#860)
+
 **Authentication & browser pairing** · Live & Wired. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. The phone app exchanges its pairing token for its own key, which survives restarts and updates until it is disconnected in Settings or unused for 90 days. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.
 
 **Secret prompts & desktop owner commands** · Partially Wired / Drifted. OS owner confirmation is unavailable in this build, so nobody can become the confirmed owner who answers a prompt. `POST /v1/secrets/request` and the MCP tool `request_secret` are therefore refused at once: the daemon returns `503 owner_confirmation_unavailable` before it creates a prompt or takes one of the eight waiter slots. The owner gate still refuses the pending, submit and cancel routes and the desktop commands `owner_list_approvals`, `owner_respond_approval`, `owner_check_approval`, `owner_list_secrets`, `owner_submit_secret` and `owner_cancel_secret`.
@@ -309,6 +311,8 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 | Pacing modes | `/v1/pacing`, `/v1/providers/pacing-mode` |
 | Provider token efficiency | `/v1/token-efficiency/apply`, `/v1/token-efficiency/rollback`, `/v1/token-efficiency/status` |
 | Usage meters & token economics | `/v1/token-economics` |
+
+**Burn Time Goals (Live & Wired).** Set a provider or model goal in the dashboard. Dispatch and slot refill use `by_deadline` to target a deadline or `to_on_pace` to catch up to the usage pace. (#857)
 
 **Token Efficiency (Live & Wired).** On the Monitor / Safety tab under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.
 

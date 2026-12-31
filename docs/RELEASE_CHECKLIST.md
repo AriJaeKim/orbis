@@ -4,7 +4,7 @@ Use [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/work
 
 ## 1. Pre-Tag Verification
 
-1. Match the proposed `vX.Y.Z` tag to [VERSION](../VERSION), the [README badge](../README.md) and [changelog notes](../CHANGELOG.md). Check the same version in these files.
+1. Match the proposed `v0.9.0` tag to [VERSION](../VERSION), the [README badge](../README.md) and [changelog notes](../CHANGELOG.md). Check the same version in these files.
    - [Rust workspace](../rust/Cargo.toml) and all 11 members (`fw-auth`, `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-http-proto`, `fw-mcp`, `fw-meters`, `fw-ml-onnx`, `fw-workspace-hack`).
    - `desktop/` and `mobile/` each have `package.json` and `package-lock.json`. Check both the top-level and root package versions in each lockfile.
    - [Tauri config](../desktop/src-tauri/tauri.conf.json), [desktop host](../desktop/src-tauri/Cargo.toml) and [Expo config](../mobile/app.json). Native [Android](../android/fw-app/AndroidManifest.xml) and [iOS](../ios/FleetWatchApp/project.yml) versions are separate from Expo. Raise the Android `versionCode` and the iOS `CURRENT_PROJECT_VERSION` in every release.
@@ -91,7 +91,11 @@ Use unsigned mobile artifacts for build verification. Before commercial distribu
 
 GitHub asset checksums cover the downloaded files. The [signed update channel](UPDATES.md) uses `tools/release.py` and an Ed25519 key matching `rust/assets/update_key.pub`. Verify its output with `python -I -B -X utf8 tools/release.py verify --out OUTPUT`. The CLI checks a signed manifest offline with `fleet-watch update --verify-manifest MANIFEST --pubkey PUBLIC_KEY --artifact PACKAGE`.
 
-## 4. Upgrade to 0.8.2
+## 4. Upgrade to 0.9.0
+
+Before replacing 0.8.2, stop the daemon and back up the state directory on each host. Upgrade linked hosts together. After restart, verify `/v1/live`, peer `in_sync` status and access from paired devices. Check connectivity before pairing again if the browser cannot verify a saved session.
+
+### Earlier upgrade steps
 
 1. **Upgrading from `0.8.1`:** `0.8.2` reads `0.8.1` state and key files without a migration. Stop the `0.8.1` daemon before replacing binaries on each host, and verify `/v1/live` and peer `in_sync` status after restart.
    - Upgrade linked computers together before pinning a routing tier to a model that only discovery lists. `0.8.1` peers reject that settings copy with `invalid_auto_routing_model_for_tier`.
@@ -101,10 +105,12 @@ GitHub asset checksums cover the downloaded files. The [signed update channel](U
 2. **Upgrading from `0.8.0`:** Upgrading from `0.8.0` to `0.8.1` or later keeps existing state and key formats intact. Upgrade linked computers together before saving new `0.8.1` routing tiers, model pins, or efforts (`0.8.0` peers reject config sync snapshots containing new tiers with `unsupported_config_field`, and new model pins or efforts with `invalid_auto_routing_model_for_tier` / `invalid_auto_routing_effort_for_tier`). Review any previously saved Pro Routing Rules before restarting (they now execute in Auto dispatch when enabled) and note that Burn mode now enforces the 85% hard cap. Stop the `0.8.0` daemon before replacing binaries on each host, and verify `/v1/live` and peer `in_sync` status after restart.
 3. **Upgrading from `0.7.0`:** Upgrade linked computers together and keep system clocks within 5 seconds of each other (`0.8.0+` peer metadata reconciliation rejects peer timestamps more than 5 seconds ahead). When `backlog_main = lease_leader` is set, `0.8.0+` replicates backlog claims alongside failover leases. Finish or release active backlog claims before stopping daemons so mixed-version peers do not race on claims or configuration deltas.
 4. **Review Colab runtime budgets.** Single-runtime Colab starts use the managed pool with per-runtime CU caps (blank defaults to `10` on T4, `25` on L4, and `50` on H100/A100/G4) inside the shared daily budget. Set an explicit per-runtime cap in the dashboard if a T4 or L4 workload needs more than the default reservation.
-5. **Do not share one state directory between versions.** Stop every older daemon on a shared state directory before starting `0.8.2`.
-6. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.8.2` with the archives or installers.
+5. **Do not share one state directory between versions.** Stop every older daemon on a shared state directory before starting `0.9.0`.
+6. **Do not announce `fw-daemon --apply-slot`.** It refuses every bundle until the TUF root keys are provisioned in `rust/assets/tuf_root.json`. Install `0.9.0` with the archives or installers.
 
 ## 5. Rollback Procedure
+
+To return from 0.9.0 to 0.8.2, stop all affected daemons, restore the pre-upgrade backup and reinstall the matching 0.8.2 binaries. Review any device revocations made since the backup. Verify peer and mobile access again. Older daemons lack device keys and peer session renewal.
 
 1. **Published GitHub Release defect:**
    - Do **not** overwrite or re-tag an already published `vX.Y.Z` tag.

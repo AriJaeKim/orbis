@@ -20,6 +20,30 @@
   "domain": "economics-meters-pacing",
   "entries": [
     {
+      "id": "burn-time-goals",
+      "status": "Live & Wired",
+      "summary": "**Burn Time Goals ({status}).** Set a provider or model goal in the dashboard. Dispatch and slot refill use `by_deadline` to target a deadline or `to_on_pace` to catch up to the usage pace. (#857)",
+      "title": "Burn Time Goals",
+      "wiring_checks": [
+        [
+          "web/assets/bundles/w4-controls-suite/03b-burn-goals.js",
+          "patchToggles({ burn_goals: patchMap })"
+        ],
+        [
+          "rust/crates/fw-daemon/src/dispatch_eval/models.rs",
+          "burn_goals::provider_goal_active_in_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/dispatch_eval/models.rs",
+          "burn_goals::model_goal_active_in_status("
+        ],
+        [
+          "rust/crates/fw-daemon/src/slot_refill_burn_plan.rs",
+          "eval::burn_goals::active_goal_target_cap("
+        ]
+      ]
+    },
+    {
       "id": "token-efficiency",
       "status": "Live & Wired",
       "summary": "**Token Efficiency ({status}).** On the Monitor / Safety tab under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.",

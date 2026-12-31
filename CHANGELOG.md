@@ -8,6 +8,8 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ### Daemon/Core
 
+- `/v1/models` caches results for a limited time and shares concurrent loads. `POST /v1/models/refresh` requests fresh data. Orbis also caches `ModelRegistry` reads and `/v1/local-llm/status`, and guards RAG and Colab probes against panics. (#855)
+- Warm `/v1/projects` summary scans run without the lock. `/v1/live` sends compact schedules, hides prompts from `ui:read` clients and accounts for alert bands in ETag checks before returning 304. Schedule overflow drops the oldest entries first. The Markdown renderer blocks attribute injection. (#858)
 - **Windows Local LLM:** With default Local LLM settings on Windows, the Local LLM status and Start button use the installed Colibri profile (`qwen4-35b-a3b-colibri`). An incomplete installation reports `colibri_unavailable` and Start stays disabled. Custom settings and `QWEN4_BACKEND=llama` keep llama.cpp. (#418)
 - **Token Economics pricing:** Models with prompt-size price tiers are priced per call. A total that combines several calls above the lowest tier keeps the provider-reported cost or stays unpriced. Orbis no longer guesses a tier for it. (#845)
 - **Backlog paging:** `GET /v1/backlog` accepts `cursor` and returns `next_cursor`. Pages seek by rank, priority and sequence instead of skipping rows. Offset paging still works, and the web panel still uses it. Pruning uses indexed boundaries. (#836)
@@ -23,6 +25,8 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ### Security/Auth
 
+- Exports and logs redact `orb_v1.` tokens and `pairing_code` values. Operators can set `ORBIS_HOST_CPU_CEILINGS` and `ORBIS_HYGIENE_EXCLUDED_DIRS`. `rust_live_doctor` checks the HTTP port and `install.ps1` verifies downloads. (#859)
+- Encrypted mobile device keys survive restarts, expire after 90 idle days and can be revoked individually. Peers renew sessions with Ed25519 signatures. Browsers verify saved sessions and show when a connection cannot be confirmed. (#860)
 - **Update channel:** Update notices and signed program-slot selection share one stable-channel policy. It rejects drafts, prereleases, invalid SemVer and development tags. Notices are cached per channel in `updater-channel-notices.json`. (#850)
 - **Operator audits and installers:** Operator outcomes are recorded durably, with filtered audit text. The Windows and POSIX installers were hardened, and the Windows installer broadcasts `PATH` changes. (#850)
 - **Credential masking:** Redaction masks obfuscated, encoded and incomplete credentials. Write scans inspect install scripts, npm lifecycle scripts and hook edits. (#831)
@@ -33,6 +37,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ### Orchestration/Peers
 
+- Set Burn Time Goals per provider or model in the dashboard. Dispatch and slot refill use `by_deadline` to target a deadline or `to_on_pace` to return usage to pace. (#857)
 - **Peer reconciliation:** Dense ranges are compared by SHA-256 fingerprints, and matching halves are skipped. Peers that reject the probe fall back to sketches. `POST /v1/peers/reconcile` is an alias of `POST /v1/peers?scope=reconcile`. Records are validated per key. The signed JUnit receipt and mutation canary toggles reconcile as read-only metadata and never change local policy. (#843)
 - **Research proposals:** `POST /v1/backlog/propose` stages proposals for review. They join the runnable backlog only after review. (#812)
 - **Cross-client delegation:** Delegate launch and model IDs match across Web and Desktop. (#852)
