@@ -190,7 +190,7 @@ From a clean checkout, run `python -I -B -X utf8 tools/verify.py --suite core`. 
 
 ## Reference
 
-[Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
+[Documentation index](docs/INDEX.md) · [Architecture](docs/ARCHITECTURE.md) · [Provider configuration](docs/PROVIDERS_SCHEMA.md) · [Releases](https://github.com/AriJaeKim/orbis/releases)
 
 ## Local heartbeat traces
 

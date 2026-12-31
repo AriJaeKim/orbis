@@ -1,6 +1,6 @@
 # Morning review
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/MORNING_REVIEW.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/MORNING_REVIEW.md)
 
 Run the digest from the Fleet Watch checkout to collect open yes/no decisions.
 The digest reads the work queue, optionally checks the collaboration channel for

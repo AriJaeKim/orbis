@@ -1,6 +1,6 @@
 # PR preflight
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/PR_PREFLIGHT.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/PR_PREFLIGHT.md)
 
 [pr_preflight.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/PR_PREFLIGHT.md#L3) checks a pull request before it is opened or readied. It is read-only (git diff and cat-file only).
 

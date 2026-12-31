@@ -1,6 +1,6 @@
 # Offline workflow replay
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/WORKFLOW_REPLAY.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/WORKFLOW_REPLAY.md)
 
 Run from a Fleet Watch checkout with Python 3.9+ and both commits in the local Git object database.
 

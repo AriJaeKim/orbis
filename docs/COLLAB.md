@@ -378,7 +378,7 @@ code 9 before reading).
 - A channel that was never rotated reads exactly like the live file, so `"markdown"` and `"indexed"` installs see
   no change.
 
-The morning review is the first reader (see `docs/MORNING_REVIEW.md`, `channel_archives`).
+The morning review is the first reader (see `docs/archive/legacy-python/MORNING_REVIEW.md`, `channel_archives`).
 
 **The read index (`"indexed"`).** Reads that reach into the archives keep each archive's parsed sections in
 `channel-index.sqlite3` (stdlib `sqlite3`) in the channel's index folder (`index_path` in the store status), so the

@@ -1,6 +1,6 @@
 # Saved usage view
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SAVED_USAGE_VIEW.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SAVED_USAGE_VIEW.md)
 
 Run [Archived command](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/SAVED_USAGE_VIEW.md#L3) to print
 an advisory JSON view of existing saved Claude statusline and host Codex meter
@@ -26,4 +26,4 @@ window while the other window keeps its own; see METERS.md for what a live row
 means there. Its Claude row is judged from `claude_meter.json`, as this view
 does, so a naive, missing or late `observed_at` makes that row not current.
 
-[Usage meters](METERS.md)
+[Usage meters](../../METERS.md)

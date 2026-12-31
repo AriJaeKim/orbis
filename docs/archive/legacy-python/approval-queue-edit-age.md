@@ -1,6 +1,6 @@
 # Approval rows: queue edit age report
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/approval-queue-edit-age.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/approval-queue-edit-age.md)
 
 This report does **not** measure how long approval has been waiting.
 The queue has no verified approval-start field. Its only age is labeled

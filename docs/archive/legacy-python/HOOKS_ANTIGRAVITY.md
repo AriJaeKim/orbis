@@ -1,6 +1,6 @@
 # Antigravity hooks for Orbis
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/HOOKS_ANTIGRAVITY.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/HOOKS_ANTIGRAVITY.md)
 
 Fleet Watch translates Antigravity lifecycle hooks into events for the shared
 hooks-pack runtime. For user-level configuration, Antigravity reads

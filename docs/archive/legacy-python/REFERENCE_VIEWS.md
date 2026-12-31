@@ -1,6 +1,6 @@
 # References
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/REFERENCE_VIEWS.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/REFERENCE_VIEWS.md)
 
 Home has Task list, Terminology and Working Rules cards (Alt+6, Alt+7, Alt+8).
 Choose the authoritative folder containing work-queue.md, terminology.md and

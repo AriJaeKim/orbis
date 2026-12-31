@@ -1,6 +1,6 @@
 # Balance input refresher (source-only until signoff)
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/BALANCE_REFRESH.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/BALANCE_REFRESH.md)
 
 The legacy refresh command ran with explicit --config,
 --queue, --claude-source, --status-source, --output and --work-dir paths.

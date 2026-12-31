@@ -1,12 +1,12 @@
 # Set up Orbis with an AI assistant
 
-For a current native installation, follow [Set up Orbis](SETUP.md) and the
-[assistant instructions](../AGENTS.md). Check the installation with
+For a current native installation, follow [Set up Orbis](../../SETUP.md) and the
+[assistant instructions](../../../AGENTS.md). Check the installation with
 `fw-daemon --status --json` and `fleet-watch doctor --json`.
 
 ## Legacy feature workflow
 
-The [archived workflow](FEATURE_WORKFLOW.md) requires a legacy checkout
+The [archived workflow](../../FEATURE_WORKFLOW.md) requires a legacy checkout
 containing `tools/feature_lane_setup.py` and `tools/feature_lane.py`. The
 current native distribution omits both scripts.
 
@@ -30,4 +30,4 @@ Set up one Orbis feature lane for this repository on this host. Follow the archi
 7. When the operator authorizes an unattended read-only outcome, bind its enrolled version and digest with queue-cli, then preview intake-cli. In a disposable lane, verify that a held first job allows an independent second job to advance, two simultaneous ticks launch one worker, and changing the spec requires fresh authorization. Run the reviewed intake command under the existing host supervisor for approved jobs.
 ```
 
-Passing these checks establishes operational readiness for the legacy lane. Measure savings separately with 12 matched pairs and include setup, reviews and rework. Use accepted features per quota point and tokens excluding cache reads per accepted feature. [Archived workflow commands](FEATURE_WORKFLOW.md) · [Current native installation](SETUP.md)
+Passing these checks establishes operational readiness for the legacy lane. Measure savings separately with 12 matched pairs and include setup, reviews and rework. Use accepted features per quota point and tokens excluding cache reads per accepted feature. [Archived workflow commands](../../FEATURE_WORKFLOW.md) · [Current native installation](../../SETUP.md)
