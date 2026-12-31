@@ -86,12 +86,6 @@ pub(super) fn loopback_url_port(url: &str) -> Option<u16> {
     port_str.parse::<u16>().ok()
 }
 
-pub(crate) fn default_fw_dir() -> Option<PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home).join(".fleet-watch"))
-}
-
 pub(super) fn colab_tiers_for_endpoint(endpoint: &LoopbackPromptEndpoint) -> Option<&'static [&'static str]> {
     match loopback_url_port(&endpoint.base_url) {
         Some(8099) => Some(&["t4"]),

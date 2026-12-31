@@ -4225,6 +4225,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
             <details>
               <summary>Configuration</summary>
               <form class="local-llm-form" id="localLlmForm">
+                <span class="section-sub local-llm-wide">Custom settings use llama.cpp. Reset to defaults clears all overrides, including DFlash2, and restores automatic selection.</span>
                 <label class="local-llm-wide">Binary path
                   <input class="settings-input mono" name="binary_path" placeholder="Auto-discover llama-server">
                 </label>
@@ -4249,6 +4250,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
                 </label>
                 <div class="local-llm-wide">
                   <button class="mini-btn" type="submit" disabled>Save configuration</button>
+                  <button class="mini-btn" type="button" id="localLlmReset" disabled>Reset to defaults</button>
                 </div>
               </form>
             </details>

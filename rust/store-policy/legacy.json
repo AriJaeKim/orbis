@@ -1000,9 +1000,6 @@
   "crates/fw-daemon/src/uploads.rs": [
     "b4db51ae90b19b0a2846"
   ],
-  "crates/fw-daemon/src/web_host_routes/cli_resolve.rs": [
-    "5e5807f2144ecebdadfd"
-  ],
   "crates/fw-daemon/src/web_host_routes/prompt_history.rs": [
     "f2655eec700a35e39490"
   ],

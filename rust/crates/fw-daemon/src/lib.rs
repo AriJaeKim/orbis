@@ -93,6 +93,7 @@ mod ledger;
 mod license;
 pub mod live_routes;
 pub mod live_stream_coalescer;
+mod cli_paths;
 mod local_llm;
 mod logging;
 mod mcp_manager;

@@ -332,6 +332,7 @@
     const summary = $("localLlmSummary");
     const feedback = $("localLlmFeedback");
     const form = $("localLlmForm");
+    const reset = $("localLlmReset");
     const save = form.querySelector("[type=submit]");
     const fields = form.elements;
     const STATUS_POLL_MS = 2500;
@@ -355,13 +356,14 @@
       const managed = snapshot?.managed_pid != null;
       const external = !managed && (snapshot?.external || state === "running" || state === "starting");
       toggle.textContent = managed || external ? "Stop" : "Start";
-      toggle.disabled = busy || !bearer || (!managed && state !== "stopped");
+      toggle.disabled = busy || !bearer || (!managed && (state !== "stopped" || snapshot?.can_start === false));
       toggle.title = external ? "Started outside Orbis. Stop it in the app that started it." : "";
       externalHelp.textContent = toggle.title;
       externalHelp.hidden = !external;
-      save.disabled = busy || !bearer || managed;
+      reset.disabled = save.disabled = busy || !bearer || managed;
       const details = [];
-      if (snapshot?.model_name) details.push(snapshot.model_name);
+      if (snapshot?.model_name) details.push(snapshot.model_label || snapshot.model_name);
+      summary.title = snapshot?.model_name || "";
       if (snapshot?.port != null) details.push("Port " + snapshot.port);
       if (snapshot?.message) details.push(snapshot.message);
       if (snapshot?.managed_pid != null && form.closest("details").open) {
@@ -374,8 +376,9 @@
         for (const name of ["binary_path", "model_path", "host", "port", "alias"]) {
           fields[name].value = config[name] ?? "";
         }
-        fields.binary_path.placeholder = snapshot.resolved_binary_path || "Auto-discover llama-server";
-        fields.model_path.placeholder = snapshot.resolved_model_path || "Auto-discover GGUF model";
+        const colibri = snapshot.runtime === "Colibri";
+        fields.binary_path.placeholder = colibri ? "Managed by Colibri" : snapshot.resolved_binary_path || "Auto-discover llama-server";
+        fields.model_path.placeholder = colibri ? snapshot.model_name : snapshot.resolved_model_path || "Auto-discover GGUF model";
         fields.extra_args.value = config.extra_args.join("\n");
       }
     }
@@ -441,11 +444,13 @@
     }
 
     toggle.addEventListener("click", () => change(snapshot?.managed_pid != null ? "stop" : "start"));
+    reset.addEventListener("click", () => change("config", {}));
     form.closest("details").addEventListener("toggle", render);
     form.addEventListener("input", () => { dirty = true; });
     form.addEventListener("submit", event => {
       event.preventDefault();
       change("config", {
+        ...(snapshot?.config?.dflash2 ? {dflash2: snapshot.config.dflash2} : {}),
         binary_path: fields.binary_path.value.trim() || null,
         model_path: fields.model_path.value.trim() || null,
         host: fields.host.value,
