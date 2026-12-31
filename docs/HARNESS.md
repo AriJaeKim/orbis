@@ -25,6 +25,20 @@ configuration, the daemon provides the `bonsai` target.
 The daemon rejects unknown fields and bodies over 64 KiB. A successful response
 includes `request_id`, `target`, `model`, `content`, `finish_reason` and `usage`.
 
+## Optional Hermes worker
+
+Hermes is off by default. To enable it, add a `hermes` entry with
+`{"kind":"openai_compatible_local"}` to `native_harness.targets` alongside
+your existing targets. The default URL is `http://127.0.0.1:8642/v1`.
+A custom `base_url` must use loopback HTTP. Port 8642 is reserved for this
+worker. The daemon never follows redirects or launches a Hermes CLI.
+
+Set `provider_pacing_modes.hermes` to `normal` in the operator configuration
+to supply pacing evidence when no live meter is available. Use `hold` to
+pause dispatch. The native API accepts text only for this worker and applies
+the managed provider policy, the dispatch hook for the Hermes worker and
+the global ESTOP before sending. Other targets require no Hermes service.
+
 ## Targets
 
 When calling the Rust library directly, pass a `NativeProviderTarget` to

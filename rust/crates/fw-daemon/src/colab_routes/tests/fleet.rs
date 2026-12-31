@@ -156,7 +156,10 @@ fn fully_reserved_colab_endpoints_still_serve_inference() {
     status.daily_settled_cu = Some(1.);
     assert!(!fleet.can_dispatch(&status, ""));
     status.daily_cu_cap = Some(120.);
-    assert_eq!(keepwarm(&status), KeepWarmDecision::StartTier(GpuTier::A100));
+    assert_eq!(
+        keepwarm(&status),
+        KeepWarmDecision::StartTier(GpuTier::A100)
+    );
     status.fleet.as_mut().unwrap().max_concurrent_runtimes = 2;
     assert_eq!(keepwarm(&status), KeepWarmDecision::Healthy);
     let _ = fs::remove_dir_all(root);
@@ -188,6 +191,68 @@ fn all_active_commitments_and_daily_spend_gate_third_runtime() {
     assert_eq!(c.status().unwrap().fleet.unwrap().cu_per_hour, None);
     assert_eq!(c.start(&req), Err(ColabError::CuBudgetUnknown));
     assert!(runner.0.lock().unwrap().is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn aggregate_rate_caps_dispatch_and_admission_independently_of_daily_budget() {
+    let (root, c, runner) = setup();
+    settings(&c, 3, 100.).unwrap();
+    let req = ColabStartRequest {
+        tier: Some(GpuTier::A100),
+        project: None,
+    };
+    for (rate, allowed) in [(18.68, true), (18.69, false)] {
+        profile(&root, "l4", "worker", rate, 4.);
+        let status = c.status().unwrap();
+        let fleet = status.fleet.as_ref().unwrap();
+        assert_eq!(fleet.can_dispatch(&status, ""), allowed);
+        assert!(!fleet.has_headroom(&status));
+        assert!(c.start(&req).is_err());
+    }
+    assert!(runner.0.lock().unwrap().is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn idle_failure_survives_restart_and_requires_explicit_clear_with_new_proof() {
+    struct Idle(bool);
+    impl ColabProcessRunner for Idle {
+        fn idle_balance(&self, _: &str) -> Option<f64> {
+            self.0.then_some(50.)
+        }
+        fn run(&self, _: &ColabCommandSpec) -> Result<ColabCommandOutput, ColabError> {
+            panic!("locked controller attempted a launch")
+        }
+    }
+    let (root, c, _) = setup();
+    settings(&c, 2, 100.).unwrap();
+    profile(&root, "t4", "", 0., 0.);
+    let controller = |idle| {
+        LocalColabController::new(&root, root.join("toggles.json"), Arc::new(Idle(idle)))
+            .with_admission_lock_path(Some(root.join("admission.lock")))
+    };
+    let marker = root.join(crate::colab_clear_lock::TEARDOWN_MARKER);
+    let failed = controller(false);
+    assert!(failed.verify_idle().is_err());
+    assert!(marker.is_file());
+    assert!(
+        failed
+            .clear_lock(&ColabClearLockRequest::default())
+            .is_err()
+    );
+    let recovered = controller(true);
+    recovered.verify_idle().unwrap();
+    assert!(recovered.status().unwrap().lock_held);
+    assert!(matches!(
+        recovered.start(&ColabStartRequest::default()),
+        Err(ColabError::Conflict(_))
+    ));
+    recovered
+        .clear_lock(&ColabClearLockRequest::default())
+        .unwrap();
+    assert!(!marker.exists());
+    assert!(!recovered.status().unwrap().lock_held);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -340,7 +405,7 @@ fn can_dispatch_accepts_healthy_funded_and_fails_closed_on_unhealthy_or_unfunded
 }
 
 #[test]
-fn can_dispatch_preserves_legacy_unprobed_and_healthy_while_blocking_auth_and_stale() {
+fn legacy_dispatch_requires_known_rate_and_blocks_bad_health() {
     let url = probe::endpoint(GpuTier::T4).to_owned();
     let mut status = ColabStatus {
         status: ColabRuntimeState::Running,
@@ -370,6 +435,10 @@ fn can_dispatch_preserves_legacy_unprobed_and_healthy_while_blocking_auth_and_st
         ..ColabStatus::unknown()
     };
 
+    assert!(!status.fleet.as_ref().unwrap().can_dispatch(&status, &url));
+    let fleet = status.fleet.as_mut().unwrap();
+    fleet.cu_per_hour = Some(1.32);
+    fleet.runtimes[0].cu_per_hour = Some(1.32);
     for health in ["unknown", "ready", "healthy"] {
         status.fleet.as_mut().unwrap().runtimes[0].endpoint_health = health.into();
         assert!(

@@ -107,11 +107,37 @@ struct InFlightState {
     action: Option<ColabAction>,
     tier: Option<GpuTier>,
     last_error: Option<String>,
+    unverified: bool,
 }
 
 struct InFlightGuard {
     in_flight: Arc<Mutex<InFlightState>>,
     completed: bool,
+    root: PathBuf,
+}
+
+fn mark_unverified(root: &Path, state: &mut InFlightState) -> ColabError {
+    state.unverified = true;
+    let marker = root.join(crate::colab_clear_lock::TEARDOWN_MARKER);
+    if regular_exists_no_follow(&marker)
+        .and_then(|present| {
+            if present {
+                Ok(())
+            } else {
+                crate::storage::atomic(&marker, br#"{"status":"unverified"}"#, None)
+            }
+        })
+        .is_err()
+    {
+        return ColabError::Unavailable("failed to persist Colab teardown lock".into());
+    }
+    ColabError::Unavailable("account idle unverified".into())
+}
+
+fn idle_verified(runner: &dyn ColabProcessRunner, python: &str) -> bool {
+    runner
+        .idle_balance(python)
+        .is_some_and(|balance| balance.is_finite() && balance >= 0.0)
 }
 
 impl Drop for InFlightGuard {
@@ -121,6 +147,9 @@ impl Drop for InFlightGuard {
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.action == Some(ColabAction::Stop) {
+                mark_unverified(&self.root, &mut state);
+            }
             state.action = None;
             state.tier = None;
             if state.last_error.is_none() {
@@ -352,6 +381,7 @@ impl LocalColabController {
         runtime_override: Option<f64>,
         managed: Option<(u8, Option<String>)>,
     ) -> Result<(), ColabError> {
+        let root = self.fw_dir.clone();
         let runner = Arc::clone(&self.runner);
         let in_flight = Arc::clone(&self.in_flight);
         if let Err(e) = thread::Builder::new()
@@ -360,7 +390,9 @@ impl LocalColabController {
                 let mut guard = InFlightGuard {
                     in_flight: Arc::clone(&in_flight),
                     completed: false,
+                    root,
                 };
+                let account_stop = spec.action == ColabAction::Stop && managed.is_none();
                 let outcome = match managed {
                     Some((limit, label)) => runner.run_multi(
                         &spec,
@@ -371,11 +403,22 @@ impl LocalColabController {
                     ),
                     None => runner.run_with_daily_cap(&spec, expected_daily_cap),
                 };
+                // Pool stops prove the exact survivor set inside the locked adapter.
+                // A legacy account stop needs a fresh, independent idle probe.
+                let unverified = spec.action == ColabAction::Stop
+                    && (outcome.is_err()
+                        || (account_stop && !idle_verified(runner.as_ref(), &spec.program)));
                 let mut state = in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.action = None;
                 state.tier = None;
+                let outcome = if unverified {
+                    let lock_error = mark_unverified(&guard.root, &mut state);
+                    Err(outcome.err().unwrap_or(lock_error))
+                } else {
+                    outcome
+                };
                 match outcome {
                     Ok(_output) => {
                         state.last_error = None;
@@ -400,11 +443,25 @@ impl LocalColabController {
         Ok(())
     }
 
+    fn teardown_locked(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unverified
+            || regular_exists_no_follow(&self.fw_dir.join(crate::colab_clear_lock::TEARDOWN_MARKER))
+                .unwrap_or(true)
+    }
+
     fn check_local_budget(
         &self,
         status: &ColabStatus,
         first_start_cap: impl FnOnce() -> Option<f64>,
     ) -> Result<(), ColabError> {
+        if self.teardown_locked() {
+            return Err(ColabError::Conflict(
+                "Colab teardown unverified; clear lock after confirming idle".into(),
+            ));
+        }
         let balance = self
             .toggles_path
             .parent()
@@ -588,19 +645,19 @@ impl ColabController for LocalColabController {
             .lock
             .try_lock()
             .map_err(|_| ColabError::Conflict("controller busy".into()))?;
-        let state = self
+        let mut state = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.action.is_some() || state.last_error.is_some() {
-            return Err(ColabError::Conflict("transition pending or failed".into()));
+        if state.action.is_some() {
+            return Err(ColabError::Conflict("transition pending".into()));
         }
         // pool.py check-sessions returns a balance only after proving both zeros.
-        self.runner
-            .idle_balance(&self.python_exe)
-            .filter(|balance| balance.is_finite() && *balance >= 0.0)
-            .map(|_| ())
-            .ok_or_else(|| ColabError::Unavailable("account idle unverified".into()))
+        if idle_verified(self.runner.as_ref(), &self.python_exe) {
+            Ok(())
+        } else {
+            Err(mark_unverified(&self.fw_dir, &mut state))
+        }
     }
 
     fn stop(&self) -> Result<ColabStatus, ColabError> {
@@ -626,6 +683,19 @@ impl ColabController for LocalColabController {
                     "a colab start/stop runner is still running; wait for it to finish".into(),
                 ));
             }
+            if inflight.unverified {
+                // Retry a failed marker write before recovery so clear always probes.
+                mark_unverified(&self.fw_dir, &mut inflight);
+                if !regular_exists_no_follow(
+                    &self.fw_dir.join(crate::colab_clear_lock::TEARDOWN_MARKER),
+                )
+                .unwrap_or(false)
+                {
+                    return Err(ColabError::Unavailable(
+                        "Colab teardown lock unavailable".into(),
+                    ));
+                }
+            }
             crate::colab_clear_lock::clear_stale_locks(
                 self.admission_lock_path.as_deref(),
                 &self.fw_dir,
@@ -634,6 +704,7 @@ impl ColabController for LocalColabController {
                 &|| self.runner.idle_balance(&self.python_exe),
             )?;
             inflight.last_error = None;
+            inflight.unverified = false;
         }
         self.status()
     }

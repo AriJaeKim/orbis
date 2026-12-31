@@ -52,6 +52,7 @@ impl fmt::Debug for TransportRequest {
                 let display_val = if is_forbidden_secret_field(k)
                     || k.eq_ignore_ascii_case("authorization")
                     || k.eq_ignore_ascii_case("x-api-key")
+                    || k.eq_ignore_ascii_case("webhook-signature")
                 {
                     REDACTED
                 } else {

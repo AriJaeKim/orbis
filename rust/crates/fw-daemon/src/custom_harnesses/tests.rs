@@ -16,6 +16,7 @@
        let mut value = fixture();
        for id in [
            "auto",
+           "hermes",
            "claude",
            "codex",
            "codex_api",
@@ -37,6 +38,8 @@
        let mut value = fixture();
        for command in [
            "cmd.exe",
+           "Hermes.exe",
+           "hermes-agent",
            "sh",
            "/bin/bash",
            "../tool",

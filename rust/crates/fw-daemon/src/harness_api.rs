@@ -189,6 +189,7 @@ impl Drop for PromptSlot {
 pub struct HarnessService {
     config: HarnessConfig,
     runner: NativeHarnessRunner,
+    hermes: Option<crate::native_harness::hermes::Policy>,
     events: Option<EventBus>,
     in_flight: AtomicUsize,
     totals: Mutex<HarnessUsageTotals>,
@@ -267,11 +268,19 @@ impl HarnessService {
         Self {
             config,
             runner,
+            hermes: None,
             events: None,
             in_flight: AtomicUsize::new(0),
             totals: Mutex::new(HarnessUsageTotals::default()),
             frozen_context: None,
         }
+    }
+
+    pub(crate) fn with_hermes_policy(mut self, dir: &std::path::Path, skill: &std::path::Path, providers: &Value) -> Self {
+        if self.config.enabled && self.config.targets.contains_key("hermes") {
+            self.hermes = Some(crate::native_harness::hermes::Policy::new(dir, skill, providers));
+        }
+        self
     }
 
     pub(crate) fn with_frozen_context(mut self, store: Arc<crate::frozen_context::Store>) -> Self {

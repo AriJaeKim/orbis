@@ -1,6 +1,8 @@
 //! A read-only projection of the warm ledgers. No second controller or spend store.
 use super::*;
 
+const MAX_CU_PER_HOUR: f64 = 20.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub runtime_id: String,
@@ -55,13 +57,21 @@ impl RuntimeFleet {
     }
 
     pub(crate) fn has_headroom(&self, status: &ColabStatus) -> bool {
-        matches!((status.daily_settled_cu,self.committed_cu,status.daily_cu_cap),
+        self.cu_per_hour
+            .is_some_and(|rate| (0.0..MAX_CU_PER_HOUR).contains(&rate))
+            && matches!((status.daily_settled_cu,self.committed_cu,status.daily_cu_cap),
             (Some(spent),Some(reserved),Some(cap)) if spent + reserved < cap)
     }
 
     pub(crate) fn can_dispatch(&self, status: &ColabStatus, url: &str) -> bool {
-        let legacy = self.max_concurrent_runtimes == 1
-            && self.runtimes.iter().all(|r| r.lease_id.is_none());
+        if !self
+            .cu_per_hour
+            .is_some_and(|rate| rate > 0. && rate <= MAX_CU_PER_HOUR)
+        {
+            return false;
+        }
+        let legacy =
+            self.max_concurrent_runtimes == 1 && self.runtimes.iter().all(|r| r.lease_id.is_none());
         // Inference consumes an existing reservation. Only new starts need spare CU.
         let funded = matches!(
             (status.daily_settled_cu, self.committed_cu, status.daily_cu_cap),
@@ -93,7 +103,9 @@ impl RuntimeFleet {
             if active
                 .iter()
                 .any(|r| r.status != ColabRuntimeState::Running || r.lease_id.is_none())
-                || self.cu_per_hour.is_none()
+                || !self
+                    .cu_per_hour
+                    .is_some_and(|rate| rate > 0. && rate < MAX_CU_PER_HOUR)
             {
                 return Err(ColabError::CuBudgetUnknown);
             }

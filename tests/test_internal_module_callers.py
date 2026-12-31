@@ -30,7 +30,7 @@ class RealRepoInternalModuleTests(unittest.TestCase):
         meters = matrix["Rust internal modules (fw-meters)"]
         desktop = matrix[imc.DESKTOP_SURFACE]
 
-        for mod in ("decision_model", "shell_env", "due_hint", "push_notify"):
+        for mod in ("decision_model", "shell_env", "due_hint", "push_notify", "webhooks", "webhook_triggers"):
             self.assertEqual(daemon.get(mod), imc.LIVE, f"fw-daemon::{mod}")
         for mod in ("repetition_guard", "skills_guard"):
             self.assertEqual(core.get(mod), imc.LIVE, f"fw-core::{mod}")

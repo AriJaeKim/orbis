@@ -115,7 +115,7 @@ pub(super) fn route_full(
             ) {
                 respond_wake(res, &head, services.wake_router)
             } else if is_schedule_resource(res) {
-                respond_schedules(res, &head, services.schedules, now)
+                respond_schedules(res, &head, &raw[..head.body_start], services.schedules, now)
             } else if is_hook_timer_resource(res) {
                 respond_hook_timers(res, &head, services.hook_timers, now)
             } else if is_secrets_prompt_resource(res) {

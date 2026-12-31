@@ -202,7 +202,6 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
     let (root, fw_dir, toggles) = fw_dir_with_headroom("fw-colab-clear-ok");
     let lock = root.join("admission.lock");
     fs::write(&lock, format!(r#"{{"token":"t","pid":{DEAD_PID}}}"#)).unwrap();
-    fs::write(fw_dir.join(".colab-run-unverified"), "x").unwrap();
     let failing = runner(
         0,
         Err(ColabError::Unavailable("admission lock held".into())),
@@ -214,6 +213,11 @@ fn clear_lock_route_clears_stale_lock_and_last_error() {
     ctrl.start(&ColabStartRequest::default()).unwrap();
     wait_until(|| !ctrl.is_in_flight());
     assert!(ctrl.status().unwrap().last_error.is_some());
+    fs::write(fw_dir.join(".colab-run-unverified"), "x").unwrap();
+    assert!(matches!(
+        ctrl.start(&ColabStartRequest::default()),
+        Err(ColabError::Conflict(_))
+    ));
 
     let dynamic: Arc<dyn ColabController> = ctrl.clone();
     let (status, body) = post_clear_lock(Some(&dynamic), true, r#"{"tier":"l4"}"#);

@@ -23,6 +23,7 @@
 //! - HTTP responses are strictly bounded to `<= MAX_RESPONSE_BYTES` (2 MiB) fail-closed.
 #![forbid(unsafe_code)]
 
+pub(crate) mod hermes;
 mod payload;
 pub(crate) mod qwen;
 mod response;

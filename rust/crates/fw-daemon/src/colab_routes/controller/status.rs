@@ -127,6 +127,7 @@ impl LocalColabController {
             Err(_) => return (ColabStatus::unknown(), None),
         }
 
+        let teardown_locked = self.teardown_locked();
         let mut any_corrupt = toggles.is_none();
         let mut total_settled_cu = 0.0_f64;
         let mut total_daily_settled_cu = 0.0_f64;
@@ -528,7 +529,7 @@ impl LocalColabController {
         let fleet = RuntimeFleet::collect(
             toggles.as_ref().map_or(1, |t| t.limit),
             readings.iter().map(|r| r.runtime.clone()).collect(),
-            !any_corrupt
+            !teardown_locked && !any_corrupt
                 && saw_cu_ledger
                 && readings
                     .iter()
@@ -550,9 +551,7 @@ impl LocalColabController {
             idle_timeout_s: selected.and_then(|r| r.idle_timeout_s),
             always_active,
             per_runtime_cu_cap: toggles.as_ref().and_then(|t| t.runtime_cap),
-            lock_held: admission_held
-                || regular_exists_no_follow(&self.fw_dir.join(".colab-run-unverified"))
-                    .unwrap_or(false),
+            lock_held: admission_held || teardown_locked,
             last_error: match status {
                 ColabRuntimeState::Running | ColabRuntimeState::Starting => None,
                 _ => latest_error.map(|(_, detail)| detail),

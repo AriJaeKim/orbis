@@ -136,6 +136,54 @@ class PoolTests(unittest.TestCase):
         self.assertTrue(self.api.lock)
         self.pin.transport.owned()
 
+    def test_rate_ceiling_is_aggregate_and_precedes_allocation(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+        self.worker.module.RATE = 18.69
+        with patch.object(self.worker.transport, "allocate") as allocate, self.assertRaises(ValueError):
+            self.worker.reserve()
+        allocate.assert_not_called()
+        self.assertIsNone(self.worker.ledger["active"])
+        self.worker.module.RATE = 18.68
+        self.worker.reserve()
+        name = self.worker.transport.pilot.NAME
+        self.api.sessions[name] = 1868
+        self.worker.ledger["active"].update(rate_ticks=1868, cu_per_hour=18.68)
+        put(self.worker.root / "budget.json", self.worker.ledger)
+        self.worker.sample()
+        self.api.extra_ticks = 1
+        with self.assertRaises(ValueError):
+            self.worker.sample()
+
+    def test_live_rate_rechecked_immediately_before_launch(self):
+        self.worker.settle()
+        self.worker.phase = "starting"
+        def spike(before_launch):
+            self.api.extra_ticks = 2001
+            before_launch()
+            self.fail("allocation authorized over ceiling")
+        with patch.object(self.worker.transport, "allocate", spike), self.assertRaises(ValueError):
+            self.worker.reserve()
+        self.api.extra_ticks = 0
+        self.worker.settle()
+        self.pin.sample()
+
+    def test_final_settlement_requires_both_zeros_and_latches(self):
+        self.worker.settle()
+        self.api.extra_ticks = 1
+        with patch.object(pool, "METER_TRIES", 1), self.assertRaises(ValueError):
+            self.pin.settle()
+        self.assertFalse(self.api.sessions)
+        marker = self.pin.module.MARKER
+        self.assertEqual(read(marker)["status"], "unverified")
+        self.api.extra_ticks = 0
+        self.pin.settle()
+        self.assertTrue(marker.exists())
+        self.worker.phase = "starting"
+        with self.assertRaises(ValueError):
+            self.worker.reserve()
+        self.assertFalse(self.api.sessions)
+
     def test_lingering_rate_holds_lease(self):
         self.api.extra_ticks = 1
         with patch.object(pool, "METER_TRIES", 1), self.assertRaises(ValueError):
@@ -207,6 +255,15 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(self.api.sessions, {self.pin.transport.pilot.NAME: 132})
         self.pin.settle()
         self.assertIsNone(self.api.lock)
+
+    def test_unverified_teardown_refuses_new_inference(self):
+        w = self.worker.module
+        put(w.MARKER, {"status": "unverified"})
+        handler = w.Handler()
+        handler.path = "/v1/chat/completions"
+        handler.reply = lambda code, body: code
+        self.assertEqual(handler.do_POST(), 409)
+        self.assertTrue(handler.close_connection)
 
     def test_stop_requires_auth_before_lease_lookup(self):
         w = SimpleNamespace(Handler=object, Warm=object, Colab=object)

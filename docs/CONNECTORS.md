@@ -14,6 +14,29 @@ and let the adapter handle authentication, transport, and response parsing.
 The host validates configuration and checks that a tracker is enabled before
 reading it. Core performs no network I/O and never reads the environment.
 
+## Signed daemon webhooks
+
+Set `ORBIS_CATALOG_WEBHOOK_SECRET` in the daemon environment for outbound
+catalog drift notifications. The daemon skips delivery without a valid key.
+Use a Standard Webhooks secret consisting of `whsec_` followed by standard
+padded Base64 of 24 to 64 random bytes. Keep secrets out of URLs and JSON.
+
+To require signatures on `POST /v1/schedules/{id}/run`, set
+`ORBIS_WEBHOOK_RUN_<hex>` where `<hex>` is the lowercase hex encoding of
+the UTF-8 schedule ID. Use a different secret for every schedule and for
+outbound notifications. Restart the daemon after changing its environment.
+Existing authorization and the empty or `{}` body requirement still apply.
+Configured schedules require signatures on every manual run as well.
+Unconfigured schedules accept ordinary authenticated runs without webhook
+headers and reject signed deliveries.
+
+Send `webhook-id`, `webhook-timestamp` (Unix seconds) and
+`webhook-signature` (`v1,` followed by the Base64 HMAC-SHA256 of
+`id.timestamp.raw_body`). The daemon accepts up to five minutes of clock
+skew in either direction and remembers verified IDs in a bounded in-memory
+cache. A restart clears this cache. Use a fresh ID for a new attempt after
+an admission failure.
+
 ## Configuration
 
 ```json
