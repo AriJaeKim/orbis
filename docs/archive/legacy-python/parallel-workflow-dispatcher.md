@@ -1,6 +1,6 @@
 # Parallel workflow dispatcher
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/parallel-workflow-dispatcher.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/parallel-workflow-dispatcher.md)
 
 Run [workflow_dispatcher.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/parallel-workflow-dispatcher.md#L3) on the orchestrator host. Its default output is one JSON batch with the proposed worker, complete work item, and slot states. An empty batch means nothing was eligible at that observation. Three minutes of verified idle time makes a seat eligible. Watch mode rereads sources every 30 seconds and prints changes.
 

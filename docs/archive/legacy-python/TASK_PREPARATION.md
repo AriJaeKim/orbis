@@ -1,6 +1,6 @@
 # Preparing tasks
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/TASK_PREPARATION.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/TASK_PREPARATION.md)
 
 Task list opens on the editable work-queue Board (see `QUEUE_BOARD.md`), then the
 original read-only Work Queue and a separate Local task drafts tab. Opening or

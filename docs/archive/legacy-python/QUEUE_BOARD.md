@@ -1,6 +1,6 @@
 # Work-queue board model
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/QUEUE_BOARD.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/QUEUE_BOARD.md)
 
 [queue_board.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/QUEUE_BOARD.md#L3) is the Tk-free model behind the Tasks board for
 `work-queue.md`. It parses the file, applies pure edits and saves only when

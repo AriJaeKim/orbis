@@ -1,6 +1,6 @@
 # Dry-run wake planner (not a wake integration)
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DRY_RUN_WAKE_PLANNER.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DRY_RUN_WAKE_PLANNER.md)
 
 > **Status (Rust migration):** [dry_run_wake_planner.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DRY_RUN_WAKE_PLANNER.md#L3) and `tests/test_dry_run_wake_planner.py` were retired in Wave 3 (`#1483`) as an unwired hypothetical prototype. Scheduling and dispatch evaluation are now handled by native Rust `fw-daemon` (`/v1/schedules`, `/v1/dispatch/evaluate`). This document is retained as the historical dry-run contract.
 

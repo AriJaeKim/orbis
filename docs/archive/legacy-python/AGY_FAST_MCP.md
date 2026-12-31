@@ -1,6 +1,6 @@
 # Antigravity fast tools
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/AGY_FAST_MCP.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/AGY_FAST_MCP.md)
 
 To opt in, add a stdio server named `fw-agy-fast` in your MCP client's registration UI. Set the command to the absolute path to your trusted Python 3.9+ executable. Supply each item below as a separate argument, replacing both example paths.
 

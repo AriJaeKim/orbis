@@ -138,7 +138,7 @@ characters round-trip; if a path would be altered by cleaning, the list names th
 Slice 13 pins one git policy for every diff whose bytes are hashed, staged or retrieved: `--no-ext-diff --no-textconv --no-color`
 (`GIT_DIFF_POLICY`), so a configured `diff.external` or textconv driver cannot change them. `retrieve_argv` now reads
 `["git", "-c", "core.quotepath=off", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U0", DIFF_FILTER, RANGE,
-"--", ":(top,literal)PATH", ...]`, where `DIFF_FILTER` stands for git's diff-filter long option set to `ACDMRT` (added, copied, deleted, modified, renamed, type-changed), written in the real argv with its two leading dashes. The offline benchmark's `stage-followups` adapter (docs/REVIEW_PACKET_EVAL.md) stages these exact
+"--", ":(top,literal)PATH", ...]`, where `DIFF_FILTER` stands for git's diff-filter long option set to `ACDMRT` (added, copied, deleted, modified, renamed, type-changed), written in the real argv with its two leading dashes. The offline benchmark's `stage-followups` adapter (docs/archive/legacy-python/REVIEW_PACKET_EVAL.md) stages these exact
 hunks and whole diffs for both arms from one frozen catalog.
 
 ## Risk-first packet (Slice 16)

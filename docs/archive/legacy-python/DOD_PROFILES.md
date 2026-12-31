@@ -1,6 +1,6 @@
 # Definition-of-done profiles
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DOD_PROFILES.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/DOD_PROFILES.md)
 
 Cite a profile in a brief, ticket, or handoff, for example "Done when `fw_pr` is complete at the final head."
 Use `show` to paste the resolved checklist when the recipient needs the full steps. The tool reads and renders

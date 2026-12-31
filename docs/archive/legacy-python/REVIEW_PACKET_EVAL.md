@@ -1,6 +1,6 @@
 # Review packet evaluation (Slice 6)
 
-> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/REVIEW_PACKET_EVAL.md)
+> Historical implementation notes. For the native binaries and current setup, see [Fleet Watch setup](../../SETUP.md). [Original revision](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/REVIEW_PACKET_EVAL.md)
 
 [review_packet_eval.py](https://github.com/AriJaeKim/fleet-watch/blob/2d912c3ec4431f14ca79763aa7bc0ef02618ab86/docs/REVIEW_PACKET_EVAL.md#L3) measures whether packet-first PR review (Slice 5's compact packet) beats raw-first review,
 **offline**, from archived run records. It never starts a reviewer, uses no network or credential, stores no prompt or
