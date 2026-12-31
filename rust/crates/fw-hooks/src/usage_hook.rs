@@ -304,10 +304,10 @@ where
     F: FnMut() -> f64,
 {
     let key = crate::turn_budget::session(&json!({"session_id":sid})).unwrap_or_else(|| "?".into());
-    compute_with_config_inner(skill, &key, clock, lock_wait, cfg, Mode::Preview)
+    compute_with_config_inner(skill, &key, clock, lock_wait, cfg, DeliveryMode::Preview)
 }
 
-enum Mode<'a> {
+enum DeliveryMode<'a> {
     Preview,
     Reserve { start: bool },
     Deliver(Output<'a>),
@@ -322,7 +322,7 @@ pub(crate) fn reservation(skill: &Path, sid: &str, start: bool) -> usize {
         || crate::contract_now().unwrap_or_else(now_unix),
         Duration::ZERO,
         &InjectConfig::default(),
-        Mode::Reserve { start },
+        DeliveryMode::Reserve { start },
     );
     // The standard, spaced JSON reply is the largest supported envelope.
     let event = if start {
@@ -339,16 +339,16 @@ fn compute_with_config_inner<F>(
     mut clock: F,
     lock_wait: Duration,
     cfg: &InjectConfig,
-    mode: Mode<'_>,
+    mode: DeliveryMode<'_>,
 ) -> String
 where
     F: FnMut() -> f64,
 {
-    let reserve = matches!(mode, Mode::Reserve { .. });
+    let reserve = matches!(mode, DeliveryMode::Reserve { .. });
     let force_refresh = match &mode {
-        Mode::Deliver(o) => o.event["hook_event_name"] == "SessionStart",
-        Mode::Reserve { start } => *start,
-        Mode::Preview => false,
+        DeliveryMode::Deliver(o) => o.event["hook_event_name"] == "SessionStart",
+        DeliveryMode::Reserve { start } => *start,
+        DeliveryMode::Preview => false,
     } || sid == "?";
     let skill_abs = abspath(skill);
     let d = skill_abs.join("daemon");
@@ -500,11 +500,11 @@ where
     }
 
     let budget = match &mode {
-        Mode::Deliver(o) => o.budget(skill),
+        DeliveryMode::Deliver(o) => o.budget(skill),
         _ => None,
     };
     let fits = |text: &str| match &mode {
-        Mode::Deliver(o) => {
+        DeliveryMode::Deliver(o) => {
             delivery::encode(o.wire, o.event_name(), cfg.compact, text).len()
                 <= o.limit(budget.as_ref())
         }
@@ -620,9 +620,9 @@ where
         || last_seen.is_none_or(|ls| ls > now || now - ls >= SEEN_REFRESH_S);
 
     let other = emitted.join("\n");
-    let delivering = matches!(mode, Mode::Deliver(_));
+    let delivering = matches!(mode, DeliveryMode::Deliver(_));
     let delivered = match mode {
-        Mode::Deliver(mut o) => o.deliver(skill, cfg, budget, &alerts, nominal.as_deref(), &other),
+        DeliveryMode::Deliver(mut o) => o.deliver(skill, cfg, budget, &alerts, nominal.as_deref(), &other),
         _ => None,
     };
     if let Some(pace) = nominal {
@@ -731,7 +731,7 @@ pub fn run_io_with_clock(
         clock,
         lock_wait,
         cfg,
-        Mode::Deliver(Output {
+        DeliveryMode::Deliver(Output {
             event: &data,
             wire,
             writer: &mut stdout,
