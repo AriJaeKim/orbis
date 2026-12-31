@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
-import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,25 +19,20 @@ import android.util.Rational;
 import android.view.HapticFeedbackConstants;
 import android.widget.ScrollView;
 import android.net.ConnectivityManager;
-import android.net.IpPrefix;
-import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
-import android.net.RouteInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
-import android.view.WindowInsets;
 import android.webkit.CookieManager;
 import android.webkit.JsPromptResult;
 import android.webkit.PermissionRequest;
@@ -52,13 +46,14 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.SslErrorHandler;
 import android.net.http.SslError;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.fleetwatch.app.ConnectionStateDecider.Transport;
+import com.fleetwatch.app.nativeui.NativeLauncher;
+import com.fleetwatch.app.nativeui.NativeTransport;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -68,8 +63,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.Inet4Address;
-import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -77,16 +70,15 @@ import java.util.EnumSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
-public final class MainActivity extends Activity {
-    // CookieManager.flush blocks on disk. Serialize lifecycle writes without
-    // retaining an Activity or delaying the foreground/bubble transition.
-    private static final Executor COOKIE_WRITES = Executors.newSingleThreadExecutor();
-
+public class MainActivity extends Activity {
+    private NativeLauncher launcher;
+    private boolean foreground;
+    private boolean keepHomeVisible;
+    private boolean openingDashboard;
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_PREVIOUS = "previous_server_url";
     private static final String KEY_PRIMARY = "failover_primary";
-    private static final int HEALTH_TIMEOUT_MS = 3000;
     private static final int HEALTH_INTERVAL_MS = 15000;
     private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
@@ -151,14 +143,10 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private WebView webView;
     private android.window.OnBackInvokedCallback backInvokedCallback;
-    private ValueCallback<Uri[]> pendingFileChooserCallback;
-    private PermissionRequest pendingAudioPermissionRequest;
-    private boolean voiceRecognitionInFlight;
     private boolean pendingFloatBubble;
     private boolean pendingBubbleSettings;
-    private View errorOverlay;
+    View errorOverlay;
     private TextView errorTitle;
     private LinearLayout failoverBanner;
     private TextView failoverLabel;
@@ -167,19 +155,19 @@ public final class MainActivity extends Activity {
     private final Handler healthHandler = new Handler(Looper.getMainLooper());
     private final Runnable healthTick = new Runnable() {
         @Override public void run() {
-            probeServers(false, false);
+            if (launcher == null) probeServers(false, false);
+            else refreshHost();
             healthHandler.postDelayed(this, HEALTH_INTERVAL_MS);
         }
     };
-    private View progress;
-    private long lastBackMs = -1;
+    View progress;
+    long lastBackMs = -1;
     private ConnectivityManager connectivity;
     private TextView errorDetail;
     private TextView errorAction;
     private TextView switchBack;
-    private final ConnectionStateDecider connectionState = new ConnectionStateDecider();
-    private long currentNavigationId;
-    private String currentNavigationUrl = "";
+    final ConnectionStateDecider connectionState = new ConnectionStateDecider();
+    long currentNavigationId;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -196,26 +184,7 @@ public final class MainActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
         }
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets bars = insets.getInsets(
-                        WindowInsets.Type.systemBars()
-                                | WindowInsets.Type.displayCutout()
-                                | WindowInsets.Type.ime());
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-                return WindowInsets.CONSUMED;
-            }
-            view.setPadding(
-                    insets.getSystemWindowInsetLeft(),
-                    insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(),
-                    insets.getSystemWindowInsetBottom());
-            return insets.consumeSystemWindowInsets();
-        });
-
-        webView = new WebView(this);
-        webView.setBackgroundColor(CANVAS_BG_COLOR);
-        configureWebView(webView);
+        NativeLauncher.insets(root);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         failoverBanner = new LinearLayout(this);
@@ -240,8 +209,7 @@ public final class MainActivity extends Activity {
         });
         strip.addView(dismiss, dp(ACTION_MIN_HEIGHT_DP), LinearLayout.LayoutParams.MATCH_PARENT);
         content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT, dp(BANNER_HEIGHT_DP));
-        content.addView(webView, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        mount(content);
         root.addView(content);
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
@@ -258,7 +226,7 @@ public final class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(PROGRESS_HEIGHT_DP), Gravity.TOP));
         setContentView(root);
         updatePictureInPictureParams();
-        loadSavedUrl();
+        if (launcher == null) loadSavedUrl();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             PageBubbles.migrateLegacyPageChannelName(this);
         }
@@ -266,6 +234,7 @@ public final class MainActivity extends Activity {
             pendingFloatBubble = savedInstanceState.getBoolean(STATE_PENDING_FLOAT_BUBBLE, false);
             pendingBubbleSettings = savedInstanceState.getBoolean(STATE_PENDING_BUBBLE_SETTINGS, false);
         }
+        if (openAlert(getIntent())) return;
         if (savedInstanceState == null && isNotificationPreferencesIntent(getIntent())) {
             handleNotificationPreferencesIntent(getIntent());
         } else if (savedInstanceState == null && !pendingFloatBubble && !pendingBubbleSettings) {
@@ -284,6 +253,7 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (openAlert(intent)) return;
         if (isNotificationPreferencesIntent(intent)) {
             handleNotificationPreferencesIntent(intent);
         }
@@ -317,253 +287,35 @@ public final class MainActivity extends Activity {
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_STARTUP_NOTIFICATIONS);
     }
 
-    private void configureWebView(WebView view) {
-        WebSettings settings = view.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
-        settings.setLoadsImagesAutomatically(true);
-        settings.setUseWideViewPort(true);
-        settings.setLoadWithOverviewMode(true);
-        settings.setBuiltInZoomControls(false);
-        settings.setDisplayZoomControls(false);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+    void mount(LinearLayout content) {
+        launcher = new NativeLauncher(this, content, healthWorker, this::showUrlDialog,
+                this::showSettingsDialog, () -> openDashboard(new Intent(this, WebDashboardActivity.class)),
+                () -> openDashboard(new Intent(this, PhoneDashboard.class)), this::showDialogTracked);
+        launcher.bind(savedUrl(this));
+    }
 
-        CookieManager cookies = CookieManager.getInstance();
-        cookies.setAcceptCookie(true);
-        cookies.setAcceptThirdPartyCookies(view, false);
+    private void openDashboard(Intent target) {
+        String server = savedUrl(this);
+        if (server.isEmpty()) { showUrlDialog(); return; }
+        if (!transportAllowed(server)) { showVpnError(server); return; }
+        if (!NativeLauncher.publish(this, server)) {
+            Toast.makeText(this, "Cannot save dashboard address", Toast.LENGTH_LONG).show();
+            return;
+        }
+        openingDashboard = true;
+        startActivity(target);
+    }
 
-        view.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onProgressChanged(WebView web, int percent) {
-                if (progress.getVisibility() == View.VISIBLE) {
-                    progress.setScaleX(Math.max(progress.getScaleX(), percent / FULL_PROGRESS_PERCENT));
-                }
-            }
-
-            @Override
-            public boolean onJsPrompt(WebView web, String url, String message, String value, JsPromptResult result) {
-                if ("FleetWatchAndroid.failover".equals(message)) {
-                    String saved = savedUrl(MainActivity.this);
-                    boolean allowed = !isFinishing() && !isDestroyed() && web == webView
-                            && PhoneSettingsBridge.isAllowed(saved, url, web.getUrl(),
-                                    !isCleartextUrl(saved) || hasActiveVpnTransport(MainActivity.this));
-                    result.confirm(Boolean.toString(allowed));
-                    if (allowed) probeServers(false, "drain".equals(value));
-                    return true;
-                }
-                if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
-                    runOnUiThread(() -> {
-                        String server = savedUrl(MainActivity.this);
-                        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this);
-                        String response = !isFinishing() && !isDestroyed() && web == webView
-                                ? phoneSettings.invoke(server, url, web.getUrl(), transportAllowed, message, value)
-                                : null;
-                        if (response == null) result.cancel();
-                        else result.confirm(response);
-                    });
-                    return true;
-                }
-                boolean probe = "FleetWatchAndroid.canUseBubbles".equals(message);
-                if (!probe && !"FleetWatchAndroid.openPageBubble".equals(message)) {
-                    return super.onJsPrompt(web, url, message, value, result);
-                }
-                String server = savedUrl(MainActivity.this);
-                boolean enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                        && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PageBubbles.PREF_ENABLED, false)
-                        && BubblePage.isDocument(server, url) && BubblePage.isDocument(server, web.getUrl())
-                        && (!isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
-                result.confirm(Boolean.toString(enabled && PageBubbles.handle(MainActivity.this, probe, value)));
-                return true;
-            }
-
-            @Override
-            public void onPermissionRequest(PermissionRequest request) {
-                if (request == null) {
-                    return;
-                }
-                runOnUiThread(() -> handleWebPermissionRequest(request));
-            }
-
-            @Override
-            public void onPermissionRequestCanceled(PermissionRequest request) {
-                if (request == null) {
-                    return;
-                }
-                runOnUiThread(() -> {
-                    if (pendingAudioPermissionRequest == request) {
-                        pendingAudioPermissionRequest = null;
-                    }
-                });
-            }
-
-            @Override
-            public boolean onShowFileChooser(
-                    WebView webView,
-                    ValueCallback<Uri[]> filePathCallback,
-                    FileChooserParams fileChooserParams) {
-                if (filePathCallback == null) {
-                    return false;
-                }
-                if (pendingFileChooserCallback != null) {
-                    pendingFileChooserCallback.onReceiveValue(null);
-                    pendingFileChooserCallback = null;
-                }
-                pendingFileChooserCallback = filePathCallback;
-
-                if (FileChooserHelper.launch(MainActivity.this, fileChooserParams, REQUEST_FILE_CHOOSER)) {
-                    return true;
-                }
-                pendingFileChooserCallback.onReceiveValue(null);
-                pendingFileChooserCallback = null;
-                Toast.makeText(
-                    MainActivity.this,
-                    "No file picker available on this device",
-                    Toast.LENGTH_SHORT
-                ).show();
-                return true; // We already cancelled the callback. WebView must not cancel it again.
-            }
-        });
-        WebShellClient webShell = new WebShellClient(this);
-        view.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean onRenderProcessGone(WebView web, android.webkit.RenderProcessGoneDetail detail) {
-                return WebViewRecovery.rendererGone(webView, web, () -> {
-                    webView = null;
-                    WebViewLifecycle.rendererGone(web);
-                }, () -> {
-                    WebViewLifecycle.recover(MainActivity.this);
-                });
-            }
-
-            @Override
-            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
-                Uri uri = request != null ? request.getUrl() : null;
-                String saved = savedUrl(MainActivity.this);
-                String url = uri != null ? uri.toString() : null;
-                boolean allowed = uri != null && !saved.isEmpty() && (request.isForMainFrame()
-                        ? MicBridge.isSameOriginIgnoringFragment(saved, url)
-                        : BubblePage.isAllowedSubresource(saved, url));
-                boolean cleartextBlocked = uri != null && "http".equalsIgnoreCase(uri.getScheme())
-                        && !hasActiveVpnTransport(MainActivity.this);
-                if (!allowed || cleartextBlocked) {
-                    return new WebResourceResponse(
-                            "text/plain",
-                            "utf-8",
-                            HttpURLConnection.HTTP_FORBIDDEN,
-                            allowed && cleartextBlocked && request.isForMainFrame()
-                                    ? connectionState.vpnBlockedReason : "Forbidden",
-                            java.util.Collections.emptyMap(),
-                            new ByteArrayInputStream(new byte[0]));
-                }
-                return webShell.intercept(saved, request);
-            }
-
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
-                Uri uri = request != null ? request.getUrl() : null;
-                String saved = savedUrl(MainActivity.this);
-                if (uri != null && !saved.isEmpty()
-                        && ApkUpdateVerifier.isSameOrigin(saved, uri.toString())) {
-                    if ("/download/fleet-watch.apk".equals(uri.getEncodedPath())) {
-                        if (!request.isForMainFrame()) return true;
-                        triggerApkUpdate();
-                        return true;
-                    }
-                    return false;
-                }
-                if (uri != null && request.isForMainFrame() && request.hasGesture()
-                        && ApkUpdateVerifier.isReleaseLink(uri.toString())) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, uri)
-                                .addCategory(Intent.CATEGORY_BROWSABLE));
-                    } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
-                        Toast.makeText(MainActivity.this, "Cannot open release link", Toast.LENGTH_SHORT).show();
-                    }
-                }
-                return true;
-            }
-
-            @Override
-            public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
-                super.onPageStarted(v, url, favicon);
-                long id = connectionState.onNavigationStarted(savedUrl(MainActivity.this), url);
-                if (id < 0) return;
-                clearPendingAudioPermissionRequest();
-                currentNavigationUrl = url;
-                currentNavigationId = id;
-                lastBackMs = -1;
-                progress.animate().cancel();
-                progress.setScaleX(PROGRESS_START_FRACTION);
-                progress.setAlpha(1f);
-                progress.setVisibility(View.VISIBLE);
-            }
-
-            @Override
-            public void onPageFinished(WebView v, String url) {
-                super.onPageFinished(v, url);
-                String server = savedUrl(MainActivity.this);
-                if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return;
-                progress.setScaleX(1f);
-                progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
-                        .withEndAction(() -> progress.setVisibility(View.GONE)).start();
-                ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
-                        currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
-                        !isCleartextUrl(server) || hasActiveVpnTransport(MainActivity.this));
-                if (page.transportFailure != null) {
-                    renderOfflineError(server, page.transportFailure, null, "");
-                    return;
-                }
-                if (page.injectPhoneSettings) {
-                    v.evaluateJavascript(PhoneSettingsBridge.script(
-                            org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
-                    dispatchPipModeToWeb(isInPictureInPictureMode());
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
-                    BubbleWebView.attach(v, server, null, null);
-                }
-                if (page.clearOverlay && webView != null) {
-                    webView.setVisibility(View.VISIBLE);
-                    errorOverlay.setVisibility(View.GONE);
-                }
-            }
-
-            @Override
-            public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
-                if (request != null && request.isForMainFrame()) {
-                    int code = error != null ? error.getErrorCode() : 0;
-                    showOfflineError(code, false,
-                            request.getUrl(), error != null ? error.getDescription() : "Connection failed");
-                }
-            }
-
-            @Override
-            public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
-                if (!request.isForMainFrame()) return;
-                int status = response.getStatusCode();
-                if (status < HttpURLConnection.HTTP_BAD_REQUEST) return;
-                String server = savedUrl(MainActivity.this);
-                String url = request.getUrl().toString();
-                ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
-                        currentNavigationId, server, url, status, response.getReasonPhrase());
-                if (error == null) return;
-                renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
-                if (status >= 500) probeServers(false, false);
-            }
-
-            @Override
-            public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
-                handler.cancel();
-                String failingUrl = error != null ? error.getUrl() : null;
-                if (failingUrl != null) {
-                    showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE,
-                            true, Uri.parse(failingUrl), "");
-                }
-            }
-        });
+    private boolean openAlert(Intent intent) {
+        if (launcher == null || intent == null || intent.getAction() == null
+                || !intent.getAction().startsWith(OrbisPushReceiver.OPEN_ALERT)) return false;
+        // An exported activity accepts navigation only. Never read extras or perform an operation.
+        setIntent(new Intent(this, MainActivity.class));
+        if (activeDialog != null) activeDialog.dismiss();
+        keepHomeVisible = true;
+        errorOverlay.setVisibility(View.GONE);
+        launcher.showNow();
+        return true;
     }
 
     @Override
@@ -626,28 +378,30 @@ public final class MainActivity extends Activity {
         showDialogTracked(sheet.dialog());
     }
 
-    private final PhoneSettingsBridge phoneSettings = new PhoneSettingsBridge(APP_VERSION,
-            this::showSettingsDialog, this::showUrlDialog, this::persistServer,
-            this::reloadPage, this::triggerApkUpdate,
-            this::getPageBubblesEnabled, this::setPageBubblesEnabled,
-            this::isVoiceInputAvailable, this::startVoiceInput,
-            () -> {
-                if (webView != null) webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            },
-            new PhoneSettingsBridge.MessageSettings() {
-                public boolean enabled() { return messageBubblesEnabled(MainActivity.this); }
-                public void setEnabled(boolean enabled) { setMessageBubblesEnabled(enabled); }
-                public boolean available() { return MessageBubbles.available(MainActivity.this); }
-                public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
-                public boolean test() { return testMessageBubble(); }
-                public boolean floatBubble() { return floatAsBubble(); }
-            },
-            new PhoneSettingsBridge.PipSettings() {
-                public boolean supported() { return isPipSupported(); }
-                public boolean enabled() { return isPipEnabled(); }
-                public void setEnabled(boolean enabled) { setPipEnabled(enabled); }
-                public boolean enter() { return enterPipMode(); }
-            });
+    private final PhoneSettingsBridge phoneControls(PhoneDashboard host) {
+        return new PhoneSettingsBridge(APP_VERSION,
+                this::showSettingsDialog, this::showUrlDialog, this::persistServer,
+                this::reloadPage, this::triggerApkUpdate,
+                this::getPageBubblesEnabled, this::setPageBubblesEnabled,
+                host::isVoiceInputAvailable, host::startVoiceInput,
+                () -> {
+                    getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                },
+                new PhoneSettingsBridge.MessageSettings() {
+                    public boolean enabled() { return messageBubblesEnabled(MainActivity.this); }
+                    public void setEnabled(boolean enabled) { setMessageBubblesEnabled(enabled); }
+                    public boolean available() { return MessageBubbles.available(MainActivity.this); }
+                    public boolean post(String json) { return postMessageBubble(BubbleMessage.parse(json)); }
+                    public boolean test() { return testMessageBubble(); }
+                    public boolean floatBubble() { return floatAsBubble(); }
+                },
+                new PhoneSettingsBridge.PipSettings() {
+                    public boolean supported() { return isPipSupported(); }
+                    public boolean enabled() { return isPipEnabled(); }
+                    public void setEnabled(boolean enabled) { setPipEnabled(enabled); }
+                    public boolean enter() { return enterPipMode(); }
+                });
+    }
 
     private boolean isPipSupported() {
         return getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -693,24 +447,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void dispatchPipModeToWeb(boolean inPictureInPicture) {
-        if (isFinishing() || isDestroyed() || webView == null) return;
-        String server = savedUrl(this);
-        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
-        String currentUrl = webView.getUrl();
-        if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) return;
-        String entry = BubblePage.entryUrl(server);
-        if (entry == null) return;
-        webView.evaluateJavascript(
-                PhoneSettingsBridge.pipModeScript(org.json.JSONObject.quote(entry), inPictureInPicture), null);
-    }
-
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (voiceRecognitionInFlight || pendingFileChooserCallback != null) {
-            return;
-        }
+        if (openingDashboard || busy()) return;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && isPipEnabled()) {
             enterPipMode();
             return;
@@ -725,11 +465,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    @Override
-    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
-        dispatchPipModeToWeb(isInPictureInPictureMode);
-    }
+    boolean busy() { return false; }
 
     static boolean messageBubblesEnabled(Context context) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && context.getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -883,10 +619,6 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code == MicBridge.REQUEST_AUDIO_PERMISSION) {
-            handleAudioPermissionResult(permissions, results);
-            return;
-        }
         boolean startup = code == REQUEST_STARTUP_NOTIFICATIONS;
         if (code != REQUEST_BUBBLE_PERMISSION && !startup) return;
         boolean floatPending = pendingFloatBubble;
@@ -912,149 +644,9 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void handleWebPermissionRequest(PermissionRequest request) {
-        if (isFinishing() || isDestroyed() || webView == null) {
-            denyPermissionRequestQuietly(request);
-            return;
-        }
-        String server = savedUrl(this);
-        Uri originUri = request.getOrigin();
-        String requestOrigin = originUri != null ? originUri.toString() : null;
-        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
-        boolean hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                == PackageManager.PERMISSION_GRANTED;
-        MicBridge.PermissionDecision decision = MicBridge.decidePermission(
-                server,
-                requestOrigin,
-                webView.getUrl(),
-                transportAllowed,
-                request.getResources(),
-                hasRecordAudio);
-        if (decision == MicBridge.PermissionDecision.GRANT_AUDIO) {
-            grantAudioPermissionQuietly(request);
-        } else if (decision == MicBridge.PermissionDecision.REQUEST_RUNTIME_PERMISSION) {
-            if (pendingAudioPermissionRequest != null) {
-                denyPermissionRequestQuietly(request);
-                return;
-            }
-            pendingAudioPermissionRequest = request;
-            requestPermissions(
-                    new String[]{Manifest.permission.RECORD_AUDIO},
-                    MicBridge.REQUEST_AUDIO_PERMISSION);
-        } else {
-            denyPermissionRequestQuietly(request);
-        }
-    }
+    void reloadPage() { loadSavedUrl(); }
 
-    private void handleAudioPermissionResult(String[] permissions, int[] results) {
-        PermissionRequest pending = pendingAudioPermissionRequest;
-        pendingAudioPermissionRequest = null;
-        if (pending == null) {
-            return;
-        }
-        boolean granted = MicBridge.isRecordAudioGrantResult(
-                permissions, results, PackageManager.PERMISSION_GRANTED);
-        if (granted && !isFinishing() && !isDestroyed() && webView != null) {
-            String server = savedUrl(this);
-            Uri originUri = pending.getOrigin();
-            String requestOrigin = originUri != null ? originUri.toString() : null;
-            boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
-            if (MicBridge.isTrustedMicOrigin(server, requestOrigin, webView.getUrl(), transportAllowed)) {
-                grantAudioPermissionQuietly(pending);
-                return;
-            }
-        }
-        denyPermissionRequestQuietly(pending);
-    }
-
-    private void clearPendingAudioPermissionRequest() {
-        PermissionRequest pending = pendingAudioPermissionRequest;
-        pendingAudioPermissionRequest = null;
-        if (pending != null) {
-            denyPermissionRequestQuietly(pending);
-        }
-    }
-
-    private static void grantAudioPermissionQuietly(PermissionRequest request) {
-        try {
-            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-        } catch (IllegalStateException ignored) {
-        }
-    }
-
-    private static void denyPermissionRequestQuietly(PermissionRequest request) {
-        try {
-            request.deny();
-        } catch (IllegalStateException ignored) {
-        }
-    }
-
-    private Intent buildVoiceRecognitionIntent(String languageTag) {
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MicBridge.VOICE_MAX_RESULTS);
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_input_prompt));
-        if (languageTag != null) {
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag);
-        }
-        return intent;
-    }
-
-    private boolean isVoiceInputAvailable() {
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        return intent.resolveActivity(getPackageManager()) != null;
-    }
-
-    private boolean startVoiceInput(String languageTag) {
-        if (isFinishing() || isDestroyed() || webView == null || voiceRecognitionInFlight) {
-            return false;
-        }
-        if (!isVoiceInputAvailable()) {
-            return false;
-        }
-        Intent intent = buildVoiceRecognitionIntent(languageTag);
-        try {
-            voiceRecognitionInFlight = true;
-            startActivityForResult(intent, MicBridge.REQUEST_VOICE_RECOGNITION);
-            return true;
-        } catch (ActivityNotFoundException | SecurityException failed) {
-            voiceRecognitionInFlight = false;
-            return false;
-        }
-    }
-
-    private void dispatchVoiceResultToWeb(String jsonPayload) {
-        if (isFinishing() || isDestroyed() || webView == null) {
-            return;
-        }
-        String server = savedUrl(this);
-        boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
-        String currentUrl = webView.getUrl();
-        if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) {
-            return;
-        }
-        String script = MicBridge.buildDispatchScript(server, jsonPayload);
-        if (script != null) {
-            webView.evaluateJavascript(script, null);
-        }
-    }
-
-    private void reloadPage() {
-        connectionState.onLoadRequested();
-        String saved = savedUrl(this);
-        if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
-            showVpnError(saved);
-            return;
-        }
-        String current = webView != null ? webView.getUrl() : null;
-        if (!saved.isEmpty() && current != null && ApkUpdateVerifier.isSameOrigin(saved, current)) {
-            webView.reload();
-        } else {
-            loadSavedUrl();
-        }
-    }
-
-    private void triggerApkUpdate() {
+    void triggerApkUpdate() {
         if (isFinishing() || isDestroyed()) return;
         String base = savedUrl(this);
         if (!isValidUrl(base)) {
@@ -1277,12 +869,11 @@ public final class MainActivity extends Activity {
     }
 
     private void showVpnError(String server) {
-        if (webView != null) webView.stopLoading();
         ConnectionStateDecider.Decision error = connectionState.onVpnLost(currentNavigationId, server);
         if (error != null) renderOfflineError(server, error, null, "");
     }
 
-    private void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
+    void showOfflineError(int code, boolean tlsFailure, Uri failed, CharSequence summary) {
         String url = savedUrl(this);
         ConnectionStateDecider.Decision decision = connectionState.onMainFrameError(
                 currentNavigationId, url, failed == null ? null : failed.toString(), code, tlsFailure);
@@ -1291,11 +882,11 @@ public final class MainActivity extends Activity {
         if (decision.retryTransport) probeServers(false, false);
     }
 
-    private void renderOfflineError(String url, ConnectionStateDecider.Decision decision,
+    void renderOfflineError(String url, ConnectionStateDecider.Decision decision,
                                     Uri failed, CharSequence summary) {
         progress.animate().cancel();
         progress.setVisibility(View.GONE);
-        if (webView != null) webView.setVisibility(View.INVISIBLE);
+        offline();
         errorAction.setEnabled(true);
         errorAction.setAlpha(1f);
         errorAction.setText("Retry");
@@ -1321,7 +912,7 @@ public final class MainActivity extends Activity {
             String address = failed == null ? url : failed.buildUpon().clearQuery().fragment(null).build().toString();
             errorDetail.setText(address + "\n" + summary + "\n" + errorDetail.getText());
         }
-        errorOverlay.setVisibility(View.VISIBLE);
+        if (!keepHomeVisible) errorOverlay.setVisibility(View.VISIBLE);
     }
 
     static boolean isCleartextUrl(String url) {
@@ -1333,65 +924,7 @@ public final class MainActivity extends Activity {
     }
 
     static boolean hasActiveVpnTransport(Context context) {
-        try {
-            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) {
-                return false;
-            }
-            if (isTailscaleCgnatVpn(cm, cm.getActiveNetwork())) {
-                return true;
-            }
-            @SuppressWarnings("deprecation")
-            Network[] networks = cm.getAllNetworks();
-            if (networks != null) {
-                for (Network net : networks) {
-                    if (isTailscaleCgnatVpn(cm, net)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        } catch (RuntimeException ignored) {
-            return false;
-        }
-    }
-
-    private static boolean isTailscaleCgnatVpn(ConnectivityManager cm, Network net) {
-        if (net == null) {
-            return false;
-        }
-        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            return false;
-        }
-        LinkProperties lp = cm.getLinkProperties(net);
-        if (lp == null) {
-            return false;
-        }
-        for (LinkAddress addr : lp.getLinkAddresses()) {
-            InetAddress inet = addr != null ? addr.getAddress() : null;
-            if (inet instanceof Inet4Address
-                    && ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(inet.getAddress())) {
-                return true;
-            }
-        }
-        for (RouteInfo route : lp.getRoutes()) {
-            if (route == null) {
-                continue;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                    && route.getType() != RouteInfo.RTN_UNICAST) {
-                continue;
-            }
-            IpPrefix dest = route.getDestination();
-            InetAddress inet = dest != null ? dest.getAddress() : null;
-            if (inet instanceof Inet4Address
-                    && ApkUpdateVerifier.isTailscaleCgnatRoute(
-                            inet.getAddress(), dest.getPrefixLength())) {
-                return true;
-            }
-        }
-        return false;
+        return NativeTransport.hasActiveVpnTransport(context);
     }
 
     private String primaryServer() {
@@ -1418,20 +951,10 @@ public final class MainActivity extends Activity {
 
     private int healthStatus(String url) throws IOException {
         if (!transportAllowed(url)) throw new IOException("VPN unavailable");
-        URL endpoint = URI.create(url).resolve("/v1/health").toURL();
-        HttpURLConnection request = (HttpURLConnection) endpoint.openConnection();
-        try {
-            request.setInstanceFollowRedirects(false);
-            request.setConnectTimeout(HEALTH_TIMEOUT_MS);
-            request.setReadTimeout(HEALTH_TIMEOUT_MS);
-            request.setUseCaches(false);
-            return request.getResponseCode();
-        } finally {
-            request.disconnect();
-        }
+        return NativeTransport.healthStatus(url);
     }
 
-    private void probeServers(boolean switchBack, boolean disconnected) {
+    void probeServers(boolean switchBack, boolean disconnected) {
         if (isDestroyed() || isFinishing()) return;
         ServerHistory history = serverHistory();
         String primary = primaryServer();
@@ -1462,11 +985,13 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void loadSavedUrl() {
+    void loadSavedUrl() {
+        keepHomeVisible = false;
+        healthBlocked = false;
         connectionState.onLoadRequested();
         String saved = savedUrl(this);
+        if (launcher != null) launcher.bind(saved);
         if (saved.isEmpty()) {
-            if (webView != null) webView.stopLoading();
             ConnectionStateDecider.Decision setup = ConnectionStateDecider.decide(false, 0, false, saved);
             if (connectionState.onMainFrameFailure(currentNavigationId, setup)) {
                 renderOfflineError(saved, setup, null, "");
@@ -1484,10 +1009,54 @@ public final class MainActivity extends Activity {
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
-        if (webView != null) webView.loadUrl(saved);
+        load(saved);
+    }
+
+    void offline() { launcher.offline(); }
+
+    private boolean healthBlocked;
+
+    private void refreshHost() {
+        String saved = savedUrl(this);
+        if (launcher.bind(saved)) {
+            healthBlocked = false;
+            errorOverlay.setVisibility(View.GONE);
+        }
+        if (healthBlocked) return;
+        if (!saved.isEmpty() && transportAllowed(saved)) load(saved);
+        else if (!saved.isEmpty()) showVpnError(saved);
+        else launcher.offline();
+    }
+
+    void load(String saved) {
+        if (!foreground) return;
+        currentNavigationId = connectionState.onNavigationStarted(saved, saved);
+        long id = currentNavigationId;
+        healthWorker.execute(() -> {
+            int result;
+            try { result = healthStatus(saved); }
+            catch (javax.net.ssl.SSLException tls) { result = ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE; }
+            catch (IOException | RuntimeException unreachable) { result = ConnectionStateDecider.ERROR_CONNECT; }
+            int code = result;
+            runOnUiThread(() -> {
+                if (!foreground || id != currentNavigationId || !saved.equals(savedUrl(this))) return;
+                if (!transportAllowed(saved)) { showVpnError(saved); return; }
+                if (code == HttpURLConnection.HTTP_OK) {
+                    errorOverlay.setVisibility(View.GONE);
+                    keepHomeVisible = false;
+                    launcher.online();
+                } else {
+                    healthBlocked = code == ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE
+                            || code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN;
+                    showOfflineError(code, false, Uri.parse(saved), code > 0 ? "HTTP " + code : "");
+                    if (code >= 500) probeServers(false, true);
+                }
+            });
+        });
     }
 
     static String savedUrl(Context context) {
+        if (context instanceof WebDashboardActivity) return NativeLauncher.dashboardOrigin((Activity) context);
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String saved = prefs.getString(KEY_URL, "");
         if (isValidUrl(saved)) {
@@ -1521,6 +1090,10 @@ public final class MainActivity extends Activity {
     private void persistServer(String candidate, String primary) {
         connectionState.cancelProbe();
         ServerHistory history = serverHistory().switchTo(candidate);
+        if (!NativeLauncher.publish(this, history.current)) {
+            Toast.makeText(this, "Cannot save dashboard address", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
             MessageBubbles.clear(this);
         }
@@ -1535,63 +1108,7 @@ public final class MainActivity extends Activity {
 
     private void showUrlDialog() {
         ServerHistory history = serverHistory();
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout choices = new LinearLayout(this);
-        choices.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(choices);
-        EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        input.setHint(R.string.settings_hint);
-        input.setText(history.current);
-        choices.addView(input);
-
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Orbis v" + APP_VERSION + " — Server URL")
-                .setView(scroll)
-                .setPositiveButton(R.string.action_save, null)
-                .setNegativeButton(R.string.action_cancel, null)
-                .create();
-        for (String url : history.recent) {
-            android.widget.Button choice = new android.widget.Button(this);
-            choice.setAllCaps(false);
-            choice.setText(url);
-            choice.setOnClickListener(v -> {
-                dialog.dismiss();
-                saveServer(url);
-            });
-            choices.addView(choice);
-        }
-        showDialogTracked(dialog);
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String candidate = input.getText().toString().trim();
-            if (!isValidUrl(candidate)) {
-                input.setError("Enter a valid https:// or Tailscale IP Orbis URL");
-                return;
-            }
-            dialog.dismiss();
-            saveServer(candidate);
-        });
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        if (requestCode == REQUEST_FILE_CHOOSER) {
-            ValueCallback<Uri[]> callback = pendingFileChooserCallback;
-            pendingFileChooserCallback = null;
-            if (callback != null) {
-                callback.onReceiveValue(FileChooserHelper.extractUris(resultCode, data));
-            }
-            return;
-        }
-        if (requestCode == MicBridge.REQUEST_VOICE_RECOGNITION) {
-            voiceRecognitionInFlight = false;
-            java.util.ArrayList<String> matches = data != null
-                    ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                    : null;
-            dispatchVoiceResultToWeb(MicBridge.formatActivityResultPayload(resultCode, matches));
-            return;
-        }
-        super.onActivityResult(requestCode, resultCode, data);
+        showDialogTracked(NativeLauncher.picker(this, APP_VERSION, history.current, history.recent, this::saveServer));
     }
 
     // VPN routes can arrive after capabilities, or change without replacing the default network.
@@ -1636,16 +1153,13 @@ public final class MainActivity extends Activity {
     private ReconnectCallback vpnCallback;
 
     @Override
-    protected void onStart() {
-        super.onStart();
-        if (webView != null) webView.onResume();
-    }
-
-    @Override
     protected void onResume() {
         super.onResume();
+        foreground = true;
+        openingDashboard = false;
+        showFailoverBanner();
         connectionState.setForeground(true);
-        healthHandler.post(healthTick);
+        healthTick.run();
         updatePictureInPictureParams();
         connectivity = getSystemService(ConnectivityManager.class);
         if (connectivity == null) return;
@@ -1675,6 +1189,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         lastBackMs = -1;
+        foreground = false;
         healthHandler.removeCallbacks(healthTick);
         connectionState.setForeground(false);
         unregister(networkCallback);
@@ -1685,26 +1200,14 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    protected void onStop() {
-        if (webView != null) webView.onPause();
-        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
-        super.onStop();
-    }
-
-    @Override
     protected void onDestroy() {
         updateGuard.cancel();
         if (activeDialog != null) activeDialog.dismiss();
         activeDialog = null;
         connectionState.setForeground(false);
         healthHandler.removeCallbacks(healthTick);
-        healthWorker.shutdownNow();
-        clearPendingAudioPermissionRequest();
-        voiceRecognitionInFlight = false;
-        if (pendingFileChooserCallback != null) {
-            pendingFileChooserCallback.onReceiveValue(null);
-            pendingFileChooserCallback = null;
-        }
+        if (launcher != null) launcher.close();
+        healthWorker.shutdown();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
             backInvokedCallback = null;
@@ -1712,20 +1215,16 @@ public final class MainActivity extends Activity {
         if (progress != null) {
             progress.animate().cancel();
         }
-        WebViewLifecycle.destroy(webView);
-        webView = null;
         super.onDestroy();
     }
 
     @Override
     public void onBackPressed() {
         if (errorOverlay.getVisibility() == View.VISIBLE) {
-            showUrlDialog();
-            return;
-        }
-        if (webView != null && webView.canGoBack()) {
-            lastBackMs = -1;
-            webView.goBack();
+            if (launcher != null) {
+                keepHomeVisible = true;
+                errorOverlay.setVisibility(View.GONE);
+            } else showUrlDialog();
             return;
         }
         long nowMs = SystemClock.elapsedRealtime();
@@ -1740,5 +1239,519 @@ public final class MainActivity extends Activity {
     int dp(int value) {
         float density = getResources().getDisplayMetrics().density;
         return Math.round(value * density);
+    }
+
+    // Private, opt-in host for phone APIs, microphone and file selection. The exported
+    // launcher cannot switch to this implementation through an intent or saved state.
+    public static final class PhoneDashboard extends MainActivity {
+        // CookieManager.flush blocks on disk. Serialize lifecycle writes without
+        // retaining an Activity or delaying the foreground/bubble transition.
+        private static final Executor COOKIE_WRITES = Executors.newSingleThreadExecutor();
+
+        private WebView webView;
+        private ValueCallback<Uri[]> pendingFileChooserCallback;
+        private PermissionRequest pendingAudioPermissionRequest;
+        private boolean voiceRecognitionInFlight;
+        private String currentNavigationUrl = "";
+
+        private final PhoneSettingsBridge phoneSettings = super.phoneControls(this);
+
+        @Override void mount(LinearLayout content) {
+            webView = new WebView(this);
+            webView.setBackgroundColor(CANVAS_BG_COLOR);
+            configureWebView(webView);
+            content.addView(webView, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        }
+
+        @Override void load(String saved) {
+            if (webView != null) webView.loadUrl(saved);
+        }
+
+        @Override void offline() {
+            if (webView != null) {
+                webView.stopLoading();
+                webView.setVisibility(View.INVISIBLE);
+            }
+        }
+
+        private void configureWebView(WebView view) {
+            WebSettings settings = view.getSettings();
+            settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
+            settings.setJavaScriptEnabled(true);
+            settings.setDomStorageEnabled(true);
+            settings.setDatabaseEnabled(true);
+            settings.setLoadsImagesAutomatically(true);
+            settings.setUseWideViewPort(true);
+            settings.setLoadWithOverviewMode(true);
+            settings.setBuiltInZoomControls(false);
+            settings.setDisplayZoomControls(false);
+            settings.setAllowFileAccess(false);
+            settings.setAllowContentAccess(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+            CookieManager cookies = CookieManager.getInstance();
+            cookies.setAcceptCookie(true);
+            cookies.setAcceptThirdPartyCookies(view, false);
+
+            view.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onProgressChanged(WebView web, int percent) {
+                    if (progress.getVisibility() == View.VISIBLE) {
+                        progress.setScaleX(Math.max(progress.getScaleX(), percent / FULL_PROGRESS_PERCENT));
+                    }
+                }
+
+                @Override
+                public boolean onJsPrompt(WebView web, String url, String message, String value,
+                                          JsPromptResult result) {
+                    if ("FleetWatchAndroid.failover".equals(message)) {
+                        String saved = savedUrl(PhoneDashboard.this);
+                        boolean allowed = !isFinishing() && !isDestroyed() && web == webView
+                                && PhoneSettingsBridge.isAllowed(saved, url, web.getUrl(),
+                                        !isCleartextUrl(saved) || hasActiveVpnTransport(PhoneDashboard.this));
+                        result.confirm(Boolean.toString(allowed));
+                        if (allowed) probeServers(false, "drain".equals(value));
+                        return true;
+                    }
+                    if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
+                        runOnUiThread(() -> {
+                            String server = savedUrl(PhoneDashboard.this);
+                            boolean transportAllowed = !isCleartextUrl(server)
+                                    || hasActiveVpnTransport(PhoneDashboard.this);
+                            String response = !isFinishing() && !isDestroyed() && web == webView
+                                    ? phoneSettings.invoke(server, url, web.getUrl(), transportAllowed, message, value)
+                                    : null;
+                            if (response == null) result.cancel();
+                            else result.confirm(response);
+                        });
+                        return true;
+                    }
+                    boolean probe = "FleetWatchAndroid.canUseBubbles".equals(message);
+                    if (!probe && !"FleetWatchAndroid.openPageBubble".equals(message)) {
+                        return super.onJsPrompt(web, url, message, value, result);
+                    }
+                    String server = savedUrl(PhoneDashboard.this);
+                    boolean enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                            && getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PageBubbles.PREF_ENABLED, false)
+                            && BubblePage.isDocument(server, url) && BubblePage.isDocument(server, web.getUrl())
+                            && (!isCleartextUrl(server) || hasActiveVpnTransport(PhoneDashboard.this));
+                    result.confirm(Boolean.toString(enabled && PageBubbles.handle(PhoneDashboard.this, probe, value)));
+                    return true;
+                }
+
+                @Override
+                public void onPermissionRequest(PermissionRequest request) {
+                    if (request == null) {
+                        return;
+                    }
+                    runOnUiThread(() -> handleWebPermissionRequest(request));
+                }
+
+                @Override
+                public void onPermissionRequestCanceled(PermissionRequest request) {
+                    if (request == null) {
+                        return;
+                    }
+                    runOnUiThread(() -> {
+                        if (pendingAudioPermissionRequest == request) {
+                            pendingAudioPermissionRequest = null;
+                        }
+                    });
+                }
+
+                @Override
+                public boolean onShowFileChooser(
+                        WebView webView,
+                        ValueCallback<Uri[]> filePathCallback,
+                        FileChooserParams fileChooserParams) {
+                    if (filePathCallback == null) {
+                        return false;
+                    }
+                    if (pendingFileChooserCallback != null) {
+                        pendingFileChooserCallback.onReceiveValue(null);
+                        pendingFileChooserCallback = null;
+                    }
+                    pendingFileChooserCallback = filePathCallback;
+
+                    if (FileChooserHelper.launch(PhoneDashboard.this, fileChooserParams, REQUEST_FILE_CHOOSER)) {
+                        return true;
+                    }
+                    pendingFileChooserCallback.onReceiveValue(null);
+                    pendingFileChooserCallback = null;
+                    Toast.makeText(
+                        PhoneDashboard.this,
+                        "No file picker available on this device",
+                        Toast.LENGTH_SHORT
+                    ).show();
+                    return true; // We already cancelled the callback. WebView must not cancel it again.
+                }
+            });
+            WebShellClient webShell = new WebShellClient(this);
+            view.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean onRenderProcessGone(WebView web, android.webkit.RenderProcessGoneDetail detail) {
+                    return WebViewRecovery.rendererGone(webView, web, () -> {
+                        webView = null;
+                        WebViewLifecycle.rendererGone(web);
+                    }, () -> {
+                        WebViewLifecycle.recover(PhoneDashboard.this);
+                    });
+                }
+
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
+                    Uri uri = request != null ? request.getUrl() : null;
+                    String saved = savedUrl(PhoneDashboard.this);
+                    String url = uri != null ? uri.toString() : null;
+                    boolean allowed = uri != null && !saved.isEmpty() && (request.isForMainFrame()
+                            ? MicBridge.isSameOriginIgnoringFragment(saved, url)
+                            : BubblePage.isAllowedSubresource(saved, url));
+                    boolean cleartextBlocked = uri != null && "http".equalsIgnoreCase(uri.getScheme())
+                            && !hasActiveVpnTransport(PhoneDashboard.this);
+                    if (!allowed || cleartextBlocked) {
+                        return new WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                HttpURLConnection.HTTP_FORBIDDEN,
+                                allowed && cleartextBlocked && request.isForMainFrame()
+                                        ? connectionState.vpnBlockedReason : "Forbidden",
+                                java.util.Collections.emptyMap(),
+                                new ByteArrayInputStream(new byte[0]));
+                    }
+                    return webShell.intercept(saved, request);
+                }
+
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                    Uri uri = request != null ? request.getUrl() : null;
+                    String saved = savedUrl(PhoneDashboard.this);
+                    if (uri != null && !saved.isEmpty()
+                            && ApkUpdateVerifier.isSameOrigin(saved, uri.toString())) {
+                        if ("/download/fleet-watch.apk".equals(uri.getEncodedPath())) {
+                            if (!request.isForMainFrame()) return true;
+                            triggerApkUpdate();
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (uri != null && request.isForMainFrame() && request.hasGesture()
+                            && ApkUpdateVerifier.isReleaseLink(uri.toString())) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, uri)
+                                    .addCategory(Intent.CATEGORY_BROWSABLE));
+                        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                            Toast.makeText(PhoneDashboard.this, "Cannot open release link", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                    return true;
+                }
+
+                @Override
+                public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                    super.onPageStarted(v, url, favicon);
+                    long id = connectionState.onNavigationStarted(savedUrl(PhoneDashboard.this), url);
+                    if (id < 0) return;
+                    clearPendingAudioPermissionRequest();
+                    currentNavigationUrl = url;
+                    currentNavigationId = id;
+                    lastBackMs = -1;
+                    progress.animate().cancel();
+                    progress.setScaleX(PROGRESS_START_FRACTION);
+                    progress.setAlpha(1f);
+                    progress.setVisibility(View.VISIBLE);
+                }
+
+                @Override
+                public void onPageFinished(WebView v, String url) {
+                    super.onPageFinished(v, url);
+                    String server = savedUrl(PhoneDashboard.this);
+                    if (!MicBridge.isSameOriginIgnoringFragment(server, url)) return;
+                    progress.setScaleX(1f);
+                    progress.animate().alpha(0f).setDuration(PROGRESS_FADE_MS)
+                            .withEndAction(() -> progress.setVisibility(View.GONE)).start();
+                    ConnectionStateDecider.PageFinish page = connectionState.onPageFinished(
+                            currentNavigationId, currentNavigationUrl, server, url, v.getUrl(),
+                            !isCleartextUrl(server) || hasActiveVpnTransport(PhoneDashboard.this));
+                    if (page.transportFailure != null) {
+                        renderOfflineError(server, page.transportFailure, null, "");
+                        return;
+                    }
+                    if (page.injectPhoneSettings) {
+                        v.evaluateJavascript(PhoneSettingsBridge.script(
+                                org.json.JSONObject.quote(BubblePage.entryUrl(server))), null);
+                        dispatchPipModeToWeb(isInPictureInPictureMode());
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
+                        BubbleWebView.attach(v, server, null, null);
+                    }
+                    if (page.clearOverlay && webView != null) {
+                        webView.setVisibility(View.VISIBLE);
+                        errorOverlay.setVisibility(View.GONE);
+                    }
+                }
+
+                @Override
+                public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
+                    if (request != null && request.isForMainFrame()) {
+                        int code = error != null ? error.getErrorCode() : 0;
+                        showOfflineError(code, false,
+                                request.getUrl(), error != null ? error.getDescription() : "Connection failed");
+                    }
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
+                    if (!request.isForMainFrame()) return;
+                    int status = response.getStatusCode();
+                    if (status < HttpURLConnection.HTTP_BAD_REQUEST) return;
+                    String server = savedUrl(PhoneDashboard.this);
+                    String url = request.getUrl().toString();
+                    ConnectionStateDecider.Decision error = connectionState.onMainFrameHttpError(
+                            currentNavigationId, server, url, status, response.getReasonPhrase());
+                    if (error == null) return;
+                    renderOfflineError(server, error, request.getUrl(), error.retryTransport ? "" : "HTTP " + status);
+                    if (status >= 500) probeServers(false, false);
+                }
+
+                @Override
+                public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError error) {
+                    handler.cancel();
+                    String failingUrl = error != null ? error.getUrl() : null;
+                    if (failingUrl != null) {
+                        showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE,
+                                true, Uri.parse(failingUrl), "");
+                    }
+                }
+            });
+        }
+
+        private void dispatchPipModeToWeb(boolean inPictureInPicture) {
+            if (isFinishing() || isDestroyed() || webView == null) return;
+            String server = savedUrl(this);
+            boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+            String currentUrl = webView.getUrl();
+            if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) return;
+            String entry = BubblePage.entryUrl(server);
+            if (entry == null) return;
+            webView.evaluateJavascript(
+                    PhoneSettingsBridge.pipModeScript(org.json.JSONObject.quote(entry), inPictureInPicture), null);
+        }
+
+        @Override
+        boolean busy() {
+            return voiceRecognitionInFlight || pendingFileChooserCallback != null;
+        }
+
+        @Override
+        public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+            super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+            dispatchPipModeToWeb(isInPictureInPictureMode);
+        }
+
+        @Override
+        public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+            super.onRequestPermissionsResult(code, permissions, results);
+            if (code == MicBridge.REQUEST_AUDIO_PERMISSION) handleAudioPermissionResult(permissions, results);
+        }
+
+        private void handleWebPermissionRequest(PermissionRequest request) {
+            if (isFinishing() || isDestroyed() || webView == null) {
+                denyPermissionRequestQuietly(request);
+                return;
+            }
+            String server = savedUrl(this);
+            Uri originUri = request.getOrigin();
+            String requestOrigin = originUri != null ? originUri.toString() : null;
+            boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+            boolean hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+            MicBridge.PermissionDecision decision = MicBridge.decidePermission(
+                    server,
+                    requestOrigin,
+                    webView.getUrl(),
+                    transportAllowed,
+                    request.getResources(),
+                    hasRecordAudio);
+            if (decision == MicBridge.PermissionDecision.GRANT_AUDIO) {
+                grantAudioPermissionQuietly(request);
+            } else if (decision == MicBridge.PermissionDecision.REQUEST_RUNTIME_PERMISSION) {
+                if (pendingAudioPermissionRequest != null) {
+                    denyPermissionRequestQuietly(request);
+                    return;
+                }
+                pendingAudioPermissionRequest = request;
+                requestPermissions(
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        MicBridge.REQUEST_AUDIO_PERMISSION);
+            } else {
+                denyPermissionRequestQuietly(request);
+            }
+        }
+
+        private void handleAudioPermissionResult(String[] permissions, int[] results) {
+            PermissionRequest pending = pendingAudioPermissionRequest;
+            pendingAudioPermissionRequest = null;
+            if (pending == null) {
+                return;
+            }
+            boolean granted = MicBridge.isRecordAudioGrantResult(
+                    permissions, results, PackageManager.PERMISSION_GRANTED);
+            if (granted && !isFinishing() && !isDestroyed() && webView != null) {
+                String server = savedUrl(this);
+                Uri originUri = pending.getOrigin();
+                String requestOrigin = originUri != null ? originUri.toString() : null;
+                boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+                if (MicBridge.isTrustedMicOrigin(server, requestOrigin, webView.getUrl(), transportAllowed)) {
+                    grantAudioPermissionQuietly(pending);
+                    return;
+                }
+            }
+            denyPermissionRequestQuietly(pending);
+        }
+
+        private void clearPendingAudioPermissionRequest() {
+            PermissionRequest pending = pendingAudioPermissionRequest;
+            pendingAudioPermissionRequest = null;
+            if (pending != null) {
+                denyPermissionRequestQuietly(pending);
+            }
+        }
+
+        private static void grantAudioPermissionQuietly(PermissionRequest request) {
+            try {
+                request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } catch (IllegalStateException ignored) {
+            }
+        }
+
+        private static void denyPermissionRequestQuietly(PermissionRequest request) {
+            try {
+                request.deny();
+            } catch (IllegalStateException ignored) {
+            }
+        }
+
+        private Intent buildVoiceRecognitionIntent(String languageTag) {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, MicBridge.VOICE_MAX_RESULTS);
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_input_prompt));
+            if (languageTag != null) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag);
+            }
+            return intent;
+        }
+
+        private boolean isVoiceInputAvailable() {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            return intent.resolveActivity(getPackageManager()) != null;
+        }
+
+        private boolean startVoiceInput(String languageTag) {
+            if (isFinishing() || isDestroyed() || webView == null || voiceRecognitionInFlight) {
+                return false;
+            }
+            if (!isVoiceInputAvailable()) {
+                return false;
+            }
+            Intent intent = buildVoiceRecognitionIntent(languageTag);
+            try {
+                voiceRecognitionInFlight = true;
+                startActivityForResult(intent, MicBridge.REQUEST_VOICE_RECOGNITION);
+                return true;
+            } catch (ActivityNotFoundException | SecurityException failed) {
+                voiceRecognitionInFlight = false;
+                return false;
+            }
+        }
+
+        private void dispatchVoiceResultToWeb(String jsonPayload) {
+            if (isFinishing() || isDestroyed() || webView == null) {
+                return;
+            }
+            String server = savedUrl(this);
+            boolean transportAllowed = !isCleartextUrl(server) || hasActiveVpnTransport(this);
+            String currentUrl = webView.getUrl();
+            if (!PhoneSettingsBridge.isAllowed(server, currentUrl, currentUrl, transportAllowed)) {
+                return;
+            }
+            String script = MicBridge.buildDispatchScript(server, jsonPayload);
+            if (script != null) {
+                webView.evaluateJavascript(script, null);
+            }
+        }
+
+        @Override void reloadPage() {
+            connectionState.onLoadRequested();
+            String saved = savedUrl(this);
+            if (isCleartextUrl(saved) && !hasActiveVpnTransport(this)) {
+                super.showVpnError(saved);
+                return;
+            }
+            String current = webView != null ? webView.getUrl() : null;
+            if (!saved.isEmpty() && current != null && ApkUpdateVerifier.isSameOrigin(saved, current)) {
+                webView.reload();
+            } else {
+                loadSavedUrl();
+            }
+        }
+
+        @Override
+        protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+            if (requestCode == REQUEST_FILE_CHOOSER) {
+                ValueCallback<Uri[]> callback = pendingFileChooserCallback;
+                pendingFileChooserCallback = null;
+                if (callback != null) {
+                    callback.onReceiveValue(FileChooserHelper.extractUris(resultCode, data));
+                }
+                return;
+            }
+            if (requestCode == MicBridge.REQUEST_VOICE_RECOGNITION) {
+                voiceRecognitionInFlight = false;
+                java.util.ArrayList<String> matches = data != null
+                        ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                        : null;
+                dispatchVoiceResultToWeb(MicBridge.formatActivityResultPayload(resultCode, matches));
+                return;
+            }
+            super.onActivityResult(requestCode, resultCode, data);
+        }
+
+        @Override
+        protected void onStart() {
+            super.onStart();
+            if (webView != null) webView.onResume();
+        }
+
+        @Override
+        protected void onStop() {
+            if (webView != null) webView.onPause();
+            COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
+            super.onStop();
+        }
+
+        @Override
+        protected void onDestroy() {
+            clearPendingAudioPermissionRequest();
+            voiceRecognitionInFlight = false;
+            if (pendingFileChooserCallback != null) {
+                pendingFileChooserCallback.onReceiveValue(null);
+                pendingFileChooserCallback = null;
+            }
+            WebViewLifecycle.destroy(webView);
+            webView = null;
+            super.onDestroy();
+        }
+
+        @Override
+        public void onBackPressed() {
+            if (errorOverlay.getVisibility() != View.VISIBLE && webView != null && webView.canGoBack()) {
+                lastBackMs = -1;
+                webView.goBack();
+            } else {
+                super.onBackPressed();
+            }
+        }
     }
 }

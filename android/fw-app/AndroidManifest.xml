@@ -16,6 +16,9 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <intent>
+            <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+        </intent>
     </queries>
 
     <!-- usesCleartextTraffic is true so WebView/HttpURLConnection can reach
@@ -52,6 +55,19 @@
         </activity>
 
         <activity
+            android:name=".WebDashboardActivity"
+            android:exported="false"
+            android:process=":webview"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".MainActivity$PhoneDashboard"
+            android:exported="false"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".PageBubbleActivity"
             android:exported="false"
             android:allowEmbedded="true"
@@ -60,6 +76,17 @@
             android:excludeFromRecents="true"
             android:taskAffinity=""
             android:windowSoftInputMode="adjustResize" />
+
+        <receiver
+            android:name=".OrbisPushReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>
 
         <receiver
             android:name=".InstallResultReceiver"

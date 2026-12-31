@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -312,6 +313,45 @@ public final class Isolation {
 """
 
 
+class LauncherTests(unittest.TestCase):
+    def test_native_entry_and_private_dashboard(self):
+        ns = "{http://schemas.android.com/apk/res/android}"
+        app = ET.parse(fw.FW_APP / "AndroidManifest.xml").find("application")
+        self.assertIsNone(app.get(ns + "process"))
+        activities = {a.get(ns + "name"): a for a in app.findall("activity")}
+        exported = [key for key, item in activities.items() if item.get(ns + "exported") == "true"]
+        self.assertEqual(exported, [".MainActivity"])
+        main = activities[".MainActivity"]
+        self.assertIsNone(main.get(ns + "process"))
+        self.assertIsNotNone(main.find(f"intent-filter/action[@{ns}name='android.intent.action.MAIN']"))
+        self.assertIsNotNone(main.find(f"intent-filter/category[@{ns}name='android.intent.category.LAUNCHER']"))
+        self.assertEqual(activities[".WebDashboardActivity"].get(ns + "process"), ":webview")
+        for key in (".WebDashboardActivity", ".MainActivity$PhoneDashboard"):
+            self.assertEqual(activities[key].get(ns + "exported"), "false")
+            self.assertFalse(activities[key].findall("intent-filter"))
+
+    def test_alert_navigation_and_explicit_handoff(self):
+        main = (JAVA / "MainActivity.java").read_text(encoding="utf-8")
+        shell = (JAVA / "nativeui/NativeShellView.java").read_text(encoding="utf-8")
+        launcher = (JAVA / "nativeui/NativeLauncher.java").read_text(encoding="utf-8")
+        self.assertIn("new NativeShellView(owner, scope, label, this)", launcher)
+        self.assertIn("OrbisPushRegistration.register(owner, packages[which])", launcher)
+        self.assertIn("OrbisPushRegistration.unregister(owner)", launcher)
+        self.assertIn("if (openAlert(getIntent())) return;", main)
+        self.assertIn("if (openAlert(intent)) return;", main)
+        alert = main.split("private boolean openAlert(")[1].split("    }")[0]
+        self.assertIn("OrbisPushReceiver.OPEN_ALERT", alert)
+        self.assertIn("launcher.showNow()", alert)
+        self.assertNotRegex(alert, r"startActivity|get\w*Extra|openDashboard")
+        self.assertIn("select(Surface.NOW)", shell.split("public void showNow()")[1].split("}")[0])
+        self.assertIn('link("Critical alerts", Destination.CRITICAL_ALERTS)', shell.split("case NOW:")[1])
+        handoff = main.split("void mount(LinearLayout content)")[1].split("private boolean openAlert")[0]
+        self.assertIn("() -> openDashboard(new Intent(this, WebDashboardActivity.class))", handoff)
+        self.assertIn("NativeLauncher.publish(this, server)", handoff)
+        self.assertNotRegex(handoff, r"putExtra|setData|getIntent")
+        self.assertEqual(main.count("sheet.action("), 12)
+
+
 @unittest.skipIf(fw.JDK is None, "JDK 11+ unavailable")
 class DashboardTests(unittest.TestCase):
     @classmethod
@@ -369,6 +409,15 @@ class DashboardTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=300, creationflags=fw.NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             apk = app / "build" / fw.BFA.UNSIGNED_NAME
+            with zipfile.ZipFile(app / "build/obj/classes.jar") as classes:
+                prefix = "com/fleetwatch/app/"
+                self.assertIn(prefix + "MainActivity.class", classes.namelist())
+                self.assertIn(prefix + "nativeui/NativeShellView.class", classes.namelist())
+                for path in classes.namelist():
+                    if path.startswith((prefix + "MainActivity", prefix + "nativeui/")):
+                        if not path.startswith(prefix + "MainActivity$PhoneDashboard"):
+                            self.assertNotIn(b"android/webkit/", classes.read(path), path)
+                self.assertIn(b"android/webkit/WebView", classes.read(prefix + "MainActivity$PhoneDashboard.class"))
             self.exercise("packaged", str(apk))
             with zipfile.ZipFile(apk) as archive:
                 dex = archive.read("classes.dex")
