@@ -283,6 +283,7 @@ export type Unrepairable = {
 export type HygieneV1Requests = {
   patchHygieneConfig: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;
@@ -299,6 +300,7 @@ export type HygieneV1Requests = {
 export type HygieneV1Responses = {
   patchHygieneConfig: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;
@@ -329,6 +331,7 @@ export type HygieneV1Responses = {
   getHygieneStatus: {
   config?: {
   enabled?: boolean;
+  excluded_dirs?: Array<string>;
   interval_minutes?: number;
   low_disk_target_min_age_minutes?: number;
   min_free_gb?: number;

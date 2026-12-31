@@ -694,6 +694,8 @@ class VerifyGuardrailWiringTests(GuardrailRepository):
         )
         by_name_j_off = {c["name"]: c for c in checks_j_off}
         self.assertEqual(by_name_j_off["signed_junit_receipt"]["status"], "disabled")
+        self.assertEqual(by_name_j_off["signed_junit_receipt"]["returncode"], 1)
+        self.assertEqual(by_name_j_off["signed_junit_receipt"]["failed"], 1)
         self.assertFalse(receipt_disabled.exists())
 
         head = self._commit({"app.py": "value = 1\n"})

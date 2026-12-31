@@ -45,6 +45,36 @@ def _start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServ
     return server, f"http://127.0.0.1:{port}"
 
 
+@functools.lru_cache(maxsize=4)
+def _build_version_exe(
+    output_line: str = "Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)",
+    exit_code: int = 0,
+) -> bytes:
+    ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")
+    assert ps_bin is not None, "powershell.exe or pwsh required on Windows"
+    with tempfile.TemporaryDirectory() as tmp:
+        out_exe = Path(tmp) / "fleet-watch.exe"
+        escaped = output_line.replace("\\", "\\\\").replace('"', '\\"')
+        cs = (
+            "public static class Program { public static int Main() { "
+            f'System.Console.WriteLine("{escaped}"); return {exit_code}; '
+            "} }"
+        )
+        cmd = (
+            f"Add-Type -OutputType ConsoleApplication -OutputAssembly '{out_exe}' "
+            f"-TypeDefinition '{cs}'"
+        )
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return out_exe.read_bytes()
+
+
 def _build_fixture_release(release_dir: Path, *, corrupt_checksum: bool = False,
                            omit: str = "", cli: bytes | None = None) -> str:
     archive_path = release_dir / TEST_ARCHIVE_NAME
@@ -140,7 +170,8 @@ class TestInstallPs1Windows(unittest.TestCase):
             release_dir = tmp_path / "release"
             release_dir.mkdir()
             install_dir = tmp_path / "installed"
-            digest = _build_fixture_release(release_dir, corrupt_checksum=False)
+            cli = _build_version_exe()
+            digest = _build_fixture_release(release_dir, corrupt_checksum=False, cli=cli)
 
             server, base_url = _start_static_server(release_dir)
             try:
@@ -159,7 +190,8 @@ class TestInstallPs1Windows(unittest.TestCase):
             for name in REQUIRED_WINDOWS_BINARIES:
                 target = install_dir / name
                 self.assertTrue(target.is_file(), f"missing installed binary {name}")
-                self.assertEqual(target.read_text(encoding="utf-8"), f"stub-{name}")
+                expected = cli if name == "fleet-watch.exe" else f"stub-{name}".encode()
+                self.assertEqual(target.read_bytes(), expected)
             self.assertTrue((install_dir / "LICENSE").is_file())
             self.assertTrue((install_dir / "NOTICE").is_file())
 
@@ -260,15 +292,29 @@ function Copy-Item {
         for name in REQUIRED_WINDOWS_BINARIES:
             (neighbor / name).write_bytes(b"untouched")
         # Use a real --version command so wildcard expansion by & is observable.
-        cli = Path(sys._base_executable).read_bytes()
+        cli = _build_version_exe()
         proc = self._upgrade(dest, cli=cli)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertIn(f"Python {sys.version.split()[0]}", proc.stdout)
+        self.assertIn("Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)", proc.stdout)
         for name in REQUIRED_WINDOWS_BINARIES:
             expected = cli if name == "fleet-watch.exe" else f"stub-{name}".encode()
             self.assertEqual((dest / name).read_bytes(), expected)
             self.assertEqual((neighbor / name).read_bytes(), b"untouched")
         self.assertFalse(list(dest.glob("*.old")))
+
+    def test_broken_version_binary_rolls_back_before_deleting_backups(self) -> None:
+        for label, bad_cli in (
+            ("invalid_output", _build_version_exe("unexpected banner")),
+            ("nonzero_exit", _build_version_exe("Fleet Watch 0.1.0 (fleet-watch, rust, windows/x86_64)", exit_code=2)),
+        ):
+            with self.subTest(case=label):
+                dest = self._installed()
+                proc = self._upgrade(dest, cli=bad_cli)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    {p.name: p.read_bytes() for p in dest.iterdir()},
+                    {name: f"original-{name}".encode() for name in REQUIRED_WINDOWS_BINARIES},
+                )
 
     def test_iex_dry_run_preserves_caller_scope_and_does_not_exit_session(self) -> None:
         ps_bin = shutil.which("powershell.exe") or shutil.which("pwsh")

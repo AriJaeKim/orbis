@@ -106,6 +106,8 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         self.assertIn("WKWebView", webview_swift)
         self.assertIn("allowsBackForwardNavigationGestures = true", webview_swift)
         self.assertIn("contentInsetAdjustmentBehavior", webview_swift)
+        self.assertIn("func webViewWebContentProcessDidTerminate(_ webView: WKWebView)", webview_swift)
+        self.assertIn("RetryWindow", webview_swift)
 
         self.assertIn("Server URL", content_swift)
         self.assertIn("Reload Page", content_swift)

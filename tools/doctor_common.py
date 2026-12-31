@@ -16,7 +16,7 @@ REQUIRED_BINARIES: tuple[str, ...] = (
 )
 MCP_SERVER_NAMES: frozenset[str] = frozenset({"cuw", "fleet-watch", "fw"})
 ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
-DEFAULT_DAEMON_URL = "http://127.0.0.1:0"
+DEFAULT_DAEMON_URL: str | None = None
 MAX_DAEMON_TIMEOUT_S = 2.0
 MAX_PROBE_BODY_BYTES = 65536
 # `/v1/ready` body schema versions this doctor understands (fw-daemon http.rs SCHEMA_VERSION).

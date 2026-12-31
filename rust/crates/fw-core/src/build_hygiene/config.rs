@@ -6,6 +6,7 @@ use std::path::Component;
 pub struct Config {
     pub enabled: bool,
     pub roots: Vec<PathBuf>,
+    pub excluded_dirs: Vec<String>,
     pub interval_minutes: u64,
     pub worktree_min_age_minutes: u64,
     pub target_min_age_minutes: u64,
@@ -18,6 +19,7 @@ impl Default for Config {
         Self {
             enabled: false,
             roots: Vec::new(),
+            excluded_dirs: Vec::new(),
             interval_minutes: 60,
             worktree_min_age_minutes: 60,
             target_min_age_minutes: 30,
@@ -27,14 +29,33 @@ impl Default for Config {
     }
 }
 
-fn allowed(part: &std::ffi::OsStr) -> bool {
+fn normalize_dir_name(raw: &str) -> String {
+    raw.trim().trim_end_matches(['.', ' ']).to_lowercase()
+}
+
+fn allowed_with_extra(part: &std::ffi::OsStr, extra: &[String]) -> bool {
     let Some(name) = part.to_str() else {
         return false;
     };
-    !matches!(
-        name.trim_end_matches(['.', ' ']).to_lowercase().as_str(),
-        "documents" | "ariex" | "heavyplaytoys" | "asdf" | "other"
-    )
+    let normalized = normalize_dir_name(name);
+    if normalized == "documents" {
+        return false;
+    }
+    if extra.iter().any(|entry| {
+        let entry = normalize_dir_name(entry);
+        !entry.is_empty() && entry == normalized
+    }) {
+        return false;
+    }
+    if let Ok(env_raw) = std::env::var("ORBIS_HYGIENE_EXCLUDED_DIRS") {
+        for item in env_raw.split([',', ';']) {
+            let item = normalize_dir_name(item);
+            if !item.is_empty() && item == normalized {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn plain(meta: &fs::Metadata) -> bool {
@@ -52,7 +73,7 @@ pub(super) fn plain(meta: &fs::Metadata) -> bool {
 }
 
 // Validate from the volume root down. Canonicalizing first would traverse a redirect.
-pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
+pub(super) fn checked(path: &Path, excluded_dirs: &[String]) -> io::Result<fs::Metadata> {
     if !path.is_absolute() {
         return Err(reject("absolute local path required"));
     }
@@ -67,7 +88,7 @@ pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
                 continue;
             }
             Component::RootDir => (),
-            Component::Normal(name) if allowed(name) => (),
+            Component::Normal(name) if allowed_with_extra(name, excluded_dirs) => (),
             _ => return Err(reject("prohibited path")),
         }
         prefix.push(component);
@@ -78,8 +99,16 @@ pub(super) fn checked(path: &Path) -> io::Result<fs::Metadata> {
     fs::symlink_metadata(path)
 }
 
-pub(super) fn check_entry(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if !plain(meta) || !path.file_name().is_some_and(allowed) {
+pub(super) fn check_entry(
+    path: &Path,
+    meta: &fs::Metadata,
+    excluded_dirs: &[String],
+) -> io::Result<()> {
+    if !plain(meta)
+        || !path
+            .file_name()
+            .is_some_and(|name| allowed_with_extra(name, excluded_dirs))
+    {
         return Err(reject("redirect, prohibited path or special file"));
     }
     Ok(())
@@ -145,6 +174,7 @@ impl Config {
 
     fn validate_limits(&self, floor: u64) -> io::Result<()> {
         if self.roots.len() > 64
+            || self.excluded_dirs.len() > 64
             || self.worktree_min_age_minutes < floor
             || self.low_disk_target_min_age_minutes < floor
             || self.interval_minutes == 0
@@ -169,10 +199,12 @@ impl Config {
         self.roots
             .iter()
             .filter_map(|path| {
-                validate_root(path, &mut seen).err().map(|e| Skipped {
-                    path: path.clone(),
-                    reason: e.to_string(),
-                })
+                validate_root(path, &self.excluded_dirs, &mut seen)
+                    .err()
+                    .map(|e| Skipped {
+                        path: path.clone(),
+                        reason: e.to_string(),
+                    })
             })
             .collect()
     }
@@ -182,11 +214,25 @@ impl Config {
     }
 }
 
-fn validate_root(path: &Path, seen: &mut Vec<PathBuf>) -> io::Result<()> {
-    if path.parent().is_none() || !checked(path)?.is_dir() {
+fn validate_root(path: &Path, excluded_dirs: &[String], seen: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.parent().is_none() || !checked(path, excluded_dirs)?.is_dir() {
         return Err(reject("expected a directory below the volume root"));
     }
+    for part in path.components() {
+        if let Component::Normal(name) = part
+            && !allowed_with_extra(name, excluded_dirs)
+        {
+            return Err(reject("prohibited path"));
+        }
+    }
     let canonical = path.canonicalize()?;
+    for part in canonical.components() {
+        if let Component::Normal(name) = part
+            && !allowed_with_extra(name, excluded_dirs)
+        {
+            return Err(reject("prohibited path alias"));
+        }
+    }
     #[cfg(windows)]
     {
         let docs = documents()?;
@@ -196,14 +242,6 @@ fn validate_root(path: &Path, seen: &mut Vec<PathBuf>) -> io::Result<()> {
             || overlaps(normalized(&canonical), normalized(&docs.canonicalize()?))
         {
             return Err(reject("root overlaps Documents"));
-        }
-        // Long-name canonicalization also exposes 8.3 aliases.
-        for part in canonical.components() {
-            if let Component::Normal(name) = part
-                && !allowed(name)
-            {
-                return Err(reject("prohibited path alias"));
-            }
         }
     }
     let key = PathBuf::from(canonical.to_string_lossy().to_lowercase());

@@ -18,7 +18,7 @@ fleet-watch ops hygiene-run --body '{"dry_run":true,"scope":"all","reason":"revi
 ```
 
 Supply absolute, disjoint parent directories outside Documents. For example, configure
-one directory per repository below `.t3/worktrees` and a separate `neon-wt` directory.
+one directory per repository below `.t3/worktrees` and a separate `agent-wt` directory.
 Only immediate child checkouts are candidates. Use trusted, disposable agent pools.
 
 1. Send `PATCH /v1/hygiene/config` with the settings below, replacing the example paths.
@@ -41,7 +41,8 @@ Only immediate child checkouts are candidates. Use trusted, disposable agent poo
 ```json
 {
   "enabled": false,
-  "roots": ["/srv/agents/.t3/worktrees/project", "/srv/agents/neon-wt"],
+  "roots": ["/srv/agents/.t3/worktrees/project", "/srv/agents/agent-wt"],
+  "excluded_dirs": [],
   "interval_minutes": 60,
   "worktree_min_age_minutes": 60,
   "target_min_age_minutes": 30,
@@ -60,7 +61,8 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
 
 - The newest file or directory controls age. Any symlink, junction, reparse point,
   unreadable entry or prohibited path component protects the candidate. The exclusions
-  include Documents, Ariex, HeavyPlayToys, asdf and Other, regardless of case.
+  always include Documents (regardless of case) plus any operator-configured names in
+  `excluded_dirs` or `ORBIS_HYGIENE_EXCLUDED_DIRS`.
 - Only linked Git worktrees with a matching registration qualify. The service skips
   detached heads, main, master, dev and staging, pending operations, lock markers,
   hidden index entries and dirty or ignored files. HEAD must be reachable from an
@@ -78,6 +80,16 @@ Git retains the branch, so a removed checkout can be recreated with `git worktre
   form `.orbis-retiring-` followed by 32 hexadecimal digits for interrupted cleanup.
   Later sweeps retry them only while Cargo markers remain. If a partial cleanup
   removed the markers, the daemon skips the directory for manual inspection.
+
+### Environment overrides
+
+- `ORBIS_HYGIENE_EXCLUDED_DIRS`: comma- or semicolon-separated directory names (case-insensitive)
+  to protect in addition to `Documents` and `excluded_dirs` in `build_hygiene.json`
+  (for example, `ORBIS_HYGIENE_EXCLUDED_DIRS=vault-a,private-dir`). Matching names are rejected
+  as sweep roots and skipped whenever encountered as direct children or nested directories during sweeps.
+- `ORBIS_HOST_CPU_CEILINGS`: comma- or semicolon-separated `hostname=pct` overrides for per-host
+  planner CPU ceilings (for example, `ORBIS_HOST_CPU_CEILINGS=workstation=80,buildbox=90`).
+  Hostnames match the short label before the first `.` (case-insensitive) and values are capped at `95`.
 
 ### Post-build hook
 

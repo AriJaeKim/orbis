@@ -188,11 +188,20 @@ impl BlackboardStore {
         let author = validate_label(author, MAX_AUTHOR_BYTES, BlackboardError::InvalidAuthor)?;
         validate_body(body)?;
         validate_timestamp(now_ms)?;
-        let candidate = simhash64(body);
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
+        let author = fw_core::redact::scrub_for_export_cow(author, None);
+        let body = fw_core::redact::scrub_for_export_cow(body, None);
+        let candidate = simhash64(&body);
         let hashes = self
             .pool
             .read(|conn| {
-                recent_author_hashes(conn, topic, author, now_ms, self.config.loop_window_entries)
+                recent_author_hashes(
+                    conn,
+                    &topic,
+                    &author,
+                    now_ms,
+                    self.config.loop_window_entries,
+                )
             })?
             .unwrap_or_default();
         Ok(evaluate_loop_breaker(
@@ -218,14 +227,18 @@ impl BlackboardStore {
         validate_body(entry.body)?;
         validate_timestamp(now_ms)?;
         let ttl_ms = validate_ttl(entry.ttl_ms.unwrap_or(self.config.default_ttl_ms))?;
-        let candidate = simhash64(entry.body);
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
+        let author = fw_core::redact::scrub_for_export_cow(author, None);
+        let kind = fw_core::redact::scrub_for_export_cow(kind, None);
+        let body = fw_core::redact::scrub_for_export_cow(entry.body, None);
+        let candidate = simhash64(&body);
         let config = self.config;
 
         // Return `Ok(Err(...))` on loop-breaker rejection so the pool keeps the warm
         // writer connection open without writing any row.
         self.pool.write(|conn| {
             let hashes =
-                recent_author_hashes(conn, topic, author, now_ms, config.loop_window_entries)?;
+                recent_author_hashes(conn, &topic, &author, now_ms, config.loop_window_entries)?;
             let decision = evaluate_loop_breaker(
                 candidate,
                 &hashes,
@@ -243,10 +256,10 @@ impl BlackboardStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
             .execute(params![
-                topic,
-                author,
-                kind,
-                entry.body,
+                topic.as_ref(),
+                author.as_ref(),
+                kind.as_ref(),
+                body.as_ref(),
                 candidate as i64,
                 now_ms,
                 ttl_ms
@@ -254,15 +267,15 @@ impl BlackboardStore {
             let id = conn.last_insert_rowid();
 
             purge_expired_tx(conn, now_ms)?;
-            enforce_topic_cap_tx(conn, topic, config.max_entries_per_topic)?;
+            enforce_topic_cap_tx(conn, &topic, config.max_entries_per_topic)?;
             enforce_global_cap_tx(conn, config.max_entries)?;
 
             Ok(Ok(BlackboardEntry {
                 id,
-                topic: topic.to_owned(),
-                author: author.to_owned(),
-                kind: kind.to_owned(),
-                body: entry.body.to_owned(),
+                topic: topic.into_owned(),
+                author: author.into_owned(),
+                kind: kind.into_owned(),
+                body: body.into_owned(),
                 simhash64: candidate,
                 created_ms: now_ms,
                 ttl_ms,
@@ -278,6 +291,7 @@ impl BlackboardStore {
         now_ms: i64,
     ) -> Result<Vec<BlackboardEntry>, BlackboardError> {
         let topic = validate_label(topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
         validate_timestamp(now_ms)?;
         let cap = limit.min(MAX_QUERY_LIMIT);
         if cap == 0 {
@@ -291,7 +305,7 @@ impl BlackboardStore {
                  ORDER BY created_ms DESC, id DESC
                  LIMIT ?3",
             )?;
-            let mapped = stmt.query_map(params![topic, now_ms, cap as i64], read_entry)?;
+            let mapped = stmt.query_map(params![topic.as_ref(), now_ms, cap as i64], read_entry)?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         Ok(rows.unwrap_or_default())
@@ -306,6 +320,7 @@ impl BlackboardStore {
         now_ms: i64,
     ) -> Result<Vec<BlackboardEntry>, BlackboardError> {
         let topic = validate_label(topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
+        let topic = fw_core::redact::scrub_for_export_cow(topic, None);
         validate_timestamp(now_ms)?;
         let cap = limit.min(MAX_QUERY_LIMIT);
         if cap == 0 {
@@ -319,8 +334,10 @@ impl BlackboardStore {
                  ORDER BY created_ms DESC, id DESC
                  LIMIT ?4",
             )?;
-            let mapped =
-                stmt.query_map(params![topic, since_ms, now_ms, cap as i64], read_entry)?;
+            let mapped = stmt.query_map(
+                params![topic.as_ref(), since_ms, now_ms, cap as i64],
+                read_entry,
+            )?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()
         })?;
         Ok(rows.unwrap_or_default())

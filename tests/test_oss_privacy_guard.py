@@ -51,7 +51,8 @@ RULES = {
         rb"|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{28,}|xox[baprs]-[A-Za-z0-9-]{20,}"
         rb"|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}"
         rb"|GOCSPX-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
-        rb"|whsec_[A-Za-z0-9]{24,}|dp\.(?:st|pt|ct|sa|scim|audit)\.[A-Za-z0-9._-]{20,})\b"
+        rb"|whsec_[A-Za-z0-9]{24,}|dp\.(?:st|pt|ct|sa|scim|audit)\.[A-Za-z0-9._-]{20,}"
+        rb"|orb_v1\.[0-9a-fA-F]{32,})\b"
     ),
     "webhook URL": re.compile(
         rb"https://(?:hooks\.slack\.com/services/[A-Z0-9]+/[A-Z0-9]+/[A-Za-z0-9]{12,}"
@@ -916,3 +917,8 @@ class ReleasePayloadPrivacyGuard(unittest.TestCase):
             loaded.validate_for_key(key, require_non_empty=True)
             fps = sum(1 for word in benign if loaded.contains_canonical(key, word))
             self.assertEqual(fps, 0, f"seed 0x{seed:02x} had {fps} false positives")
+
+    def test_orbis_scoped_token_pattern_detected(self):
+        tok = b"orb_v1." + b"a1b2c3d4" * 4
+        self.assertIn("provider credential", findings(tok, b"src/a.rs", local_rules=EMPTY_LOCAL_RULES))
+        self.assertNotIn("provider credential", findings(b"orb_v1.", b"src/a.rs", local_rules=EMPTY_LOCAL_RULES))

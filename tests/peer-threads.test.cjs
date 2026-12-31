@@ -15,10 +15,10 @@ async function setup(t) {
   win.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   const calls = [];
   const row = { thread_id: "same", source: "t3", title: "Build", status: "running" };
-  const peer = { host_id: "pc.example", host_name: "Ariels-PC", is_local: false, status: "online",
+  const peer = { host_id: "pc.example", host_name: "workstation-a", is_local: false, status: "online",
     threads: [row], recent: [{ ...row, title: "Draft", source: "daemon", status: "recent" }] };
   const hosts = [{ ...peer, is_local: true, host_name: "This computer" }, peer,
-    { host_name: "DESKTOP-5PR6M9A", host_id: "desk", status: "unauthorized", threads: null, is_local: false }];
+    { host_name: "node-b", host_id: "desk", status: "unauthorized", threads: null, is_local: false }];
   let fail;
   win.fwVisibleInterval = fn => { win.tick = fn; };
   win.fwPrivateFetch = async (url, opts) => {
@@ -40,7 +40,7 @@ async function setup(t) {
 
 test("Chat groups linked peers, keeps local IDs separate, and inspects native history read-only", async t => {
   const { doc, calls, button } = await setup(t);
-  assert.deepEqual([...doc.querySelectorAll("[data-host-name]")].map(n => n.textContent), ["Ariels-PC", "DESKTOP-5PR6M9A"]);
+  assert.deepEqual([...doc.querySelectorAll("[data-host-name]")].map(n => n.textContent), ["workstation-a", "node-b"]);
   assert.match(doc.body.textContent, /unauthorized/);
   assert.equal(doc.querySelector("#chatsThreadList").textContent, "Local");
   button("Draft").click();
@@ -73,7 +73,7 @@ test("T3 follow-up is pinned to the remote target and retries keep the same key"
   assert.ok(client_request_id);
   assert.deepEqual(calls[2].body, { peer_id: "pc.example", thread_id: "same", source: "t3", message: "continue", client_request_id });
   assert.equal(draft.value, "");
-  assert.match(doc.body.textContent, /Accepted on Ariels-PC/);
+  assert.match(doc.body.textContent, /Accepted on workstation-a/);
 });
 
 test("Peer goes offline during inspection without disabling local chat", async t => {
@@ -106,7 +106,7 @@ test("linked computer chat counts are singular for one and plural otherwise", as
   for (const [threads, expected] of [[[], "0 chats"], [peer.threads, "1 chat"], [[...peer.threads, ...peer.threads], "2 chats"]]) {
     Object.assign(peer, { threads, recent: [] });
     await win.tick();
-    assert.equal(summary(), "Ariels-PC " + expected);
+    assert.equal(summary(), "workstation-a " + expected);
   }
 });
 

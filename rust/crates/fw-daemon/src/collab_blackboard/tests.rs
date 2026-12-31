@@ -398,3 +398,59 @@ fn maintain_store_skips_missing_and_prunes_expired_rows() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].author, "worker-b");
 }
+
+#[test]
+fn append_scrubs_secrets_in_body_and_labels_before_simhash_and_insert() {
+    let dir = TempDir::new("fw-blackboard-scrub");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let secret = ["sk-", "ant-api03-A1b2C3d4E5f6G7h8I9j0"].concat();
+    let topic_raw = format!("topic-{secret}");
+    let author_raw = format!("Bearer {secret}");
+    let kind_raw = format!("token={secret}");
+    let body_raw = format!("Authorization: Bearer {secret} failed");
+
+    let inserted = store
+        .append(
+            &entry(&topic_raw, &author_raw, &kind_raw, &body_raw),
+            BASE_MS,
+        )
+        .unwrap();
+    assert!(!inserted.topic.contains(&secret));
+    assert!(!inserted.author.contains(&secret));
+    assert!(!inserted.kind.contains(&secret));
+    assert!(!inserted.body.contains(&secret));
+    assert_eq!(inserted.simhash64, simhash64(&inserted.body));
+
+    let rows = store.query_recent(10, BASE_MS).unwrap();
+    assert_eq!(rows, vec![inserted.clone()]);
+
+    // Query helpers apply the same topic scrubbing as `append()` so both raw and scrubbed topics match.
+    assert_eq!(store.query_topic(&topic_raw, 10, BASE_MS).unwrap(), vec![inserted.clone()]);
+    assert_eq!(
+        store.query_topic_since(&topic_raw, BASE_MS, 10, BASE_MS).unwrap(),
+        vec![inserted.clone()]
+    );
+    assert_eq!(store.query_topic(&inserted.topic, 10, BASE_MS).unwrap(), vec![inserted]);
+}
+
+#[test]
+fn append_scrubs_orbis_scoped_tokens_and_pairing_codes() {
+    let dir = TempDir::new("fw-blackboard-orbis-creds");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let scoped = ["orb_v1.", "payloadABCDEF12.sig98765432"].concat();
+    let inserted = store
+        .append(
+            &entry(
+                "pair-topic",
+                "worker-1",
+                "status",
+                &format!("token {scoped} pairing_code=847291 pair_code: 918273"),
+            ),
+            BASE_MS,
+        )
+        .unwrap();
+    assert!(!inserted.body.contains("payloadABCDEF12"), "{}", inserted.body);
+    assert!(!inserted.body.contains("sig98765432"), "{}", inserted.body);
+    assert!(!inserted.body.contains("847291"), "{}", inserted.body);
+    assert!(!inserted.body.contains("918273"), "{}", inserted.body);
+}

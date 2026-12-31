@@ -256,13 +256,15 @@ fn pacing_prioritizes_eligible_work_before_host_preference() {
 #[test]
 fn two_hosts_keep_independent_cpu_ram_and_heavy_limits() {
     let r = reading();
-    for (local, remote) in [("Ariels-PC", "DESKTOP-5PR6M9A"), ("DESKTOP-5PR6M9A", "Ariels-PC")] {
+    assert_eq!(cpu_ceiling_pct_with_overrides("node-b.local", Some("node-b=90")), 90.0);
+    assert_eq!(cpu_ceiling_pct_with_overrides("workstation-a", Some("node-b=90")), CPU_MAX_PCT);
+    for (local, remote) in [("workstation-a", "node-b"), ("node-b", "workstation-a")] {
         // The daemon normalizes its own pool to "local". Only portable reads can leave it.
         let mut hosts = [host(), host()];
         hosts[0].active_heavy = 2;
         hosts[1].id = remote.into();
-        hosts[1].cpu_limit_pct = 100.;
-        let limit = if remote == "Ariels-PC" { 95. } else { 90. };
+        let limit = if remote == "workstation-a" { 95. } else { 90. };
+        hosts[1].cpu_limit_pct = if remote == "workstation-a" { 100. } else { 90. };
         hosts[1].cpu_pct = Some(limit);
         let plan = |hosts: &[Host], task| History::default().plan(r.observed_at, r, Demand {
             tasks: &[task], ..demand(hosts, 0)
@@ -278,7 +280,7 @@ fn two_hosts_keep_independent_cpu_ram_and_heavy_limits() {
         for cpu in [91., 95.] {
             hosts[1].cpu_pct = Some(cpu);
             assert_eq!(plan(&hosts, Task::PortableLight).new_admissions,
-                usize::from(remote == "Ariels-PC"), "{remote} at {cpu}");
+                usize::from(remote == "workstation-a"), "{remote} at {cpu}");
         }
         hosts[1].cpu_pct = Some(limit + 0.1);
         assert_eq!(plan(&hosts, Task::PortableLight).state, State::Hold);

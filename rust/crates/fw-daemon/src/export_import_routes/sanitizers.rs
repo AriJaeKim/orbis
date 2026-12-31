@@ -287,6 +287,10 @@ fn is_secret_key(key: &str) -> bool {
         "credential",
         "credentials",
         "cookie",
+        "pairing_code",
+        "pairing-code",
+        "pair_code",
+        "pair-code",
         "authorization",
         "private_key",
         "private-key",
@@ -324,10 +328,14 @@ fn scrub_value(value: Value, ctr: &mut ExportCounter, depth: usize) -> Value {
     }
 }
 
-/// Deterministic zero-regex redaction of API keys, JWTs, bearer/KV secrets, and Tailscale
+/// Deterministic redaction of API keys, JWTs, bearer/KV secrets, and Tailscale
 /// IPv4/IPv6/MagicDNS addresses.
 fn redact_text(input: &str, ctr: &mut ExportCounter) -> String {
-    let pass1 = redact_key_value_secrets(input, ctr);
+    let scrubbed = fw_core::redact::scrub_for_export_cow(input, None);
+    if scrubbed.as_ref() != input {
+        ctr.redactions += 1;
+    }
+    let pass1 = redact_key_value_secrets(&scrubbed, ctr);
     redact_tokens_and_tailnet(&pass1, ctr)
 }
 
@@ -343,6 +351,11 @@ fn redact_key_value_secrets(input: &str, ctr: &mut ExportCounter) -> String {
         "api_key",
         "api-key",
         "apikey",
+        "cookie",
+        "pairing_code",
+        "pairing-code",
+        "pair_code",
+        "pair-code",
         "password",
         "passwd",
         "secret",
@@ -369,7 +382,9 @@ fn redact_key_value_secrets(input: &str, ctr: &mut ExportCounter) -> String {
                             j += 1;
                         }
                         let val_start = j;
-                        if val_start < bytes.len() && !input[val_start..].starts_with("[redacted]")
+                        if val_start < bytes.len()
+                            && !input[val_start..].starts_with("[redacted]")
+                            && !input[val_start..].starts_with("<redacted>")
                         {
                             // Consume optional opening quote and non-delimiter value chars.
                             let mut k = val_start;
@@ -443,7 +458,23 @@ fn is_token_char(b: u8) -> bool {
 }
 
 fn looks_like_secret_token(tok: &str) -> bool {
+    if tok.starts_with(fw_contract::capabilities::SCOPED_TOKEN_PREFIX)
+        && tok.len() >= fw_contract::capabilities::SCOPED_TOKEN_PREFIX.len() + 8
+    {
+        return true;
+    }
     if tok.starts_with("sk-") && tok.len() >= 16 {
+        return true;
+    }
+    if tok.starts_with("GOCSPX-") && tok.len() >= 16 {
+        return true;
+    }
+    if (tok.starts_with("AKIA") || tok.starts_with("ASIA"))
+        && tok.len() >= 20
+        && tok[4..]
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
         return true;
     }
     if (tok.starts_with("ghp_")
