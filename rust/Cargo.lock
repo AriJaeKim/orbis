@@ -927,6 +927,7 @@ dependencies = [
 name = "fw-cli"
 version = "0.8.2"
 dependencies = [
+ "base64 0.23.1",
  "caseless",
  "chrono",
  "crc32fast",
@@ -937,13 +938,16 @@ dependencies = [
  "fw-core",
  "fw-hooks",
  "hex",
+ "httparse",
  "libc",
  "regex",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "url",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 

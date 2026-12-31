@@ -266,6 +266,10 @@ pub trait ColabController: Send + Sync {
     }
     /// Trigger Colab runtime startup with validated optional parameters.
     fn start(&self, req: &ColabStartRequest) -> Result<ColabStatus, ColabError>;
+    /// Success requires a fresh empty provider roster, zero assignments and zero rate.
+    fn verify_idle(&self) -> Result<(), ColabError> {
+        Err(ColabError::Unavailable("idle probe unavailable".into()))
+    }
     /// Trigger clean Colab runtime shutdown.
     fn stop(&self) -> Result<ColabStatus, ColabError>;
     fn stop_runtime(&self, _id: &str, _lease: &str) -> Result<ColabStatus, ColabError> {

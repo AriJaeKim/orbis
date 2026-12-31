@@ -16,6 +16,10 @@ default = ["host-auth"]
 host-auth = ["dep:fw-auth"]
 
 [dependencies]
+base64 = "=0.23.1"
+httparse = "=1.10.1"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+webpki-roots = "=1.0.12"
 fw-auth = { path = "../fw-auth", optional = true }
 caseless.workspace = true
 chrono = "=0.4.45"

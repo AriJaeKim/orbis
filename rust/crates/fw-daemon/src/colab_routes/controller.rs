@@ -583,6 +583,26 @@ impl ColabController for LocalColabController {
         Ok(updated)
     }
 
+    fn verify_idle(&self) -> Result<(), ColabError> {
+        let _guard = self
+            .lock
+            .try_lock()
+            .map_err(|_| ColabError::Conflict("controller busy".into()))?;
+        let state = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.action.is_some() || state.last_error.is_some() {
+            return Err(ColabError::Conflict("transition pending or failed".into()));
+        }
+        // pool.py check-sessions returns a balance only after proving both zeros.
+        self.runner
+            .idle_balance(&self.python_exe)
+            .filter(|balance| balance.is_finite() && *balance >= 0.0)
+            .map(|_| ())
+            .ok_or_else(|| ColabError::Unavailable("account idle unverified".into()))
+    }
+
     fn stop(&self) -> Result<ColabStatus, ColabError> {
         self.stop_target(None)
     }
