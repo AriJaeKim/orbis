@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
-import { html as dashboardHtml } from "./webDashboardFixture";
+import { html as dashboardHtml, importedStyles } from "./webDashboardFixture";
 
 let page: Document;
 let html: string;
@@ -13,11 +13,10 @@ beforeAll(async () => {
   page = new DOMParser().parseFromString(html, "text/html");
   const nav = page.querySelector('script[src="assets/collapsible_bottom_nav.js"]')!;
   bottomNav = fs.readFileSync("../web/" + nav.getAttribute("src"), "utf8");
-  for (const id of ["fwGeminiDesignSystem", "fwUnifiedDesignSystem"]) {
-    const links = page.querySelectorAll(`link#${id}, link#${id}B`);
-    expect(links).toHaveLength(2);
-    styles.set(id, Array.from(links, link => fs.readFileSync("../web/" + link.getAttribute("href"), "utf8")).join(""));
-  }
+  styles.set("fwGeminiDesignSystem", importedStyles(page, "fwChatMainDesignSystemCssB",
+    "gemini-design-system-a", "gemini-design-system-b"));
+  styles.set("fwUnifiedDesignSystem", importedStyles(page, "fwSettingsOverhaulCss",
+    "unified-design-system-a", "unified-design-system-b"));
 });
 
 afterEach(() => document.body.replaceChildren());
@@ -63,7 +62,7 @@ function setupNavigation(width = 390) {
     between("let activeDrawer;", "// Native accordion groups"),
     between("let settingsSwipeCloseTimer", "let orbitSettingsHighlightTimer"),
     between('$("openSettingsBtn").addEventListener', "window.fwOpenSettings"),
-    between("// 5-Tab navigation", "// Fleet sub-tabs"),
+    between("// Primary navigation (desktop + mobile)", "// Fleet sub-tabs"),
     'const newBtn = $("chatsNewThreadBtn"), titleEl = $("chatsActiveTitle"), streamEl = $("chatsMessageStream");',
     "let activeThreadId = 'thread'; const orchTitleEl = null, srcTagEl = null, isDockedOrch = false, allThreads = [];",
     "const renderThreadList = () => {}, setDrawerOpen = () => {};",

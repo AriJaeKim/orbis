@@ -228,7 +228,7 @@
     if (!sheetDlg || sheetDlg.dataset.flickBound) return;
     sheetDlg.dataset.flickBound = "1";
     const head = sheetDlg.querySelector(".fw-ti-head");
-    if (head && !sheetDlg.querySelector(".fw-sheet-grip")) {
+    if (head && !sheetDlg.querySelector(".fw-sheet-grip, .fw-ti-handle")) {
       const grip = document.createElement("div");
       grip.className = "fw-sheet-grip";
       grip.style.cssText = "width:38px;height:4px;border-radius:999px;background:color-mix(in srgb,var(--ink-3) 55%,transparent);margin:8px auto 0;flex:0 0 auto;cursor:grab;";
@@ -265,7 +265,7 @@
         sheetDlg.style.transition = "transform 160ms ease-out";
         sheetDlg.style.transform = "translateY(100%)";
         setTimeout(() => {
-          try { sheetDlg.close(); } catch (_) {}
+          inspectorFor(sheetDlg).close();
           sheetDlg.style.transition = "";
           sheetDlg.style.transform = "";
         }, 155);

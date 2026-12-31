@@ -57,15 +57,20 @@ function swipe(target: Element, x = 0, y = 180) {
 
 it("dismisses the inspector by swiping down without refreshing the chat", () => {
   vi.useFakeTimers();
-  const { byId, win, run } = setup("fwThreadInspectorDialog");
-  const dialog = byId("fwThreadInspectorDialog") as HTMLDialogElement;
-  dialog.open = true;
-  dialog.close = () => { dialog.open = false; };
-  run(section("function attachSheetFlickDismiss(", "// Dedicated Coach Loop") +
-    'attachSheetFlickDismiss($("fwThreadInspectorDialog"), $("fwTiBody"));');
-  swipe(dialog.querySelector(".fw-sheet-grip")!);
+  const { byId, win, run } = setup("inboxBackdrop");
+  const backdrop = byId("inboxBackdrop");
+  backdrop.classList.add("is-open");
+  const pane = byId("fwThreadInspectorDialog");
+  pane.hidden = false;
+  Object.assign(win, { __fwCloseRightDrawer: () => backdrop.classList.remove("is-open") });
+  run(section("function inspectorFor(", "const dlg = inspectorFor(") +
+    section("function attachSheetFlickDismiss(", "// Dedicated Coach Loop") +
+    'const body = $("fwTiBody");' +
+    section('attachSheetFlickDismiss(document.getElementById("fwThreadInspectorDialog")',
+      'attachSheetFlickDismiss(document.getElementById("fwSafetyBuilderDialog")'));
+  swipe(pane.querySelector(".fw-ti-head")!);
   vi.advanceTimersByTime(200);
-  expect(dialog.open).toBe(false);
+  expect(backdrop.classList.contains("is-open")).toBe(false);
   expect(win.location.reload).not.toHaveBeenCalled();
 });
 
@@ -106,7 +111,7 @@ it("keeps horizontal switch gestures out of the Chats drawer", () => {
   expect(drawerIsOpen()).toBe(true);
 });
 
-it.each(["settingsBackdrop", "fwThreadInspectorDialog"])("defers a changed UI version during %s and recent touches", async id => {
+it.each(["settingsBackdrop", "inboxBackdrop", "fwRightDrawer", "fwThreadInspectorDialog"])("defers a changed UI version during %s and recent touches", async id => {
   vi.useFakeTimers();
   const { doc, win, byId, run } = setup(id);
   let version = "original";

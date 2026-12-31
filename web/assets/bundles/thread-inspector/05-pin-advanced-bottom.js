@@ -377,7 +377,7 @@
 
   // Drawer gestures already own the embedded inspectors.
   if (puDlg?.tagName === "DIALOG") attachSheetFlickDismiss(puDlg, puBody);
-  if (dlg?.tagName === "DIALOG") attachSheetFlickDismiss(dlg, body);
+  attachSheetFlickDismiss(document.getElementById("fwThreadInspectorDialog"), body);
   attachSheetFlickDismiss(document.getElementById("fwSafetyBuilderDialog"), document.getElementById("fwSafetyBuilderBody"));
 
   // Unified Edit & Remove CRUD Bottom Sheet for Guardrails, Schedules, Skills, Services, Stores (Opus IA)
