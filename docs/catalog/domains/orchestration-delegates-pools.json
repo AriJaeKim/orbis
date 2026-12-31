@@ -164,7 +164,7 @@
         ],
         [
           "rust/crates/fw-daemon/src/schedule_output.rs",
-          "dispatch_fence::reserve_attempt(b, run"
+          "dispatch_fence::reserve_attempt(b, &lease_id, run"
         ],
         [
           "rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs",
