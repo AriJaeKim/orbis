@@ -4,49 +4,56 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 const ROOT = join(__dirname, "..");
-const css = readFileSync(join(ROOT, "web", "assets", "styles", "header-gestures-polish.css"), "utf8");
-const orbBubbleCss = readFileSync(join(ROOT, "web", "assets", "styles", "gemini-design-system-b.css"), "utf8");
+const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+const navScript = readFileSync(join(ROOT, "web/assets/collapsible_bottom_nav.js"), "utf8");
+const markup = readFileSync(join(ROOT, "web/index.html"), "utf8").match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
 
-function mobileBlockContaining(selector) {
-  const at = css.indexOf(`${selector} {`);
-  assert.notEqual(at, -1, `missing rule for ${selector}`);
-  const media = css.lastIndexOf("@media (max-width: 1023px)", at);
-  assert.notEqual(media, -1, `${selector} must sit inside the mobile media query`);
-  const end = css.indexOf("}", at);
-  return css.slice(at, end);
-}
-
-test("mobile floating pill row reserves the Orbit bubble's footprint", () => {
-  const rule = mobileBlockContaining("html body #orchPage .orch-compose .orch-floating-bar");
-  assert.match(rule, /padding-inline-end:\s*var\(--fw-nav-orb-clearance\)\s*!important/);
-  assert.match(rule, /overflow-x:\s*auto\s*!important/);
-  assert.match(rule, /touch-action:\s*pan-x\s*!important/);
-  assert.match(rule, /justify-content:\s*safe center\s*!important/);
+test("flat navigation reuses the four bound targets, follows deep links and releases desktop styles", t => {
+  const { window: w } = new JSDOM('<main class="app-main"><div id="tab-overview"><div class="fw-chats-main"></div></div></main>' + markup, { runScripts: "outside-only" });
+  t.after(() => w.close());
+  const nav = w.document.querySelector("nav");
+  nav.getBoundingClientRect = () => ({ height: 68 });
+  const mobile = { matches: true, addEventListener(_, fn) { this.change = fn; } };
+  w.matchMedia = () => mobile;
+  const clicks = [];
+  nav.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => clicks.push(b.dataset.tab));
+  w.eval(navScript);
+  assert.equal(w.document.querySelector("#fwNavOrbToggle, #fwNavPillClose, .bottom-orb-action"), null);
+  const tabs = [...nav.children];
+  assert.deepEqual(tabs.map(b => b.textContent.trim()), ["Now", "Chat", "Work", "System"]);
+  assert.equal(nav.style.gridTemplateColumns, "repeat(4, minmax(0, 1fr))");
+  assert.equal(nav.style.bottom, "0px");
+  const chat = w.document.querySelector(".fw-chats-main");
+  assert.equal(w.document.documentElement.style.getPropertyValue("--fw-bottom-nav-height"), "68px");
+  assert.match(chat.style.paddingBottom, /--fw-bottom-nav-height/);
+  assert.equal(chat.style.getPropertyValue("--fw-nav-orb-clearance"), "0px");
+  tabs.forEach(b => {
+    assert.equal(b.style.minHeight, "48px");
+    b.click();
+  });
+  assert.deepEqual(clicks, tabs.map(b => b.dataset.tab));
+  for (const [tab, label] of Object.entries({ home: "Now", overview: "Chat", quotas: "Work",
+    fleet: "System", monitor: "System", constellation: "System" })) {
+    w.dispatchEvent(new w.CustomEvent("fw-tab-change", { detail: { tab } }));
+    assert.deepEqual([...nav.querySelectorAll(".is-active")].map(b => b.textContent.trim()), [label]);
+    assert.equal(nav.querySelector('[aria-current="page"]').textContent.trim(), label);
+  }
+  mobile.matches = false;
+  mobile.change();
+  assert.equal(nav.style.display, "");
+  assert.equal(chat.style.paddingBottom, "");
 });
 
-test("mobile pills keep their size so the row scrolls instead of squeezing them", () => {
-  const rule = mobileBlockContaining("html body #orchPage .orch-compose .orch-floating-bar > *");
-  assert.match(rule, /flex-shrink:\s*0\s*!important/);
-});
-
-test("clearance is derived from the bubble's size, edge inset and gap, scaled with the menu", () => {
-  assert.match(css, /--fw-nav-orb-clearance:\s*calc\(\s*\(var\(--fw-nav-orb-size\) \+ var\(--fw-nav-orb-inset\) \+ var\(--fw-nav-orb-gap\)\) \* var\(--fw-menu-scale, 1\)\s*\)/);
-});
-
-test("the Orbit bubble is sized and placed from the same tokens", () => {
-  const start = orbBubbleCss.indexOf("/* Draggable floating Orbit bubble");
-  assert.notEqual(start, -1);
-  const block = orbBubbleCss.slice(start, orbBubbleCss.indexOf("z-index: 48", start));
-  assert.match(block, /right:\s*var\(--fw-nav-orb-inset, 14px\)\s*!important/);
-  assert.match(block, /width:\s*var\(--fw-nav-orb-size, 50px\)\s*!important/);
-  assert.match(block, /height:\s*var\(--fw-nav-orb-size, 50px\)\s*!important/);
-});
-
-test("clearance rule outranks the docked-chat floating bar rule", () => {
-  // `#orchPage.is-docked-main .orch-floating-bar` is (1,2,0); ours must be higher.
-  const ours = "html body #orchPage .orch-compose .orch-floating-bar";
-  const ids = (ours.match(/#/g) || []).length;
-  const classes = (ours.match(/\./g) || []).length;
-  const types = ours.split(/\s+/).filter((part) => /^[a-z]/.test(part)).length;
-  assert.ok(ids === 1 && (classes > 2 || (classes === 2 && types > 0)), `${ours} specificity too low`);
+test("composer still minimizes, restores focus and persists independently of the navigation layout", t => {
+  const { window: w } = new JSDOM(markup + '<section id="orchCompose"><button id="orchComposeMinBtn"></button>' +
+    '<button id="orchComposePill" hidden></button><textarea id="orchDraft"></textarea></section>',
+    { runScripts: "outside-only", url: "https://localhost" });
+  t.after(() => w.close());
+  w.eval(navScript);
+  w.orchComposeMinBtn.click();
+  assert.equal(w.document.activeElement, w.orchComposePill);
+  assert.equal(w.localStorage.getItem("fw_orch_compose_collapsed"), "1");
+  w.orchComposePill.click();
+  assert.equal(w.document.activeElement, w.orchDraft);
+  assert.equal(w.localStorage.getItem("fw_orch_compose_collapsed"), "0");
 });

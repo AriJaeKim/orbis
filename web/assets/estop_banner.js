@@ -280,24 +280,34 @@
     doc.getElementById?.(BANNER_ID)?.remove?.();
     doc.getElementById?.(PANEL_ID)?.remove?.();
 
-    const bannerText = el("span", { id: "fwEstopBannerText", textContent: "" });
-    const bannerResumeBtn = el("button", {
-      type: "button",
-      id: "fwEstopBannerResumeBtn",
-      className: "mini-btn",
-      textContent: "Resume work",
-      style: "min-height:42px;padding:0 14px;",
+    const bannerText = el("button", {
+      type: "button", id: "fwEstopBannerText", textContent: "",
+      style: "flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start;",
     });
+    const slotButton = (id, label) => el("button", {
+      id, type: "button", className: "mini-btn", hidden: true, textContent: label,
+      style: "display:none;min-height:32px;padding:0 6px;white-space:nowrap;",
+    });
+    const bannerResumeBtn = slotButton("fwEstopBannerResumeBtn", "Resume work");
+    const action = slotButton("fwStatusAction", "");
+    const more = slotButton("fwStatusMore", "");
+    more.setAttribute("aria-controls", "fwActiveAlerts");
     const banner = el("div", {
-      id: BANNER_ID,
-      className: "fw-estop-banner",
-      hidden: true,
-      style: "display:none;position:sticky;top:0;z-index:9999;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;" +
-        "background:var(--danger-bg, #7f1d1d);color:var(--danger-fg, #fef2f2);" +
-        "border-bottom:1px solid var(--danger-border, #ef4444);font-weight:600;",
-    }, [bannerText, bannerResumeBtn]);
+      id: BANNER_ID, hidden: true,
+      style: "display:none;position:sticky;top:0;z-index:9999;flex-wrap:wrap;align-items:center;gap:4px;" +
+        "box-sizing:border-box;height:36px;padding:0 8px;background:var(--fw-neutral-bg);color:var(--fw-neutral-text);" +
+        "border-left:3px solid;",
+    }, [bannerText, bannerResumeBtn, action, more]);
     banner.setAttribute("role", "alert");
-    banner.setAttribute("aria-live", "assertive");
+    let slot;
+    // Keep ESTOP independent of the optional pressure poller and script order.
+    api.connectStatus = () => {
+      if (!root.fwPressureBanner || slot) return;
+      try {
+        slot = root.fwPressureBanner.connect(doc, el, banner, bannerText, action, more);
+      } catch (_) { /* Keep the standalone stop controls available. */ }
+    };
+    api.connectStatus();
     const hostLabel = cleanText(cfg.hostLabel) || cleanText(root.location?.host) || "this daemon";
 
     const statusTag = el("span", { id: "fwEstopStatusTag", className: "tag mono", textContent: "Checking…" });
@@ -356,19 +366,23 @@
       const key = JSON.stringify(s);
       if (key === rendered) return;
       const isPaused = s.active === true;
-      banner.hidden = !isPaused;
-      banner.style.display = isPaused ? "flex" : "none";
+      let message = "";
       if (isPaused) {
         const parts = [s.corrupt
           ? "ESTOP active on " + hostLabel + " (sentinel corrupt or unreadable — fail-closed)."
           : "ESTOP active on " + hostLabel + " — new daemon work is paused. Other computers are unaffected."];
         if (s.reason && !s.corrupt) parts.push("Reason: " + s.reason);
         if (s.unconfirmed) parts.push("(Confirming status…)");
-        bannerText.textContent = parts.join(" ");
-      } else {
-        bannerText.textContent = "";
+        message = parts.join(" ");
+      }
+      if (slot) slot.setEstop(message);
+      else {
+        bannerText.textContent = message;
+        banner.hidden = !isPaused;
+        banner.style.display = isPaused ? "flex" : "none";
       }
       bannerResumeBtn.hidden = !isPaused || s.canControl === false;
+      bannerResumeBtn.style.display = bannerResumeBtn.hidden ? "none" : "inline-flex";
       bannerResumeBtn.disabled = s.busy || !resumable(s);
 
       if (s.active === true) {

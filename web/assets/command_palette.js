@@ -10,8 +10,9 @@
   backdrop.hidden = true;
   backdrop.innerHTML =
     '<div class="fw-cmd-modal">' +
-    '<input type="search" class="fw-cmd-input" id="fwCmdInput" role="combobox" aria-label="Find commands and threads" aria-controls="fwCmdList" aria-expanded="false" aria-autocomplete="list" ' +
-    'placeholder="Jump to tab, action, or thread… (Esc to close)" autocomplete="off">' +
+    '<input type="search" class="fw-cmd-input" id="fwCmdInput" role="combobox" aria-label="Find commands, settings and threads" ' +
+    'aria-controls="fwCmdList" aria-expanded="false" aria-autocomplete="list" ' +
+    'placeholder="Jump to a tab, setting, action, or thread… (Esc to close)" autocomplete="off">' +
     '<div class="fw-cmd-list" id="fwCmdList" role="listbox" aria-label="Commands and threads"></div>' +
     '</div>';
   document.body.appendChild(backdrop);
@@ -25,13 +26,49 @@
 
   const goTo = (tab) => () => window.switchTab && window.switchTab(tab);
 
+  function openInbox() {
+    if (window.__fwOpenRightDrawer) window.__fwOpenRightDrawer("inbox");
+    else document.getElementById("openInboxBtn")?.click();
+  }
+
+  function densityStore() {
+    try {
+      return window.FWSettingsPersistence?.createLocalStore({
+        storage: window.localStorage, key: "fw.settings.density",
+      });
+    } catch (_) { return null; }
+  }
+
+  async function restoreDensity() {
+    try {
+      const saved = await densityStore()?.load();
+      if (saved === "compact" || saved === "comfortable") document.documentElement.dataset.fwDensity = saved;
+    } catch (_) { /* Keep the theme default if storage is unavailable. */ }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", restoreDensity, { once: true });
+  else restoreDensity();
+
+  function toggleDensity() {
+    const root = document.documentElement;
+    const next = root.dataset.fwDensity === "compact" ? "comfortable" : "compact";
+    root.dataset.fwDensity = next;
+    const store = densityStore();
+    if (store) void window.FWSettingsPersistence.persistVerified(store, next);
+  }
+
   function buildActions() {
     const items = [
-      { id: "chats", label: "Go to Chats", kbd: "g c", run: goTo("chats") },
-      { id: "project", label: "Go to Project", kbd: "g p", run: goTo("project") },
-      { id: "orbis", label: "Go to Orbis", kbd: "g o", aliases: ["constellation"], run: goTo("constellation") },
-      { id: "monitor", label: "Go to Monitor (Usage, Devices, Queues)", kbd: "g m", aliases: ["usage"], run: goTo("monitor") },
-      { id: "fleet", label: "Go to Fleet", kbd: "g f", run: goTo("fleet") },
+      { id: "now", label: "Go to Now", aliases: ["home"], run: goTo("home") },
+      { id: "chat", label: "Go to Chat", aliases: ["chats", "overview"], kbd: "g c", run: goTo("chats") },
+      { id: "work", label: "Go to Work", aliases: ["project", "quotas"], kbd: "g p", run: goTo("work") },
+      { id: "system", label: "Go to System", aliases: ["fleet"], kbd: "g f", run: goTo("fleet") },
+      { id: "monitor", label: "System → Usage, Devices, Queues", aliases: ["usage"], kbd: "g m", run: goTo("monitor") },
+      { id: "orbit", label: "Open Orbit Map", aliases: ["orbis", "constellation"], kbd: "g o", run: goTo("constellation") },
+      { id: "inbox", label: "Open Inbox", run: openInbox },
+      { id: "inspect", label: "Inspect JSON", run: () => window.fwOpenJsonInspector?.() },
+      { id: "density", label: "Toggle Density", aliases: composer ? [] : ["compact", "comfortable"], run: toggleDensity },
+      { id: "guide", label: "Open Guide", run: () => (document.getElementById("openGlossaryBtn")
+        || document.getElementById("aboutOpenGuideBtn"))?.click() },
       { id: "new", label: "Start New Chat", kbd: "New +", run: () => window.fwStartNewChat() },
       { id: "sidebar", label: "Toggle Threads Sidebar", kbd: "Ctrl+B / Cmd+B", run: () => window.__fwToggleLeftSidebar && window.__fwToggleLeftSidebar() },
       { id: "workers", label: "Open Workers / Subagents", kbd: "Workers", run: () => {
@@ -39,7 +76,8 @@
         else if (typeof window.__fwOpenSubagentInspector === "function") window.__fwOpenSubagentInspector(null);
       } },
       { id: "mode", label: "Switch Experience Mode", kbd: "Mode", run: () => { if (typeof window.fwOpenModePicker === "function") window.fwOpenModePicker(); } },
-      { id: "settings", label: "Open Settings", kbd: "Settings", aliases: ["preferences"], run: () => (document.getElementById("openSettingsBtn")
+      { id: "settings", label: "Open Settings", kbd: "Settings", aliases: ["preferences"], run: () =>
+        window.fwOpenSettings ? window.fwOpenSettings() : (document.getElementById("openSettingsBtn")
         || document.querySelector(".app-header [aria-label='Settings']"))?.click() },
       { id: "theme", label: "Toggle Dark / Light Theme", kbd: "Theme", run: () => {
         const cur = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
@@ -47,6 +85,12 @@
         else document.documentElement.setAttribute("data-theme", cur);
       } },
     ];
+    // The palette loads before the settings module. Resolve the index when opened.
+    const sections = window.fwSettingsSections;
+    if (!composer) for (const { group, title } of sections?.INDEX || []) {
+      items.push({ label: "Settings → " + title, aliases: [title], description: group,
+        kbd: group, run: () => sections.openEditor(title) });
+    }
     document.querySelectorAll("#chatsThreadList [data-chat-tid]").forEach((el) => {
       const title = (el.querySelector(".fw-chats-thread-title")?.textContent || "").trim();
       if (!title) return;
@@ -71,14 +115,14 @@
       return composer ? ranked.filter((it) => scorer.slashTier(query, it) < 6) : ranked;
     }
     const q = query.trim().replace(/^\//, "").toLowerCase();
-    return all.filter((it) => it.label.toLowerCase().includes(q));
+    return all.filter(it => [it.id, it.label, ...(it.aliases || [])].some(name => name?.toLowerCase().includes(q)));
   }
 
   function renderCmdList() {
     const q = (cmdInput.value || "").trim().replace(/^\//, "");
     const all = buildActions();
     const offered = composer ? all.filter((it) => !it.thread) : all;
-    currentItems = q ? filterActions(offered, q) : offered.slice(0, 14);
+    currentItems = q ? filterActions(offered, q) : offered.slice(0, 16);
     selIdx = Math.max(0, Math.min(selIdx, Math.max(0, currentItems.length - 1)));
     cmdInput.removeAttribute("aria-activedescendant");
     if (!currentItems.length) {
@@ -187,6 +231,24 @@
     ev.stopPropagation();
     dismiss();
   });
+
+  // Header hosts can launch the same dialog without synthesizing a keystroke.
+  document.querySelector('[aria-controls="fwCmdPalette"]')?.addEventListener("click", () => openCmd());
+  const badge = document.getElementById("demoBrandBadge");
+  const refresh = document.getElementById("liveRefreshBtn");
+  if (badge && refresh && badge !== refresh && !badge.closest("#liveRefreshBtn")) {
+    badge.title = "Refresh live telemetry";
+    badge.addEventListener("click", () => refresh.click());
+    if (badge.tagName !== "BUTTON") {
+      badge.tabIndex = 0;
+      badge.setAttribute("role", "button");
+      badge.addEventListener("keydown", event => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        refresh.click();
+      });
+    }
+  }
 
   document.addEventListener("keydown", (ev) => {
     if (ignoreKey(ev)) return;
