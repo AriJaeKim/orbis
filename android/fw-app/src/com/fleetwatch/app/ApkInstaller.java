@@ -22,9 +22,14 @@ final class ApkInstaller {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
         }
+        if (!guard.active()) return;
+        InstallResultReceiver.abandonPrevious(app, installer);
         int id = installer.createSession(params);
         boolean committed = false;
         try (PackageInstaller.Session session = installer.openSession(id)) {
+            if (!InstallResultReceiver.remember(app, id)) {
+                throw new IllegalStateException("Could not save install session");
+            }
             try (InputStream in = new FileInputStream(apk);
                  OutputStream out = session.openWrite("fleet-watch-update.apk", 0, apk.length())) {
                 byte[] buffer = new byte[INSTALL_BUFFER_BYTES];
@@ -40,9 +45,6 @@ final class ApkInstaller {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
             PendingIntent result = PendingIntent.getBroadcast(app, id, callback, flags);
             committed = guard.runIfActive(() -> {
-                if (!InstallResultReceiver.remember(app, id)) {
-                    throw new IllegalStateException("Could not save install session");
-                }
                 session.commit(result.getIntentSender());
             });
         } finally {

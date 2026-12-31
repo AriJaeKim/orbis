@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { DaemonFetch } from '../src/api/daemonClient';
@@ -469,6 +470,38 @@ for (const path of ['/v1/events/stream', '/v1/status']) test('401 pauses only it
   assert.equal(attempts(), 2);
   assert.equal(posts[0].token, 'Bearer ' + 'x'.repeat(32));
   posts[0].reply({ ok: true, reply: 'done' });
+});
+
+test('failed draft save and enqueue retain the latest recovery across a host switch', async t => {
+  const { seeded, f } = network(t);
+  const app = await seeded(2);
+  const { controller } = app;
+  controller.setForeground(false);
+  const [one, two] = controller.snapshot().profiles;
+  openBox(app).edit('old');
+  await controller.switchTo(one.uuid);
+  await controller.switchTo(two.uuid);
+  const box = openBox(app);
+  assert.equal(box.snapshot().draft, 'old');
+  const db = new DatabaseSync(f.path(two.uuid));
+  try {
+    for (const table of ['drafts', 'durable_outbox']) {
+      db.exec(`CREATE TRIGGER fail_${table} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'full'); END`);
+    }
+  } finally { db.close(); }
+  box.edit(' latest ', ['new']);
+  await until(() => box.snapshot().draftError, 'failed draft save');
+  box.submit(box.snapshot().revision);
+  await until(() => box.snapshot().notices.length, 'failed enqueue');
+  await controller.switchTo(one.uuid);
+  assert.deepEqual(openBox(app).snapshot().notices, []);
+  await controller.switchTo(two.uuid);
+  const { draft, notices } = openBox(app).snapshot();
+  assert.equal(draft, '');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].error, 'Not queued and not sent.');
+  assert.equal(notices[0].recovery?.text, ' latest ');
+  assert.deepEqual(notices[0].recovery?.uploadIds, ['new']);
 });
 
 test('two switches and a restart keep host-owned unsent drafts and references', async t => {

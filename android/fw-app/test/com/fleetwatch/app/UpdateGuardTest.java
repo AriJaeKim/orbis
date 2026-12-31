@@ -12,12 +12,12 @@ public final class UpdateGuardTest {
         assert !UpdateGuard.launch(() -> { throw new SecurityException(); });
         assert !UpdateGuard.launch(() -> { throw new IllegalStateException(); });
         assert UpdateGuard.launch(() -> {});
-        assert !UpdateGuard.accepts(-1, -1, 0, 8);
-        assert !UpdateGuard.accepts(5, 6, 0, 8);
-        assert !UpdateGuard.accepts(5, 5, Integer.MIN_VALUE, 8);
-        assert !UpdateGuard.accepts(5, 5, 9, 8);
-        assert UpdateGuard.accepts(5, 5, -1, 8);
-        assert UpdateGuard.accepts(5, 5, 0, 8);
-        assert UpdateGuard.accepts(5, 5, 8, 8);
+        assert !UpdateGuard.accepts(-1, -1, 0);
+        assert !UpdateGuard.accepts(5, 6, 0);
+        assert !UpdateGuard.accepts(5, 5, Integer.MIN_VALUE);
+        assert UpdateGuard.accepts(5, 5, 9);
+        assert UpdateGuard.accepts(5, 5, -1);
+        assert UpdateGuard.accepts(5, 5, 0);
+        assert UpdateGuard.accepts(5, 5, 8);
     }
 }

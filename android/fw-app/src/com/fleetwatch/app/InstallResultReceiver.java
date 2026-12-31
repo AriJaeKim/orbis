@@ -15,9 +15,17 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         return context.getSharedPreferences("apk_update", Context.MODE_PRIVATE);
     }
 
-    static boolean pending(Context context) {
+    // An explicit retry supersedes an unanswered confirmation or an interrupted commit.
+    static void abandonPrevious(Context context, PackageInstaller installer) {
         int id = state(context).getInt(SESSION, -1);
-        return id >= 0 && context.getPackageManager().getPackageInstaller().getSessionInfo(id) != null;
+        if (id < 0) return;
+        if (installer.getSessionInfo(id) != null) {
+            try { installer.abandonSession(id); }
+            catch (RuntimeException ended) {
+                if (installer.getSessionInfo(id) != null) throw ended;
+            }
+        }
+        clear(context, id);
     }
 
     static boolean remember(Context context, int id) {
@@ -35,8 +43,7 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         }
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, Integer.MIN_VALUE);
         int id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
-        if (!UpdateGuard.accepts(state(context).getInt(SESSION, -1), id, status,
-                PackageInstaller.STATUS_FAILURE_TIMEOUT)) return;
+        if (!UpdateGuard.accepts(state(context).getInt(SESSION, -1), id, status)) return;
         if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) clear(context, id);
         switch (status) {
             case PackageInstaller.STATUS_PENDING_USER_ACTION: {

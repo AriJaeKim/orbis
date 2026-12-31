@@ -434,7 +434,7 @@ public final class MainActivity extends Activity {
                     webView = null;
                     WebViewLifecycle.rendererGone(web);
                 }, () -> {
-                    if (!isFinishing() && !isDestroyed()) recreate();
+                    WebViewLifecycle.recover(MainActivity.this);
                 });
             }
 
@@ -1091,7 +1091,7 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (InstallResultReceiver.pending(this) || !UPDATING.compareAndSet(false, true)) {
+        if (!UPDATING.compareAndSet(false, true)) {
             Toast.makeText(this, "Update already in progress...", Toast.LENGTH_SHORT).show();
             return;
         }

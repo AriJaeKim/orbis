@@ -49,7 +49,12 @@ export function restoreOutbox(rows: readonly OutboxItem[], drafts: readonly Draf
     row.state === 'pending' ? carried?.failed.find(item => item.id === row.clientRequestId) : undefined;
   const stranded = rows.filter(row => unboundSteer(row) && !unwritten(row));
   const queue = rows.filter(row => row.state === 'pending' && !unwritten(row) && !unboundSteer(row)).map(fromRow);
-  const [current, ...recoveries] = drafts;
+  // A failed enqueue retains the exact submitted revision, even if SQLite only
+  // has an older save under the same ID. Never offer both versions.
+  const notices = carried?.notices.filter(item => item.error &&
+    (item.recovery || !drafts.some(d => d.id === item.id))) ?? [];
+  const recovered = new Set(notices.map(item => item.recovery?.id));
+  const [current, ...recoveries] = drafts.filter(d => !recovered.has(d.id));
   const local = carried?.draftError || !persistent;
   const state: OutboxState = {
     draftId: local ? carried?.draftId : current?.id,
@@ -63,7 +68,7 @@ export function restoreOutbox(rows: readonly OutboxItem[], drafts: readonly Draf
     held: rows.some(row => row.unconfirmed || unwritten(row)) || (stranded.length && queue.length)
       ? 'unconfirmed' : undefined,
     notices: [
-      ...carried?.notices.filter(item => item.error && !drafts.some(d => d.id === item.id)) ?? [],
+      ...notices,
       ...recoveries.map(recovery => ({ id: recovery.id, text: recovery.text, recovery, error: 'Unsent draft.' })),
     ],
   };

@@ -2,6 +2,14 @@ package com.fleetwatch.app;
 
 public final class WebViewRecoveryTest {
     public static void main(String[] args) {
+        WebViewRecovery.RetryWindow retries = new WebViewRecovery.RetryWindow();
+        assert retries.allow(0);
+        assert retries.allow(1000);
+        assert !retries.allow(2000);
+        assert !retries.allow(29999);
+        assert retries.allow(30000);
+        assert !retries.allow(30999);
+        assert retries.allow(31000);
         Object view = new Object();
         assert WebViewRecovery.requestUrl(null, req -> { throw new AssertionError(); }) == null;
         assert WebViewRecovery.requestUrl(view, req -> null) == null;

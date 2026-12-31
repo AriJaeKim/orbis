@@ -142,6 +142,10 @@ class FwAndroidVerifierTests(unittest.TestCase):
                 "-d",
                 cls.tmp.name,
                 str(VERIFIER),
+                str(VERIFIER.with_name("UpdateGuard.java")),
+                str(VERIFIER.with_name("WebViewRecovery.java")),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "UpdateGuardTest.java"),
+                str(FW_APP / "test" / "com" / "fleetwatch" / "app" / "WebViewRecoveryTest.java"),
                 str(VERIFIER.with_name("BubblePage.java")),
                 str(VERIFIER.with_name("BubbleMessage.java")),
                 str(VERIFIER.with_name("ConnectionStateDecider.java")),
@@ -175,6 +179,12 @@ class FwAndroidVerifierTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_update_and_renderer_guards(self) -> None:
+        for suite in ("UpdateGuardTest", "WebViewRecoveryTest"):
+            with self.subTest(suite=suite):
+                subprocess.run([self.java, "-ea", "-cp", self.tmp.name, "com.fleetwatch.app." + suite],
+                               check=True, timeout=30, creationflags=NO_WINDOW)
 
     def test_server_history(self) -> None:
         subprocess.run([self.java, "-cp", self.tmp.name, "com.fleetwatch.app.ServerHistoryTest"], check=True)

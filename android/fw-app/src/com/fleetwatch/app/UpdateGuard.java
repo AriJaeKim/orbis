@@ -23,8 +23,8 @@ final class UpdateGuard {
         }
     }
 
-    static boolean accepts(int pending, int received, int status, int lastFailure) {
+    static boolean accepts(int pending, int received, int status) {
         // PackageInstaller defines pending user action as -1, success as 0.
-        return pending >= 0 && received == pending && status >= -1 && status <= lastFailure;
+        return pending >= 0 && received == pending && status >= -1;
     }
 }

@@ -755,7 +755,7 @@ test('prompt HTTP failures preserve daemon codes and safely fall back without JS
 });
 
 test('literal ports, IPv6 loopback and partial legacy clear', async () => {
-  for (const url of ['https://orbis.ts.net:00080', 'http://localhost:080', 'https://example.com:0443']) {
+  for (const url of ['https://example.com:00080', 'http://localhost:080', 'https://example.com:0443']) {
     assert.throws(() => validateServerUrl(url));
   }
   assert.equal(validateServerUrl('http://[::1]:8080'), 'http://[::1]:8080');

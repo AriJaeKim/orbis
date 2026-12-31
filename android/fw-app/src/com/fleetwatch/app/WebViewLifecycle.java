@@ -30,6 +30,23 @@ final class WebViewLifecycle {
         }
     }
 
+    private static final WebViewRecovery.RetryWindow RETRIES = new WebViewRecovery.RetryWindow();
+
+    static void recover(Activity activity) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (RETRIES.allow(android.os.SystemClock.elapsedRealtime())) {
+            activity.recreate();
+            return;
+        }
+        android.widget.Button retry = new android.widget.Button(activity);
+        retry.setText("Dashboard stopped repeatedly. Tap to retry.");
+        retry.setOnClickListener(v -> {
+            v.setEnabled(false);
+            activity.recreate();
+        });
+        activity.setContentView(retry);
+    }
+
     static void rendererGone(WebView view) {
         // A WebView whose renderer has exited can only be removed and destroyed.
         detach(view);

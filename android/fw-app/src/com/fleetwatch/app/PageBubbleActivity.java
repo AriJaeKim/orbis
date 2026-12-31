@@ -92,7 +92,8 @@ public final class PageBubbleActivity extends Activity implements SharedPreferen
             public void onReceivedSslError(WebView web, android.webkit.SslErrorHandler handler,
                     android.net.http.SslError error) {
                 handler.cancel();
-                pageFailed(web);
+                String url = error == null ? null : error.getUrl();
+                if (web != null && web == view && url != null && url.equals(web.getUrl())) pageFailed(web);
             }
 
             @Override
