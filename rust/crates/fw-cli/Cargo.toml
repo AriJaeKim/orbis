@@ -24,7 +24,7 @@ curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 fw-core = { path = "../fw-core", features = ["daemon-fs"] }
 fw-hooks = { path = "../fw-hooks" }
-flate2 = "=1.1.11"
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 hex.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
