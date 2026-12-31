@@ -29,6 +29,53 @@ fn insert_fts(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
 }
 
 #[test]
+fn automerge_is_persisted_on_first_write_and_reopen_without_replacing_content() {
+    let root = temp_root("rag-automerge");
+    let symbols = seeded_index(&root);
+    let docs = root.join("docs.sqlite3");
+    Connection::open(&docs)
+        .unwrap()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE chunks_fts USING fts5(heading,body,path);
+             INSERT INTO chunks_fts(chunks_fts,rank) VALUES('automerge',0);
+             INSERT INTO chunks_fts(body) VALUES('retained');",
+        )
+        .unwrap();
+    for (path, kind, table) in [
+        (symbols, IndexKind::Symbols, "symbols_fts"),
+        (docs, IndexKind::Docs, "chunks_fts"),
+    ] {
+        for pass in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            write_immediate(&path, deadline, "t", kind, |tx| {
+                if pass == 0 && kind == IndexKind::Symbols {
+                    tx.execute("INSERT INTO symbols_fts(name) VALUES('retained')", [])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let db = Connection::open(&path).unwrap();
+            let threshold: i64 = db
+                .query_row(
+                    &format!("SELECT v FROM {table}_config WHERE k='automerge'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(threshold, AUTOMERGE_SEGMENTS);
+            let hits: i64 = db
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {table} MATCH 'retained'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hits, 1);
+        }
+    }
+}
+
+#[test]
 fn sync_allows_a_competing_writer_during_discovery_and_retries_a_stale_snapshot() {
     let root = crate::storage::tests::temp_root("sync-writer");
     let path = seeded_index(&root);
@@ -60,7 +107,7 @@ fn write_index_commits_then_maintains_without_locking_the_db() {
     let dir = temp_root("rag-maintain-commit");
     let path = seeded_index(&dir);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let wrote = write_immediate(&path, deadline, "t", true, insert_fts).unwrap();
+    let wrote = write_immediate(&path, deadline, "t", IndexKind::Symbols, insert_fts).unwrap();
     assert_eq!(wrote, 1);
     assert_eq!(fts_rows(&path), 1);
     // A second writer must get the lock immediately after maintenance returned.
@@ -116,7 +163,7 @@ fn write_index_succeeds_with_a_tight_deadline() {
     let path = seeded_index(&dir);
     // Plenty for the tiny write, but nowhere near the maintenance budget.
     let deadline = Instant::now() + Duration::from_millis(250);
-    let result = write_immediate(&path, deadline, "t", true, insert_fts);
+    let result = write_immediate(&path, deadline, "t", IndexKind::Symbols, insert_fts);
     // Either the write finished (maintenance best-effort) or it hit its own timeout;
     // maintenance itself must never turn a committed write into an error.
     match result {
@@ -306,7 +353,10 @@ fn interrupted_erase_keeps_the_removal_and_the_next_write_finishes_it() {
     let mut db = Connection::open(&path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let write = |sql: &'static str| {
-        write_immediate(&path, deadline, "t", false, |tx| tx.execute(sql, [])).unwrap()
+        write_immediate(&path, deadline, "t", IndexKind::Docs, |tx| {
+            tx.execute(sql, [])
+        })
+        .unwrap()
     };
     // `table_exists` trusts the schema a connection has already read, so use a new one.
     let pending = || {
