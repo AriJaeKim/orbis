@@ -1,4 +1,6 @@
 use super::*;
+use fw_core::daemon_fs::atomic_with;
+use std::io::Write as _;
 use std::time::{Duration, SystemTime};
 
 pub(super) const LIMIT: usize = 64 * 1024;
@@ -99,7 +101,7 @@ impl Output {
             return Err(crate::storage::invalid("staged schedule output too large"));
         }
         crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
-        crate::storage::atomic(&file.with_extension("staged"), &bytes, None)
+        atomic_with(&file.with_extension("staged"), None, |out| out.write_all(&bytes))
     }
 
     pub(super) fn write(&self, file: &Path) -> io::Result<()> {
@@ -123,7 +125,7 @@ impl Output {
             meta.to_string().as_bytes(),
             None,
         )?;
-        crate::storage::atomic(file, self.inline.as_bytes(), None)?;
+        atomic_with(file, None, |out| out.write_all(self.inline.as_bytes()))?;
         if let Err(err) = remove_staged(file) {
             eprintln!("schedule staged output remove failed ({}): {err}", file.display());
         }
