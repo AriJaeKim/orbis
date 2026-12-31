@@ -1284,6 +1284,18 @@ fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
     ) || crate::dynamic_rag::cancel::cancelled()
 }
 
+// Optional indexes may have incompatible schemas. Only interruption aborts the probe.
+fn optional_fts<T>(result: rusqlite::Result<T>) -> Option<Option<T>> {
+    if crate::dynamic_rag::cancel::cancelled() {
+        return None;
+    }
+    match result {
+        Ok(value) => Some(Some(value)),
+        Err(err) if is_sqlite_interrupted(&err) => None,
+        Err(_) => Some(None),
+    }
+}
+
 fn probe_one_db(
     db_path: &Path,
     terms: &[String],
@@ -1849,8 +1861,8 @@ fn probe_one_db(
                  FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ?{rank_clause} AND {scope} {order} LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
-            if let Ok(mut stmt) = conn.prepare_cached(&sql)
-                && let Ok(rows) = stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
+            if let Some(mut stmt) = optional_fts(conn.prepare_cached(&sql))?
+                && let Some(rows) = optional_fts(stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1859,9 +1871,12 @@ fn probe_one_db(
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
                     ))
-                })
+                }))?
             {
-                for (r_src, r_path, r_kind, rank_opt, symbol, snippet) in rows.flatten() {
+                for row in rows {
+                    let Some((r_src, r_path, r_kind, rank_opt, symbol, snippet)) = optional_fts(row)? else {
+                        continue;
+                    };
                     if r_path.is_empty() {
                         continue;
                     }
@@ -1897,7 +1912,7 @@ fn probe_one_db(
 
     if include_docs && tables.contains("fw_doc_fts")
         && let Some(query) = full_fts_q.as_deref()
-        && let Ok(rows) = documents::search(&conn, query, project_id, top_k, excerpts)
+        && let Some(rows) = optional_fts(documents::search(&conn, query, project_id, top_k, excerpts))?
     {
         hits.extend(rows);
     }
@@ -3043,6 +3058,15 @@ pub(crate) mod tests {
         // ASCII uppercase folds to lowercase while non-ASCII uppercase stays intact.
         assert_eq!(like_escape("Foo_Bar%Baz\\Qux"), "foo\\_bar\\%baz\\\\qux");
         assert_eq!(like_escape("Über"), "Über");
+    }
+
+    #[test]
+    fn optional_fts_aborts_on_sqlite_interrupt_but_allows_schema_fallback() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(matches!(optional_fts(conn.prepare("SELECT * FROM missing")), Some(None)));
+        conn.progress_handler(1, Some(|| true));
+        let result = conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0));
+        assert_eq!(optional_fts(result), None);
     }
 
     #[test]

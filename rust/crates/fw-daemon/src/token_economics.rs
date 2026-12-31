@@ -103,7 +103,7 @@ struct Bucket {
     category_cost_usd: Option<CategoryCost>,
     cost_source: Option<CostSource>,
     #[serde(default)]
-    model_calls: u64,
+    model_calls: Option<u64>,
     #[serde(default)]
     records: Option<u64>,
     /// "fast" or "ultrafast". Today's T3 summaries omit it, as they do the
@@ -155,7 +155,7 @@ impl Bucket {
             cache_write_1h: self.totals.cache_write_1h_tokens,
             output: self.totals.output_tokens,
             reasoning: self.totals.reasoning_tokens,
-            model_calls: self.model_calls,
+            model_calls: self.model_calls.unwrap_or_default(),
             speed: parse_speed(self.speed.as_deref()),
             ..Usage::default()
         }
@@ -163,6 +163,23 @@ impl Bucket {
 
     fn call_usages(&self) -> Option<Vec<Usage<'_>>> {
         let calls = self.calls.as_deref().filter(|c| !c.is_empty())?;
+        if self.model_calls.is_some_and(|n| n != calls.len() as u64) {
+            return None;
+        }
+        let mut sum = Tokens::default();
+        for c in calls {
+            sum.add(&Tokens {
+                uncached_input_tokens: c.uncached_input_tokens,
+                cached_input_tokens: c.cached_input_tokens,
+                cache_write_tokens: c.cache_creation_tokens,
+                cache_write_1h_tokens: c.cache_creation_1h_tokens,
+                output_tokens: c.output_tokens,
+                reasoning_tokens: c.reasoning_tokens,
+            })?;
+        }
+        if sum != self.totals {
+            return None;
+        }
         Some(
             calls
                 .iter()
@@ -184,6 +201,10 @@ impl Bucket {
 
     fn fill_write_premium(&mut self, rates: Option<&RateTable>) {
         self.write_premium_usd = if let Some(calls) = self.call_usages() {
+            if calls.iter().all(|c| c.cache_write == 0) {
+                self.write_premium_usd = Some(0.0);
+                return;
+            }
             rates.and_then(|rates| {
                 let mut total = 0.0;
                 for call in &calls {
@@ -191,6 +212,8 @@ impl Bucket {
                 }
                 Some(total)
             })
+        } else if self.calls.is_some() {
+            None
         } else if self.totals.cache_write_tokens == 0 {
             Some(0.0)
         } else {
@@ -204,6 +227,8 @@ impl Bucket {
         }
         let priced = if let Some(calls) = self.call_usages() {
             price_calls(rates, &calls, None)
+        } else if self.calls.is_some() {
+            None
         } else {
             price_usage(rates, &self.usage(), None)
         };
@@ -229,7 +254,7 @@ impl Bucket {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 struct Tokens {
     #[serde(rename(deserialize = "uncachedInputTokens"))]
     uncached_input_tokens: u64,
@@ -261,6 +286,9 @@ impl Tokens {
         self.cache_write_tokens = self
             .cache_write_tokens
             .checked_add(other.cache_write_tokens)?;
+        self.cache_write_1h_tokens = self
+            .cache_write_1h_tokens
+            .checked_add(other.cache_write_1h_tokens)?;
         self.output_tokens = self.output_tokens.checked_add(other.output_tokens)?;
         self.reasoning_tokens = self.reasoning_tokens.checked_add(other.reasoning_tokens)?;
         Some(())
