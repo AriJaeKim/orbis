@@ -236,12 +236,14 @@ fn dispatch_evaluate_http_and_slot_refill_surface_and_honor_burn_goals() {
         fw_core::pacing_concurrency::StreamConcurrency::Parallel
     );
     assert!(
-        crate::slot_refill_concurrency::burn_deadline(&status, Some(&state), "codex", t).is_some()
+        crate::slot_refill_concurrency::burn_deadline(&status, &json!({}), Some(&state), "codex", t)
+            .is_some()
     );
     let after_deadline = t + chrono::Duration::hours(3);
     assert_eq!(
         crate::slot_refill_concurrency::burn_deadline(
             &status,
+            &json!({}),
             Some(&state),
             "codex",
             after_deadline,
@@ -251,4 +253,91 @@ fn dispatch_evaluate_http_and_slot_refill_surface_and_honor_burn_goals() {
 
     let all_statuses = evaluate_burn_goals(&BTreeMap::from([("codex".into(), state.burn_goals["codex"].clone())]), &status, &json!({}), t);
     assert_eq!(all_statuses["codex"].status, BurnGoalState::Burning);
+}
+
+#[test]
+fn burn_goal_to_on_pace_ignores_5h_primary_elapsed_pct_when_weekly_timing_unknown() {
+    let t = now();
+    let mut snap = healthy_meters(20.0, 30.0, 25.0);
+    // gemini has 5h primary (window_min=300) and weekly secondary (window_min=10080) with no reset timing.
+    snap["meters"]["gemini"]["primary"]["window_min"] = json!(300);
+    snap["meters"]["gemini"]["primary"]["elapsed_pct"] = json!(85.0);
+
+    let st = evaluate_burn_goal("gemini", &on_pace_goal(true, 95.0), &snap, &json!({}), t);
+    assert!(!st.active, "5h primary.elapsed_pct must not trigger weekly to_on_pace");
+    assert_eq!(st.status, BurnGoalState::UnknownMeter);
+    assert_eq!(st.even_pace_pct, None);
+
+    // If primary is explicitly a weekly window (>= 10080 min) on a weekly-only codex meter, its elapsed_pct is valid.
+    let weekly_codex = json!({
+        "meters": {
+            "codex": {
+                "ok": true,
+                "stale": false,
+                "as_of": t.to_rfc3339(),
+                "plan_type": "pro",
+                "five_hour_applicable": false,
+                "advertised_min": [10080],
+                "primary": { "pct": 25.0, "window_min": 10080, "elapsed_pct": 85.0 }
+            }
+        }
+    });
+    let weekly_primary = evaluate_burn_goal("codex", &on_pace_goal(true, 95.0), &weekly_codex, &json!({}), t);
+    assert!(weekly_primary.active);
+    assert_eq!(weekly_primary.status, BurnGoalState::Burning);
+    assert_eq!(weekly_primary.even_pace_pct, Some(85.0));
+}
+
+#[test]
+fn burn_goal_on_disallowed_model_never_triggers_burn() {
+    let t = now();
+    let future = (t + chrono::Duration::hours(2)).to_rfc3339();
+    let mut state = ToggleState::default();
+    state
+        .burn_goals
+        .insert("gpt-6-luna".into(), deadline_goal(true, &future, 95.0));
+
+    let status = healthy_meters(20.0, 40.0, 10.0);
+    let providers = json!({});
+    assert!(!super::burn_goals::has_active_burn_goal(
+        &state.burn_goals,
+        &status,
+        &providers,
+        "codex",
+        None,
+        t,
+    ));
+    assert!(!super::burn_goals::has_active_burn_goal(
+        &state.burn_goals,
+        &status,
+        &providers,
+        "codex",
+        Some("gpt-6-luna"),
+        t,
+    ));
+    assert_eq!(
+        super::burn_goals::active_goal_deadline(Some(&state), &status, &providers, "codex", t),
+        None
+    );
+    assert_eq!(
+        super::burn_goals::active_goal_target_cap(&state, &status, &providers, "codex", t),
+        None
+    );
+    assert!(
+        super::burn_goals::active_goal_models(&state.burn_goals, &status, &providers, "codex", t)
+            .is_empty()
+    );
+    let modes = json!({"provider_pacing_modes": {"codex": "auto"}});
+    assert_ne!(
+        crate::slot_refill_concurrency::stream_concurrency(
+            &status,
+            &modes,
+            &providers,
+            Some(&state),
+            "codex",
+            false,
+            t,
+        ),
+        fw_core::pacing_concurrency::StreamConcurrency::Parallel
+    );
 }

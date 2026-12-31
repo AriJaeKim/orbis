@@ -14,8 +14,6 @@ pub(crate) struct SyncableConfigSnapshot {
     slot_refill: Option<SlotRefill>,
     provider_pacing: BTreeMap<String, ProviderPacingSettings>,
     pace_models: BTreeMap<String, bool>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    burn_goals: BTreeMap<String, BurnTimeGoal>,
 }
 
 /// Custom rules that name a secret or local path belong to one computer.
@@ -40,12 +38,6 @@ impl SyncableConfigSnapshot {
                 .iter()
                 .filter(|(model, _)| shareable_text(model))
                 .map(|(model, on)| (model.clone(), *on))
-                .collect(),
-            burn_goals: state
-                .burn_goals
-                .iter()
-                .filter(|(key, goal)| shareable_text(key) && shareable(&json!(goal)))
-                .map(|(key, goal)| (key.clone(), goal.clone()))
                 .collect(),
         }
     }
@@ -81,10 +73,6 @@ impl SyncableConfigSnapshot {
         state.provider_pacing.clone_from(&self.provider_pacing);
         state.burn_mode_models.retain(|model, _| !shareable_text(model));
         state.burn_mode_models.extend(self.pace_models.clone());
-        state
-            .burn_goals
-            .retain(|key, goal| !(shareable_text(key) && shareable(&json!(goal))));
-        state.burn_goals.extend(self.burn_goals.clone());
     }
 
     fn mode(&self, key: &str) -> Option<&str> {
@@ -412,22 +400,16 @@ mod tests {
     }
 
     #[test]
-    fn config_sync_syncs_shareable_burn_goals_and_keeps_private_notes_local() {
-        let secret_note = format!("token {}", token());
+    fn config_sync_keeps_burn_goals_local_and_preserves_them_on_v08_snapshot() {
         let main = store(json!({
+            "provider_pacing": {"codex": {"mode": "hold"}},
             "burn_goals": {
                 "codex": {
                     "enabled": true,
                     "mode": "by_deadline",
                     "target_reset_at": "2026-12-31T23:59:00Z",
                     "target_pct": 95.0,
-                    "note": "banked reset"
-                },
-                "gemini": {
-                    "enabled": true,
-                    "mode": "to_on_pace",
-                    "target_pct": 85.0,
-                    "note": secret_note
+                    "note": "main host goal"
                 }
             }
         }));
@@ -439,26 +421,23 @@ mod tests {
                     "target_pct": 80.0,
                     "note": "D:/private/local-note"
                 },
-                "old-model": {
+                "gemini": {
                     "enabled": true,
                     "mode": "to_on_pace",
                     "target_pct": 90.0
                 }
             }
         }));
+        let before_goals = peer.load().unwrap().burn_goals;
         let snapshot = SyncableConfigSnapshot::project(&main.load().unwrap());
         let wire = json!(snapshot);
-        assert!(wire["burn_goals"].get("codex").is_some());
-        assert!(wire["burn_goals"].get("gemini").is_none());
+        assert!(wire.get("burn_goals").is_none(), "burn_goals must stay off the wire for v0.8.x compatibility");
         assert!(shareable(&wire));
         assert_eq!(SyncableConfigSnapshot::decode(&wire), Some(snapshot.clone()));
 
         peer.apply_synced(&snapshot, 2).unwrap();
         let synced = peer.load().unwrap();
-        assert!(synced.burn_goals.contains_key("codex"));
-        assert_eq!(synced.burn_goals["codex"].note.as_deref(), Some("banked reset"));
-        assert!(synced.burn_goals.contains_key("claude"), "local private goal preserved");
-        assert!(!synced.burn_goals.contains_key("old-model"), "stale shared goal replaced");
-        assert_eq!(SyncableConfigSnapshot::project(&synced), snapshot);
+        assert_eq!(synced.burn_goals, before_goals, "syncing a v0.8.x snapshot without burn_goals must preserve local burn_goals untouched");
+        assert_eq!(synced.provider_pacing["codex"].mode.as_deref(), Some("hold"));
     }
 }

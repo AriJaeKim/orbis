@@ -28,7 +28,6 @@ pub enum BurnGoalMode {
 
 /// Persisted burn time goal configuration for a canonical provider or model ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BurnTimeGoal {
     pub enabled: bool,
     pub mode: BurnGoalMode,

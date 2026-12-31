@@ -204,7 +204,7 @@ fn slot_refill_alias_deadline_applies_through_locked_admission_and_expires_on_ro
     assert_eq!(read(&t).burn_deadline_at, Some(past));
     t.provider_pacing.get_mut("codex").unwrap().burn_deadline_at = Some(now - Duration::days(2));
     assert_eq!(
-        burn_deadline(&status, Some(&t), "openai", now),
+        burn_deadline(&status, &Value::Null, Some(&t), "openai", now),
         Some(future)
     );
     t.provider_pacing.remove("openai");
@@ -447,4 +447,56 @@ fn slot_refill_excluded_models_advance_the_scan_before_checkout() {
     let next = run_tick(&mut rt, &dir, &status, &svc);
     assert_eq!(next["launched"], 1, "{next}");
     assert_eq!(runner.recorded_runs().len(), 1);
+}
+
+#[test]
+fn slot_refill_model_specific_burn_goal_restricts_models_and_blocks_disallowed_models() {
+    let now = Utc::now();
+    let future = (now + Duration::hours(2)).to_rfc3339();
+    let status = json!({
+        "provider_pacing_modes": {"codex": "auto"},
+        "meters": {"codex": meter_at_weekly_pct(now, 40.0, 2, "weekly")}
+    });
+    let providers = json!({});
+
+    // (a) Model-specific burn goal on gpt-6.3-astra admits ONLY gpt-6.3-astra, not unrelated codex models.
+    let mut t = ToggleState::default();
+    t.burn_goals.insert(
+        "gpt-6.3-astra".into(),
+        crate::toggles::BurnTimeGoal {
+            enabled: true,
+            mode: crate::toggles::BurnGoalMode::ByDeadline,
+            target_reset_at: Some(future.clone()),
+            target_pct: 95.0,
+            note: None,
+        },
+    );
+    let allow = burn::filter_models(&t, &status, &Value::Null, &providers);
+    assert!(allow("codex", "gpt-6.3-astra"), "goal model must be admitted");
+    assert!(!allow("codex", "gpt-6.2-sol"), "unrelated model on same provider must not be admitted");
+    assert!(!allow("codex", "gpt-6-luna"), "disallowed model must not be admitted");
+
+    // (b) Burn goal on a disallowed model (gpt-6-luna) never activates burn mode or parallel refill.
+    let mut disallowed = ToggleState::default();
+    disallowed.burn_goals.insert(
+        "gpt-6-luna".into(),
+        crate::toggles::BurnTimeGoal {
+            enabled: true,
+            mode: crate::toggles::BurnGoalMode::ByDeadline,
+            target_reset_at: Some(future),
+            target_pct: 95.0,
+            note: None,
+        },
+    );
+    let streams = ProviderStreams::read(
+        &disallowed,
+        None,
+        &Value::Null,
+        &status,
+        &providers,
+        Some(40.0),
+        Some(20.0),
+    );
+    assert!(!streams.parallel.contains("codex"), "disallowed model goal must not activate parallel burn");
+    assert!(!streams.burn_eligible.contains("codex"), "disallowed model goal must not mark provider burn-eligible");
 }

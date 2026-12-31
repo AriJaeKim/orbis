@@ -111,8 +111,9 @@
     var deadlineInput = h("input", {
       type: "datetime-local", class: "fw4-input", id: uid + "-deadline", style: "max-width:210px"
     });
+    var deadlineLabel = h("span", { class: "fw4-label", text: "Target reset (local)" });
     var deadlineWrap = h("label", { class: "fw4-stack", style: "gap:4px", for: uid + "-deadline" }, [
-      h("span", { class: "fw4-label", text: "Target reset (local)" }), deadlineInput
+      deadlineLabel, deadlineInput
     ]);
     var targetPctInput = h("input", {
       type: "number", class: "fw4-input fw4-num", id: uid + "-pct",
@@ -129,8 +130,10 @@
 
     function syncModeVisibility() {
       var byDeadline = modeSelect.value === "by_deadline";
-      deadlineWrap.hidden = !byDeadline;
+      var hasOptionalDeadline = !byDeadline && Boolean(deadlineInput.value.trim());
+      deadlineWrap.hidden = !byDeadline && !hasOptionalDeadline;
       deadlineInput.required = byDeadline;
+      deadlineLabel.textContent = byDeadline ? "Target reset (local)" : "Optional deadline (local)";
     }
     modeSelect.addEventListener("change", syncModeVisibility);
     syncModeVisibility();
@@ -152,7 +155,9 @@
     async function refreshStatusFromPacing() {
       if (isDemo()) return;
       try {
-        var res = await root.fetch("/v1/pacing", { cache: "no-store", credentials: "same-origin" });
+        var routes = root.V1_ROUTES || (await import("/assets/generated/v1-routes.js")).V1_ROUTES;
+        if (!routes || !routes.getPacing) return;
+        var res = await root.fetch(routes.getPacing, { cache: "no-store", credentials: "same-origin" });
         if (!res.ok) return;
         var body = await res.json().catch(function () { return null; });
         if (isObj(body && body.pacing && body.pacing.burn_goal_status)) {
@@ -208,9 +213,11 @@
         var badge = formatBurnGoalBadge(g, statuses[key]);
         var modeLabel = g.mode === "to_on_pace" ? "To on pace" : "By deadline";
         var meta = [modeLabel, (Number.isFinite(g.target_pct) ? g.target_pct : 95) + "% target"];
-        if (g.mode === "by_deadline" && g.target_reset_at) {
+        if (g.target_reset_at) {
           var d = new Date(g.target_reset_at);
-          if (Number.isFinite(d.getTime())) meta.push("by " + d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+          if (Number.isFinite(d.getTime())) {
+            meta.push((g.mode === "to_on_pace" ? "until " : "by ") + d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+          }
         }
         if (g.note) meta.push(g.note);
 
@@ -244,11 +251,11 @@
         var removeBtn = h("button", {
           type: "button", class: "fw4-btn fw4-sm", text: "Remove",
           on: {
-            click: function () {
+            click: async function () {
               var next = Object.assign({}, goals);
               delete next[key];
-              if (editingKey === key) resetForm();
-              commitPatch({ [key]: null }, next, "Goal removed.");
+              var removed = await commitPatch({ [key]: null }, next, "Goal removed.");
+              if (removed && editingKey === key) resetForm();
             }
           }
         });
@@ -301,7 +308,16 @@
         feedback.textContent = "Target % must be between 1 and 100.";
         return;
       }
-      var rfc3339 = mode === "by_deadline" ? localInputToRfc3339(deadlineInput.value) : null;
+      var existingGoal = editingKey && isObj(goals[editingKey]) ? goals[editingKey] : null;
+      var rawDeadline = deadlineInput.value.trim();
+      var rfc3339;
+      if (!rawDeadline) {
+        rfc3339 = null;
+      } else if (existingGoal && existingGoal.target_reset_at && rawDeadline === toLocalInputValue(existingGoal.target_reset_at)) {
+        rfc3339 = existingGoal.target_reset_at;
+      } else {
+        rfc3339 = localInputToRfc3339(rawDeadline);
+      }
       if (mode === "by_deadline" && !rfc3339) {
         feedback.className = "fw4-status fw4-bad";
         feedback.textContent = "Pick a valid target reset date and time.";

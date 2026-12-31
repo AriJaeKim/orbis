@@ -45,50 +45,61 @@ pub(crate) fn burn_requests_parallel(
         .any(|key| burn_raises_quota_cap(modes, toggles, key))
 }
 
+/// Provider-level `provider_pacing.burn_deadline_at` only (excludes `burn_goals`).
 /// A deadline belongs to one weekly window. Keep an elapsed deadline
 /// binding until the meter proves that the next window has started.
-pub(crate) fn burn_deadline(
+pub(crate) fn provider_pacing_burn_deadline(
     status: &Value,
     toggles: Option<&ToggleState>,
     provider: &str,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     use crate::dispatch_eval::{MeterReading, ProviderKind, read_cloud_meter};
-    let goal_deadline = crate::dispatch_eval::burn_goals::active_goal_deadline(
-        toggles,
-        status,
-        &Value::Null,
-        provider,
-        now,
-    );
     let aliases = provider_name_aliases(provider);
     let settings = &toggles?.provider_pacing;
     let deadlines = aliases
         .iter()
         .filter_map(|&key| settings.get(key)?.burn_deadline_at);
-    let pacing_deadline = (|| {
-        let first = deadlines.clone().min()?;
-        if first > now {
-            return Some(first);
-        }
-        let kind = ProviderKind::ALL
-            .into_iter()
-            .find(|k| k.has_weekly_quota() && aliases.contains(&k.as_str()))?;
-        let MeterReading::Known {
-            weekly: Some(weekly),
-            ..
-        } = read_cloud_meter(status, kind, now)
-        else {
-            return Some(first);
-        };
-        let Some(left) = weekly.reset_in_s else {
-            return Some(first);
-        };
-        let elapsed = fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES * 60.0 - left;
-        deadlines
-            .filter(|at| *at > now || (now - *at).num_milliseconds() as f64 / 1000.0 < elapsed)
-            .min()
-    })();
+    let first = deadlines.clone().min()?;
+    if first > now {
+        return Some(first);
+    }
+    let kind = ProviderKind::ALL
+        .into_iter()
+        .find(|k| k.has_weekly_quota() && aliases.contains(&k.as_str()))?;
+    let MeterReading::Known {
+        weekly: Some(weekly),
+        ..
+    } = read_cloud_meter(status, kind, now)
+    else {
+        return Some(first);
+    };
+    let Some(left) = weekly.reset_in_s else {
+        return Some(first);
+    };
+    let elapsed = fw_core::maximize_usage::WEEKLY_WINDOW_MINUTES * 60.0 - left;
+    deadlines
+        .filter(|at| *at > now || (now - *at).num_milliseconds() as f64 / 1000.0 < elapsed)
+        .min()
+}
+
+/// A deadline belongs to one weekly window. Keep an elapsed deadline
+/// binding until the meter proves that the next window has started.
+pub(crate) fn burn_deadline(
+    status: &Value,
+    providers: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let goal_deadline = crate::dispatch_eval::burn_goals::active_goal_deadline(
+        toggles,
+        status,
+        providers,
+        provider,
+        now,
+    );
+    let pacing_deadline = provider_pacing_burn_deadline(status, toggles, provider, now);
     match (pacing_deadline, goal_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -128,7 +139,7 @@ pub(crate) fn stream_concurrency(
     );
     // An operator's burn deadline outranks the saved modes. Catch Up is only a mode.
     if !host_constrained
-        && burn_deadline(status, toggles, provider, now).is_some_and(|at| at > now)
+        && burn_deadline(status, providers, toggles, provider, now).is_some_and(|at| at > now)
     {
         return StreamConcurrency::Parallel;
     }

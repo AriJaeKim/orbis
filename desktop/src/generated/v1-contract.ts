@@ -237,6 +237,7 @@ export type TogglePatch = {
   auto_restore?: boolean | null;
   auto_routing_rules?: Array<Record<string, unknown>>;
   build_tempo?: string | null;
+  burn_goals?: Record<string, unknown> | null;
   burn_mode?: Record<string, boolean> | null;
   burn_mode_models?: Record<string, boolean | null> | null;
   custom_core?: CustomCorePatch;

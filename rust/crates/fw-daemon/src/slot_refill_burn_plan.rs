@@ -50,7 +50,7 @@ pub(super) fn reading(
     let settings = aliases
         .iter()
         .filter_map(|&name| t.provider_pacing.get(name));
-    let deadline = burn_deadline(status, Some(t), key, now);
+    let deadline = burn_deadline(status, providers, Some(t), key, now);
     let cap = settings
         .clone()
         .filter_map(|p| p.hard_cap_pct)
@@ -262,6 +262,29 @@ pub(super) fn enabled(t: &ToggleState, key: &str) -> bool {
         .iter().any(|name| t.is_model_burn_enabled(name, ""))
 }
 
+fn provider_wide_burn_active(
+    status: &Value,
+    modes: &Value,
+    providers: &Value,
+    t: &ToggleState,
+    kind: ProviderKind,
+    now: DateTime<Utc>,
+) -> bool {
+    let key = kind.as_str();
+    crate::slot_refill_concurrency::provider_pacing_burn_deadline(status, Some(t), key, now)
+        .is_some_and(|at| at > now)
+        || eval::burn_goals::has_active_provider_burn_goal(&t.burn_goals, status, providers, key, now)
+        || eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
+        || (enabled(t, key)
+            && eval::pre_reset_burn_active_with_toggles(
+                status,
+                Some(t),
+                kind,
+                &eval::read_cloud_meter(status, kind, now),
+                now,
+            ) == Some(true))
+}
+
 fn burn_active(
     status: &Value,
     modes: &Value,
@@ -271,7 +294,7 @@ fn burn_active(
     now: DateTime<Utc>,
 ) -> bool {
     let key = kind.as_str();
-    burn_deadline(status, Some(t), key, now).is_some_and(|at| at > now)
+    burn_deadline(status, providers, Some(t), key, now).is_some_and(|at| at > now)
         || eval::burn_goals::has_active_burn_goal(&t.burn_goals, status, providers, key, None, now)
         || eval::usage::catch_up_burn_active(status, modes, providers, Some(t), key, now)
         || (enabled(t, key) && eval::pre_reset_burn_active_with_toggles(
@@ -282,17 +305,18 @@ fn burn_active(
 pub(super) fn auto(
     status: &Value,
     modes: &Value,
+    providers: &Value,
     t: &ToggleState,
     key: &str,
     now: DateTime<Utc>,
 ) -> bool {
     let aliases = crate::web_host_routes::provider_name_aliases(key);
     enabled(t, key)
-        || burn_deadline(status, Some(t), key, now).is_some()
+        || burn_deadline(status, providers, Some(t), key, now).is_some()
         || eval::burn_goals::has_active_burn_goal(
             &t.burn_goals,
             status,
-            &Value::Null,
+            providers,
             key,
             None,
             now,
@@ -323,12 +347,43 @@ pub(super) fn filter_models(
     let modes = pacing_modes(status, config, t);
     let now = Utc::now();
     let overrides = eval::model_burn_modes(t);
-    let controlled: Vec<_> = CLOUD.into_iter()
+    // None = provider-wide burn active (all burn-allowed models permitted);
+    // Some(models) = burn triggered solely by model-specific burn goal(s).
+    let controlled: BTreeMap<&'static str, Option<Vec<String>>> = CLOUD
+        .into_iter()
         .filter(|&kind| burn_active(status, &modes, providers, t, kind, now))
-        .map(|kind| kind.as_str()).collect();
-    move |key, model| !controlled.contains(&key)
-        || (eval::burn_model_allowed(model)
-            && eval::model_burn_override(&overrides, model) != Some(false))
+        .map(|kind| {
+            let key = kind.as_str();
+            let restriction = if provider_wide_burn_active(status, &modes, providers, t, kind, now) {
+                None
+            } else {
+                Some(eval::burn_goals::active_goal_models(
+                    &t.burn_goals,
+                    status,
+                    providers,
+                    key,
+                    now,
+                ))
+            };
+            (key, restriction)
+        })
+        .collect();
+    move |key, model| {
+        let Some(goal_models) = controlled.get(key) else {
+            return true;
+        };
+        if !eval::burn_model_allowed(model)
+            || eval::model_burn_override(&overrides, model) == Some(false)
+        {
+            return false;
+        }
+        match goal_models {
+            None => true,
+            Some(models) => models
+                .iter()
+                .any(|goal_model| eval::burn_goals::model_matches(goal_model, model)),
+        }
+    }
 }
 
 impl Batch {

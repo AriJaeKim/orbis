@@ -105,11 +105,20 @@ pub(crate) fn resolve_goal_target(key: &str, providers: &Value) -> Option<GoalTa
 fn explicit_weekly_elapsed_pct(status: &Value, provider: ProviderKind) -> Option<f64> {
     if let Some(meter) = cloud_meter(status, provider) {
         for slot in ["seven_day", "weekly", "secondary", "primary"] {
-            if let Some(pct) = meter
-                .get(slot)
-                .and_then(|w| w.get("elapsed_pct"))
-                .and_then(valid_pct)
-            {
+            let Some(window) = meter.get(slot) else {
+                continue;
+            };
+            let window_min = window.get("window_min").and_then(Value::as_f64);
+            let is_weekly_slot = match slot {
+                "seven_day" | "weekly" => true,
+                "secondary" => window_min.is_none_or(|m| m >= WEEKLY_WINDOW_MINS as f64),
+                "primary" => window_min.is_some_and(|m| m >= WEEKLY_WINDOW_MINS as f64),
+                _ => false,
+            };
+            if !is_weekly_slot {
+                continue;
+            }
+            if let Some(pct) = window.get("elapsed_pct").and_then(valid_pct) {
                 return Some(round_1(pct));
             }
         }
@@ -349,10 +358,17 @@ fn provider_matches(provider: ProviderKind, name: &str) -> bool {
         || aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
 }
 
-fn model_matches(goal_model: &str, candidate_model: &str) -> bool {
+pub(crate) fn model_matches(goal_model: &str, candidate_model: &str) -> bool {
     let cand_lower = candidate_model.trim().to_ascii_lowercase();
     let cand_succ = effort_matrix::successor(&cand_lower);
     goal_model.eq_ignore_ascii_case(candidate_model) || goal_model.eq_ignore_ascii_case(cand_succ)
+}
+
+fn goal_target_burn_allowed(target: &GoalTarget) -> bool {
+    match target {
+        GoalTarget::Provider(_) => true,
+        GoalTarget::Model(_, model_id) => burn_model_allowed(model_id),
+    }
 }
 
 /// Returns `true` when any active provider-level goal targets `provider`.
@@ -391,8 +407,50 @@ pub(crate) fn model_goal_active_in_status(
     })
 }
 
-/// Returns `true` when any active burn goal (provider-level or model-level) covers `provider`
-/// (and optionally `model`).
+/// Returns `true` when any active provider-level burn goal covers `provider`.
+#[must_use]
+pub(crate) fn has_active_provider_burn_goal(
+    goals: &BTreeMap<String, BurnTimeGoal>,
+    status: &Value,
+    providers: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    goals.iter().any(|(key, goal)| {
+        matches!(
+            resolve_goal_target(key, providers),
+            Some(GoalTarget::Provider(p)) if provider_matches(p, provider)
+        ) && evaluate_burn_goal(key, goal, status, providers, now).active
+    })
+}
+
+/// Canonical model IDs for active burn-allowed model-level goals on `provider`.
+#[must_use]
+pub(crate) fn active_goal_models(
+    goals: &BTreeMap<String, BurnTimeGoal>,
+    status: &Value,
+    providers: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    goals
+        .iter()
+        .filter_map(|(key, goal)| {
+            let GoalTarget::Model(p, model_id) = resolve_goal_target(key, providers)? else {
+                return None;
+            };
+            if !provider_matches(p, provider) || !burn_model_allowed(&model_id) {
+                return None;
+            }
+            evaluate_burn_goal(key, goal, status, providers, now)
+                .active
+                .then_some(model_id)
+        })
+        .collect()
+}
+
+/// Returns `true` when any active burn goal (provider-level or burn-allowed model-level) covers
+/// `provider` (and optionally `model`).
 #[must_use]
 pub(crate) fn has_active_burn_goal(
     goals: &BTreeMap<String, BurnTimeGoal>,
@@ -406,14 +464,18 @@ pub(crate) fn has_active_burn_goal(
         let Some(target) = resolve_goal_target(key, providers) else {
             return false;
         };
-        if !provider_matches(target.provider(), provider) {
+        if !goal_target_burn_allowed(&target) || !provider_matches(target.provider(), provider) {
             return false;
         }
-        if let Some(m) = model
-            && let GoalTarget::Model(_, ref goal_model) = target
-            && !model_matches(goal_model, m)
-        {
-            return false;
+        if let Some(m) = model {
+            if !burn_model_allowed(m) {
+                return false;
+            }
+            if let GoalTarget::Model(_, ref goal_model) = target
+                && !model_matches(goal_model, m)
+            {
+                return false;
+            }
         }
         evaluate_burn_goal(key, goal, status, providers, now).active
     })
@@ -432,8 +494,8 @@ pub(crate) fn has_active_burn_goal_opt(
     toggles.is_some_and(|t| has_active_burn_goal(&t.burn_goals, status, providers, provider, model, now))
 }
 
-/// Earliest active `by_deadline` timestamp matching `provider` (provider-level or model-level).
-/// Automatically returns `None` once expired or target percentage is met.
+/// Earliest active `by_deadline` timestamp matching `provider` (provider-level or burn-allowed
+/// model-level). Automatically returns `None` once expired or target percentage is met.
 #[must_use]
 pub(crate) fn active_goal_deadline(
     toggles: Option<&ToggleState>,
@@ -447,8 +509,9 @@ pub(crate) fn active_goal_deadline(
         .iter()
         .filter(|(key, goal)| {
             goal.mode == BurnGoalMode::ByDeadline
-                && resolve_goal_target(key, providers)
-                    .is_some_and(|t| provider_matches(t.provider(), provider))
+                && resolve_goal_target(key, providers).is_some_and(|t| {
+                    goal_target_burn_allowed(&t) && provider_matches(t.provider(), provider)
+                })
                 && evaluate_burn_goal(key, goal, status, providers, now).active
         })
         .filter_map(|(_, goal)| goal.parsed_deadline())
@@ -469,9 +532,9 @@ pub(crate) fn active_goal_target_cap(
         .burn_goals
         .iter()
         .filter(|(key, goal)| {
-            resolve_goal_target(key, providers)
-                .is_some_and(|t| provider_matches(t.provider(), provider))
-                && evaluate_burn_goal(key, goal, status, providers, now).active
+            resolve_goal_target(key, providers).is_some_and(|t| {
+                goal_target_burn_allowed(&t) && provider_matches(t.provider(), provider)
+            }) && evaluate_burn_goal(key, goal, status, providers, now).active
         })
         .map(|(_, goal)| goal.target_pct.clamp(1.0, 100.0))
         .reduce(f64::min)
