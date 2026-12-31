@@ -34,6 +34,13 @@ impl Projection {
 }
 
 #[cfg(test)]
+impl Replica {
+    pub(crate) fn reconciled_toggles(&self) -> [Option<u8>; 2] {
+        [RECEIPTS, CANARIES].map(|id| self.records.get(&id).map(|r| r[28]))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

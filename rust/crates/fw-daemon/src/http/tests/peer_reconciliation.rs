@@ -26,24 +26,34 @@ fn check_reconciliation_route(path: &'static str) {
         &mesh.sender_root, RECEIVER_ID, None, public, None, epoch_secs()).unwrap();
     let mut local = crate::peer_reconcile::Replica::default();
     let before = local.fingerprint();
-    let item = crate::backlog::Entry { repo: "books".into(), title: "task".into(), ..Default::default() };
-    crate::backlog::Ledger::open(&mesh.root).unwrap().upsert(&item).unwrap();
+    let mut ledger = crate::backlog::Ledger::open(&mesh.root).unwrap();
+    let dense = path != crate::peer_identity::config::RECONCILE;
+    for index in 0..if dense { 24 } else { 1 } {
+        let item = crate::backlog::Entry {
+            repo: "books".into(), title: format!("task {index}"), ..Default::default()
+        };
+        ledger.upsert(&item).unwrap();
+    }
+    let mut rounds = 0;
     local.reconcile(|frame| {
         let body = |project: &str| [&Sha256::digest(project)[..], frame].concat();
         let signed = |bytes: &[u8]| mesh.headers(&mesh.envelope("POST", path, bytes, RECEIVER_ID, epoch_secs()));
         let shared = body("shared");
-        let send = |bytes: &[u8]| mesh.send(&post(path, &signed(bytes), bytes)).0;
-        assert_eq!(mesh.send(&post(path, "", &shared)).0, 401);
-        assert_eq!(send(&shared), 403);
-        set(json!({"peers":{(SENDER_ID):{"services":true}}}));
-        assert_eq!(mesh.send(&post(path, &mesh.peer, &shared)).0, 403);
-        assert_eq!(mesh.send(&post(path, &signed(&body("private")), &shared)).0, 403);
-        assert_eq!(send(&body("private")), 403);
-        assert_eq!(send(&body("")), 403);
-        if path != crate::peer_identity::config::RECONCILE {
-            let wrong = mesh.headers(&mesh.envelope("POST", crate::peer_identity::config::RECONCILE,
-                &shared, RECEIVER_ID, epoch_secs()));
-            assert_eq!(mesh.send(&post(path, &wrong, &shared)).0, 403);
+        rounds += 1;
+        if rounds == 1 {
+            let send = |bytes: &[u8]| mesh.send(&post(path, &signed(bytes), bytes)).0;
+            assert_eq!(mesh.send(&post(path, "", &shared)).0, 401);
+            assert_eq!(send(&shared), 403);
+            set(json!({"peers":{(SENDER_ID):{"services":true}}}));
+            assert_eq!(mesh.send(&post(path, &mesh.peer, &shared)).0, 403);
+            assert_eq!(mesh.send(&post(path, &signed(&body("private")), &shared)).0, 403);
+            assert_eq!(send(&body("private")), 403);
+            assert_eq!(send(&body("")), 403);
+            if dense {
+                let wrong = mesh.headers(&mesh.envelope("POST", crate::peer_identity::config::RECONCILE,
+                    &shared, RECEIVER_ID, epoch_secs()));
+                assert_eq!(mesh.send(&post(path, &wrong, &shared)).0, 403);
+            }
         }
         let headers = signed(&shared);
         let mut request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{headers}\
@@ -56,4 +66,8 @@ fn check_reconciliation_route(path: &'static str) {
         Ok(bytes.strip_prefix(&Sha256::digest("shared")[..]).unwrap().to_vec())
     }).unwrap();
     assert_ne!(before, local.fingerprint());
+    assert_eq!(local.reconciled_toggles(), [Some(1), Some(1)]);
+    if dense {
+        assert!((2..128).contains(&rounds));
+    }
 }
