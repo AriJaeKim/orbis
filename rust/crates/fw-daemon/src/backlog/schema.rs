@@ -162,13 +162,17 @@ fn clock_change(conn: &Connection, now: ClockReading) -> rusqlite::Result<ClockC
     })
 }
 
-/// Whether live leases need `follow_clock` before anyone reads their expiry.
+/// Whether live leases or refill claims need `follow_clock` before anyone reads their timers.
 pub(super) fn clock_due(conn: &Connection) -> rusqlite::Result<bool> {
-    let leased = conn.prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?.exists([])?;
-    Ok(leased && matches!(clock_change(conn, clock_reading())?, ClockChange::Unknown | ClockChange::Stepped(_)))
+    let active = conn
+        .prepare("SELECT 1 FROM backlog_items WHERE claim_lease_id IS NOT NULL")?
+        .exists([])?
+        || conn.prepare("SELECT 1 FROM refill_claims")?.exists([])?;
+    Ok(active && matches!(clock_change(conn, clock_reading())?, ClockChange::Unknown | ClockChange::Stepped(_)))
 }
 
-/// Moves lease expiries along with a wall-clock jump, so each lease keeps the time it had left.
+/// Moves lease expiries and refill elapsed-time anchors along with a wall-clock jump,
+/// so each lease and refill timer keeps the time it had left.
 /// Sleep is not a jump: both clocks count it. A jump while the computer restarts goes unseen.
 pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
     let now = clock_reading();
@@ -184,7 +188,14 @@ pub(super) fn follow_clock(tx: &Transaction) -> rusqlite::Result<()> {
              WHERE json_extract(prior,'$[4]') IS NOT NULL",
             [step],
         )?;
-        eprintln!("fw-daemon: clock_step_detected delta_ms={step}; moved {moved} backlog lease expiries");
+        let moved_refills = tx.execute(
+            "UPDATE refill_claims SET heartbeat_ms=heartbeat_ms+?1,
+             dead_since_ms=CASE WHEN dead_since_ms IS NOT NULL THEN dead_since_ms+?1 ELSE NULL END",
+            [step],
+        )?;
+        eprintln!(
+            "fw-daemon: clock_step_detected delta_ms={step}; moved {moved} backlog lease expiries, {moved_refills} refill claims"
+        );
     }
     if change != ClockChange::None {
         tx.execute(

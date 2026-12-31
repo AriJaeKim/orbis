@@ -222,6 +222,7 @@ impl Ledger {
         let run_id = format!("refill-{id}-{}", owner.epoch);
         let denied = std::cell::Cell::new(None);
         let claim = self.write(|tx| {
+            let now = distributed_claims::sweep(tx, now)?;
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
             }
@@ -285,7 +286,7 @@ impl Ledger {
                 },
             )?;
             tx.execute("INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,owner_start,epoch,heartbeat_ms)
-                VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,owner.heartbeat_ms])?;
+                VALUES (?,?,?,?,?,?,?)", params![id,run_id,stamp,owner.pid,owner.start_s.map(i64::try_from).transpose().map_err(|_|Error::Invalid)?,owner.epoch,now.timestamp_millis()])?;
             event(tx, id, &stamp, "auto_refill_claimed")?;
             Ok(Some(task))
         })?;
@@ -559,7 +560,7 @@ impl Ledger {
             let Some((item,stamp))=tx.query_row("SELECT item_id,claimed_at FROM refill_claims JOIN refill_launching USING(run_id)
                 WHERE run_id=? AND owner_pid=? AND worker_pid IS NULL",params![run,std::process::id()],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? else{return Ok(true)};
-            let now=Utc::now();
+            let now = distributed_claims::sweep(tx, Utc::now())?;
             let Some((status,kind))=finished.map(PeerEnd::record) else {
                 tx.execute("UPDATE refill_claims SET heartbeat_ms=? WHERE run_id=?",params![now.timestamp_millis(),run])?;
                 return Ok(false)

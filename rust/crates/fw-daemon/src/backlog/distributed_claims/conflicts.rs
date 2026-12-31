@@ -16,7 +16,7 @@ pub(super) fn file_scope_conflict_reply(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Holder {
     pub(super) id: String, pub(super) host: Option<String>, pub(super) worker: Option<String>, pub(super) expires: Option<i64>,
-    pub(super) scope: Vec<String>, pub(super) git: GitLoc,
+    pub(super) fence_epoch: i64, pub(super) scope: Vec<String>, pub(super) git: GitLoc,
 }
 
 /// Optional explicit git refs for pre-dispatch `git merge-tree --write-tree` conflict evaluation.
@@ -33,7 +33,7 @@ pub(super) fn resolve_repo_path<'a>(a: Option<&'a str>, b: Option<&'a str>) -> O
 
 pub(super) fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>> {
     let mut stmt = conn.prepare(
-        "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch
+        "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch,claim_fence_epoch
          FROM backlog_items
          WHERE repo=? AND terminal_receipt_json IS NULL
          AND (status='in_progress' OR claim_lease_id IS NOT NULL)
@@ -45,6 +45,7 @@ pub(super) fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>>
     while let Some(r) = rows.next()? {
         found.push(Holder {
             id: r.get(0)?, host: r.get(1)?, worker: r.get(2)?, expires: r.get(3)?,
+            fence_epoch: r.get(8)?,
             scope: file_scope::parse(r.get(4)?)?,
             git: GitLoc { worktree: r.get(5)?, head_sha: r.get(6)?, branch: r.get(7)? },
         });
@@ -52,10 +53,10 @@ pub(super) fn holders_conn(conn: &Connection, repo: &str) -> Result<Vec<Holder>>
     Ok(found)
 }
 
-pub(super) type HolderSig = Vec<(String, Vec<String>, GitLoc)>;
+pub(super) type HolderSig = Vec<(String, i64, Vec<String>, GitLoc)>;
 
 pub(super) fn holder_signature(active: &[Holder]) -> HolderSig {
-    active.iter().map(|h| (h.id.clone(), h.scope.clone(), h.git.clone())).collect()
+    active.iter().map(|h| (h.id.clone(), h.fence_epoch, h.scope.clone(), h.git.clone())).collect()
 }
 
 pub(super) fn find_static_conflict<'a>(
