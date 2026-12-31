@@ -1,10 +1,9 @@
 //! Deferred MCP tool exposure and tool-search result budgeting.
 //!
-//! A deferring client starts with a few core tools. `tool_search` finds more by keyword; in
+//! Proxy clients start with discovery and invocation only. In
 //! `Deferred` mode the matches are then listed to that session from now on, while in
-//! `DeferredProxy` mode the full tools stay hidden behind `tool_call` and the inline search
-//! payload is kept under a byte budget so clients that cap inline results (~10 KB) never truncate
-//! JSON schemas. Pure in-memory state; the caller announces `tools/list_changed`.
+//! `DeferredProxy` mode discovery returns signatures or requested schemas. Known names
+//! remain callable directly in either mode. Only legacy discovery changes the list.
 //!
 //! Portions derived from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
 //! (apps/server/src/mcp/McpToolExposure.ts).
@@ -12,16 +11,14 @@
 //! NousResearch/hermes-agent (tools/deferral.py), both MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeSet, HashMap, VecDeque},
-};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use fw_core::bm25::{
-    ascii_identifiers as identifiers, ascii_words as words, idf as bm25_idf, stem_english,
-    tf_norm as bm25_tf_norm,
-};
 use serde_json::{json, Value};
+
+mod ranking;
+use ranking::rank_tools;
+#[cfg(test)]
+use fw_core::bm25::stem_english;
 
 pub const TOOL_SEARCH: &str = "tool_search";
 pub const TOOL_CALL: &str = "tool_call";
@@ -29,7 +26,7 @@ pub const TOOL_CALL: &str = "tool_call";
 /// Compact MCP descriptor for `tool_search` in `mode`.
 pub fn tool_search_descriptor(mode: ToolExposureMode) -> Value {
     let description = if mode == ToolExposureMode::DeferredProxy {
-        "Find hidden tools and schemas by keyword."
+        "Find signatures by keyword. Exact name or detail=full gives schemas."
     } else {
         "Find additional tools by keyword and add them to this session's tool list."
     };
@@ -38,7 +35,10 @@ pub fn tool_search_descriptor(mode: ToolExposureMode) -> Value {
         "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": { "query": { "type": "string" } },
+            "properties": {
+                "query": { "type": "string" },
+                "detail": { "type": "string", "enum": ["signature", "full"] }
+            },
             "required": ["query"],
             "additionalProperties": false
         }
@@ -70,7 +70,7 @@ pub fn unwrap_proxy_call(
 pub fn tool_call_descriptor() -> Value {
     json!({
         "name": TOOL_CALL,
-        "description": "Invoke a discovered tool by name with JSON arguments.",
+        "description": "Call any enabled tool by name.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -90,17 +90,6 @@ const DIRECT_TOOLS: [&str; 4] = [
     "task_status",
     TOOL_SEARCH,
 ];
-/// Lean tools listed on startup in `DeferredProxy` mode (keeps startup `tools/list` <= 2,000 B).
-const PROXY_DIRECT_TOOLS: [&str; 4] = [
-    "orchestrator_capabilities",
-    "task_status",
-    TOOL_SEARCH,
-    TOOL_CALL,
-];
-/// Search term that also surfaces the scheduling tool in proxy mode.
-const SCHEDULE_TOOL: &str = "schedule_task";
-const REMINDER_TERMS: [&str; 3] = ["remind", "reminder", "reminders"];
-
 /// Most tools one search returns.
 pub const MAX_RESULTS: usize = 10;
 /// Inline search payload budget; comfortably under the ~10 KB client cap.
@@ -111,15 +100,10 @@ pub const MAX_SESSIONS: usize = 256;
 pub const TRUNCATED_DESCRIPTION_CHARS: usize = 200;
 const TRUNCATION_NOTE: &str = " (Truncated: exceeds response budget.)";
 
-const TOOL_NAME_WEIGHT: f64 = 3.0;
-const TOOL_DESCRIPTION_WEIGHT: f64 = 1.0;
-const TOOL_SUBSTRING_BONUS: f64 = 0.5;
-const MIN_PREFIX_MATCH_BYTES: usize = 3;
-
 /// How the client discovers tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolExposureMode {
-    /// Default: tools stay hidden behind `tool_call`; `tools/list` never mutates mid-session.
+    /// Default: list only search and invocation. Known tools remain callable directly.
     #[default]
     DeferredProxy,
     /// Legacy opt-in (`--defer-tools`): searched tools are listed to the session afterwards.
@@ -134,11 +118,15 @@ pub struct ListedTool {
     pub name: String,
     pub description: String,
     pub input_schema: Option<Value>,
+    /// Required and optional parameter types from the sanitized descriptor.
+    pub signature: Option<Value>,
 }
 
 impl ListedTool {
     pub(crate) fn to_json(&self) -> Value {
-        let mut value = json!({ "name": self.name, "description": self.description });
+        let mut value = self.signature.clone().unwrap_or_else(|| json!({}));
+        value["name"] = json!(self.name);
+        value["description"] = json!(self.description);
         if let Some(schema) = &self.input_schema {
             value["inputSchema"] = schema.clone();
         }
@@ -164,174 +152,14 @@ pub struct SearchOutcome {
     pub list_changed: bool,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum NameMatch {
-    None,
-    Prefix,
-    ExactTerm,
-    ExactQuery,
-}
-
-struct SearchDocument<'a> {
-    tool: &'a SearchableTool,
-    name: String,
-    name_terms: BTreeSet<String>,
-    description_counts: HashMap<String, usize>,
-    description_length: usize,
-}
-
-impl<'a> SearchDocument<'a> {
-    fn new(tool: &'a SearchableTool) -> Self {
-        let name = tool.name.to_ascii_lowercase();
-        let name_terms = words(&name)
-            .chain(std::iter::once(name.as_str()))
-            .map(|term| stem_english(term).into_owned())
-            .collect();
-        let mut description_counts = HashMap::new();
-        let mut description_length = 0;
-        let description = tool.description.to_ascii_lowercase();
-        for term in words(&description) {
-            *description_counts
-                .entry(stem_english(term).into_owned())
-                .or_default() += 1;
-            description_length += 1;
-        }
-        // Keep underscored identifiers searchable as units, without counting the
-        // same text twice towards document length.
-        for term in identifiers(&description).filter(|term| term.contains('_')) {
-            *description_counts.entry(term.to_owned()).or_default() += 1;
-        }
-        Self {
-            tool,
-            name,
-            name_terms,
-            description_counts,
-            description_length,
-        }
-    }
-
-    fn name_match(&self, query: &str, identifiers: &[&str]) -> NameMatch {
-        let trimmed = query.trim();
-        if self.name == trimmed {
-            NameMatch::ExactQuery
-        } else if identifiers.contains(&self.name.as_str()) {
-            NameMatch::ExactTerm
-        } else if (!trimmed.is_empty() && self.name.starts_with(trimmed))
-            || identifiers
-                .iter()
-                .any(|&term| term.len() >= MIN_PREFIX_MATCH_BYTES && self.name.starts_with(term))
-        {
-            NameMatch::Prefix
-        } else {
-            NameMatch::None
-        }
-    }
-
-    fn score(
-        &self,
-        idf: &[(Cow<'_, str>, f64)],
-        average_length: f64,
-        identifiers: &[&str],
-    ) -> f64 {
-        let bm25: f64 = idf
-            .iter()
-            .map(|(term, idf)| {
-                let term = term.as_ref();
-                let text_score = self.description_counts.get(term).map_or(0.0, |&count| {
-                    TOOL_DESCRIPTION_WEIGHT
-                        * bm25_tf_norm(count as f64, self.description_length, average_length)
-                });
-                let name_score = if self.name_terms.contains(term) {
-                    TOOL_NAME_WEIGHT
-                } else {
-                    0.0
-                };
-                idf * (text_score + name_score)
-            })
-            .sum();
-        let substring_bonus = if identifiers
-            .iter()
-            .any(|&term| term.len() >= MIN_PREFIX_MATCH_BYTES && self.name.contains(term))
-        {
-            TOOL_SUBSTRING_BONUS
-        } else {
-            0.0
-        };
-        bm25 + substring_bonus
-    }
-}
-
-fn rank_tools<'a>(
-    tools: &'a [SearchableTool],
-    query: &str,
-    proxy: bool,
-) -> Vec<&'a SearchableTool> {
-    let query = query.to_ascii_lowercase();
-    let mut identifiers: Vec<_> = identifiers(&query).collect();
-    if identifiers.is_empty() {
-        return Vec::new();
-    }
-    if proxy && identifiers.iter().any(|term| REMINDER_TERMS.contains(term)) {
-        identifiers.push(SCHEDULE_TOOL);
-    }
-    let terms: BTreeSet<_> = identifiers.iter().copied().map(stem_english).collect();
-    let eligible = tools.iter()
-        .filter(|tool| tool.enabled && tool.name != TOOL_SEARCH && tool.name != TOOL_CALL);
-    if proxy {
-        if let Some(exact) = eligible.clone().find(|tool| tool.name == query.trim()) {
-            return vec![exact];
-        }
-    }
-    let documents: Vec<_> = eligible.map(SearchDocument::new).collect();
-    if documents.is_empty() {
-        return Vec::new();
-    }
-    let count = documents.len();
-    let average_length = documents
-        .iter()
-        .map(|doc| doc.description_length)
-        .sum::<usize>() as f64
-        / (count as f64);
-    let idf: Vec<_> = terms
-        .into_iter()
-        .map(|term| {
-            let frequency = documents
-                .iter()
-                .filter(|doc| {
-                    doc.name_terms.contains(term.as_ref())
-                        || doc.description_counts.contains_key(term.as_ref())
-                })
-                .count();
-            (term, bm25_idf(count, frequency))
-        })
-        .collect();
-    let mut matches: Vec<_> = documents
-        .iter()
-        .filter_map(|doc| {
-            let name_match = doc.name_match(&query, &identifiers);
-            let score = doc.score(&idf, average_length, &identifiers);
-            (name_match != NameMatch::None || score > 0.0).then_some((doc.tool, name_match, score))
-        })
-        .collect();
-    matches.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.total_cmp(&a.2))
-            .then_with(|| a.0.name.cmp(&b.0.name))
-    });
-    matches
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(tool, _, _)| tool)
-        .collect()
-}
-
-/// JSON-string-escaped wire size of `{"tools": [...]}` inside the MCP `content[0].text` field.
-/// Budgeting on the escaped size prevents `protocol.rs` from overflowing `INLINE_TOOL_FRAME_BYTES`
-/// and stripping schemas down to bare names when tool schemas contain heavy JSON quoting.
-fn payload_bytes(tools: &[Value]) -> usize {
+/// Count the escaped text payload plus the optional structured copy.
+fn payload_bytes(tools: &[Value], dual: bool) -> usize {
     serde_json::to_string(&json!({ "tools": tools }))
-        .and_then(|inner| serde_json::to_string(&Value::String(inner)))
-        .map_or(usize::MAX, |escaped| escaped.len())
+        .and_then(|inner| {
+            let escaped = serde_json::to_string(&inner)?;
+            Ok(escaped.len() + if dual { inner.len() } else { 0 })
+        })
+        .unwrap_or(usize::MAX)
 }
 
 /// Per-session loaded-tool state plus search.
@@ -371,8 +199,23 @@ impl ToolExposure {
         mode: ToolExposureMode,
         tools: &[SearchableTool],
     ) -> SearchOutcome {
+        self.search_with_detail(session, query, mode, tools, None, false)
+    }
+
+    pub(crate) fn search_with_detail(
+        &mut self,
+        session: &str,
+        query: &str,
+        mode: ToolExposureMode,
+        tools: &[SearchableTool],
+        detail: Option<&str>,
+        dual: bool,
+    ) -> SearchOutcome {
         let proxy = mode == ToolExposureMode::DeferredProxy;
-        let tools = budgeted(rank_tools(tools, query, proxy).into_iter(), proxy);
+        let ranked = rank_tools(tools, query, proxy);
+        let exact = ranked.first().is_some_and(|tool| tool.name.eq_ignore_ascii_case(query.trim()));
+        let full = detail.map_or(proxy && exact, |value| value == "full");
+        let tools = budgeted(ranked.into_iter(), full, dual);
         if proxy || mode == ToolExposureMode::Eager {
             return SearchOutcome {
                 tools,
@@ -392,7 +235,7 @@ impl ToolExposure {
     pub fn is_listed(&self, session: &str, tool: &str, mode: ToolExposureMode) -> bool {
         match mode {
             ToolExposureMode::Eager => true,
-            ToolExposureMode::DeferredProxy => PROXY_DIRECT_TOOLS.contains(&tool),
+            ToolExposureMode::DeferredProxy => matches!(tool, TOOL_SEARCH | TOOL_CALL),
             ToolExposureMode::Deferred => {
                 DIRECT_TOOLS.contains(&tool)
                     || self.loaded.get(session).is_some_and(|l| l.contains(tool))
@@ -401,24 +244,46 @@ impl ToolExposure {
     }
 }
 
-/// Fit results into the byte budget: full schema, else compact, else stop (never empty).
-fn budgeted<'a>(found: impl Iterator<Item = &'a SearchableTool>, include_schema: bool) -> Vec<ListedTool> {
+fn signature(tool: &SearchableTool) -> ListedTool {
+    let schema = &tool.input_schema;
+    let mut types = json!({"required": {}, "optional": {}});
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, parameter) in properties {
+            let required = schema["required"].as_array()
+                .is_some_and(|names| names.iter().any(|key| key == name));
+            let group = if required { "required" } else { "optional" };
+            types[group][name] = parameter.get("type").cloned().unwrap_or_else(|| json!("any"));
+        }
+    }
+    let first = tool.description.lines().next().unwrap_or_default();
+    let summary = first.split_once(". ").map_or(first, |(sentence, _)| sentence);
+    ListedTool {
+        name: tool.name.clone(),
+        description: summary.chars().take(120).collect(),
+        input_schema: None,
+        signature: Some(types),
+    }
+}
+
+/// Prefer requested schemas, then signatures, preserving rank order.
+fn budgeted<'a>(
+    found: impl Iterator<Item = &'a SearchableTool>,
+    include_schema: bool,
+    dual: bool,
+) -> Vec<ListedTool> {
     let mut results: Vec<ListedTool> = Vec::new();
     let mut rendered: Vec<Value> = Vec::new();
     for tool in found {
-        let full = ListedTool {
+        let full = include_schema.then(|| ListedTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            input_schema: include_schema.then(|| tool.input_schema.clone()),
-        };
-        let compact = ListedTool {
-            input_schema: None,
-            ..full.clone()
-        };
+            input_schema: Some(tool.input_schema.clone()),
+            signature: None,
+        });
         let mut fitted = false;
-        for candidate in [full, compact] {
+        for candidate in full.into_iter().chain(std::iter::once_with(|| signature(tool))) {
             rendered.push(candidate.to_json());
-            if payload_bytes(&rendered) <= MAX_PROXY_SCHEMA_BYTES {
+            if payload_bytes(&rendered, dual) <= MAX_PROXY_SCHEMA_BYTES {
                 results.push(candidate);
                 fitted = true;
                 break;
@@ -438,6 +303,7 @@ fn budgeted<'a>(found: impl Iterator<Item = &'a SearchableTool>, include_schema:
                 name: tool.name.clone(),
                 description: format!("{truncated}{TRUNCATION_NOTE}"),
                 input_schema: None,
+                signature: None,
             });
         }
         break;
@@ -479,7 +345,7 @@ mod tests {
     fn default_exposure_mode_is_deferred_proxy_with_lean_direct_tools() {
         assert_eq!(ToolExposureMode::default(), ToolExposureMode::DeferredProxy);
         let exposure = ToolExposure::new();
-        for name in ["orchestrator_capabilities", "task_status", TOOL_SEARCH, TOOL_CALL] {
+        for name in [TOOL_SEARCH, TOOL_CALL] {
             assert!(exposure.is_listed("s", name, ToolExposureMode::DeferredProxy), "{name}");
         }
         assert!(!exposure.is_listed("s", "delegate_task", ToolExposureMode::DeferredProxy));
@@ -640,11 +506,12 @@ mod tests {
     }
 
     #[test]
-    fn proxy_search_never_lists_tools_and_includes_schema() {
+    fn proxy_search_never_lists_tools_and_returns_signatures() {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "usage", ToolExposureMode::DeferredProxy, &catalog());
         assert!(!out.list_changed);
-        assert!(out.tools[0].input_schema.is_some());
+        assert!(out.tools[0].input_schema.is_none());
+        assert!(out.tools[0].signature.is_some());
         assert!(!exposure.is_listed("s", "usage_status", ToolExposureMode::Deferred));
         assert!(exposure.is_listed("s", TOOL_CALL, ToolExposureMode::DeferredProxy));
         assert!(exposure.is_listed("s", TOOL_SEARCH, ToolExposureMode::DeferredProxy));
@@ -666,9 +533,11 @@ mod tests {
             .map(|i| tool(&format!("big_{i}"), "big tool", 3_000))
             .collect();
         let mut exposure = ToolExposure::new();
-        let out = exposure.search("s", "big", ToolExposureMode::DeferredProxy, &tools);
+        let out = exposure.search_with_detail(
+            "s", "big", ToolExposureMode::DeferredProxy, &tools, Some("full"), false,
+        );
         let rendered: Vec<Value> = out.tools.iter().map(ListedTool::to_json).collect();
-        assert!(payload_bytes(&rendered) <= MAX_PROXY_SCHEMA_BYTES);
+        assert!(payload_bytes(&rendered, false) <= MAX_PROXY_SCHEMA_BYTES);
         // Verify even heavily quoted schemas stay under the 10 KB inline JSON-RPC frame cap.
         let inner = serde_json::to_string(&json!({ "tools": rendered })).unwrap();
         let wrapped = serde_json::to_string(&json!({
@@ -693,16 +562,13 @@ mod tests {
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "huge", ToolExposureMode::DeferredProxy, &tools);
         assert_eq!(out.tools.len(), 1);
-        assert!(out.tools[0].description.ends_with(TRUNCATION_NOTE));
-        assert_eq!(
-            out.tools[0].description.chars().count(),
-            TRUNCATED_DESCRIPTION_CHARS + TRUNCATION_NOTE.chars().count()
-        );
+        assert_eq!(out.tools[0].description, "d".repeat(120));
+        assert!(out.tools[0].signature.is_some());
         assert!(out.tools[0].input_schema.is_none());
     }
 
     #[test]
-    fn proxy_stops_at_first_tool_that_cannot_fit() {
+    fn proxy_summarizes_long_descriptions_without_losing_later_matches() {
         let big = "d".repeat(MAX_PROXY_SCHEMA_BYTES);
         let tools = vec![
             tool("fit_a", "small", 0),
@@ -711,7 +577,7 @@ mod tests {
         ];
         let mut exposure = ToolExposure::new();
         let out = exposure.search("s", "fit", ToolExposureMode::DeferredProxy, &tools);
-        assert_eq!(names(&out), ["fit_a"]);
+        assert_eq!(names(&out), ["fit_a", "fit_b", "fit_c"]);
     }
 
     #[test]
@@ -722,7 +588,7 @@ mod tests {
         let out = exposure.search("s", "accent", ToolExposureMode::DeferredProxy, &tools);
         assert!(out.tools[0]
             .description
-            .starts_with(&"é".repeat(TRUNCATED_DESCRIPTION_CHARS)));
+            .starts_with(&"é".repeat(120)));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Native stdio JSON-RPC 2.0 MCP server protocol implementation.
 
+mod discovery;
+
 use crate::compact::{
     apply_compact_defaults, bound_tool_answer, is_compact_call, omit_empty_metadata,
     strip_delivery_receipts_in_value, CompactOptions,
@@ -10,8 +12,7 @@ use crate::strict_json::{
     MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
 };
 use crate::tool_exposure::{
-    tool_call_descriptor, tool_search_descriptor, unwrap_proxy_call, SearchableTool, ToolExposure,
-    ToolExposureMode, TOOL_CALL, TOOL_SEARCH,
+    unwrap_proxy_call, ToolExposure, ToolExposureMode, TOOL_CALL, TOOL_SEARCH,
 };
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
@@ -22,10 +23,9 @@ use crate::tools::{
 use crate::tools::{BadArguments, ToolOutput};
 #[cfg(test)]
 type TestToolHandler = fn(&Map<String, Value>) -> Result<ToolOutput, BadArguments>;
-use fw_core::{
-    arg_coercion::coerce_tool_args_map,
-    schema_sanitizer::sanitize_mcp_tool_descriptor,
-};
+use fw_core::arg_coercion::coerce_tool_args_map;
+#[cfg(test)]
+use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptor;
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -39,7 +39,6 @@ pub const SERVER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-read-only"
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB
 pub const MAX_CANCELLED_TRACKED: usize = 256;
 const INLINE_TOOL_FRAME_BYTES: usize = 10_000;
-const STDIO_SESSION: &str = "stdio";
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -206,79 +205,6 @@ impl McpServer {
         self.exposes(&descriptor).then_some(descriptor)
     }
 
-    fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
-        let mode = self.config.exposure_mode;
-        let mut tools: Vec<_> = self
-            .tool_catalog()
-            .into_iter()
-            .filter(|t| t["name"].as_str().is_some_and(|n| self.exposure.is_listed(STDIO_SESSION, n, mode)))
-            .collect();
-        tools.push(sanitize_mcp_tool_descriptor(&tool_search_descriptor(mode)));
-        if mode == ToolExposureMode::DeferredProxy {
-            tools.push(sanitize_mcp_tool_descriptor(&tool_call_descriptor()));
-            return jsonrpc_result(id, json!({ "tools": tools }));
-        }
-        let start = match cursor {
-            None => 0,
-            Some(cursor) => match cursor.as_str().and_then(|s| s.parse::<usize>().ok()) {
-                Some(index) if index < tools.len() => index,
-                _ => return jsonrpc_error(id, ERR_INVALID_PARAMS, "invalid cursor"),
-            },
-        };
-        let mut page = Vec::new();
-        let mut last_frame = None;
-        for (index, tool) in tools.iter().enumerate().skip(start) {
-            page.push(tool);
-            let mut result = json!({ "tools": page });
-            if index + 1 < tools.len() {
-                result["nextCursor"] = json!((index + 1).to_string());
-            }
-            let frame = jsonrpc_result(id.clone(), result);
-            if !fits_inline(&frame) {
-                break;
-            }
-            last_frame = Some(frame);
-        }
-        last_frame.unwrap_or_else(|| jsonrpc_error(id, ERR_INTERNAL, "tool descriptor exceeds inline budget"))
-    }
-
-    fn search_tools(&mut self, id: Value, args: &Map<String, Value>) -> Value {
-        let Some(query) = args.get("query").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-            return jsonrpc_error(id, ERR_INVALID_PARAMS, "query must be a non-empty string");
-        };
-        if args.len() != 1 {
-            return jsonrpc_error(id, ERR_INVALID_PARAMS, "unknown tool_search argument");
-        }
-        let catalog: Vec<_> = self.tool_catalog().into_iter().filter_map(|tool| {
-            Some(SearchableTool {
-                name: tool["name"].as_str()?.to_owned(),
-                description: tool["description"].as_str()?.to_owned(),
-                input_schema: tool["inputSchema"].clone(),
-                enabled: true,
-            })
-        }).collect();
-        let outcome = self
-            .exposure
-            .search(STDIO_SESSION, query, self.config.exposure_mode, &catalog);
-        self.list_changed |= outcome.list_changed;
-        let matches: Vec<_> = outcome.tools.iter().map(|tool| tool.to_json()).collect();
-        let answer = |payload: Value| {
-            let structured = self.config.compact.dual_output;
-            tool_result(id.clone(), payload.to_string(), structured.then_some(payload), false)
-        };
-        let mut frame = answer(json!({ "tools": matches }));
-        if !fits_inline(&frame) {
-            // Keep the JSON valid if quoting descriptions expands the content.
-            let names: Vec<_> = outcome.tools.iter().map(|tool| &tool.name).collect();
-            frame = answer(json!({ "tools": names.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>() }));
-        }
-        if fits_inline(&frame) {
-            frame
-        } else {
-            jsonrpc_error(id, ERR_INVALID_REQUEST, "request id exceeds inline budget")
-        }
-    }
-
     fn now_secs(&self) -> f64 {
         if let Some(fixed) = self.config.fixed_now {
             return fixed;
@@ -423,14 +349,12 @@ impl McpServer {
                     };
                 let tool_name = tool_name.as_str();
                 let raw_descriptor = self.raw_tool_descriptor(tool_name);
-                if (self.config.tool_profile != ToolProfile::Implementation || proxied)
-                    && raw_descriptor.is_none()
-                {
-                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
-                }
-                if mode == ToolExposureMode::Deferred
-                    && (!self.exposure.is_listed(STDIO_SESSION, tool_name, mode)
-                        || raw_descriptor.is_none())
+                // Discovery changes visibility only. Keep all existing descriptor
+                // checks for scoped sessions, proxy calls and legacy clients.
+                if raw_descriptor.is_none()
+                    && (self.config.tool_profile != ToolProfile::Implementation
+                        || proxied
+                        || mode == ToolExposureMode::Deferred)
                 {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 }
@@ -517,7 +441,13 @@ impl McpServer {
                             } else {
                                 bound_tool_answer(payload, text, text_budget)
                             };
-                        Some(tool_result(id_val, text, dual.then_some(structured), is_error))
+                        let frame = tool_result(id_val, text, dual.then_some(structured), is_error);
+                        if tool_name == "orchestrator_capabilities"
+                            && args_map.get("view").is_some_and(|v| v == "summary")
+                        {
+                            return Some(discovery::bound_summary(frame, dual));
+                        }
+                        Some(frame)
                     }
                     Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
                 }

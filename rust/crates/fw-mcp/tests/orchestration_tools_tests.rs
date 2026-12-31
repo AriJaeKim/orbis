@@ -291,7 +291,25 @@ fn capabilities_summary_preserves_routing_data_and_both_mcp_representations() {
     assert_eq!(summary["providers"]["test"]["capabilities"]["effort"], json!(["low","high"]));
     let full_bytes = full.to_string().len();
     eprintln!("capabilities: full={full_bytes} B summary={} B", text.len());
-    assert!(text.len() <= 2_000 && text.len() < full_bytes);
+    let bytes = fw_mcp::strict_json::encode_frame(&frame, 2_000).unwrap();
+    eprintln!("summary wire: {} B", bytes.len());
+    assert!(text.len() < full_bytes);
+}
+
+#[test]
+fn summary_budget_counts_escaping_and_structured_content() {
+    let (skill, worker) = spawn_daemon(capability_requests(&"x".repeat(700)));
+    let mut config = ServerConfig::new(skill.0.clone());
+    config.compact.dual_output = true;
+    let frame = McpServer::new(config).handle_value(json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"tool_call","arguments":{"name":"orchestrator_capabilities",
+            "arguments":{"view":"summary"}}}
+    })).unwrap();
+    worker.join().unwrap();
+    assert_eq!(frame["result"]["isError"], true);
+    assert_eq!(frame["result"]["structuredContent"]["reason"], "summary_too_large_use_full");
+    fw_mcp::strict_json::encode_frame(&frame, 2_000).unwrap();
 }
 
 #[test]

@@ -4,7 +4,7 @@ use fw_core::schema_sanitizer::sanitize_parameter_schema;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MAX_SUMMARY_BYTES: usize = 2_000;
+pub(crate) const MAX_SUMMARY_BYTES: usize = 2_000;
 const ROUTING_TOOLS: [&str; 6] = [
     "create_threads",
     "thread_organize",

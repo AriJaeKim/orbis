@@ -35,7 +35,7 @@ fn print_help() {
            --server-name NAME     Name advertised in initialize (fw or deprecated cuw; default: fw)\n\
            --max-line-bytes N     Maximum bytes per JSON-RPC input line (default: {DEFAULT_MAX_LINE_BYTES})\n\
            --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
-           --eager-tools          List all enabled tools eagerly at startup (opt-out of default DeferredProxy)\n\
+           --eager-tools          List all enabled tools instead of just tool_search and tool_call\n\
            --defer-tools          Use legacy list_changed tool discovery instead of DeferredProxy\n\
            --tool-profile NAME    Catalog scope: implementation (all tools), research or review\n\
                                   (read-only tools only; the stricter of this and\n\
