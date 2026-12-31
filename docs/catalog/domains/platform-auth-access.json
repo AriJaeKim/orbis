@@ -23,6 +23,34 @@
   "domain": "platform-auth-access",
   "entries": [
     {
+      "id": "zero-re-pairing",
+      "status": "Live & Wired",
+      "summary": "**Zero Re-Pairing ({status}).** Mobile exchanges the daemon token for an encrypted, individually revocable device key that expires after 90 idle days. Linked peers renew sessions with Ed25519 signatures. Browsers check saved sessions and report when verification is inconclusive. (#860)",
+      "title": "Zero Re-Pairing",
+      "wiring_checks": [
+        [
+          "mobile/src/api/hostSession.ts",
+          "await client.issueDeviceKey(profile.uuid, deviceName)"
+        ],
+        [
+          "rust/crates/fw-auth/src/auth_store/device_credentials.rs",
+          "DEVICE_IDLE_SECS: u64 = 90 * DAY_SECS"
+        ],
+        [
+          "rust/crates/fw-daemon/src/tailnet_dispatch.rs",
+          "renewal::with_renewal(store, endpoint, token, send)"
+        ],
+        [
+          "web/assets/connect_onboarding.js",
+          "await read(calls.sessions, false,"
+        ],
+        [
+          "web/assets/connect_onboarding.js",
+          "return \"pairing-unknown\""
+        ]
+      ]
+    },
+    {
       "id": "auth-pairing-secrets",
       "status": "Live & Wired",
       "summary": "**Authentication & browser pairing** · {status}. Local sessions, origin-bound browser pairing and Tailscale Serve proxy status share the authenticated daemon control plane. The phone app exchanges its pairing token for its own key, which survives restarts and updates until it is disconnected in Settings or unused for 90 days. `fleet-watch auth init` turns on login from the terminal. Browser setup needs an operating-system owner confirmation that this build does not have, so the login card shows the terminal steps instead.",
