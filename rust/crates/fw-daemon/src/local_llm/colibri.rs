@@ -124,8 +124,8 @@ impl Profile {
     }
 }
 
-#[cfg(test)]
 #[cfg(windows)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::tests::temp_root;
