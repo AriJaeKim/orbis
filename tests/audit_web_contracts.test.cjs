@@ -35,14 +35,14 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
 
 test("every dashboard <script> parses", () => {
-  let count = 0;
-  for (const [attrs, source] of scriptBlocks(html)) {
-    if (/json|importmap/.test(attrs)) continue;
-    const asset = attrs.match(/\bsrc="\/?(assets\/[\w/-]+\.js)"/);
-    new vm.Script(asset ? fs.readFileSync("web/" + asset[1], "utf8") : source);
-    count++;
+  const scripts = scriptBlocks(html).filter(([attrs]) => !/\stype\s*=\s*["'](?:application\/(?:ld\+)?json|importmap)["']/i.test(attrs));
+  assert.ok(scripts.length > 5);
+  for (const [attrs, source] of scripts) {
+    const asset = attrs.match(/\ssrc\s*=\s*["']\/?((?:assets\/[\w./-]+|auth_gate)\.js)(?:[?#][^"']*)?["']/i);
+    const code = asset ? fs.readFileSync("web/" + asset[1], "utf8") : source;
+    assert.ok(code.trim(), "empty or unrecognized script: " + attrs);
+    new vm.Script(code, { filename: asset?.[1] || "web/index.html" });
   }
-  assert.ok(count > 5);
 });
 
 test("default overview registers synchronously and loads the live route only on a cache miss", async () => {
