@@ -36,6 +36,41 @@ mod blackboard_routes_tests {
     }
 
     #[test]
+    fn rejects_positional_posts_acks_and_cursors() {
+        let dir = crate::storage::tests::TempDir::new("blackboard-shapes");
+        let server = start(dir.path());
+        write(
+            &server,
+            BOARD,
+            &json!(["build+test", "sam", "note", "first", null, null]),
+            400,
+        );
+        write(&server, BOARD, &sample(), 200);
+        let cursor = &page(&server, "limit=1")["next_cursor"];
+        write(&server, ACK, &json!(["build+test", "r", cursor]), 400);
+        let ack = json!({"topic":"build+test","reader":"r","cursor":[cursor["updated_ms"],cursor["seq"]]});
+        write(&server, ACK, &ack, 400);
+        assert_eq!(
+            page(&server, "reader=r")["items"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn explicit_cursor_still_validates_reader() {
+        let dir = crate::storage::tests::TempDir::new("blackboard-reader");
+        let server = start(dir.path());
+        let cursor = "cursor=%7B%22updated_ms%22%3A0%2C%22seq%22%3A0%7D";
+        page(&server, &format!("{cursor}&reader=r"));
+        for reader in ["", "a%00b"] {
+            let path = format!("{BOARD}?topic=build%2Btest&reader={reader}&{cursor}");
+            let (status, reply) = schedule_socket_exchange(&server, &get(&path, &schedule_auth()));
+            assert_eq!(status, 400);
+            assert_eq!(reply["error"]["code"], "invalid_reader");
+        }
+    }
+
+    #[test]
     fn restart_keyset_retry_monotonic_ack_and_live_sse() {
         let dir = crate::storage::tests::TempDir::new("blackboard-http");
         let post = sample();
@@ -193,6 +228,8 @@ mod blackboard_routes_tests {
             "topic=a&offset=5",
             "topic=a&topic=b",
             "topic=a&cursor=invalid",
+            "topic=a&cursor=%5B0%2C0%5D",
+            "topic=a&after_cursor=%5B0%2C0%5D",
             "topic=a&reader=",
         ] {
             assert_eq!(

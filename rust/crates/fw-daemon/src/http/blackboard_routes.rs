@@ -74,13 +74,30 @@ pub(super) fn respond(
     result.unwrap_or_else(|response| response)
 }
 
+fn parse_object<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    code: &'static str,
+) -> Result<T, Response> {
+    let invalid = || error(400, code);
+    let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    if !value.is_object()
+        || value
+            .get("cursor")
+            .is_some_and(|cursor| !cursor.is_object())
+    {
+        return Err(invalid());
+    }
+    // Decode the original bytes so duplicate fields still fail.
+    serde_json::from_slice(raw).map_err(|_| invalid())
+}
+
 fn post(
     store: &BlackboardStore,
     raw: &[u8],
     now_ms: i64,
     events: Option<&EventBus>,
 ) -> Result<Response, Response> {
-    let post: Post = serde_json::from_slice(raw).map_err(|_| error(400, "invalid_request"))?;
+    let post: Post = parse_object(raw, "invalid_request")?;
     let input = NewEntry {
         topic: &post.topic,
         author: &post.author,
@@ -103,7 +120,7 @@ fn post(
 }
 
 fn acknowledge(store: &BlackboardStore, raw: &[u8]) -> Result<Response, Response> {
-    let ack: Ack = serde_json::from_slice(raw).map_err(|_| error(400, "invalid_request"))?;
+    let ack: Ack = parse_object(raw, "invalid_request")?;
     let cursor = store
         .ack(&ack.topic, &ack.reader, ack.cursor)
         .map_err(failure)?;
@@ -120,10 +137,10 @@ fn read(store: &BlackboardStore, query: &str, now_ms: i64) -> Result<Response, R
             "topic" if topic.is_none() => topic = Some(value),
             "reader" if reader.is_none() => reader = Some(value),
             "cursor" | "after_cursor" if cursor.is_none() => {
-                cursor = Some(
-                    serde_json::from_str::<BlackboardCursor>(&value)
-                        .map_err(|_| error(400, "invalid_cursor"))?,
-                );
+                cursor = Some(parse_object::<BlackboardCursor>(
+                    value.as_bytes(),
+                    "invalid_cursor",
+                )?);
             }
             "limit" if limit.is_none() => {
                 limit = Some(
@@ -139,7 +156,12 @@ fn read(store: &BlackboardStore, query: &str, now_ms: i64) -> Result<Response, R
     }
     let topic = topic.ok_or_else(invalid)?;
     let after = match (cursor, reader) {
-        (Some(cursor), _) => cursor,
+        (Some(cursor), reader) => {
+            if let Some(reader) = reader {
+                BlackboardStore::validate_reader(&reader).map_err(failure)?;
+            }
+            cursor
+        }
         (None, Some(reader)) => store.read_cursor(&topic, &reader).map_err(failure)?,
         (None, None) => BlackboardCursor::default(),
     };

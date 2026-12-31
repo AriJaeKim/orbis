@@ -103,11 +103,15 @@ fn position(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlackboardCursor> {
 }
 
 fn reader_key(reader: &str) -> Result<[u8; 32], BlackboardError> {
-    let reader = validate_label(reader, MAX_AUTHOR_BYTES, BlackboardError::InvalidReader)?;
+    let reader = BlackboardStore::validate_reader(reader)?;
     Ok(Sha256::digest(reader).into())
 }
 
 impl BlackboardStore {
+    pub(crate) fn validate_reader(reader: &str) -> Result<&str, BlackboardError> {
+        validate_label(reader, MAX_AUTHOR_BYTES, BlackboardError::InvalidReader)
+    }
+
     /// Deliver retained, live rows in insertion order. Start at Default::default()
     /// and resume strictly after the last processed cursor, even if its row is gone.
     pub fn query_topic_after(
