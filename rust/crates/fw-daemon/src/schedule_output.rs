@@ -448,6 +448,7 @@ impl ScheduleService {
                     return attempt.launch(|| ObservedDispatch {
                         result: crate::backlog::enqueue_scheduled(dir, run),
                         tool_calls_attempted: None,
+                        submission: Default::default(),
                     });
                 }
                 if let Some(id) = run.core_id.as_deref() {
@@ -493,7 +494,11 @@ impl ScheduleService {
             let run = &settled;
             if matches!(writer, Err("term_changed")) {
                 if let Some(ticket) = ticket {
-                    let _ = if attempt.launched() { ticket.unknown() } else { ticket.release() };
+                    let _ = if attempt.not_submitted() {
+                        ticket.release()
+                    } else {
+                        ticket.unknown()
+                    };
                 }
                 self.discard_fenced(&run.occurrence_id);
                 report.failed += 1;
@@ -511,7 +516,7 @@ impl ScheduleService {
                     ticket,
                     &dispatched,
                     effective_mode,
-                    attempt.withheld() || !attempt.launched(),
+                    attempt.withheld() || attempt.not_submitted(),
                 )
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));

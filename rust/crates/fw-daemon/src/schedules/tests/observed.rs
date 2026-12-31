@@ -19,6 +19,7 @@ impl Observed {
         self.script.lock().unwrap().push_back(ObservedDispatch {
             result: result.map(Into::into).map_err(Into::into),
             tool_calls_attempted,
+            submission: Submission::Unknown,
         });
     }
 
@@ -42,6 +43,7 @@ impl ScheduleDispatcher for Observed {
         next.unwrap_or(ObservedDispatch {
             result: Ok("ok".into()),
             tool_calls_attempted: Some(1),
+            submission: Submission::Unknown,
         })
     }
 }

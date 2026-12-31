@@ -4,6 +4,7 @@
 //! an unobserved run is unknown (`None`) and never counts as zero.
 
 use super::*;
+use crate::schedules::{Handoff, Submission};
 use std::cell::Cell;
 
 /// Private per-run trace. It is never published, stored or shared with other runs.
@@ -13,12 +14,27 @@ pub(in crate::web_host_routes) struct ToolEvidence {
     /// A provider may have taken the prompt outside a traced CLI process. No later
     /// attempt of the same run can take that back.
     unobserved: Cell<bool>,
+    handoff: Handoff,
 }
 
 impl ToolEvidence {
     /// Mark a hand-off whose tool use this process cannot see.
     pub(super) fn opaque(&self) {
+        self.untraced().mark();
+    }
+
+    /// Leave tool use unknown. The route reports a possible hand-off itself.
+    pub(super) fn untraced(&self) -> &Handoff {
         self.unobserved.set(true);
+        &self.handoff
+    }
+
+    /// What a failure under `prompt_id` proves about its prompt.
+    pub(super) fn submission(&self, prompt_id: &str) -> Submission {
+        if self.trace.cli_starts(prompt_id) > 0 {
+            return Submission::Unknown;
+        }
+        self.handoff.submission()
     }
 
     pub(in crate::web_host_routes) fn execute(
@@ -68,6 +84,21 @@ mod tests {
         assert_eq!(evidence.tool_calls(ID, false), None);
         evidence.opaque();
         assert_eq!(evidence.tool_calls(ID, true), None);
+    }
+
+    #[test]
+    fn a_failure_is_unsubmitted_only_without_a_cli_and_a_handoff() {
+        let refused = ToolEvidence::default();
+        assert_eq!(refused.submission(ID), Submission::NotSubmitted);
+        // Unknown tool use alone says nothing about the prompt.
+        refused.untraced();
+        assert_eq!(refused.submission(ID), Submission::NotSubmitted);
+        refused.opaque();
+        assert_eq!(refused.submission(ID), Submission::Unknown);
+        let launched = ToolEvidence::default();
+        launched.trace.push_event(ID, event("status"));
+        launched.trace.cli_started(ID);
+        assert_eq!(launched.submission(ID), Submission::Unknown);
     }
 
     #[test]

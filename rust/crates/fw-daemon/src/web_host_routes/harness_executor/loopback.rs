@@ -1,6 +1,7 @@
 use super::*;
 
 impl HarnessPromptExecutor {
+    #[cfg(test)]
     pub(crate) fn execute_via_loopback_with_policy(
         &self,
         request: &ResolvedPromptRequest,

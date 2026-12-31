@@ -14,7 +14,9 @@ use std::{
 
 mod claims;
 mod runs;
-pub(crate) use claims::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
+pub(crate) use claims::{
+    RecoveredOrphan, live_schedule_claims, refirable_occurrence_roots, schedule_delegate_root,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct PersistedSchedules {

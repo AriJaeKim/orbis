@@ -65,18 +65,31 @@ async function fwReadThread(threadId, output = false) {
 }
 
 const fwPanelReads = new Map();
+const HTTP_NOT_MODIFIED = 304;
+// The latest live poll that parsed. An unchanged snapshot answers 304 without a body.
+let fwLiveRetained = null;
 function fwPanelRead(url) {
   if (fwPanelReads.has(url)) return fwPanelReads.get(url);
   const epoch = globalThis.fwOssOnboarding?.generation ?? 0;
   const pending = fwTimedRequest(12000, async signal => {
     const cache = url.startsWith("/v1/threads?") || url.startsWith("/v1/delegates?") ? "no-cache" : "no-store";
-    const res = await fwRetryRead(() => fetch(url, { credentials: "same-origin", cache, signal }), signal);
+    const live = url === globalThis.fwLivePath;
+    const known = live && fwLiveRetained?.epoch === epoch ? fwLiveRetained : null;
+    const init = { credentials: "same-origin", cache, signal };
+    if (known) init.headers = { "If-None-Match": known.tag };
+    const res = await fwRetryRead(() => fetch(url, init), signal);
+    if (known && res.status === HTTP_NOT_MODIFIED && epoch === (globalThis.fwOssOnboarding?.generation ?? 0)) {
+      return { data: known.data, tag: known.tag };
+    }
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     if (url.startsWith(globalThis.fwLivePath) && epoch !== (globalThis.fwOssOnboarding?.generation ?? 0)) {
       throw new Error("Demo mode changed");
     }
-    return { data, tag: res.headers?.get("ETag") };
+    const tag = res.headers?.get("ETag");
+    // A read dropped by a mutation must not become the baseline for later polls.
+    if (live && fwPanelReads.get(url) === pending) fwLiveRetained = tag ? { data, tag, epoch } : null;
+    return { data, tag };
   }).finally(() => { if (fwPanelReads.get(url) === pending) fwPanelReads.delete(url); });
   fwPanelReads.set(url, pending);
   return pending;
@@ -84,6 +97,7 @@ function fwPanelRead(url) {
 // After a successful mutation, drop in-flight reads (all, or those under a URL prefix) so later reads never join pre-mutation data.
 function fwPanelReadsInvalidate(prefix) {
   for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
+  if (!prefix || globalThis.fwLivePath?.startsWith(prefix)) fwLiveRetained = null;
   globalThis.fwRequestCoalescer?.invalidate(prefix);
 }
 // A single in-flight read per mutation epoch. The strip may reuse the latest poll.
@@ -192,7 +206,9 @@ function fwOnReconnect(recover) {
     const refreshed = await refreshSessionCookie(signal);
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
     if (fwDemoActive()) return res;
-    const retry = refreshed ? await origFetch(input, init) : res;
+    // A Request body can be sent only once.
+    const spent = typeof Request === "function" && input instanceof Request && input.bodyUsed;
+    const retry = refreshed && !spent ? await origFetch(input, init) : res;
     if (retry.status === 401 && typeof window.__fwCheckAuthGate === "function") window.__fwCheckAuthGate();
     return notifyProvider(retry);
   };

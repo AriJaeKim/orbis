@@ -294,12 +294,24 @@
     };
     return dlg;
   }
-  function fwsOpenDialog(s) {
+  function fwsShowDialog(s) {
     const dlg = fwsBuildDialog();
-    dlg.fwsLoad(s || null);
+    dlg.fwsLoad(s);
     try { dlg.showModal(); } catch (_) { dlg.open = true; }
     const first = dlg.querySelector(".fws-input");
     if (first) setTimeout(() => first.focus(), 30);
+  }
+  // Live rows carry no prompt or monitor. Load the full record, or the editor opens blank.
+  function fwsOpenDialog(s) {
+    const seq = fwsOpenDialog.seq = (fwsOpenDialog.seq || 0) + 1;
+    if (!s?.id || FWX_W4_DEMO) return fwsShowDialog(s || null);
+    return fwsCall("GET", "/" + encodeURIComponent(s.id)).then(({ schedule }) => {
+      if (seq !== fwsOpenDialog.seq) return;
+      if (typeof schedule?.prompt !== "string") throw new Error("the schedule details are incomplete");
+      fwsShowDialog(schedule);
+    }).catch((err) => {
+      if (seq === fwsOpenDialog.seq) fwsToast("Couldn't open the schedule: " + err.message, "bad");
+    });
   }
   function initSched() {
     const fleet = $("tab-fleet");

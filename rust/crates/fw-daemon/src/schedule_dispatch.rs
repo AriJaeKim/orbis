@@ -287,6 +287,7 @@ pub(super) fn respond_schedules(
 
 use crate::dispatch_eval::FallbackRoute;
 use crate::runner::{CompletionEvent, CompletionSink};
+use crate::schedules::Handoff;
 use crate::web_host_routes::{HarnessPromptExecutor, ResolvedPromptRequest};
 
 #[derive(Clone, Default)]

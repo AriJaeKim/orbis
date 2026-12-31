@@ -26,6 +26,27 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
+/// What a list needs of one schedule. `ui:read` tokens reach this view, so the prompt and the
+/// monitor command stay behind `/v1/schedules/{id}`.
+fn compact_schedule(row: &mut Value) {
+    let Some(row) = row.as_object_mut() else {
+        return;
+    };
+    for private in ["prompt", "monitor", "stall"] {
+        row.remove(private);
+    }
+    if let Some(runs) = row.get_mut("run_history").and_then(Value::as_array_mut) {
+        // Clients offer "Run now" only when no occurrence is pending.
+        let latest = runs.len().saturating_sub(1);
+        let mut index = 0;
+        runs.retain(|run| {
+            let keep = index == latest || run["status"] == "pending";
+            index += 1;
+            keep
+        });
+    }
+}
+
 /// Resolved inputs of one snapshot. Borrowed, so a cache hit clones nothing.
 #[derive(Clone, Copy)]
 pub(super) struct LiveInputs<'a> {
@@ -340,11 +361,15 @@ impl LiveInputs<'_> {
                     Ok(items) => {
                         let with_status = |status| items.iter().filter(|s| s.status == status).count();
                         let annotate = service.run_annotator();
-                        let rows = items.iter().map(|item| {
-                            let mut row = json!(item);
-                            annotate(&mut row);
-                            row
-                        }).collect::<Vec<_>>();
+                        let rows = items
+                            .iter()
+                            .map(|item| {
+                                let mut row = json!(item);
+                                annotate(&mut row);
+                                compact_schedule(&mut row);
+                                row
+                            })
+                            .collect::<Vec<_>>();
                         json!({
                             "available": true,
                             "executes": scheduler.executes,
