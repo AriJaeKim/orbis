@@ -9,7 +9,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 const scripts = ["event_stream_cursor", "multitab_sse_mux", "delegate_events"].map(name =>
   new vm.Script(fs.readFileSync(path.join(__dirname, "../web/assets", name + ".js"), "utf8")));
 
-function browser() {
+function browser(initialLock = Promise.resolve()) {
   const sources = [], channels = new Set(), queues = new Map();
   class EventSource {
     static CLOSED = 2;
@@ -37,7 +37,7 @@ function browser() {
   }
   const locks = {
     request(name, { signal }, callback) {
-      const previous = queues.get(name) ?? Promise.resolve();
+      const previous = queues.get(name) ?? initialLock;
       const held = previous.then(() => {
         signal.throwIfAborted();
         return callback();
@@ -174,4 +174,59 @@ test("missing, disabled or denied APIs fall back to direct connections", async (
   assert.equal(cursor, "e-9");
   stream.close();
   assert.equal(channels.size, 0);
+});
+
+test("a failed goodbye still releases the lock to the next tab", async () => {
+  const { sources, channels, connect } = browser();
+  const leader = connect(), follower = connect();
+  await settle();
+  const [channel] = channels;
+  channel.postMessage = () => { throw Error("channel closed"); };
+  leader.close();
+  await settle();
+  assert.equal(sources[0].readyState, 2);
+  assert.equal(sources.length, 2);
+  assert.equal(channels.size, 1);
+  follower.close();
+});
+
+test("followers resync once on first open even if hello preceded lock acquisition", async () => {
+  let unlock;
+  const { sources, connect } = browser(new Promise(resolve => { unlock = resolve; }));
+  let joins = 0;
+  const first = connect();
+  const early = connect({ onJoin: () => joins++ });
+  await settle();
+  assert.equal(sources.length, 0);
+  unlock();
+  await settle();
+  assert.equal(sources[0].readyState, 0);
+  const late = connect({ onJoin: () => joins++ });
+  await settle();
+  assert.equal(joins, 0);
+  sources[0].onopen();
+  await settle();
+  assert.equal(joins, 2);
+  sources[0].onerror();
+  sources[0].onopen();
+  await settle();
+  assert.equal(joins, 2);
+  [early, late, first].forEach(stream => stream.close());
+});
+
+test("permanent source failure reaches the leader and every follower as CLOSED", async () => {
+  const { sources, connect, EventSource } = browser();
+  const streams = [connect(), connect(), connect()];
+  const errors = streams.map(stream => {
+    const seen = [];
+    stream.onerror = () => seen.push(stream.readyState);
+    return seen;
+  });
+  await settle();
+  sources[0].onopen();
+  sources[0].readyState = EventSource.CLOSED;
+  sources[0].onerror();
+  await settle();
+  assert.deepEqual(errors, streams.map(() => [EventSource.CLOSED]));
+  streams.forEach(stream => stream.close());
 });

@@ -21,7 +21,7 @@
 
     const listeners = new Map();
     const id = Math.random().toString(36);
-    let socket, release, snapshot, closed = false;
+    let socket, release, snapshot, closed = false, joined = false;
     const stream = {
       readyState: 0,
       addEventListener(type, callback) {
@@ -35,11 +35,12 @@
         if (closed) return;
         closed = true;
         stream.readyState = Source.CLOSED;
-        socket?.close();
-        if (release) channel.postMessage({ type: "leader_bye" });
-        controller.abort();
-        release?.();
-        channel.close();
+        try { socket?.close(); } catch (_) { /* Continue releasing the lock. */ }
+        try {
+          if (release) channel.postMessage({ type: "leader_bye" });
+        } catch (_) { /* The channel may already be closed. */ }
+        try { controller.abort(); } finally { release?.(); }
+        try { channel.close(); } catch (_) { /* Already torn down. */ }
       },
     };
 
@@ -77,11 +78,16 @@
         if (data.type === "hello" && stream.readyState === 1) {
           channel.postMessage({ type: "welcome", to: data.id, snapshot });
         }
-      } else if (data.type === "welcome") {
-        if (data.to !== id) return;
+      } else if (data.type === "welcome" || data.type === "open") {
+        // A hello sent before the leader connects may never get a welcome.
+        // The first broadcast open also establishes membership.
+        if (data.type === "welcome" && (data.to !== id || joined)) return;
         dispatch({ type: "open", readyState: 1 });
         if (data.snapshot) dispatch(data.snapshot);
-        options.onJoin?.();
+        if (!joined) {
+          joined = true;
+          options.onJoin?.();
+        }
       } else if (data.type === "leader_bye") {
         stream.readyState = 0;
       } else if (data.type !== "hello") {
