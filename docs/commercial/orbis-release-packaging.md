@@ -36,7 +36,7 @@ Do not opt into hooks, MCP or persistent startup for a fresh installation.
 Build the native Expo Android release from mobile with the Android SDK.
 The Expo dependency tree includes optional DOM support. Android autolinking
 excludes both WebView packages. Check the final APK independently. With SDK
-build-tools on PATH, run the following after signing with the release key.
+build-tools (`aapt` and `apksigner`) and cmdline-tools (`apkanalyzer`) on PATH, run the following after signing with the release key.
 
 ~~~powershell
 python -B tools/verify_android_apk.py path/to/signed.apk --require-release-sig --output-dir out/android
@@ -47,6 +47,10 @@ it permits unsigned builds for local checks. The signature check rejects debug
 DNs and does not establish the identity of the publisher. Compare the certificate
 fingerprint with the release key separately. The expected versionName defaults
 to the repository VERSION file. Use --expected-version to override it.
+The verifier requires the exact Android versionCode in `mobile/app.json` and
+target SDK 36. Override them with `--expected-code` and `--expected-target-sdk`.
+Both profiles disable backup. The default `--profile private-http` requires
+cleartext traffic enabled. Use `--profile https-only` for builds that disable it.
 The scanner checks package and class references, entry names, the manifest
 and autolinking data. Stock React Native accessibility labels are allowed.
 The scanner cannot identify obfuscated dependencies or inspect nested archives.

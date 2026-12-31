@@ -363,6 +363,14 @@ NATIVE_TARGETS = {
     'aarch64-apple-darwin': 'macos-arm64',
     'x86_64-apple-darwin': 'macos-x86_64',
 }
+NOTICE_FILES = ('LICENSE', 'NOTICE', 'docs/licenses/Apache-2.0-security-guidance.txt')
+
+
+def _regular_rel(base, rel):
+    cur = base
+    for part in Path(rel).parts[:-1]:
+        cur = regular(cur / part, directory=True)
+    return regular(base / rel)
 
 
 def clean_export(targets=None):
@@ -417,11 +425,9 @@ def native_archive(root, output, seed):
     build = regular(output / target, directory=True)
     if read_bytes(regular(build / BUILD_RECORD), BUILD_RECORD, MAX_FRAME_BYTES) != raw:
         raise Refused('native build record differs from clean export')
-    binaries = regular(build / 'release', directory=True)
-    suffix = '.exe' if '-windows-' in target else ''
+    binaries, suffix = regular(build / 'release', directory=True), ('.exe' if '-windows-' in target else '')
     names = [b + suffix for b in (*GOLDEN_BINS, 'fleet-watch', 'fw-hook-shim', 'fw-mcp')]
-    files = {}
-    other_hashes = {}
+    files, other_hashes = {}, {}
     for name in names:
         staged = read_bytes(regular(root / name), name, MAX_IMAGE_BYTES)
         if not staged or staged != read_bytes(regular(binaries / name), name, MAX_IMAGE_BYTES):
@@ -430,41 +436,41 @@ def native_archive(root, output, seed):
             files[name] = staged
         else:
             other_hashes[name] = sha256_bytes(staged)
-    for name in ('LICENSE', 'NOTICE'):
-        regular(root / name)
+    export = output.with_name('orbis-native')
+    for name in NOTICE_FILES:
+        expected = read_bytes(_regular_rel(export, name), name, MAX_IMAGE_BYTES)
+        if read_bytes(_regular_rel(root, name), name, MAX_IMAGE_BYTES) != expected:
+            raise Refused('staged notice differs from clean export: ' + name)
+        other_hashes[name] = sha256_bytes(expected)
     pub = load_public_key(os.path.join(PKG, 'rust', 'assets', 'update_key.pub'))
     sidecar = sign_images(files, 'full', seed, pub, raw)
     del files, staged
-    names.extend([GOLDEN_FILE, 'LICENSE', 'NOTICE'])
+    names.extend([GOLDEN_FILE, *NOTICE_FILES])
     dest = Path('release-out') / (root.name + ('.zip' if suffix else '.tar.gz'))
     dest.parent.mkdir(exist_ok=True)
     regular(dest.parent, directory=True)
     with ExitStack() as rollback:
         with tempfile.TemporaryDirectory(dir=dest.parent) as work, tempfile.TemporaryDirectory(dir=root) as metadata:
-            archive = Path(work) / dest.name
-            checksum = Path(work) / (dest.name + '.sha256')
+            archive, checksum = Path(work) / dest.name, Path(work) / (dest.name + '.sha256')
             signed = Path(metadata) / GOLDEN_FILE
             signed.write_bytes(sidecar)
             sources = {n: signed if n == GOLDEN_FILE else root / n for n in names}
             if suffix:
                 with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
-                    for name, source in sources.items():
-                        z.write(source, root.name + '/' + name)
+                    [z.write(s, root.name + '/' + n) for n, s in sources.items()]
                 with zipfile.ZipFile(archive) as z:
                     files = {n: z.read(root.name + '/' + n) for n in names}
             else:
                 with tarfile.open(archive, 'x:gz') as tar:
-                    for name, source in sources.items():
-                        tar.add(source, root.name + '/' + name, recursive=False)
+                    [tar.add(s, root.name + '/' + n, recursive=False) for n, s in sources.items()]
                 with tarfile.open(archive) as tar:
                     files = {n: tar.extractfile(root.name + '/' + n).read() for n in names}
             verify_golden(files, 'full', pub)
-            if any(sha256_bytes(files[n]) != digest for n, digest in other_hashes.items()):
-                raise Refused('archived executable differs from build output')
+            if (bad := next((n for n, d in other_hashes.items() if sha256_bytes(files[n]) != d), None)):
+                raise Refused(('archived notice differs from source: ' if bad in NOTICE_FILES else 'archived executable differs from build output: ') + bad)
             checksum.write_text(sha256_file(archive) + '  ' + dest.name + '\n', encoding='ascii')
             # Publish only complete files. Never overwrite a concurrent winner.
-            promote = os.rename if os.name == 'nt' else os.link
-            outputs = (root / GOLDEN_FILE, dest.with_name(checksum.name), dest)
+            promote, outputs = (os.rename if os.name == 'nt' else os.link), (root / GOLDEN_FILE, dest.with_name(checksum.name), dest)
             for source, final in zip((signed, checksum, archive), outputs):
                 promote(source, final)
                 rollback.callback(final.unlink)
@@ -482,16 +488,10 @@ def sign_native():
         raise Refused('missing native staging directory')
     output = clean_export()
     with ExitStack() as rollback:
-        for directory in stages:
-            for path in native_archive(directory, output, key):
-                rollback.callback(path.unlink)
+        [rollback.callback(p.unlink) for d in stages for p in native_archive(d, output, key)]
         rollback.pop_all()
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['export']:
-        clean_export(sys.argv[2:])
-    elif sys.argv[1:] == ['sign-native']:
-        sign_native()
-    else:
-        raise SystemExit('expected export TARGET... or sign-native')
+    cmd = sys.argv[1:]
+    clean_export(cmd[1:]) if cmd[:1] == ['export'] else sign_native() if cmd == ['sign-native'] else sys.exit('expected export TARGET... or sign-native')

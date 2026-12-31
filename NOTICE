@@ -5,10 +5,10 @@ This project is licensed under the MIT License. See LICENSE for license terms.
 
 Third-Party Notices
 -------------------
-Core runtime (watcher, desktop UI, installer, MCP servers, hooks, and tooling):
-Orbis's core runtime uses the Python standard library only (including
-Tkinter/Tcl/Tk provided by the Python installation) and bundles no third-party
-Python runtime dependencies.
+Core runtime (daemon, CLI, hook shim, and MCP server):
+Orbis's core runtime is compiled from Rust crates under rust/ (with third-party
+Rust dependencies recorded in rust/Cargo.lock). Build, verification, and release
+tooling under tools/ uses the Python standard library only.
 
 Optional Windows standalone distribution builds (tools/build_windows.py):
 Frozen Windows release packages bundle Python and the following build/runtime
