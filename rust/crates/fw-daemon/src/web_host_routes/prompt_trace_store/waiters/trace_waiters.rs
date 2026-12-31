@@ -83,6 +83,45 @@ fn update_wakes_only_three_of_thirty_streams_and_disconnect_releases_every_watch
 }
 
 #[test]
+fn recreation_at_the_same_cursor_reports_a_gap_and_replays_the_replacement() {
+    streams(1, |store, clients| {
+        store.push_event("turn0", event("status"));
+        until(|| {
+            let inner = store.inner.lock().unwrap();
+            let r = &inner.waiters["turn0"];
+            r.wakes == 1 && r.waiting == 1
+        });
+        for i in 1..MAX_PROMPT_TRACE_PROMPTS {
+            store.push_event(&format!("turn{i}"), event("status"));
+        }
+        {
+            // Keep the waiter out until eviction and replacement at cursor 1 are complete.
+            let mut inner = store.inner.lock().unwrap();
+            let first = inner.entries["turn0"].generation;
+            inner.entry("next");
+            assert!(!inner.entries.contains_key("turn0"));
+            let replacement = inner.entry("turn0");
+            assert!(replacement.generation > first);
+            replacement.events.push_back(event("status"));
+            inner.notify("turn0");
+        }
+        until(|| {
+            let inner = store.inner.lock().unwrap();
+            let r = &inner.waiters["turn0"];
+            r.wakes >= 2 && r.waiting == 1
+        });
+        store.push_event("turn0", event("done"));
+        let mut reply = String::new();
+        clients[0].read_to_string(&mut reply).unwrap();
+        let (before, after) = reply.split_once("event: resnapshot_required").unwrap();
+        assert_eq!(before.matches("event: trace").count(), 1);
+        assert!(after.contains("prompt_replaced"), "{reply}");
+        assert_eq!(after.matches("event: trace").count(), 2);
+        assert!(after.contains("event: done"));
+    });
+}
+
+#[test]
 fn eviction_wakes_reader_with_gap_and_preserves_watch_until_terminal() {
     streams(1, |store, clients| {
         store.push_event("turn0", event("status"));

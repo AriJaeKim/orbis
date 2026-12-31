@@ -21,6 +21,7 @@ const OVERFLOW_READERS: usize = 4;
 pub(super) struct TestConfig {
     fail_next_spawn: AtomicBool,
     header_timeout: Option<Duration>,
+    before_estop_reserve: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub(super) struct Request {
@@ -208,14 +209,10 @@ impl LoopbackServer {
                 let (ordinary, rx) = mpsc::sync_channel(PENDING_REQUESTS);
                 let (estop, stops) = mpsc::sync_channel(0);
                 let tx = Handlers { ordinary, estop };
-                let (rx, stops) = (Mutex::new(rx), Mutex::new(stops));
-                let worker = |rx: &Mutex<mpsc::Receiver<Job>>| {
+                let rx = Mutex::new(rx);
+                let worker = |recv: &dyn Fn() -> Result<Job, mpsc::RecvError>| {
                     server.install_interrupt();
-                    loop {
-                        let job = rx.lock().unwrap().recv();
-                        let Ok((request, _interrupt)) = job else {
-                            break;
-                        };
+                    while let Ok((request, _interrupt)) = recv() {
                         if server.shutdown.load(Ordering::Acquire) {
                             break;
                         }
@@ -243,13 +240,15 @@ impl LoopbackServer {
                     let worker_count = DEFAULT_HTTP_DISPATCH_POOL_MAX_WORKERS
                         .min(server.max_active_connections.max(1));
                     let run = &worker;
+                    // The sole receiver must disconnect blocked readers as soon as
+                    // this thread exits, before the acceptor joins those readers.
                     thread::Builder::new()
                         .name("fw-http-estop".into())
-                        .spawn_scoped(scope, move || run(&stops))?;
+                        .spawn_scoped(scope, move || run(&|| stops.recv()))?;
                     for _ in 0..worker_count {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
-                            .spawn_scoped(scope, || worker(&rx))?;
+                            .spawn_scoped(scope, || worker(&|| rx.lock().unwrap().recv()))?;
                     }
                     server.accept_loop(tx)
                 })
@@ -470,17 +469,22 @@ impl LoopbackServer {
                     Ok(Resource::Estop)
                 )
         });
-        let slot = if estop && self.max_active_connections > 1 {
-            drop(slot);
+        let reserve = if estop && self.max_active_connections > 1 {
+            #[cfg(test)]
+            if let Some(before) = &self.dispatch_test.before_estop_reserve {
+                before();
+            }
             try_acquire_slot(&self.active_estops, 1)
         } else {
-            slot
+            None
         };
-        let Some(conn_slot) = slot else {
+        // Preserve ordinary admission if a stalled stop already holds the reserve.
+        let reserved = reserve.is_some();
+        let Some(conn_slot) = reserve.or(slot) else {
             reject_connection_limit(&mut stream);
             return None;
         };
-        Some((Request { stream, peer, secure: tls.is_some(), raw, conn_slot }, estop))
+        Some((Request { stream, peer, secure: tls.is_some(), raw, conn_slot }, reserved))
     }
 }
 

@@ -42,11 +42,19 @@ impl PromptTraceInner {
 }
 
 impl Watch<'_> {
-    pub(super) fn wait(
-        &self,
-        inner: std::sync::MutexGuard<'_, PromptTraceInner>,
-        timeout: Duration,
-    ) {
+    pub(super) fn wait(&self, generation: Option<u64>, cursor: usize, timeout: Duration) {
+        let inner = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.entries.get(self.id);
+        // Eviction and recreation can leave the cursor unchanged during a write.
+        if entry.map(|e| e.generation) != generation
+            || entry.is_some_and(|e| e.done || e.base_seq.saturating_add(e.events.len()) != cursor)
+        {
+            return;
+        }
         #[cfg(test)]
         let inner = {
             let mut inner = inner;

@@ -85,6 +85,67 @@ fn local_stop_persists_with_all_handlers_queue_and_ordinary_connections_full() {
 }
 
 #[test]
+fn shutdown_disconnects_a_second_stop_racing_the_exiting_worker() {
+    let mut server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
+        .unwrap()
+        .with_max_active_connections(3);
+    // Hold both readers after preflight so shutdown cannot interrupt their headers.
+    let (ready, arrivals) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    server.dispatch_test.before_estop_reserve = Some(Box::new(move || {
+        ready.send(()).unwrap();
+        gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+    }));
+    let (server, dispatch) = start(server);
+    let addr = server.local_addr().unwrap();
+    let stop = request("POST", "/v1/estop", &format!("Bearer {TOKEN}"));
+    let clients = [send(addr, &stop), send(addr, &stop)];
+    for _ in &clients {
+        arrivals.recv_timeout(WAIT).unwrap();
+    }
+    let closing = thread::spawn(move || drop(dispatch));
+    wait_for(|| server.shutdown.load(Ordering::Acquire));
+    // The first rendezvous makes the worker observe shutdown and drop its permit.
+    // The second reader now owns the reserve but has no worker left to receive it.
+    release.send(()).unwrap();
+    wait_for(|| server.active_connections() == 1);
+    release.send(()).unwrap();
+    wait_for(|| closing.is_finished());
+    closing.join().unwrap();
+    assert_eq!(server.active_connections(), 0);
+    for client in clients {
+        expect_closed(client);
+    }
+}
+
+#[test]
+fn a_stalled_reserved_stop_leaves_ordinary_capacity_for_another_stop() {
+    let dir = crate::storage::tests::TempDir::new("estop-fallback");
+    let server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
+        .unwrap()
+        .with_toggle_store(ToggleStore::new(dir.path()))
+        .with_max_active_connections(3);
+    let (server, dispatch) = start(server);
+    let addr = server.local_addr().unwrap();
+    let stop = request("POST", "/v1/estop", &format!("Bearer {TOKEN}"));
+    let _stalled = send(addr, &stop.replace("Length: 0", "Length: 2"));
+    wait_for(|| server.active_estops.load(Ordering::Acquire) == 1);
+    assert!(!crate::estop::active(dir.path()));
+    let reply = exchange(addr, &stop);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(crate::estop::active(dir.path()));
+    wait_for(|| server.active_connections() == 1);
+    assert_eq!(server.active_estops.load(Ordering::Acquire), 1);
+    let _ordinary = [send(addr, "GET /"), send(addr, "GET /")];
+    wait_for(|| server.active_connections() == 3);
+    assert!(exchange(addr, &stop).contains("too_many_connections"));
+    assert_eq!(server.active_connections(), 3);
+    drop(dispatch);
+    assert_eq!(server.active_connections(), 0);
+}
+
+#[test]
 fn a_stalled_stop_cannot_queue_another_or_exceed_the_total_cap() {
     let server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
         .unwrap()

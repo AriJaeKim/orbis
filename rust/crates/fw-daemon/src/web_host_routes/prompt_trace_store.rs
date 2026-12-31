@@ -32,6 +32,7 @@ pub struct PromptTraceSnapshot {
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceEntry {
+    generation: u64,
     reported_model: bool,
     replay_blocked: bool,
     // Kept outside `events`, whose ring drops early calls once a reply streams.
@@ -62,6 +63,7 @@ pub(super) struct PromptTraceInner {
     /// Digests of the last completed prompt, keyed by thread.
     baselines: BTreeMap<String, accounting::ThreadBaseline>,
     seq_counter: u64,
+    generation_counter: u64,
 }
 
 /// Names one process lifetime of the buffer. Sequences restart with it.
@@ -92,7 +94,10 @@ impl PromptTraceInner {
             self.entries.remove(&evicted);
             self.notify(&evicted);
         }
-        self.entries.entry(id.to_owned()).or_default()
+        self.entries.entry(id.to_owned()).or_insert_with(|| {
+            self.generation_counter += 1;
+            PromptTraceEntry { generation: self.generation_counter, ..Default::default() }
+        })
     }
 }
 
@@ -423,6 +428,7 @@ impl PromptTraceStore {
         &self,
         prompt_id: &str,
         cursor: &mut usize,
+        generation: &mut Option<u64>,
         resumed: bool,
         stale: Option<&str>,
     ) -> (Option<String>, PromptTraceSnapshot) {
@@ -430,8 +436,12 @@ impl PromptTraceStore {
         let entry = inner.entries.get(prompt_id);
         let (oldest, current) =
             entry.map_or((0, 0), |e| (e.base_seq, e.base_seq.saturating_add(e.events.len())));
+        let observed = entry.map(|e| e.generation);
+        let replaced = generation.is_some() && observed.is_some() && *generation != observed;
+        *generation = observed;
         let reason = match stale {
             Some(reason) => Some(reason),
+            None if replaced => Some("prompt_replaced"),
             None if *cursor > current => Some("cursor_ahead"),
             None if *cursor < oldest && (resumed || *cursor > 0) => Some("cursor_evicted"),
             None => None,
@@ -475,6 +485,7 @@ impl PromptTraceStore {
         let started = Instant::now();
         let resumed = after.is_some() || last_event_id.is_some();
         let (mut cursor, mut stale) = self.resume_point(after, last_event_id.as_deref());
+        let mut generation = None;
         let mut last_send = Instant::now();
 
         loop {
@@ -484,7 +495,8 @@ impl PromptTraceStore {
             {
                 break;
             }
-            let (gap, snap) = self.read_resumed(prompt_id, &mut cursor, resumed, stale.take());
+            let (gap, snap) =
+                self.read_resumed(prompt_id, &mut cursor, &mut generation, resumed, stale.take());
             if let Some(frame) = gap
                 && (stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err())
             {
@@ -525,19 +537,7 @@ impl PromptTraceStore {
             let wait_for = PROMPT_TRACE_SSE_HEARTBEAT
                 .saturating_sub(last_send.elapsed())
                 .min(Duration::from_millis(500));
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let current_next = inner
-                .entries
-                .get(prompt_id)
-                .map_or(0, |e| e.base_seq.saturating_add(e.events.len()));
-            let current_done = inner.entries.get(prompt_id).is_some_and(|e| e.done);
-            // Eviction can move the cursor backwards while a frame is written.
-            if current_next == cursor && !current_done {
-                waiter.wait(inner, wait_for);
-            }
+            waiter.wait(generation, cursor, wait_for);
         }
     }
 }
