@@ -77,6 +77,7 @@ fn record(id: u128, c: ReplicaClock, value: u8) -> Record {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Projection(BTreeMap<u128, u8>);
 
 impl Projection {

@@ -6,7 +6,7 @@ use crate::{
     backlog_bookmarks::{BookmarkStore, Verdict},
     peer_identity::{config, keys::HostKeyStore},
     peer_reconcile::{Error, Projection, Replica, View},
-    toggles::FleetSharingConfig,
+    toggles::{FleetSharingConfig, ToggleState},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,6 +15,11 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+fn add_shared_toggles(rows: &mut Projection, state: &ToggleState) -> Result<(), Error> {
+    let flags = &state.safety_guardrails;
+    rows.add_toggles(flags.signed_junit_merge_receipts, flags.mutation_and_drift_canaries)
+}
 
 pub(crate) fn project(
     sharing: &FleetSharingConfig,
@@ -151,7 +156,8 @@ fn with_view<T>(
             None,
         )
         .map_err(replica_error)?;
-        rows.add_toggles(&store.load().map_err(|_| unavailable())?).map_err(replica_error)?;
+        add_shared_toggles(&mut rows, &store.load().map_err(|_| unavailable())?)
+            .map_err(replica_error)?;
         dirty = view
             .refresh(rows, Utc::now().timestamp_millis().max(0) as u64)
             .map_err(replica_error)?;
@@ -234,4 +240,27 @@ pub(super) fn initiate(b: &WorkloadBalancer, peer: &str, id: &str) -> Result<Res
         200,
         &json!({"project":id,"rounds":rounds,"fingerprint":fingerprint}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_reconcile_ignores_secrets_and_grants() {
+        let mut state = ToggleState {
+            default_schedule_model: Some("private/path/secret".into()),
+            ..Default::default()
+        };
+        state.multi_family_approval.enabled = !state.multi_family_approval.enabled;
+        state
+            .fleet_sharing
+            .shared_project_ids
+            .push("private".into());
+        let mut rows = Projection::default();
+        add_shared_toggles(&mut rows, &state).unwrap();
+        let mut expected = Projection::default();
+        expected.add_toggles(true, true).unwrap();
+        assert_eq!(rows, expected);
+    }
 }
