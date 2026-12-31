@@ -65,14 +65,11 @@ pub struct ScheduleStore {
     due_hint: crate::due_hint::DueHint,
     claim_logs: claims::ClaimLogs,
     pub(super) memory_state: state_db::MemoryState,
-    #[cfg(test)]
-    pub(super) fail_persist: AtomicBool,
-    #[cfg(test)]
-    pub(super) fail_persist_remaining: AtomicUsize,
-    #[cfg(test)]
-    pub(super) persist_count: AtomicUsize,
-    #[cfg(test)]
-    pub(super) scan_count: AtomicUsize,
+    needs_output_recovery: std::sync::atomic::AtomicBool,
+    #[cfg(test)] pub(super) fail_persist: AtomicBool,
+    #[cfg(test)] pub(super) fail_persist_remaining: AtomicUsize,
+    #[cfg(test)] pub(super) persist_count: AtomicUsize,
+    #[cfg(test)] pub(super) scan_count: AtomicUsize,
 }
 
 impl ScheduleStore {
@@ -97,25 +94,22 @@ impl ScheduleStore {
             items: Mutex::default(),
             due_hint: crate::due_hint::DueHint::new(),
             claim_logs: Default::default(),
-            #[cfg(test)]
-            fail_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_persist_remaining: AtomicUsize::new(0),
-            #[cfg(test)]
-            persist_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            scan_count: AtomicUsize::new(0),
+            needs_output_recovery: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)] fail_persist: AtomicBool::new(false),
+            #[cfg(test)] fail_persist_remaining: AtomicUsize::new(0),
+            #[cfg(test)] persist_count: AtomicUsize::new(0),
+            #[cfg(test)] scan_count: AtomicUsize::new(0),
         }
     }
-
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
-        Self::open_at(path.as_ref(), None)
+    pub(super) fn mark_output_recovery(&self) {
+        self.needs_output_recovery.store(true, std::sync::atomic::Ordering::Release);
     }
-
+    pub(super) fn take_output_recovery(&self) -> bool {
+        self.needs_output_recovery.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> { Self::open_at(path.as_ref(), None) }
     /// Bind this writer to a fleet lease. Cadence runs use fleet_once IDs.
-    pub fn open_fleet_once(path: impl AsRef<Path>, epoch: u64) -> Result<Self, ScheduleError> {
-        Self::open_at(path.as_ref(), Some(epoch))
-    }
+    pub fn open_fleet_once(path: impl AsRef<Path>, epoch: u64) -> Result<Self, ScheduleError> { Self::open_at(path.as_ref(), Some(epoch)) }
 
     fn open_at(path: &Path, fleet_epoch: Option<u64>) -> Result<Self, ScheduleError> {
         let store = Self {
@@ -230,6 +224,9 @@ impl ScheduleStore {
         }
         *current = snapshot;
         *revision = digest;
+        if digest.is_some() {
+            self.mark_output_recovery();
+        }
         Ok(())
     }
 

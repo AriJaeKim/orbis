@@ -270,6 +270,18 @@ impl PromptExecutorScheduleDispatcher {
                     req.model = crate::dispatch_eval::schedule_default(
                         kind, providers, status, &policy, req.effort.as_deref(), true,
                     )?;
+                    if let Some(model) = req.model.as_deref() {
+                        admission::check_cloud_pin(
+                            &Snapshot { status, providers },
+                            kind,
+                            Some(model),
+                            req.effort.as_deref(),
+                            &policy,
+                            run.compute.unwrap_or_default(),
+                            is_orchestrator,
+                            (self.now_fn)(),
+                        )?;
+                    }
                 }
             }
         }

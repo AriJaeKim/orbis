@@ -57,14 +57,17 @@ fn ceil_boundary(s: &str, index: usize) -> usize {
     index
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(in crate::schedules) struct Output {
+    #[serde(skip)]
     pub(super) fence_epoch: u64,
     original_bytes: usize,
     inline: String,
     artifact: Option<String>,
     omitted: bool,
 }
+
+const MAX_STAGED_BYTES: usize = MAX_ARTIFACT_BYTES + LIMIT + 8192;
 
 impl Output {
     pub(super) fn new(raw: &str) -> Self {
@@ -89,6 +92,16 @@ impl Output {
         }
     }
 
+    pub(super) fn stage(&self, file: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if bytes.len() > MAX_STAGED_BYTES {
+            return Err(crate::storage::invalid("staged schedule output too large"));
+        }
+        crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+        crate::storage::atomic(&file.with_extension("staged"), &bytes, None)
+    }
+
     pub(super) fn write(&self, file: &Path) -> io::Result<()> {
         let full = file.with_extension("full");
         prune(
@@ -110,7 +123,30 @@ impl Output {
             meta.to_string().as_bytes(),
             None,
         )?;
-        crate::storage::atomic(file, self.inline.as_bytes(), None)
+        crate::storage::atomic(file, self.inline.as_bytes(), None)?;
+        remove_staged(file);
+        Ok(())
+    }
+}
+
+pub(super) fn read_staged(file: &Path) -> io::Result<Option<Output>> {
+    let staged = file.with_extension("staged");
+    crate::storage::verify_parent_no_reparse(&staged)?;
+    if !crate::storage::regular_exists_no_follow(&staged)? {
+        return Ok(None);
+    }
+    let bytes = crate::storage::read(&staged, MAX_STAGED_BYTES)?;
+    let output: Output = serde_json::from_slice(&bytes)
+        .map_err(|_| crate::storage::invalid("invalid staged schedule output"))?;
+    Ok(Some(output))
+}
+
+pub(in crate::schedules) fn remove_staged(file: &Path) {
+    let staged = file.with_extension("staged");
+    if crate::storage::verify_parent_no_reparse(&staged).is_ok()
+        && crate::storage::regular_exists_no_follow(&staged).unwrap_or(false)
+    {
+        let _ = crate::storage::remove_if_present(&staged);
     }
 }
 

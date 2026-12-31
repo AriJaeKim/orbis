@@ -106,11 +106,12 @@ impl ProviderOutages {
     pub(crate) fn open(dir: &Path, now_ms: i64) -> (Self, Vec<(String, String)>) {
         let store = Store::new(dir);
         let loaded = store.load(now_ms.saturating_sub(BUDGET_RETENTION_MS));
-        let load_failed = loaded.is_err();
-        if load_failed {
+        let store_failed = loaded.is_err();
+        if store_failed {
             eprintln!("warning: provider outage store unavailable; recovery state is in memory only");
         }
         let loaded = loaded.unwrap_or_default();
+        let load_failed = store_failed || loaded.skipped_budgets > 0;
         let held: BTreeSet<String> = loaded.held.iter().map(|(id, _)| id.clone()).collect();
         // Only held prompts continue after a restart. Other replays ended with the process.
         let stopped = |row: &BudgetRow| row.owner_kind != "thread" || !held.contains(&row.owner_id);

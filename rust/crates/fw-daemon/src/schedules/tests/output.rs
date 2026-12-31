@@ -222,6 +222,7 @@ fn direct_crash_after_acknowledgement() {
             effects.sync_all().unwrap();
             if std::env::var_os(CHILD).is_some()
                 && std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_none()
+                && std::env::var_os("FW_TEST_EXIT_BEFORE_SCHEDULE_OUTPUT").is_none()
             {
                 std::process::exit(42);
             }
@@ -283,6 +284,59 @@ fn completion_survives_crash_at_publication() {
         std::fs::read_to_string(dir.join("schedule-outputs").join(id).join("1.txt")).unwrap(),
         "ack"
     );
+}
+
+#[test]
+fn staged_output_publication_finishes_after_crash_before_write() {
+    let dir = crate::storage::tests::temp_root("schedule-staged-publication");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("schedule_output::tests::direct_crash_after_acknowledgement")
+        .env("FW_TEST_SCHEDULE_CRASH_DIR", &dir)
+        .env("FW_TEST_EXIT_BEFORE_SCHEDULE_OUTPUT", "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(44));
+    let id = std::fs::read_to_string(dir.join("id")).unwrap();
+    let out_dir = dir.join("schedule-outputs").join(&id);
+    assert!(!out_dir.join("1.txt").exists(), "crash occurred before writing 1.txt");
+    assert!(out_dir.join("1.staged").is_file(), "staged sidecar persisted before receipt commit");
+    let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
+    let row = store.get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Succeeded);
+    assert_eq!(row.last_outcome.as_deref(), Some("ack"));
+
+    // Reopening and ticking completes publication from the staged sidecar.
+    let service = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
+    let report = service.tick(4);
+    assert_eq!(report.store_error, None);
+    assert_eq!(std::fs::read_to_string(out_dir.join("1.txt")).unwrap(), "ack");
+    assert!(out_dir.join("1.meta").is_file());
+    assert!(!out_dir.join("1.staged").exists(), "staged sidecar removed after publication");
+}
+
+#[test]
+fn staged_output_for_uncommitted_pending_entry_is_not_published_on_orphan_recovery() {
+    let dir = crate::storage::tests::temp_root("schedule-staged-orphan");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "name":"once","prompt":"work","execution_mode":"direct","cadence":{"kind":"interval","interval_secs":3600}
+    })).unwrap();
+    let id = store.create(req, 1).unwrap().id;
+    let (_, run) = store.run_now(&id, 2).unwrap();
+    let file = output_path(&path, &id, &run.occurrence_id).unwrap();
+    Output::new("uncommitted-reply").stage(&file).unwrap();
+    assert!(file.with_extension("staged").is_file());
+    drop(store);
+
+    let service = ScheduleService::new(
+        ScheduleStore::open(&path).unwrap(),
+        Box::new(RecordOnlyDispatcher),
+    );
+    let report = service.tick(3);
+    assert_eq!(report.failed, 1);
+    assert!(!file.exists(), "uncommitted staged output must never publish as succeeded");
+    assert!(!file.with_extension("staged").exists(), "orphan settlement removes stale staged output");
 }
 
 #[test]

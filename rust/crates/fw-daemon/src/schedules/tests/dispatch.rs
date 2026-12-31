@@ -621,7 +621,15 @@ fn schedule_busy_console_retry_keeps_its_failover_reservation() {
         assert_eq!((report.succeeded, report.failed), if restarted { (0, 1) } else { (1, 0) });
         let tries = dispatcher.0.lock().unwrap().clone();
         assert_eq!(tries.len(), if restarted { 1 } else { 2 });
-        assert!(a.reserve_launch("schedules", &tries[0].0, tries[0].1).is_err(), "the stamp stays used");
+        assert!(
+            a.reserve_launch("schedules", &format!("{}:manual", tries[0].0), tries[0].1)
+                .is_err(),
+            "the manual stamp stays used"
+        );
+        assert!(
+            a.reserve_launch("schedules", &tries[0].0, tries[0].1).is_ok(),
+            "manual run must not consume the cadence lease slot"
+        );
         assert!(service.lock_retries().lease_reserved.is_empty());
     }
 }
@@ -649,12 +657,13 @@ fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between
         assert_eq!(service.tick(3).deferred_busy, 1);
         assert!(service.lock_retries().lease_reserved.is_empty());
         let b = join(&a);
-        let claimed = |b: &_| has_claim(b, "schedules", &record.id);
+        let manual_key = format!("{}:manual", record.id);
+        let claimed = |b: &_| has_claim(b, "schedules", &manual_key);
         assert!(!claimed(&a) && !claimed(&b), "standalone admission records no claim");
         if transferred {
             transfer(&a, &b);
             let stamp = service.lock_retries().waiting[0].run.scheduled_for_ms;
-            b.reserve_launch("schedules", &record.id, stamp).unwrap();
+            b.reserve_launch("schedules", &manual_key, stamp).unwrap();
             transfer(&b, &a);
         }
         let report = service.tick(4);
@@ -662,4 +671,40 @@ fn schedule_busy_retry_replicates_its_claim_when_failover_was_enabled_in_between
         assert_eq!(*dispatch.0.lock().unwrap(), if transferred { 1 } else { 2 });
         assert!(claimed(&a) && claimed(&b));
     }
+}
+
+#[test]
+fn manual_run_now_does_not_consume_overdue_cadence_failover_slot() {
+    use crate::failover_leases::tests::{has_claim, pair};
+
+    #[derive(Default)]
+    struct Record(Mutex<Vec<(String, i64)>>);
+    impl ScheduleDispatcher for Record {
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.0.lock().unwrap().push((run.occurrence_id.clone(), run.scheduled_for_ms));
+            Ok("ok".into())
+        }
+    }
+
+    let dispatcher = Arc::new(Record::default());
+    let (a, b) = pair();
+    let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(Arc::clone(&dispatcher)));
+    assert!(service.failover.set(a.clone()).is_ok());
+    let epoch = a.schedule_epoch().unwrap().unwrap();
+    service.store().set_fleet_epoch(epoch);
+
+    let created = service.store().create(interval_req("overdue", 60), 0).unwrap();
+    let due = created.next_run_at_ms.unwrap();
+    let now_ms = due + 50_000;
+    // Trigger manual Run Now after the cadence slot is already overdue.
+    service.request_run(&created.id, now_ms).unwrap();
+    let report = service.tick(now_ms);
+    assert_eq!((report.succeeded, report.failed, report.store_error), (2, 0, None));
+
+    let seen = dispatcher.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].1, now_ms, "manual run fires with now_ms");
+    assert_eq!(seen[1].1, due, "overdue cadence slot fires at its original due time");
+    assert!(has_claim(&b, "schedules", &format!("{}:manual", created.id)));
+    assert!(has_claim(&b, "schedules", &created.id));
 }

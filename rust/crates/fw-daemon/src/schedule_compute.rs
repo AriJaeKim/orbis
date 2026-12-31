@@ -173,12 +173,32 @@ impl PromptExecutorScheduleDispatcher {
                     &mut cloud, &snap, toggle_state.as_ref(), &policy, is_orchestrator, now,
                 );
                 let fast = match (cloud.provider, cloud.model, cloud.effort) {
-                    (Some(provider), Some(model), Some(effort)) if cloud.allowed => {
+                    (Some(provider), Some(model), Some(effort))
+                        if cloud.allowed
+                            && crate::dispatch_eval::effort_matrix::offers_level(
+                                &providers,
+                                provider,
+                                &model,
+                                Some(effort.as_str()),
+                            ) =>
+                    {
                         Some(FallbackRoute { provider, model, effort })
                     }
                     _ => None,
                 };
-                (fast, cloud.eligible_fallbacks)
+                let alternatives = cloud
+                    .eligible_fallbacks
+                    .into_iter()
+                    .filter(|route| {
+                        crate::dispatch_eval::effort_matrix::offers_level(
+                            &providers,
+                            route.provider,
+                            &route.model,
+                            Some(route.effort.as_str()),
+                        )
+                    })
+                    .collect();
+                (fast, alternatives)
             };
             let decision = evaluate(ComputeInput {
                 context,

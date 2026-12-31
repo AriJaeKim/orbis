@@ -63,6 +63,7 @@ pub(super) struct Loaded {
     pub(super) breakers: Vec<(String, Breaker)>,
     /// Thread id and payload.
     pub(super) held: Vec<(String, String)>,
+    pub(super) skipped_budgets: usize,
 }
 
 fn budget_row(row: &Row<'_>) -> rusqlite::Result<(BudgetRow, i64)> {
@@ -147,10 +148,20 @@ impl Store {
             return Ok(Loaded::default());
         };
         db.execute("DELETE FROM outage_budgets WHERE updated_at_ms < ?1", [expired_before_ms])?;
-        let budgets = db
-            .prepare(&format!("SELECT {BUDGET_COLUMNS} FROM outage_budgets"))?
-            .query_map([], |row| Ok(budget_row(row)?.0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut budgets = Vec::new();
+        let mut skipped_budgets = 0usize;
+        let mut stmt = db.prepare(&format!("SELECT {BUDGET_COLUMNS} FROM outage_budgets"))?;
+        for row in stmt.query_map([], |row| Ok(budget_row(row)?.0))? {
+            match row {
+                Ok(budget) => budgets.push(budget),
+                Err(_) => skipped_budgets += 1,
+            }
+        }
+        if skipped_budgets > 0 {
+            eprintln!(
+                "warning: skipped {skipped_budgets} undecodable provider outage budget row(s)"
+            );
+        }
         let breakers = db
             .prepare(&format!("SELECT {BREAKER_COLUMNS} FROM route_breakers"))?
             .query_map([], |row| breaker_row(row).map(|(route, breaker, _)| (route, breaker)))?
@@ -159,7 +170,7 @@ impl Store {
             .prepare("SELECT thread_id, payload FROM held_prompts ORDER BY due_at_ms")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Loaded { budgets, breakers, held })
+        Ok(Loaded { budgets, breakers, held, skipped_budgets })
     }
 
     /// Replace the budget of `scope_id` with what `update` makes of the stored one.

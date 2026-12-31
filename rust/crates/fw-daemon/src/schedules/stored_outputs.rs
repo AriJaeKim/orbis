@@ -34,8 +34,13 @@ impl ScheduleStore {
                 // After a crash, deletion must leave the unlocked claim for the primary tick.
                 let keep_claim = (retained.is_none() && entry.status == OccurrenceStatus::Pending)
                     || crate::storage::is_locked(&started).unwrap_or(true);
-                let artifacts: [&Path; 5] = [
-                    &file, &started, &claim, &file.with_extension("full"), &file.with_extension("meta"),
+                let artifacts: [&Path; 6] = [
+                    &file,
+                    &started,
+                    &claim,
+                    &file.with_extension("full"),
+                    &file.with_extension("meta"),
+                    &file.with_extension("staged"),
                 ];
                 for artifact in artifacts {
                     if keep_claim && (artifact == started || artifact == claim) { continue; }
@@ -49,6 +54,122 @@ impl ScheduleStore {
                 }
             }
         }
+    }
+
+    pub(in crate::schedules) fn stage_outputs(
+        &self,
+        path: &Path,
+        publications: &[(String, String, &Output)],
+    ) {
+        for (id, occ, output) in publications {
+            if let Err(err) = output_path(path, id, occ).and_then(|file| output.stage(&file)) {
+                eprintln!("schedule output stage failed ({id}/{occ}): {err}");
+            }
+        }
+    }
+
+    pub(in crate::schedules) fn publish_outputs(
+        &self,
+        path: &Path,
+        publications: &[(String, String, &Output)],
+    ) -> Vec<(String, String, Output)> {
+        let mut failed = Vec::new();
+        let result = self.mutate_and_persist(|staged| {
+            for (id, occ, output) in publications {
+                if !staged
+                    .get(id)
+                    .is_some_and(|r| r.run_history.iter().any(|e| e.occurrence_id == *occ))
+                {
+                    if let Ok(file) = output_path(path, id, occ) {
+                        artifacts::remove_staged(&file);
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                if std::env::var_os("FW_TEST_EXIT_BEFORE_SCHEDULE_OUTPUT").is_some() {
+                    std::process::exit(44);
+                }
+                if let Err(err) = output_path(path, id, occ).and_then(|file| {
+                    crate::storage::ensure_dir_no_reparse(file.parent().unwrap())?;
+                    output.write(&file)
+                }) {
+                    eprintln!("schedule output write failed ({id}/{occ}): {err}");
+                    failed.push((id.clone(), occ.clone(), (*output).clone()));
+                }
+                #[cfg(test)]
+                if std::env::var_os("FW_TEST_EXIT_AFTER_SCHEDULE_OUTPUT").is_some() {
+                    std::process::exit(43);
+                }
+            }
+            Ok((false, ()))
+        });
+        if result.is_err() {
+            self.mark_output_recovery();
+            return publications
+                .iter()
+                .map(|(id, occ, out)| (id.clone(), occ.clone(), (*out).clone()))
+                .collect();
+        }
+        if !failed.is_empty() {
+            self.mark_output_recovery();
+        }
+        failed
+    }
+
+    pub(in crate::schedules) fn finish_staged_outputs(&self) -> Result<(), ScheduleError> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if !self.take_output_recovery() {
+            return Ok(());
+        }
+        let mut first_err: Option<ScheduleError> = None;
+        let mut retry = false;
+        let res = self.mutate_and_persist(|staged| {
+            for (id, record) in staged.iter() {
+                for entry in &record.run_history {
+                    if entry.status == OccurrenceStatus::Pending {
+                        continue;
+                    }
+                    let Ok(file) = output_path(path, id, &entry.occurrence_id) else {
+                        continue;
+                    };
+                    match artifacts::read_staged(&file) {
+                        Ok(None) => {}
+                        Ok(Some(output)) => {
+                            if let Err(err) = output.write(&file) {
+                                eprintln!(
+                                    "schedule staged output write failed ({id}/{}): {err}",
+                                    entry.occurrence_id
+                                );
+                                first_err.get_or_insert_with(|| ScheduleError::Io(err.to_string()));
+                                retry = true;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                            eprintln!(
+                                "schedule staged output corrupt ({id}/{}): {err}; removing",
+                                entry.occurrence_id
+                            );
+                            artifacts::remove_staged(&file);
+                        }
+                        Err(err) => {
+                            first_err.get_or_insert_with(|| ScheduleError::Io(err.to_string()));
+                            retry = true;
+                        }
+                    }
+                }
+            }
+            Ok((false, ()))
+        });
+        if retry || res.is_err() {
+            self.mark_output_recovery();
+        }
+        res?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) fn run_artifact(

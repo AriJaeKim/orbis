@@ -195,6 +195,29 @@ impl ScheduleStore {
         }))
     }
 
+    pub(in crate::schedules) fn is_occurrence_manual(
+        &self,
+        schedule_id: &str,
+        occurrence_id: &str,
+    ) -> bool {
+        self.items.lock().is_ok_and(|map| {
+            map.records.get(schedule_id).is_some_and(|record| {
+                record
+                    .run_history
+                    .iter()
+                    .any(|entry| entry.occurrence_id == occurrence_id && entry.manual)
+            })
+        })
+    }
+
+    fn discard_staged_output(&self, schedule_id: &str, occurrence_id: &str) {
+        if let Some(path) = self.path.as_deref()
+            && let Ok(file) = schedule_output::output_path(path, schedule_id, occurrence_id)
+        {
+            schedule_output::remove_staged(&file);
+        }
+    }
+
     fn has_active_claim(&self, id: &str, occurrence: &str) -> io::Result<bool> {
         let Some(path) = &self.path else {
             return Ok(false);
@@ -319,6 +342,7 @@ impl ScheduleStore {
                     entry.status = OccurrenceStatus::Failed;
                     entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
                     entry.summary = Some(reason.into());
+                    self.discard_staged_output(&record.id, &entry.occurrence_id);
                     let is_manual = entry.manual;
                     let run_number = entry.run_number;
                     let summary = entry.summary.clone();
@@ -366,6 +390,7 @@ impl ScheduleStore {
                 entry.status = OccurrenceStatus::Failed;
                 entry.finished_at_ms = Some(now_ms);
                 entry.summary = Some(reason.clone());
+                self.discard_staged_output(&record.id, &entry.occurrence_id);
                 let is_manual = entry.manual;
                 let run_number = entry.run_number;
                 record.drop_retry_after(is_manual, run_number);

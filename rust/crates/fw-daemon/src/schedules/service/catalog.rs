@@ -25,6 +25,7 @@ impl ScheduleService {
         let mut pending = self.reserve_pending()?;
         let run = self.catalog_run(store, &entry, now_ms, true);
         let occurrence_id = run.occurrence_id.clone();
+        self.lock_retries().manual_lease_ids.insert(occurrence_id.clone());
         pending.push_back(run);
         self.wake.notify_all();
         Ok(occurrence_id)
