@@ -17,6 +17,15 @@ fn schedule_dispatch_loopback_retries_only_connect_failure() {
     }
 }
 
+#[test]
+fn loopback_rejects_disk_audio_and_video() {
+    let mut req = request();
+    for path in ["clip.wav", "clip.mp4", "notes.txt"] {
+        req.attachments = vec![json!({"saved_path":path, "text":"caption"})];
+        assert_eq!(validate(&req).is_ok(), path == "notes.txt");
+    }
+}
+
 fn request() -> ResolvedPromptRequest {
     ResolvedPromptRequest {
         prompt: "Summarize".into(),
