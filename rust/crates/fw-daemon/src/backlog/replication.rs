@@ -268,16 +268,16 @@ fn retried(
         }
         _ => return Ok(None),
     };
-    distributed_claims::sweep(tx, clock())?;
+    let now = distributed_claims::sweep(tx, clock())?;
     let found = tx
         .prepare(
             "SELECT q.id,q.repo FROM replicated_claims AS r JOIN backlog_items AS q ON q.id=r.item_id
              WHERE r.unreported=1 AND r.acked=1 AND q.claim_owner_host=?1 AND q.claim_worker_id=?2
              AND (?3 IS NULL OR q.id=?3) AND (?4 IS NULL OR q.repo=?4) AND (?5 IS NULL OR q.slice_id=?5)
-             AND r.node=?6
+             AND r.node=?6 AND q.claim_expires_at>?7
              ORDER BY q.seq",
         )?
-        .query_map(params![worker.host, worker.id, id, repo, slice, node], |r| {
+        .query_map(params![worker.host, worker.id, id, repo, slice, node, now.timestamp_millis()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -14,6 +14,7 @@ fn entry(branch: &str) -> Entry {
 }
 fn close() -> Close {
     Close {
+        claim_fence_epoch: None,
         status: "done".into(),
         receipt: TerminalReceipt {
             kind: "merged_pr".into(),
@@ -27,6 +28,23 @@ fn events(db: &Ledger) -> i64 {
     db.0.query_row("SELECT count(*) FROM backlog_events", [], |r| r.get(0))
         .unwrap()
 }
+#[test]
+fn operator_receipt_waits_for_refill_reconciliation() {
+    let mut db = ledger();
+    let id = db.upsert(&entry("refill")).unwrap();
+    db.0.execute_batch(
+        "INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,epoch,heartbeat_ms)
+         SELECT id,'run',updated_at,1,'epoch',1 FROM backlog_items;
+         INSERT INTO refill_launching VALUES('run');"
+    ).unwrap();
+    assert_eq!(db.close(&id, close()), Err(Error::Conflict));
+    let pending = "SELECT 1 FROM refill_claims JOIN refill_launching USING(run_id)
+                   JOIN backlog_items ON id=item_id WHERE terminal_receipt_json IS NULL";
+    assert!(db.0.prepare(pending).unwrap().exists([]).unwrap());
+    db.0.execute_batch("DELETE FROM refill_claims").unwrap();
+    db.close(&id, close()).unwrap();
+}
+
 #[test]
 fn writer_epoch_is_atomic_across_handles_and_reopen() {
     let root = TempDir::new("backlog-fence");

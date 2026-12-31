@@ -5,7 +5,10 @@
 //! `team_collab` routes, locks, or wire formats.
 #![forbid(unsafe_code)]
 
+mod cursor;
 pub mod simhash;
+
+pub use cursor::{BlackboardCursor, PositionedEntry};
 
 pub use simhash::{
     LOOP_BREAKER_THRESHOLD_COUNT, LOOP_BREAKER_WINDOW_ENTRIES, LoopBreakDecision,
@@ -14,8 +17,9 @@ pub use simhash::{
 };
 
 use crate::sqlite_pool::{DbPool, Durability};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -40,7 +44,7 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub const DEFAULT_QUERY_LIMIT: usize = 50;
 pub const MAX_QUERY_LIMIT: usize = 500;
 
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blackboard_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +122,9 @@ impl BlackboardEntry {
 /// Errors returned by blackboard validation, loop breaking, or SQLite operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlackboardError {
+    InvalidIdempotencyKey,
+    InvalidCursor,
+    InvalidReader,
     InvalidTopic,
     InvalidAuthor,
     InvalidKind,
@@ -220,6 +227,27 @@ impl BlackboardStore {
         entry: &NewEntry<'_>,
         now_ms: i64,
     ) -> Result<BlackboardEntry, BlackboardError> {
+        self.append_inner(entry, now_ms, None)
+    }
+
+    /// A key names one retained post globally. Retries return its original scrubbed
+    /// contents, without extending its TTL or counting another loop-breaker hit.
+    pub fn append_idempotent(
+        &self,
+        entry: &NewEntry<'_>,
+        now_ms: i64,
+        idempotency_key: &str,
+    ) -> Result<BlackboardEntry, BlackboardError> {
+        let key = validate_label(idempotency_key, 256, BlackboardError::InvalidIdempotencyKey)?;
+        self.append_inner(entry, now_ms, Some(Sha256::digest(key).into()))
+    }
+
+    fn append_inner(
+        &self,
+        entry: &NewEntry<'_>,
+        now_ms: i64,
+        key: Option<[u8; 32]>,
+    ) -> Result<BlackboardEntry, BlackboardError> {
         let topic = validate_label(entry.topic, MAX_TOPIC_BYTES, BlackboardError::InvalidTopic)?;
         let author =
             validate_label(entry.author, MAX_AUTHOR_BYTES, BlackboardError::InvalidAuthor)?;
@@ -237,6 +265,16 @@ impl BlackboardStore {
         // Return `Ok(Err(...))` on loop-breaker rejection so the pool keeps the warm
         // writer connection open without writing any row.
         self.pool.write(|conn| {
+            cursor::initialize(conn)?;
+            if let Some(key) = key
+                && let Some(original) = conn.query_row(
+                    "SELECT id, topic, author, kind, body, simhash64, created_ms, ttl_ms
+                     FROM blackboard_entries WHERE idempotency_key=?",
+                    [key], read_entry,
+                ).optional()?
+            {
+                return Ok(Ok(original));
+            }
             let hashes =
                 recent_author_hashes(conn, &topic, &author, now_ms, config.loop_window_entries)?;
             let decision = evaluate_loop_breaker(
@@ -252,8 +290,8 @@ impl BlackboardStore {
 
             conn.prepare_cached(
                 "INSERT INTO blackboard_entries
-                    (topic, author, kind, body, simhash64, created_ms, ttl_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (topic, author, kind, body, simhash64, created_ms, ttl_ms, idempotency_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 topic.as_ref(),
@@ -262,7 +300,8 @@ impl BlackboardStore {
                 body.as_ref(),
                 candidate as i64,
                 now_ms,
-                ttl_ms
+                ttl_ms,
+                key
             ])?;
             let id = conn.last_insert_rowid();
 
@@ -374,7 +413,10 @@ impl BlackboardStore {
         if !self.db_path().exists() {
             return Ok(0);
         }
-        Ok(self.pool.write(|conn| purge_expired_tx(conn, now_ms))?)
+        Ok(self.pool.write(|conn| {
+            cursor::initialize(conn)?;
+            purge_expired_tx(conn, now_ms)
+        })?)
     }
 
     /// Count all currently stored rows (including un-purged expired rows), or `0` if absent.
@@ -406,6 +448,7 @@ fn validate_config(config: BlackboardConfig) -> Result<(), BlackboardError> {
         || config.max_entries_per_topic == 0
         || config.max_entries_per_topic > config.max_entries
         || config.loop_window_entries == 0
+        || config.loop_window_entries > DEFAULT_MAX_ENTRIES
         || config.loop_threshold_count == 0
         || config.near_dup_max_bits > 64
         || validate_ttl(config.default_ttl_ms).is_err()

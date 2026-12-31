@@ -232,14 +232,34 @@ pub(super) fn sweep(tx: &Transaction, label: DateTime<Utc>) -> Result<DateTime<U
         schema::follow_clock(tx)?;
     }
     let now = lease_now(tx, label)?;
-    let expired = tx
-        .prepare("SELECT id FROM backlog_items WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?")?
-        .query_map([now.timestamp_millis()], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in expired {
-        reopen(tx, &id, now, "lease_expired")?;
-    }
+    reap_expired(tx, now, REAP_BATCH)?;
     Ok(now)
+}
+
+const REAP_BATCH: usize = 64;
+
+impl Ledger {
+    /// Reclaim at most 64 expired leases in expiry and insertion order.
+    /// Call again after a full batch. The shared boot clock accounts for wall-clock steps.
+    pub fn reap_orphans(&mut self, limit: usize) -> Result<usize> {
+        self.write(|tx| {
+            schema::follow_clock(tx)?;
+            reap_expired(tx, lease_now(tx, Utc::now())?, limit.min(REAP_BATCH))
+        })
+    }
+}
+
+fn reap_expired(tx: &Transaction, now: DateTime<Utc>, limit: usize) -> Result<usize> {
+    let expired = tx
+        .prepare("SELECT id FROM backlog_items
+                  WHERE claim_lease_id IS NOT NULL AND claim_expires_at<=?
+                  ORDER BY claim_expires_at,seq LIMIT ?")?
+        .query_map(params![now.timestamp_millis(), limit as i64], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &expired {
+        reopen(tx, id, now, "lease_expired")?;
+    }
+    Ok(expired.len())
 }
 /// Skip the write lock unless a deadline or the shared clock needs attention.
 pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
@@ -255,15 +275,16 @@ pub(super) fn sweep_expired(db: &mut Ledger, now: DateTime<Utc>) -> Result<()> {
 }
 fn reopen(tx: &Transaction, id: &str, now: DateTime<Utc>, kind: &str) -> Result<()> {
     let stamp = now.to_rfc3339();
-    event(tx, id, &stamp, kind)?;
     // A collector may have moved the task on, for example to in_review. Keep that.
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE backlog_items SET status=CASE status WHEN 'in_progress' THEN 'todo' ELSE status END,
-         claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL,updated_at=?
+         claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL,updated_at=?,
+         claim_fence_epoch=claim_fence_epoch+?
          WHERE id=? AND claim_lease_id IS NOT NULL",
-        params![stamp, id],
+        params![stamp, kind == "lease_expired", id],
     )?;
-    Ok(())
+    if changed != 1 { return Err(Error::Conflict); }
+    event(tx, id, &stamp, kind)
 }
 
 /// The conditional update is the claim. One writer sees it change a row.
@@ -511,6 +532,13 @@ pub(super) fn execute_staged<A: LedgerAccess>(
         _ => access.with_ledger(|db| {
             db.write(|tx| {
                 let now = sweep(tx, clock())?;
+                // A large wave of expirations can put this request beyond the sweep batch.
+                if let Some(id) = id && tx.prepare(
+                    "SELECT 1 FROM backlog_items WHERE id=? AND claim_expires_at<=?"
+                )?.exists(params![id, now.timestamp_millis()])? {
+                    reopen(tx, id, now, "lease_expired")?;
+                }
+                // Older workers omit the epoch but must still prove lease ownership.
                 if op != Op::SplitSlice && let Some(token) = fencing::take_fence(&mut request)? {
                     load(tx, req_id()?, &caller)?;
                     if let Some(stale) = fencing::stale_fence(tx, req_id()?, token)? { return Ok(stale); }

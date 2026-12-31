@@ -72,6 +72,9 @@ pub struct TerminalReceipt {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Close {
+    // Legacy operator receipts can close work independently of a worker.
+    // An epoch binds the receipt to a specific, still-live claim.
+    claim_fence_epoch: Option<i64>,
     status: String,
     #[serde(alias = "terminal_receipt", alias = "terminal_receipt_json")]
     receipt: TerminalReceipt,
@@ -369,13 +372,35 @@ impl Ledger {
             return Err(Error::Invalid);
         }
         self.write(|tx| {
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now();
+            if let Some(token) = c.claim_fence_epoch {
+                if token <= 0 { return Err(Error::Invalid); }
+                let tick = distributed_claims::sweep(tx, now)?;
+                let (epoch, expires): (i64, Option<i64>) = tx.query_row(
+                    "SELECT claim_fence_epoch,claim_expires_at FROM backlog_items WHERE id=?",
+                    [id], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?.ok_or(Error::Missing)?;
+                if token != epoch {
+                    return Err(Error::StaleFenceEpoch(StaleFenceEpoch {
+                        incoming: token.unsigned_abs(), current: epoch.unsigned_abs(),
+                    }));
+                }
+                if expires.is_none_or(|end| end <= tick.timestamp_millis()) {
+                    return Err(Error::Conflict);
+                }
+            }
+            let now = now.to_rfc3339();
             if r.kind == "superseded_by"
                 && !tx
                     .prepare("SELECT 1 FROM backlog_items WHERE id=?")?
                     .exists([&r.reference])?
             {
                 return Err(Error::Invalid);
+            }
+            // A refill worker can still be running. Only reconciliation can
+            // release its reservation safely, so defer closure until then.
+            if tx.prepare("SELECT 1 FROM refill_claims WHERE item_id=?")?.exists([id])? {
+                return Err(Error::Conflict);
             }
             let receipt = serde_json::to_string(&r).map_err(|_| Error::Invalid)?;
             let changed = tx.execute(

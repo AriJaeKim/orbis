@@ -260,7 +260,7 @@ impl Ledger {
                 return Ok(None);
             }
             let changed = tx.execute(
-                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?,
+                "UPDATE backlog_items AS q SET status='in_progress', updated_at=?, claim_fence_epoch=claim_fence_epoch+1,
                  worktree=coalesce(?,worktree), branch=coalesce(?,branch)
                  WHERE id=? AND updated_at=? AND worktree IS ? AND status='todo' AND terminal_receipt_json IS NULL
                  AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)",

@@ -324,6 +324,7 @@ pub(super) mod tests {
             .close(
                 "BL-0001",
                 Close {
+                    claim_fence_epoch: None,
                     status: "dropped".into(),
                     receipt: TerminalReceipt {
                         kind: "dropped_by_owner".into(),

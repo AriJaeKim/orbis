@@ -193,9 +193,9 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
             _ => ("todo", "auto_refill_recovered"),
         };
         if tx.execute(
-            "UPDATE backlog_items SET status=?,updated_at=? WHERE id=? AND status='in_progress'
-             AND updated_at=? AND terminal_receipt_json IS NULL",
-            params![status, at, claim.item, claim.stamp],
+            "UPDATE backlog_items SET status=?,updated_at=?,claim_fence_epoch=claim_fence_epoch+?
+             WHERE id=? AND status='in_progress' AND updated_at=? AND terminal_receipt_json IS NULL",
+            params![status, at, kind == "auto_refill_recovered", claim.item, claim.stamp],
         )? == 1
         {
             event(tx, &claim.item, &at, kind)?;
@@ -245,7 +245,7 @@ fn reconcile_orphans(tx: &Transaction, store: &ThreadStore, at: &str) -> Result<
         .map_err(|_| Error::Unavailable)?;
     for id in orphans {
         tx.execute(
-            "UPDATE backlog_items SET status='blocked', updated_at=? WHERE id=?",
+            "UPDATE backlog_items SET status='blocked', updated_at=?, claim_fence_epoch=claim_fence_epoch+1 WHERE id=?",
             params![at, id],
         )?;
         event(tx, &id, at, "auto_refill_orphaned")?;

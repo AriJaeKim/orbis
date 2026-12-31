@@ -39,6 +39,7 @@ pub(super) fn heartbeat(tx: &Transaction, id: &str, r: HeartbeatBacklogRequest, 
         params![at + ttl, id, lease, at],
         |r| r.get(0),
     )?;
+    event(tx, id, &now.to_rfc3339(), "lease_renewed")?;
     Ok((200, json!({"ok": true, "id": id, "expires_at": timestamp(expires)?})))
 }
 

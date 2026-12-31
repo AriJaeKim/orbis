@@ -111,12 +111,28 @@ fn wal_pragmas_and_roundtrip_simhash_are_applied() {
             assert_eq!(sync, 1);
             assert_eq!(trusted, 0);
             assert_eq!(secure, 1);
-            assert!(busy >= 500);
+            assert_eq!(busy, 5000);
+            #[cfg(windows)]
+            conn.pragma_query(None, "mmap_size", |row| {
+                assert_eq!(row.get::<_, i64>(0)?, 0);
+                Ok(())
+            })?;
             Ok(())
         })
         .unwrap()
         .unwrap();
 
+    store.pool.write(|conn| {
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        for (name, expected) in [("synchronous", 1), ("busy_timeout", 5000)] {
+            let actual: i64 = conn.pragma_query_value(None, name, |row| row.get(0))?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }).unwrap();
+    drop(store);
+    let store = BlackboardStore::for_state_dir(dir.path());
     let rows = store.query_topic("wave2", DEFAULT_QUERY_LIMIT, BASE_MS).unwrap();
     assert_eq!(rows, vec![inserted]);
 }
@@ -453,4 +469,101 @@ fn append_scrubs_orbis_scoped_tokens_and_pairing_codes() {
     assert!(!inserted.body.contains("sig98765432"), "{}", inserted.body);
     assert!(!inserted.body.contains("847291"), "{}", inserted.body);
     assert!(!inserted.body.contains("918273"), "{}", inserted.body);
+}
+
+#[test]
+fn duplicate_keys_race_across_writers_and_survive_restart() {
+    let dir = TempDir::new("board-retry");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let post = entry("topic", "worker", "note", "only once");
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let handles = [0, 1].map(|n| {
+            let other = BlackboardStore::for_state_dir(dir.path());
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                other.append_idempotent(&post, BASE_MS+n, "post-key").unwrap()
+            })
+        });
+        let [a, b] = handles.map(|handle| handle.join().unwrap());
+        assert_eq!(a, b);
+        for i in 2..6 {
+            let retry = store.append_idempotent(&post, BASE_MS+i, "post-key").unwrap();
+            assert_eq!(retry, a);
+        }
+    });
+    assert_eq!(store.raw_count().unwrap(), 1);
+    assert_eq!(store.append_idempotent(&post, BASE_MS, " "), Err(BlackboardError::InvalidIdempotencyKey));
+    store.purge_expired(BASE_MS + DEFAULT_TTL_MS + 1).unwrap();
+    assert_eq!(store.append_idempotent(&post, BASE_MS, "post-key").unwrap().id, 2);
+}
+
+#[test]
+fn keyset_pages_include_concurrent_ties_and_late_timestamps_once() {
+    let dir = TempDir::new("board-pages");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    let post = |n, time| {
+        let board = BlackboardStore::for_state_dir(dir.path());
+        board.append(&entry("topic", &format!("worker-{n}"), "note", "posted"), time).unwrap().id
+    };
+    let mut expected: Vec<_> = (0..5).map(|n| post(n, BASE_MS)).collect();
+    let mut seen = Vec::new();
+    let mut after = BlackboardCursor::default();
+    for page in 0..5 {
+        let rows = store.query_topic_after("topic", after, 2, BASE_MS+1).unwrap();
+        for row in rows {
+            assert!(row.cursor > after);
+            after = row.cursor;
+            seen.push(row.entry.id);
+        }
+        if page == 0 {
+            std::thread::scope(|scope| {
+                let ids = [BASE_MS, BASE_MS-100, BASE_MS+1].map(|time| {
+                    let post = &post;
+                    scope.spawn(move || post(time, time))
+                });
+                expected.extend(ids.map(|id| id.join().unwrap()));
+            });
+        }
+    }
+    expected.sort_unstable();
+    assert_eq!(seen, expected);
+    assert_eq!(after.updated_ms, BASE_MS+1);
+    store.purge_expired(BASE_MS + DEFAULT_TTL_MS + 1).unwrap();
+    let id = post(9, BASE_MS-1);
+    let page = store.query_topic_after("topic", after, 1, BASE_MS).unwrap();
+    assert_eq!(page[0].entry.id, id);
+    assert!(page[0].cursor > after);
+}
+
+#[test]
+fn acknowledgements_are_monotonic_scoped_and_durable_across_upgrade() {
+    let dir = TempDir::new("board-cursor");
+    let store = BlackboardStore::for_state_dir(dir.path());
+    assert_eq!(store.read_cursor("topic", "me").unwrap(), BlackboardCursor::default());
+    assert!(!store.db_path().exists());
+    let old = Connection::open(store.db_path()).unwrap();
+    old.execute_batch(SCHEMA).unwrap();
+    old.execute("INSERT INTO blackboard_entries VALUES(1,'topic','a','note','legacy',0,?,500)", [BASE_MS]).unwrap();
+    drop(old);
+    let first = store.query_topic_after("topic", Default::default(), 1, BASE_MS).unwrap()[0].cursor;
+    assert_eq!(store.ack("topic", "me", first).unwrap(), first);
+    for author in ["a", "b"] {
+        store.append(&entry("topic", author, "note", "new"), BASE_MS).unwrap();
+    }
+    let page = store.query_topic_after("topic", first, 10, BASE_MS).unwrap();
+    assert_eq!(page.len(), 2);
+    let last = page[1].cursor;
+    assert_eq!(store.ack("topic", "me", last).unwrap(), last);
+    drop(store);
+    let store = BlackboardStore::for_state_dir(dir.path());
+    for older in [first, page[0].cursor, last] {
+        assert_eq!(store.ack("topic", "me", older).unwrap(), last);
+    }
+    assert_eq!(store.ack("other", "me", last), Err(BlackboardError::InvalidCursor));
+    let future = BlackboardCursor { seq: 999, ..last };
+    assert_eq!(store.ack("topic", "me", future), Err(BlackboardError::InvalidCursor));
+    assert_eq!(store.read_cursor("topic", "me").unwrap(), last);
+    assert_eq!(store.read_cursor("topic", "you").unwrap(), BlackboardCursor::default());
 }
