@@ -49,7 +49,7 @@ const MAX_NAME_CHARS: usize = 128;
 const MAX_DESCRIPTION_CHARS: usize = 512;
 const HOOKS_CONFIG_FILE: &str = "hooks-config.json";
 const MAX_TOGGLES_BYTES: usize = 64 * 1024;
-const TOGGLES_SCHEMA_VERSION: u64 = 1;
+const TOGGLES_SCHEMA_VERSION: u8 = 1;
 const DEDUP_FILES: (&str, &str) = (
     "polymath-research-dedup.json",
     "polymath-research-dedup.lock",
@@ -77,6 +77,15 @@ impl Default for PolymathConfig {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay {
+    schema_version: u8,
+    #[serde(rename = "updated_at")]
+    _updated_at: Option<String>,
+    hooks: std::collections::BTreeMap<String, bool>,
+}
+
 /// The daemon's switch for this hook: `Ok(None)` when it has none, `Err` when the file exists
 /// but cannot be trusted.
 fn overlay_switch(skill_dir: &Path) -> Result<Option<bool>, ()> {
@@ -86,13 +95,19 @@ fn overlay_switch(skill_dir: &Path) -> Result<Option<bool>, ()> {
         return Ok(None);
     }
     let doc = parse_strict(&raw.ok_or(())?, strict_limits(MAX_TOGGLES_BYTES)).map_err(|_| ())?;
-    if doc["schema_version"].as_u64() != Some(TOGGLES_SCHEMA_VERSION) {
+    if !doc.is_object() {
         return Err(());
     }
-    match doc["hooks"].as_object().ok_or(())?.get(MODULE_NAME) {
-        None => Ok(None),
-        Some(switch) => switch.as_bool().map(Some).ok_or(()),
+    let overlay: Overlay = serde_json::from_value(doc).map_err(|_| ())?;
+    if overlay.schema_version != TOGGLES_SCHEMA_VERSION
+        || !overlay.hooks.keys().all(|name| {
+            crate::registry::guard_overlay_names().any(|guard| guard == name)
+                || crate::registry::OVERLAY_OPT_IN.contains(&name.as_str())
+        })
+    {
+        return Err(());
     }
+    Ok(overlay.hooks.get(MODULE_NAME).copied())
 }
 
 fn parse_config(doc: &Value, skill_dir: PathBuf) -> PolymathConfig {
@@ -156,10 +171,11 @@ pub fn load_config(config_path: Option<&Path>, skill_dir: Option<&Path>) -> Poly
 }
 
 fn brief(pack: &Pack) -> Brief {
+    let id = sanitize_single_line(&pack.id, crate::lesson_prompt_inject::MAX_ID_CHARS);
     let name = sanitize_single_line(&pack.name, MAX_NAME_CHARS);
     let domain = sanitize_single_line(&pack.domain, MAX_NAME_CHARS);
     Brief {
-        prefix: format!("- {name} [{}] ({domain}): ", pack.id),
+        prefix: format!("- {name} [{id}] ({domain}): "),
         body: sanitize_single_line(&pack.description, MAX_DESCRIPTION_CHARS),
         id: pack.id.clone(),
     }

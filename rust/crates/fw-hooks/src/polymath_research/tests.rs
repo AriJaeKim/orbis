@@ -120,6 +120,22 @@ fn the_overlay_overrides_only_the_module_switch() {
 }
 
 #[test]
+fn invalid_overlay_siblings_disable_an_enabled_hook() {
+    let dir = skill("invalid-overlay", &json!([kube("kube")]));
+    for overlay in [
+        json!([1,null,{MODULE_NAME:true}]),
+        json!({"schema_version":1,"hooks":{MODULE_NAME:true,"guard_paths":1}}),
+        json!({"schema_version":1,"hooks":{MODULE_NAME:true,"unknown":true}}),
+        json!({"schema_version":1,"hooks":{MODULE_NAME:true},"unknown":true}),
+        json!({"schema_version":1,"hooks":{MODULE_NAME:true},"updated_at":false}),
+    ] {
+        write_overlay(&dir, &overlay.to_string());
+        assert!(!load_config(None, Some(&dir)).enabled, "{overlay}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn only_enabled_matching_packs_reach_a_substantive_prompt() {
     let mut disabled = kube("disabled");
     disabled["enabled"] = json!(false);
@@ -146,6 +162,16 @@ fn only_enabled_matching_packs_reach_a_substantive_prompt() {
     // Nothing to show means nothing is written.
     let daemon = dir.join(DAEMON_DIR_NAME);
     assert!(!daemon.join(DEDUP_FILES.0).exists() && !daemon.join(DEDUP_FILES.1).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rendered_pack_id_is_scrubbed() {
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+    let dir = skill("redact-id", &json!([kube(&secret)]));
+    let text = context(&dir, None, PROMPT).unwrap();
+    assert!(text.contains("Kubernetes Review"), "{text}");
+    assert!(!text.contains(&secret), "{text}");
     fs::remove_dir_all(dir).unwrap();
 }
 

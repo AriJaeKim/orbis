@@ -633,7 +633,7 @@ pub(crate) fn respond_hooks_toggle(
         Ok(v) => v,
         Err(_) => return error(400, "invalid_request"),
     };
-    if !is_valid_hook_name(&req.hook) && !is_toggleable(&req.hook) {
+    if !is_toggleable(&req.hook) {
         return error(400, "invalid_hook");
     }
     let Some(dir) = daemon_dir else {
