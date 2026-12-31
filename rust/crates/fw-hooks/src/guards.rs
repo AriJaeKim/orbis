@@ -278,6 +278,12 @@ fn guard(name: &str, opts: &mut Value) -> Checked<()> {
     let enabled = opts["enabled"].as_bool().ok_or(Invalid)?;
     require(matches!(opts["on_error"].as_str(), Some("ask" | "allow")))?;
     if name == prompt_cache_guard::MODULE_NAME {
+        require(
+            opts["cache_ttl_secs"]
+                .as_u64()
+                .and_then(fw_core::cache_warming::CacheTtl::from_secs)
+                .is_some(),
+        )?;
         return require(!opts["strict"].as_bool().ok_or(Invalid)? || opts["on_error"] == "ask");
     }
     if name == surgical_read_guard::MODULE_NAME {
@@ -370,7 +376,8 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
     require((1..=MAX_INPUT as u64).contains(&limit))?;
     let mut opts = match module {
         prompt_cache_guard::MODULE_NAME => {
-            serde_json::json!({"enabled":false,"strict":false,"on_error":"ask"})
+            serde_json::json!({"enabled":false,"strict":false,"on_error":"ask",
+                "cache_ttl_secs":prompt_cache_guard::PROMPT_CACHE_TTL_SECS})
         }
         surgical_read_guard::MODULE_NAME => serde_json::json!({"enabled":false,"on_error":"allow"}),
         write_security_scan::MODULE_NAME => {
@@ -534,7 +541,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let name = event["hook_event_name"].as_str().ok_or(Invalid)?;
     require(event.get("stop_hook_active").is_none_or(Value::is_boolean))?;
     if module == prompt_cache_guard::MODULE_NAME && name == "UserPromptSubmit" {
-        return prompt_cache_guard::evaluate(event, false);
+        return prompt_cache_guard::evaluate(event, &cfg.opts);
     }
     if name != "PreToolUse" {
         require(matches!(
@@ -556,7 +563,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     let input = &event["tool_input"];
     require(tool.within_limit(MAX_NAME_CHARS) && input.is_object())?;
     if module == prompt_cache_guard::MODULE_NAME {
-        return prompt_cache_guard::evaluate(event, cfg.opts["strict"] == true);
+        return prompt_cache_guard::evaluate(event, &cfg.opts);
     }
     if module == surgical_read_guard::MODULE_NAME {
         return surgical_read_guard::evaluate(tool.name, input, event);

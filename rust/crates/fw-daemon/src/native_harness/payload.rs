@@ -5,6 +5,7 @@ use super::target::NativeProviderTarget;
 use fw_core::schema_sanitizer::sanitize_openai_tool_schemas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// Chat message role in an OpenAI-compatible `/v1/chat/completions` request.
@@ -88,7 +89,7 @@ pub struct NativeChatRequest {
     pub messages: Vec<ChatMessage>,
     /// Stable thread identity including its reset/compaction generation.
     pub prompt_window: Option<String>,
-    /// Ordered OpenAI-compatible tool declarations.
+    /// OpenAI-compatible tool declarations, sorted by name for transmission.
     pub tools: Vec<Value>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
@@ -193,6 +194,13 @@ pub(crate) fn validate_chat_request(request: &NativeChatRequest) -> Result<(), N
     Ok(())
 }
 
+fn tool_name(tool: &Value) -> &str {
+    tool["function"]["name"]
+        .as_str()
+        .or_else(|| tool["name"].as_str())
+        .unwrap_or_default()
+}
+
 /// Build the standard OpenAI-compatible `/v1/chat/completions` JSON request body
 /// (`stream: false`).
 pub fn build_chat_completions_payload(
@@ -210,8 +218,35 @@ pub fn build_chat_completions_payload(
         })?,
     );
     if !request.tools.is_empty() {
-        let sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
+        let mut sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
+        // The runner fingerprints wire bytes, including nested object key order.
+        for tool in &mut sanitized_tools {
+            tool.sort_all_objects();
+        }
+        sanitized_tools.sort_unstable_by(|a, b| {
+            tool_name(a)
+                .cmp(tool_name(b))
+                .then_with(|| a.to_string().cmp(&b.to_string()))
+        });
         obj.insert("tools".into(), Value::Array(sanitized_tools));
+    }
+    // OpenAiApiKey also covers strict third-party APIs. Default validation
+    // restricts this variant to the official HTTPS origin, even with BYOK overrides.
+    if let Some(window) = request
+        .prompt_window
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && matches!(request.target, NativeProviderTarget::OpenAiApiKey { .. })
+        && request
+            .target
+            .validate()
+            .is_ok_and(|endpoint| endpoint.path() == "/v1/chat/completions")
+    {
+        let digest = format!("{:x}", Sha256::digest(window));
+        obj.insert(
+            "prompt_cache_key".into(),
+            Value::String(digest[..32].into()),
+        );
     }
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {

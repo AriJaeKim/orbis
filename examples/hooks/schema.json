@@ -374,6 +374,7 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean", "default": false},
+            "cache_ttl_secs": {"enum": [300, 3600], "default": 300},
             "strict": {"type": "boolean", "default": false},
             "on_error": {"enum": ["ask", "allow"], "default": "ask"}
           },

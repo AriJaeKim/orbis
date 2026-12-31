@@ -23,7 +23,7 @@ pub struct MaximizeUsageModules {
 pub struct MaximizeUsageSettings {
     pub enabled: bool,
     pub modules: MaximizeUsageModules,
-    /// Explicit estimate for one five-minute OpenAI-compatible cache.
+    /// Explicit estimate for one OpenAI-compatible provider and model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_quote: Option<crate::cache_advice::Quote>,
 }

@@ -161,6 +161,10 @@ fn future_toggle_fields_are_tolerated_only_on_disk() {
         parse_toggle_patch(body.to_string().as_bytes())
     };
     assert!(patch(&state["maximize_usage"]).is_ok());
+    state["maximize_usage"]["cache_quote"]["cache_ttl_secs"] = json!(301);
+    assert!(patch(&state["maximize_usage"]).is_err());
+    state["maximize_usage"]["cache_quote"]["cache_ttl_secs"] = json!(3600);
+    assert!(patch(&state["maximize_usage"]).is_ok());
     state["engine_settings"]["slot_refill"]["future_option"] = json!(true);
     state["maximize_usage"]["cache_quote"]["future_rate"] = json!(1);
     assert!(patch(&state["maximize_usage"]).is_err());
