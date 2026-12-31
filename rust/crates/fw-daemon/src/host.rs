@@ -127,6 +127,11 @@ pub fn sample_commit_memory() -> Option<CommitSnapshot> {
     platform::sample_commit()
 }
 
+/// The scheduler and RAG retain their independent, on-demand RAM ceiling check.
+pub(crate) fn ram_percent() -> Option<f64> {
+    sample_memory().map(|sample| sample.used_percent)
+}
+
 /// Cumulative CPU time counters (`idle` and `total` ticks in platform-consistent units).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuTimes {

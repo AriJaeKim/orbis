@@ -2,7 +2,7 @@
 use crate::http::{Head, Response, error, etag, none_match, tagged_bytes};
 use crate::web_host_routes::{Coding, negotiate};
 use serde_json::{Map, Value, json};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
 
 /// Two views, three codings and a few TLS groups. More than this is not worth keeping.
 const MAX_VARIANTS: usize = 8;
@@ -85,11 +85,12 @@ pub(super) struct LiveBody {
     content_tag: String,
     summary: Vec<u8>,
     summary_tag: String,
+    shedding: Arc<AtomicBool>,
     variants: Mutex<Vec<(Key, Arc<Variant>)>>,
 }
 
 impl LiveBody {
-    pub(super) fn new(payload: Map<String, Value>) -> Self {
+    pub(super) fn new(payload: Map<String, Value>, shedding: Arc<AtomicBool>) -> Self {
         let mut summary = summarize(&payload);
         // A 304 says the retained summary is still current, so the build time is not part of it.
         let content = serde_json::to_vec(&summary).expect("serializable JSON response");
@@ -101,6 +102,7 @@ impl LiveBody {
             full: serde_json::to_vec(&Value::Object(payload)).expect("serializable JSON response"),
             summary: serde_json::to_vec(&summary).expect("serializable JSON response"),
             summary_tag: format!("W/{}", etag(&content)),
+            shedding,
             variants: Mutex::default(),
         }
     }
@@ -110,13 +112,29 @@ impl LiveBody {
         let mut payload: Map<String, Value> = serde_json::from_slice(&self.full).ok()?;
         payload.insert("status".into(), crate::http::sanitize(status));
         payload.insert("pre_reset_burn".into(), pre_reset_burn);
-        Some(Self::new(payload))
+        Some(Self::new(payload, self.shedding.clone()))
+    }
+
+    pub(super) fn trim_if_held(&self) {
+        if let Ok(mut variants) = self.variants.try_lock()
+            && self.shedding.load(Ordering::Acquire)
+        {
+            let removed = std::mem::take(&mut *variants);
+            drop(variants);
+            drop(removed);
+        }
     }
 
     /// Encode what clients of the previous snapshot asked for, before anyone waits for it.
     pub(super) fn prepare_like(&self, previous: &Self) {
+        if self.shedding.load(Ordering::Acquire) {
+            return;
+        }
         let keys: Vec<Key> = lock(&previous.variants).iter().map(|(key, _)| *key).collect();
         for key in keys {
+            if self.shedding.load(Ordering::Acquire) {
+                break;
+            }
             self.variant(key);
         }
     }
@@ -148,7 +166,7 @@ impl LiveBody {
             View::Full => self.full_tag(group),
         };
         let variant = Arc::new(Variant { bytes, coding, tag });
-        if variants.len() < MAX_VARIANTS {
+        if variants.len() < MAX_VARIANTS && !self.shedding.load(Ordering::Acquire) {
             variants.push((key, Arc::clone(&variant)));
         }
         variant
@@ -295,4 +313,107 @@ fn summarize(payload: &Map<String, Value>) -> Value {
         "open_prs": pick("open_prs", &["ok", "count"]),
         "merged_prs": pick("merged_prs", &["count"]),
     })
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    use crate::live_routes::{
+        LiveServices,
+        services::{SnapshotRequest, build_live_snapshot_fingerprint},
+    };
+    use crate::resource_telemetry::ResourceTelemetry;
+
+    fn setup() -> (LiveServices, ResourceTelemetry, Arc<LiveBody>) {
+        let live = LiveServices::new();
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(85., 100.);
+        telemetry.pressure.bind_live(live.live_trim());
+        let payload = Map::from_iter([("status".into(), json!("x".repeat(2048)))]);
+        let body = Arc::new(LiveBody::new(payload, live.shedding.clone()));
+        let fp =
+            build_live_snapshot_fingerprint(None, None, None, None, None, None, None, None, None);
+        let mut guard = live.cache();
+        let SnapshotRequest::Produce(build) = guard.build(&fp, &Value::Null, &Value::Null) else {
+            unreachable!()
+        };
+        guard.publish(build, &body);
+        drop(guard);
+        (live, telemetry, body)
+    }
+
+    const KEY: Key = (View::Full, "test", Some(Coding::Gzip));
+
+    #[test]
+    fn w24_live_trim_strict_ram_only_retains_inflight_bytes_and_tags() {
+        let (live, t, body) = setup();
+        let reader = body.variant(KEY);
+        let summary = body.variant((View::Summary, "", None));
+        assert_eq!(lock(&body.variants).len(), 2);
+        t.set_host_sample_for_test(85.01, 1.);
+        assert!(lock(&body.variants).is_empty());
+        assert!(Arc::ptr_eq(
+            &body,
+            &live.cache().entry.as_ref().unwrap().body
+        ));
+        assert_eq!(Arc::strong_count(&reader), 1);
+        assert_eq!(reader.bytes, body.variant(KEY).bytes);
+        assert_eq!(reader.tag, body.variant(KEY).tag);
+        assert_eq!(summary.bytes, body.summary);
+        assert!(lock(&body.variants).is_empty());
+    }
+
+    #[test]
+    fn w24_live_trim_busy_cache_and_variant_retry_without_requests() {
+        let (live, t, body) = setup();
+        body.variant(KEY);
+        let cache = live.cache();
+        t.set_host_sample_for_test(90., 10.);
+        drop(cache);
+        let variants = lock(&body.variants);
+        t.set_host_sample_for_test(90., 10.);
+        assert_eq!(variants.len(), 1);
+        drop(variants);
+        t.set_host_sample_for_test(90., 10.);
+        assert!(lock(&body.variants).is_empty());
+        let weak = Arc::downgrade(&live.snapshot_cache);
+        drop(live);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn w24_live_trim_skip_prepare_and_refill_only_on_demand() {
+        let (live, t, body) = setup();
+        let previous = LiveBody::new(
+            Map::from_iter([("mode".into(), json!("test"))]),
+            Arc::default(),
+        );
+        previous.variant(KEY);
+        t.set_host_sample_for_test(90., 10.);
+        body.prepare_like(&previous);
+        assert!(lock(&body.variants).is_empty());
+        let at = std::time::Instant::now();
+        for _ in 0..2 {
+            t.sample_at_for_test(Some(82.), None, at);
+        }
+        t.set_host_sample_for_test(82.1, None);
+        t.set_host_sample_for_test(82., 100.);
+        body.variant(KEY);
+        assert!(lock(&body.variants).is_empty());
+        t.set_host_sample_for_test(82., 100.);
+        assert!(!live.shedding.load(Ordering::Acquire));
+        assert!(lock(&body.variants).is_empty());
+        body.variant(KEY);
+        assert_eq!(lock(&body.variants).len(), 1);
+    }
+
+    #[test]
+    fn w24_live_trim_conditional_response_never_needs_variant_lock() {
+        let (_live, t, body) = setup();
+        t.set_host_sample_for_test(86., 10.);
+        let headers = format!("If-None-Match: {}\r\n", body.summary_tag);
+        let req = crate::live_routes::tests::http_get("/v1/live", &headers);
+        let head = fw_http_proto::parse_head(&req).unwrap();
+        let _busy = lock(&body.variants);
+        assert_eq!(body.respond(&head, View::Summary).status, 304);
+    }
 }

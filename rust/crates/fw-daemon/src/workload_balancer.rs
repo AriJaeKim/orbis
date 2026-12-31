@@ -24,8 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
-pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
+pub use crate::resource_telemetry::{DEFAULT_MAX_NODE_CPU_PCT, DEFAULT_MAX_NODE_RAM_PCT};
 pub const DEFAULT_MAX_HEAVY_JOBS_PER_NODE: usize = fw_core::pacing::burn_plan::MAX_HEAVY;
 pub const DEFAULT_ANTI_PIN_SPREAD_PENALTY: f64 = 15.0;
 const POLICY_FILE: &str = "delegation-balance.json";
@@ -240,21 +239,21 @@ impl Capacity {
         policy: &BalancePolicy,
         sessions: Option<&SessionService>,
         telemetry: Option<&ResourceTelemetry>,
-    ) -> Self {
-        let (ram_pct, cpu_pct) = telemetry
-            .map(ResourceTelemetry::host_load)
+    ) -> (Self, bool) {
+        let ((ram_pct, cpu_pct), held) = telemetry
+            .map(|t| t.pressure.placement(policy.local_limits()))
             .unwrap_or_default();
         let mut capabilities = policy.local_capabilities.clone();
         let os = format!("os:{}", std::env::consts::OS);
         if !capabilities.contains(&os) {
             capabilities.push(os);
         }
-        Self {
+        (Self {
             ram_pct,
             cpu_pct,
             active_heavy_jobs: host_limits::heavy_load(sessions),
             capabilities,
-        }
+        }, held)
     }
 }
 
@@ -314,6 +313,7 @@ pub(crate) struct WorkloadBalancer {
     state_dir: PathBuf,
     recent: Mutex<VecDeque<(Instant, String)>>,
     peers: Arc<Mutex<PeerCache>>,
+    pressure: std::sync::OnceLock<crate::resource_telemetry::Pressure>,
     policy_write: Mutex<()>,
     claim_write: Mutex<()>,
     pub(crate) fence: crate::failover_leases::Fence,
@@ -331,6 +331,7 @@ impl WorkloadBalancer {
             state_dir,
             recent: Mutex::default(),
             peers: Arc::new(Mutex::new(cache)),
+            pressure: Default::default(),
             policy_write: Mutex::default(),
             claim_write: Mutex::default(),
         }
@@ -369,11 +370,14 @@ impl WorkloadBalancer {
         crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(&self.state_dir)
     }
 
-    pub(crate) fn allows_implicit_local(&self, provider: &str, sessions: &SessionService,
-        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
+    pub(crate) fn implicit_local<'a>(&'a self, sessions: &SessionService,
+        telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>,
+    ) -> Result<impl Fn(&str) -> bool + use<'a>, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
-        let local = Capacity::local(&policy, Some(sessions), telemetry);
-        Ok(self.local_allowed(provider, &policy, &local, admitted_ram_pct))
+        let (local, held) = Capacity::local(&policy, Some(sessions), telemetry);
+        Ok(move |provider: &str| {
+            !held && self.local_allowed(provider, &policy, &local, admitted_ram_pct)
+        })
     }
 
     fn local_allowed(&self, provider: &str, policy: &BalancePolicy, local: &Capacity,
@@ -397,7 +401,9 @@ impl WorkloadBalancer {
         let path = self.state_dir.join(POLICY_FILE);
         let host_guards = host_limits::saved(&self.state_dir)?;
         if !regular_exists_no_follow(&path)? {
-            return Ok(BalancePolicy { host_guards, ..Default::default() });
+            let policy = BalancePolicy { host_guards, ..Default::default() };
+            self.refresh_pressure(&policy);
+            return Ok(policy);
         }
         let bytes = read(&path, MAX_POLICY_BYTES)?;
         let mut policy: BalancePolicy = parse_json_body_with_limit(&bytes, MAX_POLICY_BYTES)
@@ -406,6 +412,7 @@ impl WorkloadBalancer {
             return Err(io::Error::other("invalid delegation balance policy"));
         }
         policy.host_guards = host_guards;
+        self.refresh_pressure(&policy);
         Ok(policy)
     }
 
@@ -437,6 +444,7 @@ impl WorkloadBalancer {
             return Err(error(400, "invalid_balance_policy"));
         }
         self.replace_policy(&write, &policy).map_err(|_| unavailable())?;
+        self.refresh_pressure(&policy);
         Ok(policy)
     }
 
@@ -554,7 +562,7 @@ impl WorkloadBalancer {
         allow: impl Fn(&str, &linked::Report) -> bool,
     ) -> Result<Placement, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
-        let local = Capacity::local(&policy, sessions, telemetry);
+        let (local, held) = Capacity::local(&policy, sessions, telemetry);
         let mut nodes = Vec::new();
         let mut views = Vec::new();
         let mut endpoints = BTreeMap::new();
@@ -628,7 +636,8 @@ impl WorkloadBalancer {
             let recent_dispatches = counts.get(id).copied().unwrap_or_default();
             let scaling = (ram_pct.is_some() && cpu_pct.is_some())
                 .then(|| policy.node_slots(id, ram_pct, cpu_pct, allow_scale_up, true));
-            if let Some(active_heavy_jobs) = active_heavy_jobs {
+            let blocked = id == "local" && held;
+            if !blocked && let Some(active_heavy_jobs) = active_heavy_jobs {
                 nodes.push(NodeCapacitySample {
                     node_id: id.into(),
                     reachable,
@@ -646,8 +655,8 @@ impl WorkloadBalancer {
                 "derp_relayed": derp_peers.get(id).copied().unwrap_or(false),
                 "load_status": if ram_pct.is_some() && cpu_pct.is_some() && active_heavy_jobs.is_some() { "known" } else { "unknown" },
                 "ram_pct": ram_pct, "cpu_pct": cpu_pct, "active_heavy_jobs": active_heavy_jobs,
-                "effective_max_heavy_jobs": scaling.map(|s| s.effective_slots),
-                "resource_headroom_slots": scaling.map(|s| s.headroom_bonus_slots),
+                "effective_max_heavy_jobs": scaling.map(|s| if blocked { 0 } else { s.effective_slots }),
+                "resource_headroom_slots": scaling.map(|s| if blocked { 0 } else { s.headroom_bonus_slots }),
                 "capabilities": capabilities, "weight": weight, "recent_dispatches": recent_dispatches,
                 "credential_env": policy.peers.get(id).map(|peer| crate::tailnet_dispatch::credential_env(id, peer.port)),
             }));
@@ -698,8 +707,8 @@ impl WorkloadBalancer {
         Ok(Placement {
             policy,
             local,
-            effective_max_heavy_jobs: local_scaling.map(|s| s.effective_slots),
-            resource_headroom_slots: local_scaling.map(|s| s.headroom_bonus_slots),
+            effective_max_heavy_jobs: local_scaling.map(|s| if held { 0 } else { s.effective_slots }),
+            resource_headroom_slots: local_scaling.map(|s| if held { 0 } else { s.headroom_bonus_slots }),
             views,
             decision,
             alternatives,

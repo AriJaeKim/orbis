@@ -180,13 +180,27 @@ pub(crate) fn first_visit_check(conn: &mut Connection, path: &Path) -> Result<He
     Ok(health)
 }
 
+// Only the dedicated, single-pass worker installs this. All registered store
+// owners call maintain synchronously on that thread. Manual callers stay independent.
+thread_local! {
+    pub(crate) static RECLAIM_BUDGET: std::cell::OnceCell<crate::resource_telemetry::Background> =
+        const { std::cell::OnceCell::new() };
+}
+
 /// Run outside a transaction. The caller selects WAL and sets its busy timeout.
 pub fn maintain(conn: &Connection) -> Result<Checkpoint> {
     if !conn.is_autocommit() {
         return Err(rusqlite::Error::InvalidQuery);
     }
     conn.pragma_update(Some("main"), "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-    reclaim(conn)?;
+    RECLAIM_BUDGET.with(|slot| {
+        if let Some(budget) = slot.get() {
+            let Some(_permit) = budget.acquire() else { return Ok(()) };
+            reclaim(conn)
+        } else {
+            reclaim(conn)
+        }
+    })?;
     checkpoint(conn)
 }
 

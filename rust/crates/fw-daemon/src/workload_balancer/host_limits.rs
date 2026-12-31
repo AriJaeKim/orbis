@@ -18,6 +18,18 @@ pub(super) fn heavy_load(sessions: Option<&crate::runner::SessionService>) -> Op
 }
 
 impl super::WorkloadBalancer {
+    pub(crate) fn bind_pressure(&self, pressure: crate::resource_telemetry::Pressure) {
+        let _ = self.pressure.set(pressure);
+        // Seed before the first request. A later policy load retries on failure.
+        let _ = self.policy();
+    }
+
+    pub(super) fn refresh_pressure(&self, policy: &BalancePolicy) {
+        if let Some(pressure) = self.pressure.get() {
+            pressure.configure(policy.local_limits());
+        }
+    }
+
     /// Ranked snapshots can predate another launch. Recount under the same
     /// placement lock as refill, through registration with the runner.
     pub(crate) fn reserve_write<'a>(
@@ -30,7 +42,10 @@ impl super::WorkloadBalancer {
         let unavailable = || super::error(503, "balance_unavailable");
         let guard = svc.write_placement.lock().map_err(|_| unavailable())?;
         let policy = self.policy().map_err(|_| unavailable())?;
-        let sample = super::Capacity::local(&policy, Some(svc), telemetry);
+        let (sample, held) = super::Capacity::local(&policy, Some(svc), telemetry);
+        if held {
+            return Err(super::error(503, "delegation_saturated"));
+        }
         let limit = policy.node_slots("local", sample.ram_pct, sample.cpu_pct, self.allow_scale_up(), false);
         let slots = if sample.ram_pct.is_some() { limit.effective_slots } else { policy.max_heavy_jobs };
         if sample.active_heavy_jobs.is_none_or(|n| n >= slots.min(DEFAULT_MAX_HEAVY_JOBS_PER_NODE)) {
@@ -64,14 +79,23 @@ impl BalancePolicy {
         )
     }
 
+    pub(super) fn local_limits(&self) -> (f64, f64) {
+        let (ram, cpu) = self.limits(LOCAL_HOST);
+        Self::clamped(ram, cpu)
+    }
+
+    fn clamped(ram: f64, cpu: f64) -> (f64, f64) {
+        (ram.min(super::DEFAULT_MAX_NODE_RAM_PCT), cpu.min(fw_core::pacing::burn_plan::CPU_MAX_PCT))
+    }
+
     pub fn effective_max_heavy_jobs(
         &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
     ) -> fw_core::resource_scaling::ResourceScalingResult {
+        let (max_ram_pct, max_cpu_pct) = Self::clamped(self.max_ram_pct, self.max_cpu_pct);
         fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
             base_slots: self.max_heavy_jobs.min(DEFAULT_MAX_HEAVY_JOBS_PER_NODE), min_step_down_floor: 1,
             hard_cap: Some(DEFAULT_MAX_HEAVY_JOBS_PER_NODE),
-            ram_pct, max_ram_pct: self.max_ram_pct.min(super::DEFAULT_MAX_NODE_RAM_PCT),
-            cpu_pct, max_cpu_pct: self.max_cpu_pct.min(fw_core::pacing::burn_plan::CPU_MAX_PCT),
+            ram_pct, max_ram_pct, cpu_pct, max_cpu_pct,
             allow_scale_up, require_known_ram: true, require_known_cpu,
         })
     }

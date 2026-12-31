@@ -1,9 +1,20 @@
 impl WorktreeService {
+    #[cfg(test)]
     pub(crate) fn start_cleanup(
         self: &Arc<Self>,
         dir: &Path,
         sessions: &Arc<SessionService>,
         shared: bool,
+    ) -> io::Result<()> {
+        self.start_cleanup_with_budget(dir, sessions, shared, Default::default())
+    }
+
+    pub(crate) fn start_cleanup_with_budget(
+        self: &Arc<Self>,
+        dir: &Path,
+        sessions: &Arc<SessionService>,
+        shared: bool,
+        background: crate::resource_telemetry::Background,
     ) -> io::Result<()> {
         let c = &self.cleanup;
         c.runtime
@@ -40,10 +51,7 @@ impl WorktreeService {
                             break;
                         }
                         let Some(svc) = weak.upgrade() else { break };
-                        if let Err(e) = svc.prune(Request {
-                            dry_run: false,
-                            min_idle_secs: None,
-                        }) {
+                        if let Some(Err(e)) = svc.periodic_prune(&background) {
                             eprintln!("worktree cleanup skipped: {e}")
                         }
                     }
@@ -51,6 +59,14 @@ impl WorktreeService {
         }
         Ok(())
     }
+    fn periodic_prune(
+        &self,
+        background: &crate::resource_telemetry::Background,
+    ) -> Option<Result<Summary, WorktreeError>> {
+        let _permit = background.acquire()?;
+        Some(self.prune(Request { dry_run: false, min_idle_secs: None }))
+    }
+
     /// Crash-resumable startup sweep: discover interrupted graveyard tickets and pinned
     /// quarantine records left by a prior crash and enqueue them onto `fw-worktree-graveyard`.
     pub(crate) fn recover_graveyard(&self) -> Result<usize, WorktreeError> {
@@ -482,4 +498,25 @@ impl WorktreeService {
             Ok(true)
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w24_background_periodic_prune_defers_but_manual_prune_remains_available() {
+    let f = crate::worktrees::tests::TempGitFixture::new("pressure-prune");
+    let service = WorktreeService::new(&f.worktree_root, &f.repo).unwrap();
+    let budget = crate::resource_telemetry::Background::default();
+    let busy = budget.acquire().unwrap();
+    assert!(service.periodic_prune(&budget).is_none());
+    assert!(service.last_prune().is_none());
+    let manual = service
+        .prune(Request {
+            dry_run: true,
+            min_idle_secs: None,
+        })
+        .unwrap();
+    assert!(manual.dry_run);
+    drop(busy);
+    assert!(!service.periodic_prune(&budget).unwrap().unwrap().dry_run);
+    assert!(budget.acquire().is_some());
 }

@@ -28,6 +28,13 @@ pub(crate) fn latest(history: &Value, now_ms: u64) -> Value {
     json!({"schema_version": SCHEMA_VERSION, "sample": sample, "age_ms": age_ms})
 }
 
+mod pressure;
+pub(crate) use pressure::{Background, Cadence, LiveTrim, Pressure};
+
+pub const DEFAULT_MAX_NODE_RAM_PCT: f64 = 85.0;
+pub const DEFAULT_MAX_NODE_CPU_PCT: f64 = 85.0;
+
+#[derive(Default)]
 struct HostLoad {
     ram_sampled_at: Option<std::time::Instant>,
     ram_pct: Option<f64>,
@@ -37,7 +44,7 @@ struct HostLoad {
 
 pub(crate) struct ResourceTelemetry {
     published: Arc<RwLock<Arc<Value>>>,
-    host_load: Arc<RwLock<Option<HostLoad>>>,
+    pub(crate) pressure: Pressure,
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -55,8 +62,8 @@ impl ResourceTelemetry {
         let published = Arc::new(RwLock::new(Arc::new(empty_history())));
         let (stop, receiver) = mpsc::channel();
         let output = Arc::clone(&published);
-        let host_load = Arc::new(RwLock::new(None));
-        let host_output = Arc::clone(&host_load);
+        let pressure = Pressure::default();
+        let host_output = pressure.clone();
         let worker = thread::Builder::new()
             .name("fw-resource-telemetry".into())
             .spawn(move || {
@@ -70,9 +77,7 @@ impl ResourceTelemetry {
                         Some((pct, at)) => (Some(pct), Some(at)),
                         None => (None, None),
                     };
-                    *host_output
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HostLoad {
+                    host_output.publish(HostLoad {
                         ram_sampled_at,
                         ram_pct,
                         cpu_sampled_at,
@@ -126,7 +131,7 @@ impl ResourceTelemetry {
             .ok();
         Self {
             published,
-            host_load,
+            pressure,
             stop,
             worker,
         }
@@ -137,7 +142,7 @@ impl ResourceTelemetry {
         let (stop, _) = mpsc::channel();
         let telemetry = Self {
             published: Arc::new(RwLock::new(Arc::new(empty_history()))),
-            host_load: Arc::default(),
+            pressure: Pressure::default(),
             stop,
             worker: None,
         };
@@ -147,11 +152,16 @@ impl ResourceTelemetry {
 
     #[cfg(test)]
     pub(crate) fn set_host_sample_for_test(&self, ram_pct: f64, cpu_pct: impl Into<Option<f64>>) {
-        let now = std::time::Instant::now();
-        let cpu_pct = cpu_pct.into();
-        *self.host_load.write().unwrap() = Some(HostLoad {
-            ram_sampled_at: Some(now),
-            ram_pct: Some(ram_pct),
+        self.sample_at_for_test(Some(ram_pct), cpu_pct.into(), std::time::Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_at_for_test(
+        &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, now: std::time::Instant,
+    ) {
+        self.pressure.publish(HostLoad {
+            ram_sampled_at: ram_pct.map(|_| now),
+            ram_pct,
             cpu_sampled_at: cpu_pct.map(|_| now),
             cpu_pct,
         });
@@ -159,9 +169,7 @@ impl ResourceTelemetry {
 
     #[cfg(test)]
     pub(crate) fn expire_cpu_sample_for_test(&self) {
-        if let Some(sample) = self.host_load.write().unwrap().as_mut() {
-            sample.cpu_sampled_at = std::time::Instant::now().checked_sub(MAX_HOST_SAMPLE_AGE);
-        }
+        self.pressure.expire_cpu();
     }
 
     pub(crate) fn host_load(&self) -> (Option<f64>, Option<f64>) {
@@ -169,24 +177,7 @@ impl ResourceTelemetry {
     }
 
     pub(crate) fn host_load_at(&self, now: std::time::Instant) -> (Option<f64>, Option<f64>) {
-        self.host_load
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|sample| {
-                let ram = sample.ram_pct.filter(|_| {
-                    sample
-                        .ram_sampled_at
-                        .is_some_and(|at| now.saturating_duration_since(at) < MAX_HOST_SAMPLE_AGE)
-                });
-                let cpu = sample.cpu_pct.filter(|_| {
-                    sample
-                        .cpu_sampled_at
-                        .is_some_and(|at| now.saturating_duration_since(at) < MAX_HOST_SAMPLE_AGE)
-                });
-                (ram, cpu)
-            })
-            .unwrap_or_default()
+        self.pressure.load(now)
     }
 
     pub(crate) fn emit_host_sample_if_ready(
@@ -325,12 +316,12 @@ mod tests {
         let (stop, _) = mpsc::channel();
         let telemetry = ResourceTelemetry {
             published: Arc::new(RwLock::new(Arc::new(empty_history()))),
-            host_load: Arc::default(),
+            pressure: Pressure::default(),
             stop,
             worker: None,
         };
         let t0 = std::time::Instant::now();
-        *telemetry.host_load.write().unwrap() = Some(HostLoad {
+        telemetry.pressure.publish(HostLoad {
             ram_sampled_at: Some(t0 + Duration::from_secs(10)),
             ram_pct: Some(52.0),
             cpu_sampled_at: Some(t0),

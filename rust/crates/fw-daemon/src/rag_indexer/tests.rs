@@ -466,3 +466,100 @@ fn persist_config_creates_a_missing_file_and_never_clobbers_a_bad_one() {
         assert_eq!(fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), raw);
     }
 }
+
+fn project_services(fx: &AutoFixture) -> LiveServices {
+    let mut live = LiveServices::new().with_rag(Arc::new(
+        crate::live_routes::LocalRagBackend::new(fx.path.clone()),
+    ));
+    live.sync = fx.state.clone();
+    live.rag_root = Some(fx.fw_dir.clone());
+    live
+}
+
+#[test]
+fn shared_state_project_changes_run_without_a_retry_worker() {
+    let fx = AutoFixture::new("shared-state-projects");
+    let budget = crate::resource_telemetry::Background::default();
+    let _busy = budget.acquire().unwrap();
+    assert!(!fx.state.prepare_worker(true, &budget));
+    let live = project_services(&fx);
+    projects_changed(Some(&live), Some(&fx.store));
+    assert_eq!(fx.job().0, 1);
+    fx.wait("shared-state project sweep", |f| !f.job().1);
+    assert!(lock(&fx.state.0).error.is_none());
+    assert!(!lock(&fx.state.1).retry_projects);
+}
+
+#[test]
+fn project_changes_retry_after_shared_maintenance_releases_even_with_timer_off() {
+    let fx = AutoFixture::new("project-budget");
+    let budget = crate::resource_telemetry::Background::default();
+    let busy = budget.acquire().unwrap();
+    assert!(fx.state.prepare_worker(false, &budget));
+    let live = project_services(&fx);
+    let mut worker = AutoSyncWorker::spawn(
+        fx.state.clone(),
+        fx.path.clone(),
+        fx.fw_dir.clone(),
+        fx.store.clone(),
+        || Some(20.),
+    )
+    .unwrap();
+    projects_changed(Some(&live), Some(&fx.store));
+    assert_eq!((fx.job().0, fx.skipped()), (0, Some(SKIP_PRESSURE)));
+    drop(busy);
+    fx.wait("project retry", |f| f.job().0 == 1 && !f.job().1);
+    worker.shutdown();
+    assert_eq!(fx.skipped(), None);
+    assert_eq!(fx.state.report_interval_secs(), None);
+    assert!(budget.acquire().is_some());
+}
+
+#[test]
+fn deferred_project_sweep_checks_pressure_after_manual_sync() {
+    let fx = AutoFixture::new("project-follow-up");
+    let t = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(90., 10.);
+    let budget = crate::resource_telemetry::Background::new(t.pressure.clone());
+    assert!(fx.state.prepare_worker(false, &budget));
+    {
+        // Hold the job lock so the project change precedes worker completion.
+        let mut job = lock(&fx.state.0);
+        launch(
+            &mut job,
+            &fx.state,
+            fx.path.clone(),
+            Some(fx.fw_dir.clone()),
+            fx.store.clone(),
+            Trigger::Manual,
+        )
+        .unwrap();
+        job.projects_pending = true;
+    }
+    fx.wait("manual sync", |f| !f.job().1);
+    assert_eq!((fx.job().0, fx.skipped()), (1, Some(SKIP_PRESSURE)));
+    assert!(lock(&fx.state.0).error.is_none());
+    assert!(lock(&fx.state.1).retry_projects);
+}
+
+#[test]
+fn w24_background_rag_respects_probe_estop_and_other_workers() {
+    let fx = AutoFixture::new("rag-budget");
+    let budget = crate::resource_telemetry::Background::default();
+    assert!(fx.state.prepare_worker(false, &budget));
+    let busy = budget.acquire().unwrap();
+    fx.tick(Some(90.));
+    assert_eq!(fx.skipped(), Some(SKIP_RAM_CEILING));
+    fx.tick(Some(20.));
+    assert_eq!(fx.skipped(), Some("background_pressure"));
+    assert_eq!(fx.job().0, 0);
+    assert!(fx.sync().is_ok(), "manual sweep remains available");
+    crate::estop::engage(fx.store.state_dir(), None, chrono::Utc::now()).unwrap();
+    fx.tick(Some(20.));
+    assert_eq!(fx.skipped(), Some(crate::estop::BLOCKED));
+    crate::estop::clear(fx.store.state_dir()).unwrap();
+    drop(busy);
+    fx.tick(Some(20.));
+    assert_eq!(fx.job().0, 1);
+    fx.wait("release after sync", |f| !f.job().1);
+    assert!(budget.acquire().is_some());
+}

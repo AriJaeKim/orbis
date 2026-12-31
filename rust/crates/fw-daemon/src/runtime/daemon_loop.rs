@@ -50,11 +50,6 @@ const SLOT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
 // How soon a lease owner sees a cancel that a peer daemon recorded for its child.
 const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
-fn host_ram_probe() -> crate::schedules::RamProbe {
-    Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
-}
-
 pub(super) fn run_loop<P>(
     dir: &Path,
     interval: Duration,
@@ -201,7 +196,7 @@ where
             dir,
             dispatcher,
             options.schedule_limits,
-            Some(host_ram_probe()),
+            Some(Arc::new(crate::host::ram_percent)),
         )
     };
     let schedule_access = if options.shared_state && http.is_some() {
@@ -282,7 +277,7 @@ where
         if let Some(ref backend) = local_rag_backend {
             live_services = live_services.with_rag(Arc::clone(backend));
         }
-        // The worker always runs (idle while off) so `POST /v1/rag/sync/config` can retune it live.
+        // The owner runs a worker (idle while off) so `POST /v1/rag/sync/config` can retune it live.
         if let Some(path) = local_rag_backend
             .as_deref()
             .and_then(crate::live_routes::RagBackend::sync_path)
@@ -430,6 +425,11 @@ where
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
     refill.telemetry = http.as_ref().and_then(|server| server.resource_telemetry());
+    let pressure = refill.telemetry.as_ref().map(|t| t.pressure.clone()).unwrap_or_default();
+    if let Some(service) = schedule_access.service() {
+        service.bind_pressure(&pressure);
+    }
+    let background = crate::resource_telemetry::Background::new(pressure);
     let restart = http.as_ref().and_then(|server| server.restart_control()).unwrap_or_default();
     restart.arm(shutdown::restart_plan(options));
     let gate = restart.gate();
@@ -447,14 +447,14 @@ where
         })
         .transpose()?;
     let rag_auto_sync_worker = rag_auto_sync_plan
-        .filter(|_| !options.shared_state)
+        .filter(|(state, _)| state.prepare_worker(options.shared_state, &background))
         .map(|(state, path)| {
             crate::rag_indexer::AutoSyncWorker::spawn(
                 state,
                 path,
                 rag_root,
                 crate::dynamic_rag::RagPolicyStore::new(dir),
-                || crate::host::sample_memory().map(|snap| snap.used_percent),
+                crate::host::ram_percent,
             )
         })
         .transpose()?;
@@ -554,7 +554,9 @@ where
             if !options.shared_state {
                 refill.worktrees = Some(service.clone());
             }
-            service.start_cleanup(dir, &sessions, options.shared_state)?;
+            service.start_cleanup_with_budget(
+                dir, &sessions, options.shared_state, background.clone(),
+            )?;
         }
         if let Some(server) = &http {
             // Live subagent cards refresh on these events. Polling stays as the fallback.
@@ -651,7 +653,8 @@ where
     let mut next_lease_poll = next;
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
-    let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf());
+    let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf())
+        .with_background(background);
     let stuck_turn_watchdog = crate::t3_chat::StuckTurnWatchdog::from_env();
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();

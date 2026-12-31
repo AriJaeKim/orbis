@@ -10,7 +10,7 @@ use crate::schedules::ScheduleAccess;
 use crate::toggles::ToggleStore;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Short TTL (milliseconds) for the bounded in-memory `/v1/live` snapshot cache.
@@ -125,6 +125,28 @@ pub(super) struct CachedLiveSnapshot {
     pub(super) snap_status: Value,
     pub(super) snap_providers: Value,
     pub(super) body: Arc<LiveBody>,
+}
+
+/// The sampler never owns the service or waits for a live request.
+struct CacheTrim {
+    cache: Weak<Mutex<LiveSnapshotCacheState>>,
+    shedding: Arc<AtomicBool>,
+}
+
+impl crate::resource_telemetry::LiveTrim for CacheTrim {
+    fn set(&self, held: bool) {
+        self.shedding.store(held, Ordering::Release);
+    }
+
+    fn try_trim(&self) {
+        let Some(cache) = self.cache.upgrade() else { return };
+        let Ok(guard) = cache.try_lock() else { return };
+        let body = guard.entry.as_ref().map(|e| e.body.clone());
+        drop(guard);
+        if let Some(body) = body {
+            body.trim_if_held();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -324,6 +346,7 @@ pub struct LiveServices {
     pub(crate) sync: Arc<crate::rag_indexer::SyncJob>,
     pub(crate) rebuild: Arc<crate::rag_rebuild::Rebuild>,
     pub(crate) t3_view: Arc<crate::t3_handoff::ViewCache>,
+    pub(super) shedding: Arc<AtomicBool>,
     pub(super) snapshot_cache: Arc<Mutex<LiveSnapshotCacheState>>,
     pub(super) snapshot_cache_ttl: Duration,
     pub(super) snapshot_stale_window: Duration,
@@ -356,6 +379,7 @@ impl Default for LiveServices {
             sync: Arc::default(),
             rebuild: Arc::default(),
             t3_view: Arc::default(),
+            shedding: Arc::default(),
             snapshot_cache: Arc::new(Mutex::new(LiveSnapshotCacheState::default())),
             snapshot_cache_ttl: LIVE_SNAPSHOT_CACHE_TTL,
             snapshot_stale_window: LIVE_SNAPSHOT_STALE_WINDOW,
@@ -372,6 +396,13 @@ impl LiveServices {
     /// recomputes fresh state immediately (e.g. after a mutating route succeeds).
     pub fn invalidate_live_cache(&self) {
         self.cache().invalidate();
+    }
+
+    pub(crate) fn live_trim(&self) -> Arc<dyn crate::resource_telemetry::LiveTrim> {
+        Arc::new(CacheTrim {
+            cache: Arc::downgrade(&self.snapshot_cache),
+            shedding: self.shedding.clone(),
+        })
     }
 
     pub(super) fn cache(&self) -> std::sync::MutexGuard<'_, LiveSnapshotCacheState> {

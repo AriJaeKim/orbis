@@ -400,8 +400,11 @@ fn place_admitted_delegate(
         let probe_peers = input.text_only != Some(true) && balance.authenticated && batch.is_none()
             && input.worktree.is_none() && input.repo_path.is_none()
             && (input.target_node.as_deref() == Some("auto") || (prefer && implicit_link));
+        // Compare transport choices against the same local sample and hold.
+        let local_sample = std::cell::OnceCell::new();
         let implicit_allowed = |name: &str| balance.balancer.is_none_or(|balancer| {
-            balancer.allows_implicit_local(name, svc, balance.telemetry, ram_pct).unwrap_or(false)
+            local_sample.get_or_init(|| balancer.implicit_local(svc, balance.telemetry, ram_pct))
+                .as_ref().is_ok_and(|allowed| allowed(name))
         });
         let cloud = crate::web_host_routes::select_task_route(snap, &rule, Some(&route_policy), Some(&toggle_state), false, now)
             .and_then(|route| route.first_available(&mut attempted, |name, model| {

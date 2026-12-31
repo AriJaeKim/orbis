@@ -138,9 +138,11 @@ impl LiveInputs<'_> {
                     schedules: schedules.as_ref(),
                     policy_dir: policy_dir.as_deref(),
                 };
-                let body = Arc::new(LiveBody::new(inputs.build(false, Utc::now())));
+                let body = Arc::new(LiveBody::new(inputs.build(false, Utc::now()), live.shedding.clone()));
                 body.prepare_like(&previous);
                 live.cache().publish(build, &body);
+                // Pressure may have started between pre-encoding and publication.
+                body.trim_if_held();
             });
     }
 
